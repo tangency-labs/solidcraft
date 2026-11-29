@@ -228,6 +228,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
         face_names: Vec::new(),
+        plain_face_names: false,
         participants: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,

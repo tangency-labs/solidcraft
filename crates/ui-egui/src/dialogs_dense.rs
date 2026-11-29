@@ -76,6 +76,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
             crate::dialogs_surface::Surf::Boundary { .. } => "surface.boundary",
             crate::dialogs_surface::Surf::Patch { .. } => "surface.patch",
+            crate::dialogs_surface::Surf::RefinedWeld => "form.refined_weld",
             crate::dialogs_surface::Surf::Unstitch => "surface.unstitch",
             crate::dialogs_surface::Surf::ReverseNormal => "surface.reverse_normal",
             crate::dialogs_surface::Surf::Ruled { .. } => "surface.ruled",
@@ -993,7 +994,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             // Each option shows the hole it makes while hovered (dialogs_hole::preview).
             let preview = |ui: &mut egui::Ui, choice| {
                 if let Some((form, to_object)) = &hole_form {
-                    crate::dialogs_hole::preview(ui, form, *to_object, choice, &eval);
+                    crate::dialogs_hole::preview(doc, ui, form, *to_object, choice, &eval);
                 }
             };
             use crate::dialogs_hole::Choice;
@@ -1060,7 +1061,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
-            enter |= crate::dialogs_hole::rows(ui, &mut d.kind, to_object, &eval);
+            enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, ui),
     }
@@ -1762,7 +1763,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::op_auto::op_row(ui, "pr_op", operation);
         }
-        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius } => {
+        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             form_row(ui, "Operation", |ui| {
                 let mut op = operation.saturating_sub(1);
                 combo(ui, "cb_op", &OP_LABELS[1..], &mut op);
@@ -1787,6 +1788,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 }
             }
             crate::dialogs::set_combine_offset_faces(&mut d.inputs, &mut d.active, *operation == 2 && *picked_faces);
+            // The one tool placed against the target by assembly constraints (#23542).
+            let tools = d.inputs.get(1).map_or(0, |i| i.items.body_names().len());
+            enter |= crate::dialogs_combine::rows(app, ui, placement, &mut d.inputs, &mut d.active, tools);
             ui_kit::section(ui, "combine_options", "Options", true, |ui| {
                 let mut new_component = d.extra.get("new_component").and_then(Value::as_bool).unwrap_or(false);
                 let before = new_component;

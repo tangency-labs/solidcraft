@@ -2230,24 +2230,35 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// stale id on every try: the Undo button can take away a picked curve and leaves the tool on
 /// (#23086). The constraint tools that pick entities (Parallel, Coincident, ...) drop theirs too, a
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
-/// construction line tools drop a lost reference curve, and a segment's start with it (#23702). An
-/// origin axis pick (`x`, `y` or a JSON reference) is kept. Run on every frame before the value
+/// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
+/// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
+/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
 pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let entities = matches!(mode(t.cmd), Some(Mode::Entities(_)));
     let construction = matches!(mode(t.cmd), Some(Mode::Construction));
     let aligns = t.kind == crate::tools::Kind::HorizontalVertical;
-    if !(entities || construction || aligns || matches!(t.kind, crate::tools::Kind::Pick(_))) || (t.picks.is_empty() && t.point_picks.is_empty()) {
+    let dimension = t.kind == crate::tools::Kind::Dimension;
+    if !(entities || construction || aligns || dimension || matches!(t.kind, crate::tools::Kind::Pick(_)))
+        || (t.picks.is_empty() && t.point_picks.is_empty())
+    {
         return false;
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return false };
-    let stands =
-        |id: &str| ss.sketch.curve_index(id).is_some() || ss.sketch.resolve_point(id).is_some() || matches!(id, "x" | "y") || id.starts_with('{');
+    // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
+    let stands = |id: &str| {
+        ss.sketch.curve_index(id).is_some()
+            || ss.sketch.resolve_point(id).is_some()
+            || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
+            || matches!(id, "x" | "y")
+            || id.starts_with('{')
+    };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
-    // the second one is picked.
-    let points_dropped = aligns && {
+    // the second one is picked; a dimension keeps the middles it snapped to.
+    let points_dropped = (aligns || dimension) && {
         let before = t.point_picks.len();
         t.point_picks.retain(|point| match point {
             Value::String(id) => stands(id),
@@ -2270,6 +2281,15 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     });
     let mut flags = keep.iter();
     t.picks.retain(|_| flags.next().copied().unwrap_or(true));
+    // A dimension's first pick turns into its line's middle when a second entity joins; the middle
+    // stays among the snapped points. With the second one gone, the pick is the line again, as a
+    // first click on the middle leaves it.
+    if dimension
+        && let [only] = t.picks.as_mut_slice()
+        && let Some(line) = only.strip_prefix("mid:").map(str::to_string)
+    {
+        *only = line;
+    }
     crate::sketch_dims::reset(t);
     // A constraint tool ends on a right-click whatever it holds; only a tool that applies on one
     // keeps on for it, and a construction line tool, whose right-click clears its reference and
@@ -3198,7 +3218,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     SHIFT.with(|c| c.set(iso.contains(ModAction::IsoCurveAlternate)));
     let pair = crate::tool_modifiers::resolve(&[], crate::tool_modifiers::descriptor("sketch.extend"), held, Trigger::Press);
     EXTEND_PAIR.with(|c| c.set(pair.contains(ModAction::ExtendPair)));
-    glyphs(app, painter, proj, ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(proj.rect)));
+    glyphs(
+        app,
+        painter,
+        proj,
+        ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)),
+    );
     snap_hint(app, painter, proj);
     combs(app, painter, proj);
     comb_options_card(app, ui.ctx(), proj);
