@@ -617,16 +617,21 @@ impl Autosaver {
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
-        self.finish(s, true)?;
+        self.wait_for_write(s)?;
         self.requested = false;
         let Some(snapshot) = self.begin(s) else { return Ok(false) };
         self.write(s, snapshot)?;
         Ok(true)
     }
 
+    /// Wait for the current write and apply its outcome.
+    pub fn wait_for_write(&mut self, s: &Session) -> Result<()> {
+        self.finish(s, true).map(|_| ())
+    }
+
     /// Whether the last autosave holds `s` as it is now, with no write still running: what a
     /// crash now would leave for the next launch to offer. A finished write counts once a
-    /// [`Self::tick`] has taken its outcome.
+    /// [`Self::tick`] or [`Self::wait_for_write`] has taken its outcome.
     pub fn caught_up(&self, s: &Session) -> bool {
         self.writing.is_none() && self.last_matches(s)
     }
@@ -1247,6 +1252,52 @@ mod tests {
         let id = a.id.clone();
         drop(a);
         assert_eq!(load(&d, &id).unwrap().0, *s.doc);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_an_autosave_takes_up_only_the_running_snapshot() {
+        let d = dir("wait-worker");
+        let mut s = Session::default();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let first = a.begin(&s).unwrap();
+        let written = first.source.doc.clone();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: first.source.clone(), done });
+        s.execute("parameters.change", &json!({"name": "length", "expression": "20 mm"})).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || complete.send(first.write()).unwrap());
+            a.wait_for_write(&s).unwrap();
+        });
+        assert!(a.writing.is_none());
+        assert!(!a.caught_up(&s), "the completed write held the earlier design");
+        assert_eq!(load(&d, &a.id).unwrap().0, *written);
+
+        assert!(a.tick(&s, false).unwrap(), "a tick starts the write of the changed design");
+        a.wait_for_write(&s).unwrap();
+        assert!(a.caught_up(&s));
+        let id = a.id.clone();
+        drop(a);
+        assert_eq!(load(&d, &id).unwrap().0, *s.doc);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_an_autosave_reports_and_consumes_the_worker_error() {
+        let d = dir("wait-worker-error");
+        let mut s = Session::default();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: a.snapshot(&s).source, done });
+        complete.send(Err(EngineError::Other("could not write the autosave".into()))).unwrap();
+
+        assert!(matches!(a.wait_for_write(&s), Err(EngineError::Other(message)) if message == "could not write the autosave"));
+        assert!(!a.caught_up(&s));
+        assert!(a.wait_for_write(&s).is_ok(), "the failed write's outcome was consumed");
+        a.discard();
         fs::remove_dir_all(d).unwrap();
     }
 

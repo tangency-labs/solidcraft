@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use solidcraft_engine::recovery::{self, Autosaver, Entry};
-use solidcraft_engine::{Result as EngineResult, Session};
+use solidcraft_engine::{EngineError, Result as EngineResult, Session};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ pub struct Autosaves {
     pub dir: PathBuf,
     pub interval: Duration,
     pub(crate) active: Option<Autosaver>,
+    /// A frame error held for the scenario checkpoint, independently of status messages.
+    pub(crate) frame_error: Option<EngineError>,
     last_at: Instant,
     /// The desktop app's crash restart (`apps/solidcraft/src/watchdog.rs`): every change a design
     /// takes is copied at once (on the autosave worker, one write at a time), and the design files
@@ -259,6 +261,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     }
     if let Some(e) = error {
         let msg = format!("autosave failed: {e}");
+        a.frame_error = Some(e);
         if app.status.as_ref().is_none_or(|(s, _, _)| *s != msg) {
             app.set_status(msg, true);
         }
@@ -271,25 +274,28 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
 
 /// Start autosaving into `dir` and queue the designs that crashed apps left there.
 pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Duration) {
-    match Autosaver::new(dir, SHARED_CADENCE) {
-        Ok(a) => {
-            app.recoverable = recovery::orphans(dir);
-            app.autosave = Some(Autosaves {
-                dir: dir.to_path_buf(),
-                interval,
-                active: Some(a),
-                last_at: Instant::now(),
-                keep_current: false,
-                recorded: None,
-                copy_failed: None,
-                copy_started: None,
-                #[cfg(not(target_arch = "wasm32"))]
-                record_writer: None,
-                record_failed: false,
-            });
-        }
-        Err(e) => app.set_status(format!("autosave is off: {e}"), true),
-    }
+    let _ = start_checked(app, dir, interval);
+}
+
+/// Start autosaving and return a startup error to a caller that needs to check it.
+pub(crate) fn start_checked(app: &mut SolveApp, dir: &Path, interval: Duration) -> EngineResult<()> {
+    let saver = Autosaver::new(dir, SHARED_CADENCE).inspect_err(|e| app.set_status(format!("autosave is off: {e}"), true))?;
+    app.recoverable = recovery::orphans(dir);
+    app.autosave = Some(Autosaves {
+        dir: dir.to_path_buf(),
+        interval,
+        active: Some(saver),
+        frame_error: None,
+        last_at: Instant::now(),
+        keep_current: false,
+        recorded: None,
+        copy_failed: None,
+        copy_started: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        record_writer: None,
+        record_failed: false,
+    });
+    Ok(())
 }
 
 /// The app is closing: keep unsaved work for the next launch, drop everything else. Returns the
@@ -657,6 +663,133 @@ mod tests {
         h.step(&json!({"restart":"crash"})).unwrap();
         h.run(&json!([{ "widget":"Recover" }])).unwrap();
         assert_eq!(h.app.session.doc.features.len(), latest, "the simulated crash must follow the zero-interval checkpoint");
+    }
+
+    #[test]
+    fn scenario_crash_checkpoints_the_latest_background_edit() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"autosave": true})).unwrap();
+        name(&mut h.app, "Background");
+        edit(&mut h.app);
+        let saver = h.app.autosave.as_mut().unwrap().active.as_mut().unwrap();
+        assert!(saver.save(&h.app.session).unwrap());
+        let older = h.app.session.doc.features.len();
+        edit(&mut h.app);
+        let latest = h.app.session.doc.clone();
+        assert!(latest.features.len() > older);
+        documents::new_tab(&mut h.app);
+        edit(&mut h.app);
+        queue_active_write(&mut h.app);
+
+        h.step(&json!({"restart": "crash"})).unwrap();
+
+        let entry = h.app.recoverable.iter().find(|e| e.name == "Background").unwrap();
+        let (recovered, _) = recovery::load(&h.dir.join("recovery"), &entry.id).unwrap();
+        assert_eq!(recovered.features, latest.features, "recover the background tab at its latest edit");
+    }
+
+    #[test]
+    fn scenario_crash_clears_a_clean_background_tabs_stale_autosave() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"autosave": true})).unwrap();
+        name(&mut h.app, "Saved");
+        edit(&mut h.app);
+        assert!(h.app.autosave.as_mut().unwrap().save(&h.app.session).unwrap());
+        h.app.session.mark_saved();
+        documents::new_tab(&mut h.app);
+        name(&mut h.app, "Unsaved");
+        edit(&mut h.app);
+        queue_active_write(&mut h.app);
+
+        h.step(&json!({"restart": "crash"})).unwrap();
+
+        let names: Vec<_> = h.app.recoverable.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Unsaved"], "only the dirty tab belongs in recovery");
+    }
+
+    #[test]
+    fn scenario_crash_reports_a_pending_background_autosave_error() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"autosave": true})).unwrap();
+        name(&mut h.app, "Blocked");
+        edit(&mut h.app);
+        let saver = h.app.autosave.as_mut().unwrap().active.as_mut().unwrap();
+        assert!(saver.save(&h.app.session).unwrap());
+        let blocked = h.dir.join("recovery").join(format!("{}.sc", saver.id));
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        edit(&mut h.app);
+        queue_active_write(&mut h.app);
+        documents::new_tab(&mut h.app);
+        edit(&mut h.app);
+        queue_active_write(&mut h.app);
+
+        let error = h.step(&json!({"restart": "crash"})).unwrap_err();
+        assert!(error.starts_with("autosave before crash: autosave:"), "{error}");
+    }
+
+    // Leave the outcome in the saver so the crash checkpoint has to collect it.
+    fn queue_active_write(app: &mut SolveApp) {
+        let autosaves = app.autosave.as_mut().unwrap();
+        let dir = &autosaves.dir;
+        let saver = autosaves.active.get_or_insert_with(|| Autosaver::new(dir, SHARED_CADENCE).unwrap());
+        assert!(saver.tick(&app.session, true).unwrap());
+        assert!(saver.has_pending_write());
+    }
+
+    fn block_scenario_autosave(h: &mut crate::scenario::Harness) -> PathBuf {
+        h.step(&json!({"autosave": true})).unwrap();
+        h.frame(); // The clean tab releases the startup saver and its lock.
+        assert!(h.app.autosave.as_ref().unwrap().active.is_none());
+        edit(&mut h.app);
+        let blocked = h.dir.join("recovery");
+        fs::remove_dir(&blocked).unwrap();
+        fs::write(&blocked, "").unwrap();
+        h.frame(); // Creating the next tab saver fails synchronously.
+        let (message, _, is_error) = h.app.status.as_ref().unwrap();
+        assert!(*is_error && message.contains(blocked.to_str().unwrap()), "{message}");
+        blocked
+    }
+
+    #[test]
+    fn scenario_crash_reports_a_current_error_even_when_the_status_is_unchanged() {
+        let mut h = crate::scenario::Harness::new();
+        let blocked = block_scenario_autosave(&mut h);
+        // A repeated failure leaves the status unchanged and adds no message.
+        h.app.messages.clear();
+
+        let error = h.step(&json!({"restart": "crash"})).unwrap_err();
+        assert!(error.contains(blocked.to_str().unwrap()), "expected the current autosave I/O failure, got {error}");
+    }
+
+    #[test]
+    fn scenario_crash_ignores_old_autosave_errors() {
+        let mut h = crate::scenario::Harness::new();
+        let blocked = block_scenario_autosave(&mut h);
+        fs::remove_file(blocked).unwrap();
+        assert!(h.app.autosave.as_mut().unwrap().save(&h.app.session).unwrap());
+
+        h.step(&json!({"restart": "crash"})).unwrap();
+        assert_eq!(h.app.recoverable.len(), 1);
+    }
+
+    #[test]
+    fn scenario_crash_reports_autosave_startup_error_after_message_eviction() {
+        let mut h = crate::scenario::Harness::new();
+        let blocked = h.dir.join("recovery");
+        fs::write(&blocked, "").unwrap();
+        h.step(&json!({"autosave": true})).unwrap();
+        assert!(h.app.autosave.is_none());
+        assert!(h.app.messages.iter().any(|m| m.error && m.text.starts_with("autosave is off: ")));
+        for i in 0..crate::messages::KEEP {
+            h.app.set_status(format!("Unrelated message {i}"), false);
+        }
+        assert!(h.app.messages.iter().all(|m| !m.error));
+        // Repair the directory without starting autosave again. This app never had a saver.
+        fs::remove_file(&blocked).unwrap();
+
+        let error = h.step(&json!({"restart": "crash"})).unwrap_err();
+        assert!(error.contains("autosave"), "{error}");
     }
 
     #[test]

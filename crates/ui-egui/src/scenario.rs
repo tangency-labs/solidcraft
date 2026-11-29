@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
+use solidcraft_engine::{EngineError, Session};
 
 use crate::control::{ControlRequest, Outcome, handle};
 use crate::{Services, SolveApp};
@@ -159,6 +159,7 @@ pub struct Harness {
     was_unfocused: bool,
     /// The camera as the last `camera` step left it.
     cam_mark: Option<solidcraft_viewport::Camera>,
+    autosave_start_error: Option<EngineError>,
 }
 
 impl Default for Harness {
@@ -200,6 +201,7 @@ impl Harness {
             window_unfocused: false,
             was_unfocused: false,
             cam_mark: None,
+            autosave_start_error: None,
         };
         // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
         // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
@@ -225,7 +227,48 @@ impl Harness {
 
     /// Autosave into the scenario's recovery folder (as the desktop app does into the user's).
     fn start_autosave(&mut self) {
-        crate::recovery_ui::start(&mut self.app, &self.dir.join("recovery"), std::time::Duration::ZERO);
+        self.autosave_start_error = crate::recovery_ui::start_checked(&mut self.app, &self.dir.join("recovery"), std::time::Duration::ZERO).err();
+    }
+
+    /// Wait for the writes started by ordinary app frames before a simulated crash.
+    fn wait_for_autosave(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.autosave_start_error {
+            return Err(format!("autosave before crash: autosave is off: {error}"));
+        }
+        if let Some(autosaves) = &mut self.app.autosave {
+            autosaves.frame_error = None;
+        }
+        // Collect existing outcomes before a frame can take them. Frames start writes
+        // for tabs that are behind and remove the entries of clean tabs.
+        if self.collect_autosave_writes()? {
+            return Ok(());
+        }
+        for _ in 0..3 {
+            self.frame();
+            if self.collect_autosave_writes()? {
+                return Ok(());
+            }
+        }
+        Err("autosave did not reach the current design before the simulated crash".into())
+    }
+
+    /// Collect each tab's write and check whether its recovery state matches the session.
+    fn collect_autosave_writes(&mut self) -> Result<bool, String> {
+        let Some(autosaves) = &mut self.app.autosave else { return Ok(true) };
+        if let Some(error) = autosaves.frame_error.take() {
+            return Err(format!("autosave before crash: autosave failed: {error}"));
+        }
+        let background = self.app.docs.background_mut().map(|slot| (&mut slot.autosave, &slot.session));
+        let mut complete = true;
+        for (saver, session) in background.chain(std::iter::once((&mut autosaves.active, &self.app.session))) {
+            if let Some(saver) = saver {
+                saver.wait_for_write(session).map_err(|e| format!("autosave before crash: {e}"))?;
+                complete &= session.is_dirty() && saver.caught_up(session);
+            } else {
+                complete &= !session.is_dirty();
+            }
+        }
+        Ok(complete)
     }
 
     /// The next frame's time, 1/60 s on. A frame run without a time (the control channel's) moves
@@ -685,18 +728,7 @@ impl Harness {
                 // "crash": the app dies (its autosave lock goes with it, the entry stays);
                 // "close": it closes normally. Then a new app starts on the same folders.
                 if how == "crash" {
-                    // The work so far is autosaved before the crash: the write runs on a worker
-                    // thread, which a loaded machine had not finished (#10690). The autosave's
-                    // own ticks write it; a bounded wait, so an autosave that stopped writing
-                    // still fails the recovery that follows.
-                    for _ in 0..600 {
-                        let caught_up = self.app.autosave.as_ref().and_then(|a| a.active.as_ref()).is_none_or(|a| a.caught_up(&self.app.session));
-                        if caught_up {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        self.frames(1);
-                    }
+                    self.wait_for_autosave()?;
                 }
                 let mut old = std::mem::replace(&mut *self.app, SolveApp::new(Session::default(), Services::default()));
                 if how == "close" {
