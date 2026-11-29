@@ -221,6 +221,7 @@ const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
 const CONICS: &str = "surface::mid_joint::ellipse_in_frame";
 const ALONG: &str = "surface::mid_joint::along_axis_to_plane";
 const ONTO: &str = "surface::mid_joint::onto_cylinder";
+const RIM: &str = "surface::mid_joint::circle_off_plane";
 const BANDS: &str = "surface::mid_joint::circle_joint_bands";
 const COVER: &str = "surface::mid_joint::band_coverage";
 
@@ -512,6 +513,76 @@ pub fn along_axis_to_plane(
         });
     }
     Ok(Some(distance))
+}
+
+/// The farthest the whole circle `centre + radius·(cos t·x + sin t·y)` (`x` and `y` its frame's
+/// unit axes, at right angles) lies from `plane`, exactly and with no sampling: with `n` the plane's
+/// unit normal and `m` the circle's (`x × y`, unitized), a point of the circle lies
+/// `n · (centre − p) + radius·(cos t (n · x̂) + sin t (n · ŷ))` from it, whose largest size over `t`
+/// is `|n · (centre − p)| + radius·√(1 − (n · m)²)`. The root is taken as `|n × m|` (the sine of
+/// the angle between the two planes), which is the same number without the cancellation of
+/// `1 − (n · m)²` at a small tilt.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a plane, centre, axis or radius that is not finite, a
+/// negative radius, a normal of zero length, axes with no normal (parallel or of zero length), or
+/// a distance too large to represent.
+pub fn circle_off_plane(
+    plane: &OutwardPlane,
+    centre: Point3,
+    x: Vec3,
+    y: Vec3,
+    radius: f64,
+) -> Result<f64> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: RIM,
+        reason,
+    };
+    if !(finite(plane.point)
+        && finite(plane.outward)
+        && finite(centre)
+        && finite(x)
+        && finite(y)
+        && radius.is_finite())
+    {
+        return Err(bad("the plane, the circle and its radius must be finite"));
+    }
+    if radius < 0.0 {
+        return Err(bad("the radius must not be negative"));
+    }
+    let n = plane.outward.unitize()?;
+    let m = x
+        .cross(y)
+        .unitize()
+        .map_err(|_| bad("the circle's axes must span a plane"))?;
+    let off = centre.distance_along(plane.point, n).abs() + radius * n.cross(m).length();
+    if !off.is_finite() {
+        return Err(bad(
+            "the circle's distance from the plane is too large to represent",
+        ));
+    }
+    Ok(off)
+}
+
+/// Whether the whole circle of [`circle_off_plane`] lies within `tol` of `plane`.
+///
+/// # Errors
+/// Those of [`circle_off_plane`], and a tolerance that is not finite or is negative.
+pub fn circle_on_plane(
+    plane: &OutwardPlane,
+    centre: Point3,
+    x: Vec3,
+    y: Vec3,
+    radius: f64,
+    tol: f64,
+) -> Result<bool> {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: RIM,
+            reason: "the tolerance must be finite and not negative",
+        });
+    }
+    Ok(circle_off_plane(plane, centre, x, y, radius)? <= tol)
 }
 
 /// `point` moved straight out from (or in toward) the axis through `axis_point` along `axis`
@@ -1416,6 +1487,82 @@ mod tests {
             assert_eq!(ellipse.centre, v(0.0, 0.0, 1.0));
             assert!(square && !tilted);
         }
+    }
+
+    #[test]
+    fn a_tilted_circle_is_bounded_whole_not_at_points_on_it() {
+        // The unit circle about the origin in the frame x = (2, 1, 2) / 3, y = (-2, 2, 1) / 3
+        // (unit, at right angles; normal m = x × y = (-1, -2, 2) / 3), against the plane z = 0:
+        // a point at angle t lies (2 cos t + sin t) / 3 from it, at most √(4 + 1) / 3 = √5 / 3
+        // (= √(1 − (n · m)²) with n · m = 2 / 3), at t = atan(1 / 2), 26.6 degrees: between the
+        // points at 0 and 45 degrees, which lie 2 / 3 and √2 / 2 from it. Eight points a quarter
+        // of a right angle apart (nine along the edge, its ends one point) all lie within 0.72 of
+        // the plane; the circle does not.
+        let floor = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let (x, y) = (
+            v(2.0, 1.0, 2.0) * (1.0 / 3.0),
+            v(-2.0, 2.0, 1.0) * (1.0 / 3.0),
+        );
+        let off = circle_off_plane(&floor, v(0.0, 0.0, 0.0), x, y, 1.0).unwrap();
+        let expected = 5f64.sqrt() / 3.0;
+        assert!((off - expected).abs() < 1e-15, "{off} against {expected}");
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let at = [
+            (1.0, 0.0),
+            (h, h),
+            (0.0, 1.0),
+            (-h, h),
+            (-1.0, 0.0),
+            (-h, -h),
+            (0.0, -1.0),
+            (h, -h),
+        ];
+        let sampled = at
+            .iter()
+            .map(|(c, s)| (x * *c + y * *s).z.abs())
+            .fold(0.0, f64::max);
+        assert!((sampled - h).abs() < 1e-15, "{sampled}");
+        let tol = 0.72;
+        assert!(sampled <= tol && off > tol, "{sampled} {off}");
+        assert!(!circle_on_plane(&floor, v(0.0, 0.0, 0.0), x, y, 1.0, tol).unwrap());
+        assert!(circle_on_plane(&floor, v(0.0, 0.0, 0.0), x, y, 1.0, 0.75).unwrap());
+        // The centre 0.01 off the plane adds 0.01; radius 9 scales the tilt's part.
+        let off = circle_off_plane(&floor, v(5.0, -3.0, 0.01), x, y, 9.0).unwrap();
+        let expected = 0.01 + 3.0 * 5f64.sqrt();
+        assert!((off - expected).abs() < 1e-13, "{off} against {expected}");
+    }
+
+    #[test]
+    fn a_circle_in_the_plane_is_zero_off_it_and_bad_input_is_refused() {
+        // Radius 9 about (3, 4, 2) square to z, against z = 2 (either way out): 0 exactly.
+        for out in [1.0, -1.0] {
+            let half = plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, out));
+            let (x, y) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+            assert_eq!(
+                circle_off_plane(&half, v(3.0, 4.0, 2.0), x, y, 9.0).unwrap(),
+                0.0
+            );
+            assert!(circle_on_plane(&half, v(3.0, 4.0, 2.0), x, y, 9.0, 0.0).unwrap());
+        }
+        let half = plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0));
+        let (x, y) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+        for r in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(
+                circle_off_plane(&half, v(0.0, 0.0, 2.0), x, y, r).is_err(),
+                "{r}"
+            );
+        }
+        assert!(circle_off_plane(&half, v(0.0, 0.0, 2.0), x, x, 1.0).is_err());
+        assert!(circle_off_plane(
+            &plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 0.0)),
+            v(0.0, 0.0, 2.0),
+            x,
+            y,
+            1.0
+        )
+        .is_err());
+        assert!(circle_on_plane(&half, v(0.0, 0.0, 2.0), x, y, 1.0, f64::NAN).is_err());
+        assert!(circle_on_plane(&half, v(0.0, 0.0, 2.0), x, y, 1.0, -1.0).is_err());
     }
 
     #[test]

@@ -10,15 +10,16 @@ use solidcore::prism::profile as kp;
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
-    circle_joint_bands, ellipse_in_frame as kernel_ellipse_in_frame,
-    move_edge_onto_line as kernel_move_edge, onto_cylinder as kernel_onto_cylinder,
-    plane_meets_cylinder as kernel_plane_meets_cylinder, planes_meeting as kernel_planes_meeting,
-    Coverage, Ellipse3, JointCircle as KernelJointCircle, Line3,
-    PlaneCylinder as KernelPlaneCylinder,
+    circle_joint_bands, circle_on_plane as kernel_circle_on_plane,
+    ellipse_in_frame as kernel_ellipse_in_frame, move_edge_onto_line as kernel_move_edge,
+    onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
+    planes_meeting as kernel_planes_meeting, Coverage, Ellipse3, JointCircle as KernelJointCircle,
+    Line3, PlaneCylinder as KernelPlaneCylinder,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
 use solidcore_convert as convert;
+use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Region2, Vec2};
 
 use crate::boolean::BooleanOp;
@@ -232,6 +233,30 @@ pub fn along_axis_to_plane(
 ) -> Result<Option<f64>> {
     run("mid_joint::along_axis_to_plane", |k| {
         kernel_along_axis(k, &plane(on), vec(point), vec(axis))
+    })
+}
+
+/// Whether some open edge of `sheet` (an edge with one use: its rim, not a seam) is a circle lying
+/// whole within `tol` of `on`: the kernel's exact bound of the circle's distance from the plane
+/// ([`solidcore::surface::mid_joint::circle_on_plane`]), no points sampled. An edge that is not a
+/// circle answers no (an arc is bounded by its whole circle).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a plane or circle that is not finite, a
+/// normal of zero length, a circle frame with no normal, or a tolerance that is not finite or is
+/// negative.
+pub fn rim_on_plane(sheet: &Brep, on: &OutwardPlane, tol: f64) -> Result<bool> {
+    run("mid_joint::rim_on_plane", |_| {
+        for edge in sheet.edges.iter().filter(|e| e.uses.len() == 1) {
+            let Curve::Circle { frame, radius } = &edge.curve else {
+                continue;
+            };
+            let (centre, x, y) = (vec(frame.origin), vec(frame.x_axis), vec(frame.y_axis));
+            if kernel_circle_on_plane(&plane(on), centre, x, y, *radius, tol)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })
 }
 
@@ -654,5 +679,73 @@ mod tests {
             [0.0, 2.0, 0.0],
         ];
         assert!(move_edge_onto_line(&sheet, 0, &line).is_err());
+    }
+
+    /// A record holding only edges: circles of radius 1 about the origin in frame (`x`, `y`), each
+    /// with `uses` uses.
+    fn circle_edges(edges: &[([f64; 3], [f64; 3], usize)]) -> Brep {
+        use solidcore_record::brep::{Edge, EdgeUseRef, Frame as RecordFrame};
+        let edge = |(x_axis, y_axis, uses): ([f64; 3], [f64; 3], usize)| Edge {
+            curve: Curve::Circle {
+                frame: RecordFrame {
+                    origin: [0.0, 0.0, 0.0],
+                    x_axis,
+                    y_axis,
+                },
+                radius: 1.0,
+            },
+            nurbs: None,
+            interval: [0.0, 6.0],
+            vertices: [0, 0],
+            tolerance: 1e-7,
+            uses: vec![
+                EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                };
+                uses
+            ],
+        };
+        Brep {
+            version: 1,
+            tolerance: 1e-7,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: edges.iter().copied().map(edge).collect(),
+            vertices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sheets_rim_is_checked_whole_against_the_plane_through_ops() {
+        // Against z = 0. A circle square to z: 0 off, on the plane at any tolerance. The frame
+        // x = (2, 1, 2) / 3, y = (-2, 2, 1) / 3 tilts it: its farthest point lies √5 / 3 =
+        // 0.745 off (the kernel's closed form), past 0.72 although its points at every eighth of
+        // a turn lie within √2 / 2 = 0.707. An edge of two faces is no rim.
+        let floor = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, 0.0, 1.0],
+        };
+        let square = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let third = 1.0 / 3.0;
+        let tilted = (
+            [2.0 * third, third, 2.0 * third],
+            [-2.0 * third, 2.0 * third, third],
+        );
+        assert!(rim_on_plane(&circle_edges(&[(square.0, square.1, 1)]), &floor, 0.0).unwrap());
+        assert!(!rim_on_plane(&circle_edges(&[(square.0, square.1, 2)]), &floor, 0.0).unwrap());
+        let tilted_rim = circle_edges(&[(tilted.0, tilted.1, 1)]);
+        assert!(!rim_on_plane(&tilted_rim, &floor, 0.72).unwrap());
+        assert!(rim_on_plane(&tilted_rim, &floor, 0.75).unwrap());
+        assert!(rim_on_plane(
+            &circle_edges(&[(tilted.0, tilted.1, 1), (square.0, square.1, 1)]),
+            &floor,
+            0.72
+        )
+        .unwrap());
+        assert!(rim_on_plane(&tilted_rim, &floor, f64::NAN).is_err());
     }
 }
