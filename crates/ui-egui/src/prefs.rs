@@ -8601,12 +8601,12 @@ mod tests {
         };
         let before = side(&h.app);
         assert!(before > 0.0, "the origin planes show by default");
-        let axis = crate::selection::origin_size(h.app.cam.half_height());
+        let axis = crate::viewport::origin_axis_size_at(&h.app, Vec3::ZERO);
         let drawn = crate::viewport::highlight_key(&h.app);
         let out = h.call("ui.prefs", json!({"origin_plane_scale":2.0}));
         assert!(out["error"].is_null(), "{out}");
         assert!((side(&h.app) - 2.0 * before).abs() < 1e-9 * before, "{} against {before}", side(&h.app));
-        assert_eq!(crate::selection::origin_size(h.app.cam.half_height()), axis, "the axes keep their length");
+        assert_eq!(crate::viewport::origin_axis_size_at(&h.app, Vec3::ZERO), axis, "the axes keep their length");
         assert_ne!(crate::viewport::highlight_key(&h.app), drawn, "the view draws the squares again at the new size");
         for bad in [json!(0.4), json!(4.5)] {
             assert!(h.call("ui.prefs", json!({"origin_plane_scale":bad}))["error"].is_string(), "{bad}");
