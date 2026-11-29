@@ -1978,7 +1978,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
                     *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
-                solidcore_record::Vec3::new(v[0], v[1], v[2])
+                v.into()
             }
             None => position.0,
         };
@@ -2688,7 +2688,6 @@ fn select_clear(s: &mut Session, _p: &Value) -> Result<Value> {
 /// `select.boundary`: the edges round a set of faces, or a body's free edges, from the body's
 /// exact topology (#18098). See [`crate::schema::select::BoundaryParams`].
 fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
-    use solidcore_record::brep::Loop;
     use std::collections::BTreeSet;
     const CMD: &str = "select.boundary";
     let request: crate::schema::select::BoundaryParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -2787,7 +2786,6 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
 /// crosses to the edge's other use and goes on round that face's loop. So two loops that only
 /// meet at a vertex are two walks. `uses` holds every use of an edge in the set's loops.
 fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
-    use solidcore_record::brep::Loop;
     let loop_of = |f: usize, l: usize| match record.faces.get(f).and_then(|face| face.loops.get(l)) {
         Some(Loop::Edges { edges }) => edges.as_slice(),
         _ => &[],
@@ -3710,10 +3708,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && references.is_empty()
         && let Some(dir) = solidcraft_doc::literal_dir(was_dir)
     {
-        let same =
-            |a: solidcore_record::Vec3, b: solidcore_record::Vec3| (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4;
         let now = s.model.state();
-        let is_entry = [&model_before, &now].into_iter().any(|st| same(solidcraft_doc::hole_start(st, &old, was.0, dir), position.0));
+        let is_entry = [&model_before, &now].into_iter().any(|st| {
+            let (a, b) = (solidcraft_doc::hole_start(st, &old, was.0, dir), position.0);
+            (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4
+        });
         if is_entry {
             *position = *was;
             *at = was_at.clone();
@@ -3831,7 +3830,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
         match &f.kind {
             FeatureKind::SheetFlange { edges, .. } if f.edge_names.is_empty() => {
-                let points: Vec<solidcore_record::Vec3> = edges.iter().map(|e| e.point.0).collect();
+                let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
                 solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points)
             }
             _ => f.edge_names.clone(),
