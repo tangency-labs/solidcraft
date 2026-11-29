@@ -161,6 +161,12 @@ fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
     }
 }
 
+/// The largest number of tenths strictly below `bound`: a strength that fits where every
+/// strength below `bound` fits and `bound` does not.
+fn below_in_tenths(bound: f64) -> f64 {
+    ((bound * 10.0).ceil() - 1.0) / 10.0
+}
+
 /// The refusal in the words the boundary surface has always used, naming the curves by label.
 fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     use NetworkSurfaceRefusal as R;
@@ -235,10 +241,12 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             if continuity == ops_net::Continuity::G2 { "G2" } else { "G1" },
             label(uc)
         )),
-        R::LeansOffFace { curve, boundary, degrees } => {
+        R::LeansOffFace { curve, boundary, degrees, strength } => {
             let (c, b) = (label(curve), label(boundary));
+            // Above 1 the strength scales the lean's slope error, so lowering it can be enough.
+            let lower = if strength > 1.0 { format!(", lower the tangent strength of {b} from {strength} toward 1") } else { String::new() };
             invalid(format!(
-                "{c} leaves the face of {b} at {degrees:.2}° where it meets it: make {c} tangent to the face there, or set {b} to Position"
+                "{c} leaves the face of {b} at {degrees:.2}° where it meets it: make {c} tangent to the face there{lower}, or set {b} to Position"
             ))
         }
         R::TurnsBack { v: vc, u: uc } => invalid(format!("{} turns back over the face of {} where it meets it", label(vc), label(uc))),
@@ -248,6 +256,11 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             label(uc)
         )),
         R::TangentTurnsBack { curve } => invalid(format!("the surface's tangent across {} would turn back over its face", label(curve))),
+        R::StrengthFolds { curve, strength, largest } => invalid(format!(
+            "{}: a tangent strength of {strength} would fold the surface; the largest that fits here is {}",
+            label(curve),
+            below_in_tenths(largest)
+        )),
         R::FaceNotEvaluated { curve, at } => {
             invalid(format!("the face along {} can't be evaluated at ({:.3}, {:.3}, {:.3})", label(curve), at[0], at[1], at[2]))
         }
@@ -799,13 +812,38 @@ mod tests {
     fn a_curve_leaning_off_a_face_is_described() {
         let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
         let v = [line3("V1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0))];
-        let r = NetworkSurfaceRefusal::LeansOffFace {
+        let lean = |strength: f64| NetworkSurfaceRefusal::LeansOffFace {
             curve: CurveId { family: Family::V, index: 0 },
             boundary: CurveId { family: Family::U, index: 0 },
             degrees: 0.5,
+            strength,
         };
-        let KernelError::Invalid(m) = describe(r, &u, &v) else { panic!("not an invalid input") };
-        assert_eq!(m, "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, or set U1 to Position");
+        for strength in [1.0, 0.5] {
+            let KernelError::Invalid(m) = describe(lean(strength), &u, &v) else { panic!("not an invalid input") };
+            assert_eq!(m, "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, or set U1 to Position");
+        }
+        // Above 1 the strength scales the lean's slope error: lowering it is offered.
+        let KernelError::Invalid(m) = describe(lean(2.0), &u, &v) else { panic!("not an invalid input") };
+        assert_eq!(
+            m,
+            "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, lower the tangent strength of U1 from 2 toward 1, or set U1 to Position"
+        );
+    }
+
+    /// A strength that would fold the surface is named with the largest strength in tenths that
+    /// fits: strictly below the kernel's least upper bound (#24168 review).
+    #[test]
+    fn a_strength_that_folds_is_described() {
+        let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
+        let fold = |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthFolds {
+            curve: CurveId { family: Family::U, index: 0 },
+            strength,
+            largest,
+        };
+        for (strength, largest, shown) in [(3.0, 1.9998, "1.9"), (3.0, 2.0, "1.9"), (2.1, 2.0074, "2"), (3.0, 3.0, "2.9"), (2.0, 1.3611, "1.3")] {
+            let KernelError::Invalid(m) = describe(fold(strength, largest), &u, &[]) else { panic!("not an invalid input") };
+            assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; the largest that fits here is {shown}"));
+        }
     }
 
     /// A Coons patch of four lines bounding the hyperbolic paraboloid z = x·y/10: every point of
@@ -1183,6 +1221,16 @@ mod tests {
         assert_eq!(e.to_string(), KernelError::Invalid("edge: the tangent strength must be a number from 0.1 to 3, not 5".into()).to_string());
         let e = boundary_surface(&[edge(Continuity::G0, 0.5), far()], &[]).unwrap_err();
         assert_eq!(e.to_string(), KernelError::Invalid("edge: a tangent strength applies only to a curve with G1 or G2".into()).to_string());
+        // To a line in the sheet's plane the step runs along the tangent: the section stops at
+        // the line at strength 2 (`y' = 10 (σ + 2 (1 − σ) v)`), so 3 folds and 1.9 is the
+        // largest in tenths that fits.
+        let flat = || line3("flat", Vec3::new(0.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 0.0));
+        let e = boundary_surface(&[edge(Continuity::G1, 3.0), flat()], &[]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            KernelError::Invalid("edge: a tangent strength of 3 would fold the surface; the largest that fits here is 1.9".into()).to_string()
+        );
+        assert!(boundary_surface(&[edge(Continuity::G1, 1.9), flat()], &[]).is_ok());
     }
 
     /// G1 against a flat sheet's open edge: a loft from the edge to a line above, and a patch
