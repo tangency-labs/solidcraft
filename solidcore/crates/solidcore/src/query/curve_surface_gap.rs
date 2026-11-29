@@ -11456,4 +11456,74 @@ mod tests {
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
+
+    /// A ruled triangle with its side `u = 0` collapsed to one point: between the curves `a`
+    /// (at `v = 0`) and `b` (at `v = 1`), cubic in `u` and linear in `v`, both starting at
+    /// that point (the patch a loft between two curves that meet at one end gives,
+    /// as Surface › Boundary builds it, at the size of tangency-labs/solidcraft#23054:
+    /// a quarter circle of radius 6 m and a line to a corner 5 m up).
+    fn collapsed_triangle() -> (Kernel, Surface, [[f64; 3]; 4], [[f64; 3]; 4]) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let r = 6000.0;
+        // a cubic Bezier quarter circle (its own curve: the test needs no circle)
+        let k4 = 0.552_284_749_830_793_4 * r;
+        let a = [[0.0, -r, 0.0], [k4, -r, 0.0], [r, -k4, 0.0], [r, 0.0, 0.0]];
+        let (s, e) = (a[0], [3000.0, -1500.0, 5000.0]);
+        let b: [[f64; 3]; 4] = std::array::from_fn(|i| {
+            let t = i as f64 / 3.0;
+            std::array::from_fn(|c| s[c] + t * (e[c] - s[c]))
+        });
+        let cp = |p: [f64; 3]| CPoint::new(p[0], p[1], p[2], NOW);
+        let rows = (0..4).map(|i| vec![cp(a[i]), cp(b[i])]).collect();
+        let net = NlSurface::new(
+            rows,
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        (Kernel::default(), surface, a, b)
+    }
+
+    /// The cubic through the control points `p` on `[0, 1]`.
+    fn bezier(p: &[[f64; 3]; 4]) -> BSplineCurve {
+        let c = NurbCurve::new(
+            p.iter()
+                .map(|q| CPoint::new(q[0], q[1], q[2], NOW))
+                .collect(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        BSplineCurve::from_nurb(c, 3, false)
+    }
+
+    /// tangency-labs/solidcraft#23054: each side of a triangle with a side collapsed to a
+    /// point is bounded by its distance from the face, not by the swing of a correspondence
+    /// whose point at that corner took another parameter of the collapsed side than its
+    /// neighbour's. Both sides lie on the surface (each is the surface's row at `v = 0` or
+    /// `v = 1`), so their gap is 0 and a bound closes at the end values (the drops' distances,
+    /// rounding of points of size 6000, far under `floor`) plus `floor`: at most `2 floor`,
+    /// whichever way the side runs.
+    #[test]
+    fn a_side_from_a_collapsed_corner_is_bounded_by_its_distance() {
+        let (mut k, s, a, b) = collapsed_triangle();
+        let (brep, face) = crate::topology::brep::sheet::sheet_on(&mut k, s, 1e-5).unwrap();
+        let floor = 1e-6;
+        let rev = |p: &[[f64; 3]; 4]| [p[3], p[2], p[1], p[0]];
+        for (name, side) in [
+            ("a", a),
+            ("b", b),
+            ("a reversed", rev(&a)),
+            ("b reversed", rev(&b)),
+        ] {
+            let g = curve_face_gap_bound(&k, &brep, face, &bezier(&side), [0.0, 1.0], floor)
+                .unwrap()
+                .unwrap();
+            assert!(g <= 2.0 * floor, "{name}: {g:e}");
+        }
+    }
 }
