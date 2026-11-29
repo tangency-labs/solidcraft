@@ -9,8 +9,10 @@
 //! fixed, which the conversion keeps by the model's name for it, `<face>`: `base:bottom` is that
 //! face, `<face>`, and `base:top`, a thickness into the material, `F<c>:bottom:<face>`. A design
 //! saved before features kept their bodies' names (#5306) says what made a sheet too where one
-//! base flange, keeping no name, makes its one sheet and nothing copies it: a name on a body no
-//! feature keeps or converts is that base flange's panel's. Every other
+//! base flange, keeping no name, makes its one sheet from the one profile it picked (by index, by
+//! curve loop or by a point; not every profile of its sketch, which may be several sheets) and
+//! nothing copies it: a name on a body no feature keeps or converts is that base flange's
+//! panel's. Every other
 //! name is left, and what is attached by one reports a lost attachment, to be picked again: a
 //! flange's panel (`F<f>.<k>`, the `k`th the feature made) or an untagged one (`#<i>`), a rim
 //! named by its place in the outline (`rim.edge<k>`) and a contour flange's first panel are named
@@ -65,6 +67,19 @@ const MAKERS: [&str; 5] = ["sheet_base", "sheet_contour", "sheet_convert", "shee
 /// move that copies.
 fn copies(f: &Value) -> bool {
     matches!(kind(f), Some("pattern" | "mirror")) || (kind(f) == Some("move") && f.get("copy").and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether base flange `f` picked one profile, and makes one sheet: one profile by its index, by
+/// its curve loop or by a point in it. It makes a sheet of each profile it picked, and every
+/// profile of its sketch (`all`) may be several, which the saved design does not say.
+fn one_profile(f: &Value) -> bool {
+    let picked = |key: &str| f.pointer(&format!("/profiles/{key}")).and_then(Value::as_array);
+    match f.pointer("/profiles/type").and_then(Value::as_str) {
+        Some("indices") => picked("indices").is_some_and(|i| i.first().is_some_and(|first| i.iter().all(|x| x == first))),
+        Some("curves") => picked("loops").is_some_and(|loops| loops.len() == 1),
+        Some("points") => picked("points").is_some_and(|points| points.len() == 1),
+        _ => false,
+    }
 }
 
 fn kind(f: &Value) -> Option<&str> {
@@ -179,12 +194,14 @@ fn bases(v: &Value) -> Result<Bases> {
             bodies.insert(body.to_string(), Base::Converted { feature, face: face.to_string() });
         }
     }
-    // A design whose one sheet a base flange makes, keeping no name for it, nothing copying it:
+    // A design whose one sheet a base flange makes from the one profile it picked, keeping no
+    // name for it, nothing copying it:
     // the sheet's name for a face on a body no feature keeps is on that sheet.
     let mut makers = features.iter().filter(|f| kind(f).is_some_and(|k| MAKERS.contains(&k)));
     let sole = match (makers.next(), makers.next()) {
         (Some(f), None)
             if kind(f) == Some("sheet_base")
+                && one_profile(f)
                 && !features.iter().any(copies)
                 && f.get("body_names").and_then(Value::as_array).is_none_or(|names| names.iter().all(|n| n.as_str().is_some_and(str::is_empty))) =>
         {
@@ -351,17 +368,31 @@ mod tests {
                 last,
             ]})
         };
-        let base = json!({"id": 2, "name": "BaseFlange1", "type": "sheet_base", "sketch": 1, "profiles": {"type": "all"}});
-        let mut v = design(base.clone(), json!({"id": 6, "name": "Extrude1", "type": "extrude"}));
+        let picking = |profiles: Value| json!({"id": 2, "name": "BaseFlange1", "type": "sheet_base", "sketch": 1, "profiles": profiles});
+        let base = picking(json!({"type": "curves", "loops": [["l1"]]}));
+        let extrude = json!({"id": 6, "name": "Extrude1", "type": "extrude"});
+        let mut v = design(base.clone(), extrude.clone());
         super::step(&mut v).unwrap();
         assert_eq!(v["features"][3]["plane"]["name"], json!("F2:top"));
         assert_eq!(v["features"][4]["face_names"], json!(["F2:side:l1", "sheet:Block:base:top"]), "a name another feature keeps is no sheet's");
-        // Left: a sheet the design could have copied, a second sheet, a base flange keeping another name.
+        // One profile picked by its index (twice is once) or by a point in it is one sheet too.
+        for profiles in [json!({"type": "indices", "indices": [0, 0]}), json!({"type": "points", "points": [[1, 1]]})] {
+            let mut v = design(picking(profiles), extrude.clone());
+            super::step(&mut v).unwrap();
+            assert_eq!(v["features"][3]["plane"]["name"], json!("F2:top"));
+        }
+        // Left: a sheet the design could have copied, a second sheet, a base flange keeping another
+        // name, and one making a sheet of each of several profiles, or of every profile of its
+        // sketch, as many as the sketch has.
         let named = json!({"id": 2, "name": "BaseFlange1", "type": "sheet_base", "sketch": 1, "body_names": ["Plate"]});
         for (base, last) in [
             (base.clone(), json!({"id": 6, "name": "Mirror1", "type": "mirror"})),
             (base, json!({"id": 6, "name": "BaseFlange2", "type": "sheet_base", "sketch": 1})),
-            (named, json!({"id": 6, "name": "Extrude1", "type": "extrude"})),
+            (named, extrude.clone()),
+            (picking(json!({"type": "curves", "loops": [["l1"], ["l2"]]})), extrude.clone()),
+            (picking(json!({"type": "indices", "indices": [0, 1]})), extrude.clone()),
+            (picking(json!({"type": "points", "points": [[1, 1], [9, 9]]})), extrude.clone()),
+            (picking(json!({"type": "all"})), extrude.clone()),
         ] {
             let mut v = design(base, last);
             super::step(&mut v).unwrap();
