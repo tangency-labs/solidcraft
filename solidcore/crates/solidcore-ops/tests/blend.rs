@@ -296,6 +296,50 @@ fn rounds_and_chamfers_take_their_closed_forms() {
     assert!(rel(volume(&b), ABC - (1.0 - PI / 4.0) * 4.0 * 30.0) < 1e-6);
 }
 
+/// #18204: a round on a box's top edge, beside a chamfer of 0.8 on the neighbouring top edge,
+/// with a radius a hair over the chamfer's size. The round's lower rail then passes the
+/// chamfer's lower corner by `g`, inside the blend's tolerance, and the round's end on the
+/// chamfer closes onto that corner. Every radius builds a valid solid; none fails to map the
+/// end edge.
+///
+/// The round takes (1 - pi/4) r^2 off per unit length of its edge, which the chamfer ends
+/// between x = 32.2 (at the top) and x = 33 (at the chamfer's foot), so what it removes lies
+/// between those two lengths' worth. A larger radius removes more.
+#[test]
+fn a_round_just_over_a_neighbouring_chamfer_builds() {
+    all_fixes();
+    let (l, w, h) = (33.0_f64, 8.3_f64, 9.7_f64);
+    let chamfer = 0.8_f64;
+    let chamfered = l * w * h - chamfer.powi(2) / 2.0 * w;
+    let mut last = f64::INFINITY;
+    for g in [1.3e-5, 1.5e-5, 1.8e-5, 2.0e-5, 2.5e-5] {
+        let b = make_box([0.0, -w / 2.0, 0.0], [l, w, h]).unwrap();
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, [l, 0.0, h])],
+            &[chamfer],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(rel(volume(&b), chamfered) < 1e-9, "g {g}");
+        let r = chamfer + g;
+        let e = edge_at(&b, [l / 2.0, w / 2.0, h]);
+        let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        assert!(made.is_ok(), "g {g}: {:?}", made.err());
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "g {g}");
+        let section = (1.0 - PI / 4.0) * r.powi(2);
+        let v = volume(&b);
+        assert!(
+            v < chamfered - section * (l - chamfer) && v > chamfered - section * l,
+            "g {g}: volume {v}"
+        );
+        assert!(v < last, "g {g}: volume {v} after {last}");
+        last = v;
+    }
+}
+
 /// A post on a plate. The aperture starts exactly at the shared endpoint of the foot edges.
 fn post_foot(cutout: bool) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -5412,6 +5456,163 @@ fn a_round_ending_where_a_slanted_wall_overhangs_its_plate_ends_on_the_wall() {
     }
 }
 
+/// The box [-50, 50] x [-25, 25] x [0, 10] with a block on top: its top face's outline
+/// extruded 10 up with a 52° draft outward, so the block overhangs the box on all four
+/// sides (solidcore#3330).
+fn box_under_overhang() -> Body {
+    let base = make_box([-50.0, -25.0, 0.0], [100.0, 50.0, 10.0]).unwrap();
+    let p = [[-50.0, -25.0], [50.0, -25.0], [50.0, 25.0], [-50.0, 25.0]];
+    let profile: Vec<_> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 10.0],
+                end: [b[0], b[1], 10.0],
+            }
+        })
+        .collect();
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        -52f64.to_radians(),
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(base, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
+/// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
+/// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the
+/// kite of side t less the sector of 52°, of area A = r t - r^2 θ / 2; a chamfer's is the
+/// triangle of sides 2 and 2 at 128°. At each of E's ends four edges meet: E, the next
+/// concave edge of the loop, the box's upright corner edge and the block's tapered corner
+/// edge (both convex). Neither end face holds the other's corner edge, so the cap lies on the
+/// first side's face round the vertex, extended, and the other rail ends on it: at x = 50 on
+/// the box's end x = 50, at x = -50 on the block's tapered end x = -50 - (z - 10) tan θ.
+/// Each section point (y, z) is then material from x = -50 - (z - 10) tan θ to 50, so the
+/// blend adds 100 A + M tan θ, M the section's first moment about z = 10. The cap meets the
+/// other corner edge only at the vertex. The whole loop, which has no such End, is the
+/// control.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond() {
+    rig_fixes();
+    let th = 52f64.to_radians();
+    let k = th.tan();
+    let d = 10.0 * k;
+    // the box and the block, a prismatoid: h / 6 (A0 + 4 Amid + A1)
+    let input = 50000.0
+        + 10.0 / 6.0 * (5000.0 + 4.0 * (100.0 + d) * (50.0 + d))
+        + 10.0 / 6.0 * (100.0 + 2.0 * d) * (50.0 + 2.0 * d);
+    let b = box_under_overhang();
+    assert_eq!(b.counts().unwrap(), [10, 20, 12]);
+    assert!(rel(b.volume(1e-12).unwrap(), input) < 1e-11);
+    // the round's section about E, u = -25 - y out from the box, w = z - 10: the triangles
+    // E (0, -t) C and E C (t sin θ, t cos θ), C = (r, -t) the ball's centre, less its sector
+    let round = |r: f64| {
+        let t = r * (th / 2.0).tan();
+        let area = r * t - r * r * th / 2.0;
+        let moment = -r * t * t / 3.0 + r * t * t * (th.cos() - 1.0) / 6.0 + r * r * th * t / 2.0
+            - 2.0 / 3.0 * r.powi(3) * (th / 2.0).sin().powi(2);
+        (area, moment)
+    };
+    let chamfer = {
+        let area = 2.0 * th.sin();
+        (area, area * (2.0 * th.cos() - 2.0) / 3.0)
+    };
+    let e = [0.0, -25.0, 10.0];
+    let loop4 = [e, [0.0, 25.0, 10.0], [-50.0, 0.0, 10.0], [50.0, 0.0, 10.0]];
+    for (name, kind, size, (area, moment)) in [
+        ("round 2", Blend::Round, 2.0, round(2.0)),
+        ("round 1", Blend::Round, 1.0, round(1.0)),
+        ("chamfer 2", Blend::Chamfer, 2.0, chamfer),
+    ] {
+        let b = box_under_overhang();
+        let edge = nearest_edge(&b, e);
+        blend(&b, kind, &[edge], &[size], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        // E's rails, its two end ribs and the cap's edge on each end along the other rail's
+        // face; the corner edges' pieces under the caps are gone, each vertex stays
+        assert_eq!(b.counts().unwrap(), [11, 25, 16], "{name}");
+        let want = input + 100.0 * area + k * moment;
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{name}: {v} {want}");
+        // the rails' distance from E on either face: t, or the chamfer's 2
+        let foot = match kind {
+            Blend::Round => size * (th / 2.0).tan(),
+            _ => size,
+        };
+        let (out, up) = (foot * th.sin(), foot * th.cos());
+        let (kn, brep) = kernel_copy(&b);
+        let near = |a: Vec3, p: [f64; 3]| (a - Vec3::new(p[0], p[1], p[2])).length() < 1e-9;
+        let (mut blends, mut box_end, mut taper_end) = (0, 0, 0);
+        for &f in brep.face_list() {
+            let bb = face_bounding_box(&kn, &brep, f, true).unwrap();
+            let (lo, hi) = (bb.min(), bb.max());
+            match brep.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Plane(_) => {
+                    // the box's end x = 50 grown over the cap, out to the rail on the block
+                    if near(lo, [50.0, -25.0 - out, 0.0]) && near(hi, [50.0, 25.0, 10.0 + up]) {
+                        box_end += 1;
+                    }
+                    // the block's tapered end grown down over the cap to the rail on the box
+                    let from = [-50.0 - d, -25.0 - d, 10.0 - foot];
+                    if near(lo, from) && near(hi, [-50.0 + foot * k, 25.0 + d, 20.0]) {
+                        taper_end += 1;
+                    }
+                }
+                SurfaceKind::Cone(c) if kind == Blend::Round => {
+                    assert!(c.is_cylinder(), "{name}: the round on a cone");
+                    // from the tapered end's reach past x = -50 to the box's end, from the
+                    // rail on the box's side to the rail on the block's
+                    assert!(
+                        near(lo, [-50.0 - out, -25.0 - out, 10.0 - foot]),
+                        "{name}: {bb:?}"
+                    );
+                    assert!(near(hi, [50.0, -25.0, 10.0 + up]), "{name}: {bb:?}");
+                    blends += 1;
+                }
+                _ => panic!(
+                    "{name}: a face on {}",
+                    surface_kind_name(brep.face(f).unwrap().surface.as_ref().unwrap())
+                ),
+            }
+        }
+        assert_eq!(blends, usize::from(kind == Blend::Round), "{name}");
+        assert_eq!((box_end, taper_end), (1, 1), "{name}");
+    }
+    // the two long edges, each its own round as above; the short edge x = 50, of length 50
+    let (area, moment) = round(2.0);
+    for (picks, counts, want) in [
+        (
+            &loop4[..2],
+            [12, 30, 20],
+            input + 2.0 * (100.0 * area + k * moment),
+        ),
+        (&loop4[3..], [11, 25, 16], input + 50.0 * area + k * moment),
+    ] {
+        let b = box_under_overhang();
+        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+        assert_eq!(b.counts().unwrap(), counts, "{picks:?}");
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{picks:?}: {v} {want}");
+    }
+    // the control: the whole loop, mitred at its four corners (a crease from the upright
+    // edge to the tapered corner edge each)
+    let b = box_under_overhang();
+    let edges: Vec<usize> = loop4.iter().map(|&p| nearest_edge(&b, p)).collect();
+    blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap(), [14, 28, 16]);
+}
+
 /// A block 30 x 30 x 10 with the pocket [5, 25]^2 x [4, 10], its four vertical edges rounded
 /// `RC`: its floor's edges are four lines and four arcs, each concave, each arc between a
 /// corner's cylinder and the floor (square to the cylinder's axis), each meeting the next
@@ -9378,6 +9579,66 @@ fn a_short_ridge_end_rounds_and_chamfers_past_twice_its_length() {
     }
 }
 
+/// A chamfer chain running onto a single-branch degenerate tangent cusp between two
+/// tangent fillets builds cleanly in both orientations (cusp at start or end of the edge).
+#[test]
+fn chamfer_chain_ending_at_single_branch_tangent_cusp_builds_both_hands() {
+    all_fixes();
+    for (y_face, label) in [(0.0_f64, "front"), (20.0_f64, "back")] {
+        let body = make_box([0.0; 3], [20.0, 20.0, 20.0]).unwrap();
+        let top_right = edge_at(&body, [20.0, 10.0, 20.0]);
+        blend(
+            &body,
+            Blend::Chamfer,
+            &[top_right],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let vertical = edge_at(&body, [20.0, y_face, 7.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[vertical],
+            &[1.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let bevel_wall = edge_at(&body, [20.0, 10.0, 14.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[bevel_wall],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let before = volume(&body);
+        let seed = edge_at(&body, [16.25, y_face, 17.75]);
+        let chain = tangent_chain(&body, None, &[seed], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members.len(), 3, "{label}: {chain:?}");
+
+        blend(
+            &body,
+            Blend::Chamfer,
+            &chain.members,
+            &[0.4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        assert!(volume(&body) < before, "{label}");
+    }
+}
+
 /// The plate of the kernel case `22151-fillet-wing-cusps-tangent-chain-r2` (#22151): the body
 /// its blend takes, followed back through the copies and tags to a body the entry gives. A
 /// plate outlined by a centre arc R 25, wings R 15 at x = +-45 and tangent lines, extruded 20
@@ -9462,6 +9723,236 @@ fn a_wing_through_its_cusps_rolls_over_alike_on_either_side() {
             );
             assert!(!mixed, "a Mixed corner's face");
         }
+    }
+}
+
+fn auto_turn_options() -> BlendOptions {
+    BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    }
+}
+
+/// Exact Steiner volume of a `60 x 40 x 20` box rounded by `r = 4` on all 12 edges.
+fn rounded_60_40_20_box_volume() -> f64 {
+    let (x, y, z, r) = (52.0, 32.0, 12.0, 4.0);
+    x * y * z
+        + 2.0 * r * (x * y + y * z + z * x)
+        + PI * r * r * (x + y + z)
+        + (4.0 / 3.0) * PI * r * r * r
+}
+
+fn max_edge_tolerance(body: &Body) -> f64 {
+    let (_, brep) = kernel_copy(body);
+    brep.edges()
+        .iter()
+        .map(|(_, rec)| rec.tolerance)
+        .fold(0.0_f64, f64::max)
+}
+
+/// 11 of 12 edge midpoints of a `60 x 40 x 20` box at `[x0, 0, 0]`: leaves the vertical edge at
+/// `(x0, 0, 10)` sharp so two vertices have 2 rounded edges (forcing `FilletSession` under
+/// `Turn::Auto`) and six vertices have 3 rounded edges (building 6 `BallPatch` corners).
+fn eleven_box_edge_midpoints(x0: f64) -> [[f64; 3]; 11] {
+    [
+        [x0 + 30.0, 0.0, 20.0],
+        [x0 + 60.0, 20.0, 20.0],
+        [x0 + 30.0, 40.0, 20.0],
+        [x0, 20.0, 20.0],
+        [x0 + 30.0, 0.0, 0.0],
+        [x0 + 60.0, 20.0, 0.0],
+        [x0 + 30.0, 40.0, 0.0],
+        [x0, 20.0, 0.0],
+        [x0 + 60.0, 0.0, 10.0],
+        [x0 + 60.0, 40.0, 10.0],
+        [x0, 40.0, 10.0],
+    ]
+}
+
+fn fillet_box_all_12_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let edges: Vec<usize> = (0..12).collect();
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+fn fillet_box_11_edges_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let pts = eleven_box_edge_midpoints(x0);
+    let edges = solidcore_ops::pick::edges(&body, &pts, 1e-3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(edges.len(), 11);
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+fn fillet_box_2_adjacent_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let pts = [[x0 + 30.0, 0.0, 20.0], [x0 + 60.0, 20.0, 20.0]];
+    let edges = solidcore_ops::pick::edges(&body, &pts, 1e-3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(edges.len(), 2);
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+/// #22467: planar rounds with 1-round open ends / 3-round corners (all 12 edges of a box) under
+/// `Turn::Auto` and `Corners::Filled` at `x = 2000` match `x = 0` in validity, counts, Steiner
+/// volume, and edge tolerances.
+#[test]
+fn far_origin_fillet_auto_box_matches_origin_geometry() {
+    all_fixes();
+
+    let origin = fillet_box_all_12_auto(0.0);
+    let far = fillet_box_all_12_auto(2000.0);
+
+    let r_origin = origin.check(CheckLevel::All).unwrap();
+    let r_far = far.check(CheckLevel::All).unwrap();
+    assert!(r_origin.is_valid(), "origin fillet: {r_origin}");
+    assert!(r_far.is_valid(), "far fillet: {r_far}");
+    assert_eq!(far.solid_count().unwrap(), 1);
+    assert_eq!(far.counts().unwrap(), origin.counts().unwrap());
+
+    let expected = rounded_60_40_20_box_volume();
+    let v_origin = volume(&origin);
+    let v_far = volume(&far);
+    assert!(
+        (v_origin - expected).abs() < 1e-4,
+        "origin volume {v_origin} vs expected {expected}",
+    );
+    assert!(
+        (v_far - expected).abs() < 1e-4,
+        "far volume {v_far} vs expected {expected}",
+    );
+    assert!(
+        (v_far - v_origin).abs() < 1e-5,
+        "far volume {v_far} drifted from origin {v_origin}",
+    );
+
+    let tol_origin = max_edge_tolerance(&origin);
+    let tol_far = max_edge_tolerance(&far);
+    assert!(
+        tol_far <= tol_origin * 2.0 + 1e-6,
+        "far max edge tolerance {tol_far:e} grew far above origin {tol_origin:e}",
+    );
+}
+
+/// #22467: blends requiring `FilletSession` + `stitch_and_orient` (11 of 12 box edges with
+/// 2-edge `Turn::Auto` corners + 6 `BallPatch` corners, or 2 adjacent edges) centre far-origin
+/// rational curve/surface enclosures and close `BallPatch`/iso trims cleanly at `x = 2000` without
+/// volume drift or edge-tolerance blowup.
+#[test]
+fn far_origin_fillet_session_auto_matches_origin_geometry() {
+    all_fixes();
+
+    for (label, build) in [
+        (
+            "11 edges (6 ball corners + 2 auto turns)",
+            fillet_box_11_edges_auto as fn(f64) -> Body,
+        ),
+        (
+            "2 adjacent edges (auto swept turn)",
+            fillet_box_2_adjacent_auto as fn(f64) -> Body,
+        ),
+    ] {
+        let origin = build(0.0);
+        let far = build(2000.0);
+
+        let r_origin = origin.check(CheckLevel::All).unwrap();
+        let r_far = far.check(CheckLevel::All).unwrap();
+        assert!(r_origin.is_valid(), "{label} origin: {r_origin}");
+        assert!(r_far.is_valid(), "{label} far: {r_far}");
+        assert_eq!(far.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(far.counts().unwrap(), origin.counts().unwrap(), "{label}");
+
+        let v_origin = volume(&origin);
+        let v_far = volume(&far);
+        assert!(
+            (v_far - v_origin).abs() < 1e-4,
+            "{label}: far volume {v_far} drifted from origin {v_origin}",
+        );
+
+        let tol_origin = max_edge_tolerance(&origin);
+        let tol_far = max_edge_tolerance(&far);
+        assert!(
+            tol_far <= tol_origin * 2.0 + 1e-6,
+            "{label}: far max edge tolerance {tol_far:e} grew far above origin {tol_origin:e}",
+        );
+    }
+}
+
+/// #22467: release timing check that far-origin (`x = 2000`) `Turn::Auto` fillets stay within
+/// a small constant factor of origin (`x = 0`) runtime.
+#[test]
+#[ignore = "release timing benchmark: run with `cargo test --release -p solidcore-ops --test ops blend::far_origin_fillet_auto_matches_origin_geometry_and_runtime -- --ignored --nocapture`"]
+fn far_origin_fillet_auto_matches_origin_geometry_and_runtime() {
+    all_fixes();
+
+    let measure = |iters: usize, f: fn(f64) -> Body, x0: f64| -> f64 {
+        let _ = f(x0);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = f(x0);
+        }
+        t0.elapsed().as_secs_f64() * 1e3 / (iters as f64)
+    };
+
+    for (label, iters, build) in [
+        (
+            "12-edge box (Turn::Auto, exact_round)",
+            5,
+            fillet_box_all_12_auto as fn(f64) -> Body,
+        ),
+        (
+            "11-edge box (Turn::Auto, FilletSession + 6 BallPatch)",
+            3,
+            fillet_box_11_edges_auto as fn(f64) -> Body,
+        ),
+        (
+            "2-edge box (Turn::Auto, FilletSession swept turn)",
+            5,
+            fillet_box_2_adjacent_auto as fn(f64) -> Body,
+        ),
+    ] {
+        let origin_ms = measure(iters, build, 0.0);
+        let far_ms = measure(iters, build, 2000.0);
+        let ratio = far_ms / origin_ms.max(1e-6);
+        eprintln!(
+            "[#22467 bench] {label}: x=0 {origin_ms:.2} ms, x=2000 {far_ms:.2} ms (ratio {ratio:.2}x)",
+        );
+        assert!(
+            far_ms <= origin_ms * 3.0 + 5.0,
+            "{label}: far-origin ({far_ms:.2} ms) was {ratio:.2}x slower than origin ({origin_ms:.2} ms)",
+        );
     }
 }
 
@@ -9723,4 +10214,179 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         vec![48.13],
         "the band where the cap would be thinner than the tolerance"
     );
+}
+
+/// A square pocket 40 x 40 x 5 in a plate 90 x 90 x 8 with a round boss of radius 5 standing
+/// on its floor, `gap` from the wall on the side `(dx, dy)` (a unit step along x or y), and
+/// the pocket's floor loop and the boss's foot rounded `r`. The boss is a cylinder (its seam at
+/// +x), or with `seam` an extruded circle whose seam is turned `seam` radians from the side's
+/// direction (the touch's direction at gap 2 r).
+fn pocket_with_boss_rounded(
+    dx: f64,
+    dy: f64,
+    gap: f64,
+    r: f64,
+    seam: Option<f64>,
+) -> Result<Body, Error> {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let plate = make_box([-45.0, -45.0, 0.0], [90.0, 90.0, 8.0]).unwrap();
+    let pocket = make_box([-20.0, -20.0, 3.0], [40.0, 40.0, 8.0]).unwrap();
+    let pocketed = boolean(plate, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = 20.0 - gap - 5.0;
+    let (cx, cy) = (dx * at, dy * at);
+    let boss = match seam {
+        None => make_cylinder([cx, cy, 2.0], 5.0, 6.0).unwrap(),
+        Some(e) => {
+            let angle = dy.atan2(dx) + e;
+            let circle = Curve::Arc {
+                center: [cx, cy, 2.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [angle.cos(), angle.sin(), 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                6.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        }
+    };
+    let body = boolean(pocketed, boss, BooleanOp::Union).unwrap().unwrap();
+    let edges = [
+        edge_at(&body, [20.0, 0.0, 3.0]),
+        edge_at(&body, [-20.0, 0.0, 3.0]),
+        edge_at(&body, [0.0, 20.0, 3.0]),
+        edge_at(&body, [0.0, -20.0, 3.0]),
+        edge_at(&body, [cx - 5.0 * dy, cy + 5.0 * dx, 3.0]),
+    ];
+    blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)?;
+    Ok(body)
+}
+
+/// Issue 23835: the pocket floor's round and the boss foot's round, of one radius r with the boss
+/// 2 r from a wall, touch at the one point on the floor between them, which is then a vertex the
+/// floor's boundary passes twice. The boss on each of the four sides puts that point at the foot
+/// circle's seam vertex, at its parameter middle or between: each side builds, the same body.
+///
+/// The volume: the plate less the pocket, `90 x 90 x 8 - 40 x 40 x 5`; the boss above the floor,
+/// `25 pi 5`; the floor loop's rounds, the section `A = r^2 (1 - pi/4)` along each 40 long wall,
+/// mitred at the four sharp upright corners, where the two strips overlap by
+/// `r^3 (5/3 - pi/2)` (the integral over the height of the square of the strip's width); the
+/// foot's round, `A` turned about the boss's axis (Pappus: its first moment about the boss's wall
+/// is `r^3 (5/6 - pi/4)`), `2 pi (5 A + r^3 (5/6 - pi/4))`. The two rounds share only the point
+/// where they touch.
+///
+/// Measured near the touch, gap `2 r + d`: at `d = 1e-5` the rails miss by `d` and meet at their
+/// nearest point; at `d = -1e-5` they cross twice, `2 sqrt(2 (r + 5) |d|)` apart, and the rounds
+/// overlap in a lens of about `(4/3) sqrt(2 (r + 5) |d|) |d| r`, under 2e-7, far inside the 1e-9
+/// relative bound, so the same closed form grades all three. (At `d = -3e-5`, still under the
+/// solvers' tolerance of 4e-5, a few placements are refused where the rails are imprinted on the
+/// floor: a known limit, not graded here.) The cylinder's seam is at +x: on the +x side it is the
+/// touch itself, and at the overlap it lies between the two crossings. With the seam turned a
+/// little off the touch, 1e-5 to 1e-3 rad (6e-5 to 6e-3 along the boss's rail), the touch lies
+/// next to the seam vertex: within two tolerances of it the touch is the seam vertex, farther it
+/// splits the rail. Each body is checked at every level: the two vertices at the touch are one,
+/// and the lens leaves no face or edge coinciding with another (Face 32, 33, 34 run at level 2).
+#[test]
+fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
+    // (r, d, the side, the seam's turn off the touch)
+    type Case = (f64, f64, (f64, f64), Option<f64>);
+    all_fixes();
+    let sides = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let mut cases: Vec<Case> = Vec::new();
+    for r in [1.0, 0.5] {
+        for d in [0.0, 1e-5, -1e-5] {
+            for side in sides {
+                cases.push((r, d, side, None));
+            }
+        }
+    }
+    for e in [1e-5, -1e-5, 1e-4, -1e-4, 1e-3, -1e-3] {
+        for side in [(1.0, 0.0), (-1.0, 0.0)] {
+            cases.push((1.0, 0.0, side, Some(e)));
+        }
+    }
+    for (r, d, (dx, dy), seam) in cases {
+        let a = r * r * (1.0 - PI / 4.0);
+        let expected = 90.0 * 90.0 * 8.0 - 40.0 * 40.0 * 5.0 + 125.0 * PI + 160.0 * a
+            - 4.0 * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0)
+            + 2.0 * PI * (5.0 * a + det::powi(r, 3) * (5.0 / 6.0 - PI / 4.0));
+        let case = format!("r {r}, gap 2 r + {d:e}, side ({dx}, {dy}), seam {seam:?}");
+        let body = pocket_with_boss_rounded(dx, dy, 2.0 * r + d, r, seam)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "{case}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let actual = volume(&body);
+        assert!(
+            rel(actual, expected) < 1e-9,
+            "{case}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    // a quarter turn about z, `q` times
+    let turn = |q: usize, p: [f64; 3]| -> [f64; 3] {
+        let (mut x, mut y) = (p[0], p[1]);
+        for _ in 0..q {
+            (x, y) = (-y, x);
+        }
+        [x, y, p[2]]
+    };
+    let boxed = |q: usize, lo: [f64; 3], hi: [f64; 3]| {
+        let (a, b) = (turn(q, lo), turn(q, hi));
+        make_box(
+            [a[0].min(b[0]), a[1].min(b[1]), lo[2]],
+            [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), hi[2] - lo[2]],
+        )
+        .unwrap()
+    };
+    let (rho, a) = (0.2, 1.0 - PI / 4.0);
+    for q in 0..4 {
+        for rb in [0.1, 0.0999] {
+            let case = format!("turn {q}, boss round {rb}");
+            let wall = boxed(q, [9.0, -50.0, -20.0], [10.0, 0.0, 0.0]);
+            let plate = boxed(q, [0.0, 0.0, -20.0], [10.0, 1.0, 0.0]);
+            let mut b = boolean(wall, plate, BooleanOp::Union).unwrap().unwrap();
+            let c = turn(q, [9.2, 0.5, 0.0]);
+            let boss = make_cylinder([c[0], c[1], -0.5], rho, 1.5).unwrap();
+            b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+            let edges = [
+                edge_at(&b, turn(q, [10.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.2, 0.7, 0.0])),
+            ];
+            blend(
+                &b,
+                Blend::Round,
+                &edges,
+                &[0.5, 0.5, rb],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let want = 1200.0 + PI * rho * rho - a * 0.25 * 101.0
+                + 2.0 * PI * (rho * a * rb * rb + det::powi(rb, 3) * (5.0 / 6.0 - PI / 4.0));
+            let got = b.volume(1e-11).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{case}: {got} vs closed form {want}"
+            );
+        }
+    }
 }

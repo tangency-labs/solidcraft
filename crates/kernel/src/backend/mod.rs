@@ -101,6 +101,7 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             // The words after "invalid input: ", as the emboss's other refusals read.
             KernelError::Emboss(r) => BackendError::Invalid(format!("emboss: {r}")),
+            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
         }
     }
 }
