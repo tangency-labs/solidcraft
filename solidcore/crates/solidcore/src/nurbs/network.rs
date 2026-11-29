@@ -1844,8 +1844,11 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     let mut base_v: Vec<f64> = vec![0.0, 1.0];
     base_v.extend(vbar.iter().copied());
     base_v.extend(across_v.knots());
+    if let Some(av) = &plain_v {
+        base_v.extend(av.knots());
+    }
     base_v.extend(joint_breaks(&vs, &vp));
-    let mut base_v = sorted_breaks(base_v);
+    let base_v = sorted_breaks(base_v);
     let (v_space, v_ctrl) = {
         let vs_cell = std::cell::RefCell::new(&mut vs);
         let vp_ref = &vp;
@@ -1897,9 +1900,6 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 tol: tolerance,
                 joint: None,
             });
-        }
-        if let Some(av) = &plain_v {
-            base_v.extend(av.knots());
         }
         fit_direction(&base_v, end_order, &mut targets)?
     };
@@ -3060,6 +3060,54 @@ mod tests {
                 let q = eval(&s, du[0], w);
                 let off_v = normal_off(&s, du[0], w, v(-c * q.y, 0.0, 1.0));
                 assert!(off_v < 0.01, "c = {c}: {off_v}° off the saddle at {q:?}");
+            }
+        }
+    }
+
+    /// G1 on the first curve of each direction with curves inside the network: five u-curves
+    /// and two v-curves of the flat square [0, 10]^2, the first of each against the plane z = 0.
+    /// The u-curves put knots inside the v-direction's plain interpolation, which the v-fit takes
+    /// with its other breaks. The surface is the plane.
+    #[test]
+    fn conditions_on_both_ways_with_curves_inside() {
+        let plane = |outward: Vec3| {
+            Given(move |_: Vec3| FaceFrame {
+                normal: v(0.0, 0.0, 1.0),
+                outward,
+                form: [0.0; 3],
+            })
+        };
+        let flat = |a: Vec3, b: Vec3| curve(move |t: f64| lerp(a, b, t));
+        let mut us = vec![NetworkCurve {
+            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+            condition: Some((
+                Continuity::G1,
+                Box::new(plane(v(0.0, 1.0, 0.0))) as Box<dyn CrossFace>,
+            )),
+        }];
+        for y in [2.5, 5.0, 7.5, 10.0] {
+            us.push(flat(v(0.0, y, 0.0), v(10.0, y, 0.0)));
+        }
+        let vs = vec![
+            NetworkCurve {
+                curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
+                condition: Some((
+                    Continuity::G1,
+                    Box::new(plane(v(1.0, 0.0, 0.0))) as Box<dyn CrossFace>,
+                )),
+            },
+            flat(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)),
+        ];
+        let s = built(us, vs);
+        let (du, dv) = domain(&s);
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let (u, w) = (
+                    du[0] + (du[1] - du[0]) * f64::from(i) / 10.0,
+                    dv[0] + (dv[1] - dv[0]) * f64::from(j) / 10.0,
+                );
+                let p = eval(&s, u, w);
+                assert!(p.z.abs() < 1e-9, "{p:?} off the plane");
             }
         }
     }
