@@ -1011,6 +1011,59 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
 }
 
 #[test]
+fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
+    let mut valid = panel_manifest();
+    valid["runtime"]["ui"]["ui_version"] = json!(2);
+    valid["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls": {"root":
+        {"control": "column", "id": "main", "children": [
+            {"control": "button", "id": "go", "label": "Make", "on_press": "make"},
+            {"control": "slider", "id": "depth", "label": "Depth", "value": {"bind": "/depth"}, "on_change": "make"}
+        ]}
+    }});
+    let parsed = parse(&valid).unwrap();
+    let declarations = parsed.runtime.as_ref().unwrap().ui.as_ref().unwrap();
+    let press = ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Press, path: "go".into(), row: None, value: None };
+    assert_eq!(declarations.action_command("sample", 0, &press).unwrap(), "sample.make");
+    let change = ui::UiEvent { event: ui::EventKind::Change, path: "depth".into(), value: Some(ui::UiValue::Number(3.0)), ..press.clone() };
+    assert_eq!(declarations.action_command("sample", 0, &change).unwrap(), "sample.make");
+    // The entry comes from the declared tree: a node without that event, or no such node, has none.
+    for event in [ui::UiEvent { event: ui::EventKind::Change, ..press.clone() }, ui::UiEvent { path: "main".into(), ..press.clone() }] {
+        assert!(declarations.action_command("sample", 0, &event).is_err(), "{event:?}");
+    }
+    let root = |tree: Value| {
+        let mut value = valid.clone();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"] = tree;
+        value
+    };
+    for refused in [
+        json!({"control": "button", "id": "go", "label": "Make", "on_press": "undeclared"}),
+        json!({"control": "column", "id": "a", "children": [{"control": "label", "id": "a", "text": "twice"}]}),
+        json!({"control": "button", "id": "Not_An_Id", "label": "Make"}),
+        json!({"control": "button", "label": "Make"}),
+        json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
+        json!({"control": "label", "id": "a", "Text": "x"}),
+        json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!("not a node"),
+    ] {
+        assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
+    for level in 0..ui::CONTROLS_MAX_DEPTH {
+        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
+    }
+    assert!(matches!(parse(&root(deep)), Err(HostError::LimitExceeded { .. })));
+    let many: Vec<Value> = (0..ui::MAX_WIDGETS).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x"})).collect();
+    assert!(matches!(parse(&root(json!({"control": "column", "id": "all", "children": many}))), Err(HostError::LimitExceeded { .. })));
+    let mut two = valid.clone();
+    let tree = two["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0].clone();
+    two["runtime"]["ui"]["panels"][0]["layout"] = json!({"root": 0, "nodes": [{"widget": {"group": [1, 2]}}, tree.clone(), tree]});
+    assert!(parse(&two).is_err(), "one controls tree per panel");
+    let mut old = valid.clone();
+    old["runtime"]["ui"]["ui_version"] = json!(1);
+    assert!(parse(&old).is_err(), "a controls panel needs ui_version 2");
+}
+
+#[test]
 fn panel_row_actions_preserve_opaque_ids_with_slashes() {
     let mut value = panel_manifest();
     value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"table":{

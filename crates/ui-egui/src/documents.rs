@@ -488,11 +488,7 @@ fn drive_group(app: &mut SolveApp) {
             if app.docs.saving && !app.file_picker_busy() && app.tree.capture_prompt.is_none() {
                 // A temporarily unavailable design (for example, an assembly refreshing its
                 // links) can refuse a save before a worker starts. It still answers this row.
-                let reason = app
-                    .status
-                    .as_ref()
-                    .map(|(text, _, _)| text.clone())
-                    .unwrap_or_else(|| solidcraft_ui_text::tr("document.save_incomplete").to_string());
+                let reason = app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_else(|| tr!("document.save_incomplete").to_string());
                 close_save_result(app, Err(reason));
             }
         }
@@ -580,6 +576,16 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
 impl Documents {
     pub(crate) fn background_mut(&mut self) -> impl Iterator<Item = &mut DocSlot> {
         self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// The tab at `index` when it is not the shown one.
+    pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    /// [`Self::slot`], to change.
+    pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
     }
 
     /// The background slot (a tab not shown) holding the design with `uid`.
@@ -1889,6 +1895,16 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
 }
 
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
+}
+
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
 /// but their consumed upload slots must be fresh before Reopen can draw them again.
 pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -1983,7 +1999,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     && app.docs.views.views().iter().any(|view| view.kind == kind && view.subject == subject))
                 && crate::view_windows::layout_views(app).len() >= solidcraft_views::MAX_VIEWS
             {
-                return Err(app.tr("sheet_views.limit").to_owned());
+                return Err(tr!(app, "sheet_views.limit").to_owned());
             }
             Some(view_open(app, kind, subject, reuse))
         }
@@ -2067,7 +2083,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     _ => solidcraft_views::Edge::Right,
                 };
                 let asked = v.get("id").and_then(Value::as_u64);
-                view_beside(app, asked, edge).ok_or_else(|| app.tr("sheet_views.cannot_tile").to_owned())?
+                view_beside(app, asked, edge).ok_or_else(|| tr!(app, "sheet_views.cannot_tile").to_owned())?
             };
             v["shown"] = json!(app.docs.views.tiles().map_or(1, solidcraft_views::Tiles::len));
             Some(id)
@@ -2238,7 +2254,7 @@ pub fn open_tab(app: &mut SolveApp, session: Session) -> Result<(), String> {
 /// changes?" prompt is open or tabs are being closed one after another, nor past [`MAX_OPEN`].
 pub fn tab_room(app: &SolveApp) -> Result<(), String> {
     if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.len() >= MAX_OPEN {
         return Err(format!("at most {MAX_OPEN} designs can be open"));
@@ -2250,7 +2266,7 @@ pub fn tab_room(app: &SolveApp) -> Result<(), String> {
 /// made when there is none; refused while a "save changes?" prompt is open or no tab is left.
 fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
     if app.docs.group.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.is_empty() {
         app.docs.slots.push(None);
@@ -2288,7 +2304,7 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 /// otherwise in a new tab. Whether it is shown (no tab left for it: the status says so).
 pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
     if app.docs.group.is_some() {
-        app.set_status(app.tr("document.finish_save_prompt"), true);
+        app.set_status(tr!(app, "document.finish_save_prompt"), true);
         return false;
     }
     if active_is_blank(app) {
@@ -2674,6 +2690,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
@@ -3014,7 +3031,7 @@ fn tab_place(path: Option<&str>, dirty: bool, security: Option<&str>) -> String 
     let mut place = path.map_or_else(|| solidcraft_ui_text::tr_label("Not saved yet").to_string(), crate::home::friendly_path);
     if dirty && path.is_some() {
         place.push('\n');
-        place.push_str(solidcraft_ui_text::tr("document.tab_unsaved_changes"));
+        place.push_str(tr!("document.tab_unsaved_changes"));
     }
     if let Some(security) = security {
         place.push('\n');
@@ -3042,13 +3059,13 @@ fn tab_security(app: &SolveApp) -> Vec<Option<String>> {
         .map(|session| {
             if let Some(report) = &session.provenance {
                 if session.is_dirty() {
-                    return Some(solidcraft_ui_text::tr("ui.open_signature_changed").to_string());
+                    return Some(tr!("ui.open_signature_changed").to_string());
                 }
                 let trusted = report.newest().is_some_and(|record| signer_trusted(app, record));
                 return Some(signature_line(report, trusted));
             }
             let signed = session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
-            signed.then(|| solidcraft_ui_text::tr("ui.open_signature_unverified").to_string())
+            signed.then(|| tr!("ui.open_signature_unverified").to_string())
         })
         .collect()
 }
@@ -3110,17 +3127,17 @@ pub(crate) fn signature_line(report: &solidcraft_engine::io::ProvenanceReport, t
         solidcraft_engine::io::ProvenanceStatus::Valid => match (trusted, report.newest()) {
             (true, Some(record)) => {
                 let key = signer_name(record);
-                solidcraft_ui_text::format("ui.open_signature_valid", &[("key", &key)])
+                tr!("ui.open_signature_valid", key = &key)
             }
             (_, Some(record)) => {
                 let fingerprint = record.signer.fingerprint();
-                solidcraft_ui_text::format("ui.open_signature_valid_untrusted", &[("key", &fingerprint)])
+                tr!("ui.open_signature_valid_untrusted", key = &fingerprint)
             }
-            _ => solidcraft_ui_text::tr("ui.open_signature_unverified").to_string(),
+            _ => tr!("ui.open_signature_unverified").to_string(),
         },
-        solidcraft_engine::io::ProvenanceStatus::NotCovered => solidcraft_ui_text::tr("ui.open_signature_not_covered").to_string(),
-        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => solidcraft_ui_text::format("ui.open_signature_invalid", &[("reason", why)]),
-        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => solidcraft_ui_text::tr("ui.open_signature_unsupported").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::NotCovered => tr!("ui.open_signature_not_covered").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => tr!("ui.open_signature_invalid", reason = why),
+        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => tr!("ui.open_signature_unsupported").to_string(),
     }
 }
 
@@ -3369,7 +3386,7 @@ pub(crate) fn kind_word(kind: ViewKind) -> &'static str {
 
 /// A view's hover text: "Model 2 · Design workspace · Alt+2" (the key for the first nine views).
 fn view_tip(view: &DesignView, place: usize) -> String {
-    let workspace = solidcraft_ui_text::tr(match view.kind {
+    let workspace = solidcraft_ui_text::tr_by_id(match view.kind {
         ViewKind::Model => "tab_strip.workspace_design",
         ViewKind::Sheet => "tab_strip.workspace_drawing",
         ViewKind::Render => "tab_strip.workspace_render",
@@ -3429,7 +3446,7 @@ fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
         tab_menu_item("ui.duplicateTab", &text.duplicate, "", ""),
         tab_menu_item("ui.saveTab", &text.save, "Ctrl+S", ""),
         tab_menu_item("ui.saveTabAs", &text.save_as, &text.save_as_key, ""),
-        tab_menu_item("ui.closeTab", "Close", "Ctrl+W", ""),
+        tab_menu_item("ui.closeTab", "ui.close", "Ctrl+W", ""),
         tab_menu_rules(tab_menu_item("ui.closeOtherTabs", "Close Other Tabs", "", ""), &["needs_others"]),
         tab_menu_item("ui.closeAllTabs", "Close All Tabs", "", ""),
     ]
@@ -3470,12 +3487,12 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let mut rename = app.menu.rename.take();
     let renaming = renaming_tab_state(rename.as_ref());
     crate::view_windows::remember_strip_order(app);
-    let new_tip = app.tr("ui.start_page").to_string();
+    let new_tip = tr!(app, "ui.start_page").to_string();
     let menu_text = TabMenuText {
-        rename: app.tr("ui.rename_design_tab").to_string(),
-        duplicate: app.tr("ui.duplicate_design_tab").to_string(),
-        save: app.tr("ui.save").to_string(),
-        save_as: format!("{}…", app.tr("ui.save_as")),
+        rename: tr!(app, "ui.rename_design_tab").to_string(),
+        duplicate: tr!(app, "ui.duplicate_design_tab").to_string(),
+        save: tr!(app, "ui.save").to_string(),
+        save_as: format!("{}…", tr!(app, "ui.save_as")),
         save_as_key: crate::keymap::effective(app, "file.save_as").unwrap_or_default(),
     };
     let menu = tab_menu(&menu_text);
@@ -3530,9 +3547,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .map(|(view, _, _, window)| {
                     let other = window.and_then(|id| window_choices.iter().find(|choice| choice.id == id));
                     if let Some(other) = other {
-                        locale.format("view_tab.elsewhere", &[("view", &view.name), ("window", &other.name)])
+                        tr!(locale, "view_tab.elsewhere", view = &view.name, window = &other.name)
                     } else if window.is_some() {
-                        format!("{} · {}", view.name, app.tr("multi_window.window_mark"))
+                        format!("{} · {}", view.name, tr!(app, "multi_window.window_mark"))
                     } else {
                         let tip = view_tip(view, local_place);
                         local_place += 1;
@@ -3557,11 +3574,11 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .collect()
         })
         .collect();
-    let more_text = solidcraft_ui_text::tr("tab_strip.more");
+    let more_text = template!("tab_strip.more");
     let sheet_entries = crate::sheet_views::menu_entries(app);
     let mut sheet_rows: Vec<_> = sheet_entries.iter().map(|(id, label)| crate::ui_kit::Item::action(id, label, "")).collect();
     sheet_rows.push(crate::ui_kit::Item::sep());
-    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", app.tr("sheet_views.new"), "plus"));
+    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", tr!(app, "sheet_views.new"), "plus"));
     let plus_menu: Vec<_> = crate::design_view_ui::plus_menu(solidcraft_theme::is_dark())
         .into_iter()
         .map(|mut row| {
@@ -3627,8 +3644,8 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 max: MAX_DESIGN_NAME,
             }),
             menu: &menu,
-            close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: "Close",
+            close_name: tr!("ui.close_tab"),
+            close_tip: tr!("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
@@ -3642,9 +3659,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 close_design: solidcraft_ui_text::tr_label("Close design"),
                 new_view: solidcraft_ui_text::tr_label("Open another view"),
                 more: more_text,
-                switch_view: solidcraft_ui_text::tr("tab_strip.switch_view"),
-                collapse_views: solidcraft_ui_text::tr("tab_strip.collapse_views"),
-                expand_views: solidcraft_ui_text::tr("tab_strip.expand_views"),
+                switch_view: tr!("tab_strip.switch_view"),
+                collapse_views: tr!("tab_strip.collapse_views"),
+                expand_views: tr!("tab_strip.expand_views"),
             },
             view_menu: &view_menu,
             view_right_row: crate::design_view_ui::VIEW_CLOSE_RIGHT,
@@ -3744,7 +3761,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         // selected, as the tab does; a blank one gives up, as it does for the tab.
         (Some(true), Some(mut done)) => {
             if !done.text.trim().is_empty() && !view_rename(app, done.view, &done.text) {
-                let why = app.tr("tab_strip.view_name_refused").to_string();
+                let why = tr!(app, "tab_strip.view_name_refused").to_string();
                 app.set_status(why, true);
                 done.focused = false;
                 app.docs.view_rename = Some(done);
@@ -3881,7 +3898,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
     doc.visibility = source.visibility.clone();
-    doc.name = solidcraft_ui_text::format("document.copy_name", &[("name", &doc.name)]);
+    doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
     let cam = app.cam;
@@ -3996,10 +4013,10 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
-    let question = solidcraft_ui_text::format("document.revert_changes", &[("name", &crate::i18n::tr_name(&name))]);
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", solidcraft_ui_text::tr("ui.revert_question"))
+    let question = tr!("document.revert_changes", name = &crate::i18n::tr_name(&name));
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", tr!("ui.revert_question"))
         .tone(ui_kit::Tone::Warning)
-        .actions(solidcraft_ui_text::tr("ui.revert"), solidcraft_ui_text::tr("ui.cancel"), None)
+        .actions(tr!("ui.revert"), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &question, ui_kit::Text::Report("question", false));
         });
@@ -4052,16 +4069,12 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let grouped = app.docs.group.is_some();
     let title = if let Some(group) = &app.docs.group {
         let count = group.model.snapshot().count;
-        if count == 1 {
-            solidcraft_ui_text::tr("document.save_one_in_list").to_string()
-        } else {
-            solidcraft_ui_text::format("document.save_many", &[("n", &count.to_string())])
-        }
+        if count == 1 { tr!("document.save_one_in_list").to_string() } else { tr!("document.save_many", n = &count.to_string()) }
     } else {
-        solidcraft_ui_text::format("document.save_changes", &[("name", &name_display)])
+        tr!("document.save_changes", name = &name_display)
     };
     let detail = if grouped { String::new() } else { crate::design_view_ui::closing_detail(view_counts(app).get(i).copied().unwrap_or(1)) };
-    let save_label = solidcraft_ui_text::tr(if grouped { "document.save_selected" } else { "ui.save" });
+    let save_label = if grouped { tr!("document.save_selected") } else { tr!("ui.save") };
     let mut show_tab = None;
     let mut row_action = None;
     let busy = app.docs.group.as_ref().is_some_and(|group| group.model.snapshot().request.is_some());
@@ -4082,7 +4095,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let (closed, action) = confirmation
         .tone(ui_kit::Tone::Warning)
-        .actions(save_label, solidcraft_ui_text::tr("ui.cancel"), Some(solidcraft_ui_text::tr("ui.don_t_save")))
+        .actions(save_label, tr!("ui.cancel"), Some(tr!("ui.don_t_save")))
         .secondary_left()
         .detail(&detail)
         .left_enabled(!busy)
@@ -4097,14 +4110,14 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                 let row_height = t.control_height + t.font_small + t.space_8 + t.space_8;
                 let chrome = t.form_close_size + t.form_footer_height + t.space_24 * 3.0 + t.font_small * 4.0 + t.space_16;
                 let height = (row_height * 8.0).min((ctx.content_rect().height() - chrome).max(t.control_height));
-                ui_kit::text(ui, solidcraft_ui_text::tr("document.ticks_mean"), ui_kit::Text::Note("save_ticks"));
+                ui_kit::text(ui, tr!("document.ticks_mean"), ui_kit::Text::Note("save_ticks"));
                 ui.add_space(t.space_8);
                 let list = egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                     for row in group.model.snapshot().rows {
                         let Some(index) = group.tabs.iter().find(|tab| tab.id == row.id).map(|tab| tab.index) else { continue };
                         let name_display = crate::i18n::tr_name(&row.name);
-                        let save_name = solidcraft_ui_text::format("document.save_named", &[("name", &name_display)]);
-                        let discard_name = solidcraft_ui_text::format("document.discard_named", &[("name", &name_display)]);
+                        let save_name = tr!("document.save_named", name = &name_display);
+                        let discard_name = tr!("document.discard_named", name = &name_display);
                         ui.scope_builder(
                             egui::UiBuilder::new()
                                 .id_salt(("close_row", &row.id))
@@ -4133,7 +4146,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                     let actions_width = ["document.save_row", "document.discard_row"]
                                         .into_iter()
-                                        .map(|key| ui_kit::ContentWidth::button(ui, solidcraft_ui_text::tr(key)))
+                                        .map(|key| ui_kit::ContentWidth::button(ui, solidcraft_ui_text::tr_by_id(key)))
                                         .sum::<f32>()
                                         + t.space_8 * 2.0;
                                     let name_width = (ui.available_width() - actions_width).max(t.control_height);
@@ -4147,7 +4160,9 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                         [("document.save_row", &save_name, true), ("document.discard_row", &discard_name, false)]
                                     {
                                         let button = ui
-                                            .add_enabled_ui(enabled, |ui| ui_kit::button(ui, solidcraft_ui_text::tr(key), ui_kit::Button::Small))
+                                            .add_enabled_ui(enabled, |ui| {
+                                                ui_kit::button(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Button::Small)
+                                            })
                                             .inner;
                                         button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
                                         let action = if save { "save" } else { "discard" };
@@ -4162,7 +4177,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.add_space(name_left - row_left);
                                     ui.vertical(|ui| {
-                                        let not_saved = solidcraft_ui_text::tr("document.not_saved_yet");
+                                        let not_saved = tr!("document.not_saved_yet");
                                         let original = row.where_.as_deref().map_or(not_saved, crate::display_user_path);
                                         let friendly = row.where_.as_deref().map_or_else(|| original.to_string(), crate::home::friendly_path);
                                         let shown = ui_kit::ellipsize_middle(
@@ -4177,28 +4192,24 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                         use ui_kit::BackingTooltipExt as _;
                                         path.backing_on_hover_text(original);
                                         if row.read_only {
-                                            ui_kit::text(
-                                                ui,
-                                                solidcraft_ui_text::tr("document.original_unavailable"),
-                                                ui_kit::Text::Note("save_unavailable"),
-                                            );
+                                            ui_kit::text(ui, tr!("document.original_unavailable"), ui_kit::Text::Note("save_unavailable"));
                                         }
                                         if row.state != RowState::Unsaved {
                                             ui_kit::text(
                                                 ui,
                                                 solidcraft_ui_text::tr(if row.state == RowState::Saving {
-                                                    "document.row_saving"
+                                                    msg!("document.row_saving")
                                                 } else {
-                                                    "document.row_saved"
+                                                    msg!("document.row_saved")
                                                 }),
                                                 ui_kit::Text::Note("save_state"),
                                             );
                                         }
                                         if let Some(note) = &row.note {
                                             let text = note.text.as_deref().unwrap_or(solidcraft_ui_text::tr(if note.kind == NoteKind::Cancelled {
-                                                "document.picker_cancelled"
+                                                msg!("document.picker_cancelled")
                                             } else {
-                                                "document.save_incomplete"
+                                                msg!("document.save_incomplete")
                                             }));
                                             let note = ui_kit::text(ui, text, ui_kit::Text::Report("save_note", true));
                                             crate::scenario::publish_rect(&format!("save_many:note:{index}"), note.rect);
@@ -4212,11 +4223,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::scenario::publish_rect("save_many:list", list.inner_rect);
             } else {
-                ui_kit::text(
-                    ui,
-                    &solidcraft_ui_text::format("document.unsaved_changes", &[("name", &name_display)]),
-                    ui_kit::Text::Report("unsaved", false),
-                );
+                ui_kit::text(ui, &tr!("document.unsaved_changes", name = &name_display), ui_kit::Text::Report("unsaved", false));
             }
         });
     if let Some((index, save)) = row_action {
@@ -5365,6 +5372,26 @@ mod tests {
             assert!(Arc::ptr_eq(expected, &actual));
         }
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
+    }
+
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

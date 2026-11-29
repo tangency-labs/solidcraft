@@ -22,14 +22,14 @@ use solidcore_convert::{
     record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3,
 };
 use solidcore_record::develop::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet,
-    Surface,
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch,
+    Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 pub use solidcore::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, JointRefusal, PanelRefusal,
-    Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal,
+    PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
 };
 
 /// Original contour construction indices returned by the kernel.
@@ -261,6 +261,66 @@ pub fn tear_slit(
         &cv::rigid2(place),
     )
     .map(|s| s.map(record_vec2))
+}
+
+/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
+/// bend in space, and the tabs the cuts left of the zone, each with the panel it lies flat with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleBend {
+    /// The zone in the flat.
+    pub zone: Zone,
+    /// Its bend in space.
+    pub bent: Bent,
+    /// The tabs, each with its panel.
+    pub tabs: Vec<(Region2, usize)>,
+}
+
+/// What each perforation hole of a sheet laid out flat takes out of the body
+/// ([`solidcore::develop::flat_hole_masses`]): the holes are circles (centre and radius) in the
+/// flat, whose plane lies in space at `flat`, and the sheet is `t` thick.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number, and a hole whose
+/// centre or radius is not a number or whose radius is not positive.
+pub fn flat_hole_masses(
+    flat: &Rigid3,
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
+    let masses = k::flat_hole_masses(&cv::rigid3(flat), &holes, t)?;
+    Ok(masses.iter().map(cv::record_hole_mass).collect())
+}
+
+/// What each perforation hole of a folded sheet `t` thick takes out of the body
+/// ([`solidcore::develop::hole_masses`]): the holes are circles (centre and radius) in the
+/// developed flat; `panels` are the sheet's panels by index, `material` each panel's material in
+/// the flat, and `bends` the bends' zones.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
+/// a hole whose centre or radius is not a number or whose radius is not positive, and the holes
+/// not supported yet.
+pub fn hole_masses(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let panels: Vec<k::HolePanel> = panels.iter().map(cv::hole_panel).collect();
+    let material: Vec<_> = material.iter().map(|(i, g)| (*i, region2(g))).collect();
+    let bends: Vec<k::HoleBend> = bends
+        .iter()
+        .map(|b| k::HoleBend {
+            zone: cv::zone(&b.zone),
+            bent: b.bent.0,
+            tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect(),
+        })
+        .collect();
+    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
+    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
+    Ok(masses.iter().map(cv::record_hole_mass).collect())
 }
 
 /// A developed sheet folded ([`fold`]).

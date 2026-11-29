@@ -370,9 +370,9 @@ pub(crate) fn export_slots(app: &SolveApp) -> Vec<(String, String)> {
             let label = if entry.label.is_empty() { plugin.name.as_str() } else { entry.label.as_str() };
             let extensions = entry.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
             let label = if entry.output == solidcraft_engine::plugin::ExportOutput::Files {
-                solidcraft_ui_text::format("plugin_export.files_menu", &[("format", label)])
+                tr!("plugin_export.files_menu", format = label)
             } else {
-                solidcraft_ui_text::format("plugin_export.menu", &[("format", label), ("extensions", &extensions)])
+                tr!("plugin_export.menu", format = label, extensions = &extensions)
             };
             rows.push((format!("{}.{}", plugin.id, entry.name), label));
         }
