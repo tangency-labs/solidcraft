@@ -46,11 +46,12 @@ pub fn command_reads_only(id: &str) -> bool {
 
 /// What the command `id` with `params` does: an export that is given a `path` (`*.export*`, as
 /// `sketch.export_dxf` or `parameters.export`) or a save writes a file; without a path an export
-/// only answers with its contents.
+/// only answers with its contents. `motion.simulate` given an `output_path` writes its result there.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
-    if FILE_COMMANDS.contains(&id) || (exports && params.get("path").is_some_and(|p| !p.is_null())) {
+    let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (id == "motion.simulate" && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {
         Effect::ReadsOnly
@@ -162,11 +163,17 @@ mod tests {
             ("engine.execute", json!({"command": "file.save_as", "params": {"path": "/tmp/a.solidcraft"}})),
             ("engine.execute", json!({"command": "file.save_mesh", "params": {"path": "/tmp/a.stl"}})),
             ("engine.execute", json!({"command": "sketch.export_dxf", "params": {"path": "/tmp/a.dxf"}})),
+            ("engine.execute", json!({"command": "motion.simulate", "params": {"duration": 1, "output_path": "/tmp/run.json"}})),
             ("ui.render", json!({"path": "/tmp/a.png"})),
             ("ui.screenshot", json!({"path": "/tmp/a.png"})),
         ] {
             assert_eq!(effect(m, &p), Effect::WritesFile, "{m} {p}");
             assert!(!reads_only(m, &p), "{m} {p}");
+        }
+        // A simulation given no output path writes no file.
+        for params in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
+            let p = json!({"command": "motion.simulate", "params": params});
+            assert_ne!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
         }
         assert!(
             Effect::WritesFile.when_done("design").contains("will still write the file") && !Effect::WritesFile.when_done("design").contains("apply")
