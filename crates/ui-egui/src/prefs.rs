@@ -34,8 +34,9 @@ mod ground_shadow_tests;
 mod interface;
 mod mouse3d;
 mod navbar;
-mod navigation;
+pub(crate) mod navigation;
 mod panel_layout;
+mod platform;
 mod privacy;
 mod security;
 mod sketch;
@@ -281,6 +282,20 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
         chords: &[],
     },
+    // Public navigation documentation; no product code or assets are used.
+    // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
+    NavPreset {
+        id: "right-drag-orbit",
+        label: "Right-drag orbit",
+        help: "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        // Restore orbit even when the previous mapping left the right button to its menu.
+        right_drag_orbits: Some(true),
+        bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[],
+    },
     NavPreset {
         id: "solidworks",
         label: "SolidWorks",
@@ -454,14 +469,19 @@ impl NavPreset {
 
     pub(crate) fn translated_label(&self) -> &str {
         match self.id {
-            "creo" => solidcraft_ui_text::tr("nav.creo.label"),
-            TOUCHPAD_NAV => solidcraft_ui_text::tr("nav.touchpad.label"),
+            "creo" => tr!("nav.creo.label"),
+            "right-drag-orbit" => tr!("nav.right-drag-orbit.label"),
+            TOUCHPAD_NAV => tr!("nav.touchpad.label"),
             _ => solidcraft_ui_text::tr_label(self.label),
         }
     }
 
     pub(crate) fn translated_help(&self) -> &str {
-        if self.id == "creo" { solidcraft_ui_text::tr("nav.creo.help") } else { solidcraft_ui_text::tr_label(self.help) }
+        match self.id {
+            "creo" => tr!("nav.creo.help"),
+            "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
+            _ => solidcraft_ui_text::tr_label(self.help),
+        }
     }
 }
 
@@ -827,9 +847,9 @@ impl OriginPlaneNames {
     /// language; any other plane (a construction plane) by its own name.
     pub fn label(self, name: &str) -> &str {
         match (self, name) {
-            (Self::TopFrontRight, "XY") => solidcraft_ui_text::tr("ui.top"),
-            (Self::TopFrontRight, "XZ") => solidcraft_ui_text::tr("ui.front"),
-            (Self::TopFrontRight, "YZ") => solidcraft_ui_text::tr("ui.right"),
+            (Self::TopFrontRight, "XY") => tr!("ui.top"),
+            (Self::TopFrontRight, "XZ") => tr!("ui.front"),
+            (Self::TopFrontRight, "YZ") => tr!("ui.right"),
             _ => name,
         }
     }
@@ -1394,16 +1414,16 @@ macro_rules! preference_settings {
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
     };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
-        ui_kit::checkbox($ui, solidcraft_ui_text::tr($label), &mut $app.preferences.$field)
+        ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
     };
     (@control $app:ident, $ui:ident, $field:ident, check_id($label:literal)) => {
-        ui_kit::checkbox($ui, $app.tr($label), &mut $app.preferences.$field)
+        ui_kit::checkbox($ui, tr!($app, $label), &mut $app.preferences.$field)
     };
     (@control $app:ident, $ui:ident, $field:ident, check_id_help($label:literal, $help:literal)) => {
-        ui_kit::checkbox($ui, $app.tr($label), &mut $app.preferences.$field).backing_on_hover_text($app.tr($help))
+        ui_kit::checkbox($ui, tr!($app, $label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
     };
     (@control $app:ident, $ui:ident, $field:ident, number($label:literal, $range:expr)) => {
-        ui_kit::row($ui, $app.tr($label), |ui| {
+        ui_kit::row($ui, tr!($app, $label), |ui| {
             ui_kit::number_field(ui, &mut $app.preferences.$field, $range, 1.0, "")
         })
     };
@@ -1415,7 +1435,7 @@ macro_rules! preference_settings {
         })
     };
     (@control $app:ident, $ui:ident, $field:ident, slider($label:literal, $range:expr, $step:expr, $format:expr, $rect:literal)) => {
-        ui_kit::row($ui, $app.tr($label), |ui| {
+        ui_kit::row($ui, tr!($app, $label), |ui| {
             let response = ui_kit::slider(ui, &mut $app.preferences.$field, $range, ui_kit::Slider { step: Some($step), format: $format, ..Default::default() });
             crate::scenario::publish_rect($rect, response.rect);
             response
@@ -1488,6 +1508,11 @@ impl FreeOrbitKey {
         Self::parse(&app.preferences.free_orbit_key).unwrap_or(FreeOrbitKey::Off)
     }
 
+    /// The Roll key (`roll_key`, #22691), from the same keys (no key for an unknown one).
+    pub fn roll_of(app: &SolveApp) -> FreeOrbitKey {
+        Self::parse(&app.preferences.roll_key).unwrap_or(FreeOrbitKey::Off)
+    }
+
     pub fn parse(id: &str) -> Option<FreeOrbitKey> {
         Self::ALL.iter().find(|(_, i)| *i == id).map(|(k, _)| *k)
     }
@@ -1531,6 +1556,10 @@ pub struct PrefsWindow {
     /// The Profile operations preference the profiler last followed: applied when it changes,
     /// so `diagnostics.profile` (an agent) and SOLIDCRAFT_PROFILE can switch it in between.
     applied_profile: Option<bool>,
+    /// The display quality this window's frame set up its views with ([`apply`]), so a result
+    /// waiting for it is adopted by what this window set, not by what the process-wide level
+    /// reads (another window in the process may have set it since).
+    drawn_quality: Option<solidcraft_engine::doc::display_quality::DisplayQuality>,
     /// The appearance last asked of the native window ([`sync_window_theme`]).
     window_theme: Option<egui::SystemTheme>,
     /// Last observed OS tone, independent of the selected theme's tone.
@@ -1919,7 +1948,8 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
 /// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
 /// and Remove (an imported theme). Like the other preferences, a choice applies at once.
 fn theme_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    theme_picker::row(app, ui);
+    let locked = app.policy.locks("theme");
+    crate::policy::row(ui, locked, |ui| theme_picker::row(app, ui));
 }
 
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
@@ -1936,7 +1966,7 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
             if looks_like_theme(&text) {
                 import_theme_text(app, Ok(text));
             } else {
-                app.set_status(app.tr("prefs.theme_paste_none").to_string(), true);
+                app.set_status(tr!(app, "prefs.theme_paste_none").to_string(), true);
             }
         }
         Some("export") => {
@@ -1973,7 +2003,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, app.tr("prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -1982,20 +2012,21 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
                     stop = true;
                 }
             }
-            ui_kit::help_icon(ui, app.tr("prefs.appearance.follow_help"));
+            ui_kit::help_icon(ui, tr!(app, "prefs.appearance.follow_help"));
             let button = ui_kit::button(ui, app.tr_label("Choose…"), ui_kit::Button::Small);
             crate::scenario::publish_target("prefs:theme_follow", button.rect);
             choose |= button.clicked();
         });
-        ui_kit::settings_state_badge(ui, app.tr("prefs.appearance.desktop_only"), ui_kit::SettingsBadgeTone::Neutral);
+        ui_kit::settings_state_badge(ui, tr!(app, "prefs.appearance.desktop_only"), ui_kit::SettingsBadgeTone::Neutral);
         if !path.is_empty() {
             let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             ui_kit::settings_inline_note(ui, &name);
-            ui_kit::help_icon(ui, app.tr(if launch { "prefs.theme_follow_launch" } else { "prefs.theme_follow_note" })).backing_on_hover_text(&path);
+            ui_kit::help_icon(ui, if launch { tr!(app, "prefs.theme_follow_launch") } else { tr!(app, "prefs.theme_follow_note") })
+                .backing_on_hover_text(&path);
         }
     });
     if let Some(error) = error.filter(|_| !path.is_empty()) {
-        ui_kit::text(ui, &solidcraft_ui_text::format("prefs.theme_follow_error", &[("error", &error)]), ui_kit::Text::Error("theme_follow"));
+        ui_kit::text(ui, &tr!("prefs.theme_follow_error", error = &error), ui_kit::Text::Error("theme_follow"));
     }
     if stop {
         stop_following(app);
@@ -2013,7 +2044,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The interface font (#1290): the built-in font first, then the installed families, with a
 /// search box. The choice applies at once, like the other preferences.
 fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let builtin = solidcraft_ui_text::format("sketch_text.builtin_font", &[("family", "IBM Plex Sans")]);
+    let builtin = tr!("sketch_text.builtin_font", family = "IBM Plex Sans");
     let current = if app.preferences.ui_font.trim().is_empty() { builtin.clone() } else { app.preferences.ui_font.clone() };
     let families = crate::sketch_text::families(ui.ctx());
     let mut values = vec![(String::new(), builtin.clone(), "prefs:font_builtin".to_string())];
@@ -2034,8 +2065,8 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if let Some(rect) = crate::scenario::rect_of(&format!("dialog:widget:{}", solidcraft_ui_text::tr_label("Interface font"))) {
         crate::scenario::publish_target("prefs:ui_font", rect);
-        crate::scenario::publish_target(&format!("dialog:{}", app.tr("prefs.font")), rect);
-        crate::scenario::publish_rect(&format!("dialog:widget:{}", app.tr("prefs.font")), rect);
+        crate::scenario::publish_target(&format!("dialog:{}", tr!(app, "prefs.font")), rect);
+        crate::scenario::publish_rect(&format!("dialog:widget:{}", tr!(app, "prefs.font")), rect);
     }
     if let Some(name) = chosen {
         if name.is_empty() || crate::fonts::ui_font(&name).is_some() {
@@ -2169,6 +2200,12 @@ fn sync_window_theme(app: &mut SolveApp, ctx: &egui::Context, follows_system: bo
     }
 }
 
+/// The display quality this window's views are drawn at this frame: what its last [`apply`] set
+/// (the process-wide level before the first).
+pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
+    app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
+}
+
 pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     sync_surface_analysis(app);
     crate::plugins::sync_policy(app);
@@ -2189,9 +2226,9 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
     // The viewport's display quality (an unknown saved value draws at Normal).
-    solidcraft_engine::doc::display_quality::set_current(
-        solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default(),
-    );
+    let quality = solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default();
+    solidcraft_engine::doc::display_quality::set_current(quality);
+    app.prefs_window.drawn_quality = Some(quality);
     // The view's up axis follows the preference (set in the dialog, by ui.prefs or loaded).
     if app.prefs_window.applied_up.as_deref() != Some(app.preferences.up_axis.as_str()) {
         up_axis_changed(app);
@@ -2280,11 +2317,14 @@ pub fn apply_new_design(app: &mut SolveApp) {
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
 /// family (drawings name fonts by family, never a file), unless it names them. A template it names
 /// keeps its own projection and font.
-pub fn new_drawing_params(app: &SolveApp, mut params: Value) -> Value {
+pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
+    new_drawing_params_for(&app.session.doc, &app.preferences, params)
+}
+
+pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let p = &app.preferences;
-        let chosen = if template::is_assembly(&app.session.doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
+        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
         given.insert("template".into(), json!(chosen));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
@@ -2319,7 +2359,7 @@ pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
 pub fn set_autosave(app: &mut SolveApp) {
     let m = app.autosave_minutes;
     if let Some(a) = app.autosave.as_mut() {
-        a.interval = if m > 0.0 { std::time::Duration::from_secs_f64(m * 60.0) } else { std::time::Duration::from_secs(u64::MAX / 4) };
+        a.interval = if m > 0.0 { std::time::Duration::from_secs_f64(m * 60.0) } else { std::time::Duration::MAX };
     }
 }
 
@@ -2477,7 +2517,7 @@ pub const GRAPHICS_BACKENDS: &[&str] = if cfg!(target_os = "windows") {
 /// Human-readable API names, retaining legacy manually configured choices for display.
 pub fn graphics_backend_label(backend: &str) -> String {
     match backend {
-        "auto" | "" => solidcraft_ui_text::tr("prefs.graphics_api_auto").to_string(),
+        "auto" | "" => tr!("prefs.graphics_api_auto").to_string(),
         "dx12" => "Direct3D 12".into(),
         "vulkan" => "Vulkan".into(),
         "gl" => "OpenGL".into(),
@@ -2497,19 +2537,19 @@ pub const WAYLAND_DROP_ISSUE: &str = "https://github.com/rust-windowing/winit/is
 #[cfg(target_os = "linux")]
 fn window_system_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     let t = Tokens::get();
-    let label = |id: &str| solidcraft_ui_text::tr(&format!("ui.window_system_{id}")).to_string();
+    let label = |id: &str| solidcraft_ui_text::tr_by_id(&format!("ui.window_system_{id}")).to_string();
     let labels: Vec<_> = WINDOW_SYSTEMS.iter().copied().map(label).collect();
     let labels: Vec<_> = labels.iter().map(String::as_str).collect();
     let now = app.services.window_system.map(label);
     let text = match &now {
-        Some(now) => solidcraft_ui_text::format("settings.window_system_note_now", &[("now", now)]),
-        None => app.tr("settings.msaa_applies_on_restart").to_string(),
+        Some(now) => tr!("settings.window_system_note_now", now = now),
+        None => tr!(app, "settings.msaa_applies_on_restart").to_string(),
     };
     let row_width = (label_width + t.space_14 + t.space_24 * 10.0).min(ui.available_width());
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui_kit::settings_form(ui, label_width, |ui| {
-                ui_kit::settings_row_help(ui, app.tr("ui.window_system"), &text, |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "ui.window_system"), &text, |ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2((t.space_24 * 10.0).min(ui.available_width()), t.control_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -2533,8 +2573,8 @@ fn window_system_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     let choice = app.preferences.window_system.as_str();
     if choice == "wayland" || (choice == "auto" && app.services.window_system == Some("wayland")) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(app.tr("settings.window_system_wayland_limited")).size(t.font_small).color(t.warning));
-            ui.hyperlink_to(egui::RichText::new(app.tr("settings.window_system_details")).size(t.font_small), WAYLAND_DROP_ISSUE);
+            ui.label(egui::RichText::new(tr!(app, "settings.window_system_wayland_limited")).size(t.font_small).color(t.warning));
+            ui.hyperlink_to(egui::RichText::new(tr!(app, "settings.window_system_details")).size(t.font_small), WAYLAND_DROP_ISSUE);
         });
     }
 }
@@ -2559,7 +2599,7 @@ pub(crate) fn read_graphics_settings(path: &std::path::Path) -> Result<serde_jso
 /// Save a backend choice and its last working choice together before changing the UI state.
 /// Consecutive edits retain the original recovery choice until a window confirms startup.
 fn save_graphics_backend(app: &SolveApp, backend: &str) -> Result<(), String> {
-    let path = app.services.graphics_path.as_deref().ok_or_else(|| app.tr("prefs.graphics_api_unavailable").to_string())?;
+    let path = app.services.graphics_path.as_deref().ok_or_else(|| tr!(app, "prefs.graphics_api_unavailable").to_string())?;
     let result = (|| {
         let path = std::path::Path::new(path);
         let mut graphics = read_graphics_settings(path)?;
@@ -2583,7 +2623,7 @@ fn save_graphics_backend(app: &SolveApp, backend: &str) -> Result<(), String> {
         }
         solidcraft_engine::io::safe_write::write_atomic(path, graphics.to_string().as_bytes(), false).map_err(|error| error.to_string())
     })();
-    result.map_err(|error: String| solidcraft_ui_text::format("prefs.graphics_api_save_failed", &[("error", &error)]))
+    result.map_err(|error: String| tr!("prefs.graphics_api_save_failed", error = &error))
 }
 
 /// Select the graphics API for the next launch without a terminal or environment override.
@@ -2600,10 +2640,10 @@ pub fn set_graphics_backend(app: &mut SolveApp, backend: &str) -> Result<(), Str
 /// Check restart availability before saving a choice or applying a combined control request.
 pub fn check_graphics_restart(app: &SolveApp) -> Result<(), String> {
     if app.services.graphics_backend_override {
-        return Err(app.tr("prefs.graphics_api_override").to_string());
+        return Err(tr!(app, "prefs.graphics_api_override").to_string());
     }
     if app.services.graphics_restart.is_none() {
-        return Err(app.tr("prefs.graphics_api_restart_unavailable").to_string());
+        return Err(tr!(app, "prefs.graphics_api_restart_unavailable").to_string());
     }
     Ok(())
 }
@@ -2698,12 +2738,9 @@ impl SettingReset {
     pub fn message(&self) -> String {
         match self {
             SettingReset::Msaa { requested, reset, supported } => {
-                let setting = format!("{} › {}", solidcraft_ui_text::tr("ui.graphics"), solidcraft_ui_text::tr("ui.anti_aliasing"));
+                let setting = format!("{} › {}", tr!("ui.graphics"), tr!("ui.anti_aliasing"));
                 let supported = supported.iter().map(|n| format!("{n}")).collect::<Vec<_>>().join("×, ") + "×";
-                solidcraft_ui_text::format(
-                    "settings.msaa_reset",
-                    &[("setting", &setting), ("requested", &requested.to_string()), ("reset", &reset.to_string()), ("supported", &supported)],
-                )
+                tr!("settings.msaa_reset", setting = &setting, requested = &requested.to_string(), reset = &reset.to_string(), supported = &supported)
             }
         }
     }
@@ -2763,12 +2800,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         id: window_id(),
         prefix: "prefs",
         labels: prefs_window::Labels {
-            title: app.tr("ui.preferences"),
+            title: tr!(app, "ui.preferences"),
             icon: "settings",
             ok: "OK",
             cancel: "Cancel",
             apply: "Apply",
-            restore_defaults_hint: solidcraft_ui_text::tr(if layout_page {
+            restore_defaults_hint: solidcraft_ui_text::tr_by_id(if layout_page {
                 "ui.panel_layout.page_defaults_hint"
             } else {
                 "ui.reset_the_settings_on_this_page"
@@ -2889,16 +2926,16 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 let (icon, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
                 crate::icons::paint_ink(ui.painter(), icon, "status_warning", t.form_error);
                 ui.label(
-                    egui::RichText::new(app.tr("ui.panel_layout.restore_failed"))
+                    egui::RichText::new(tr!(app, "ui.panel_layout.restore_failed"))
                         .font(crate::ui_kit::type_face::semibold(t.font_label))
                         .color(t.form_error),
                 );
-                let retry = ui_kit::button(ui, app.tr("ui.panel_layout.try_again"), ui_kit::Button::Primary);
+                let retry = ui_kit::button(ui, tr!(app, "ui.panel_layout.try_again"), ui_kit::Button::Primary);
                 crate::scenario::publish_target("prefs:panel_restore_retry", retry.rect);
                 if retry.clicked() {
                     app.prefs_window.panel_restore_retry = true;
                 }
-                let details = ui_kit::button(ui, app.tr("ui.panel_layout.details"), ui_kit::Button::Normal);
+                let details = ui_kit::button(ui, tr!(app, "ui.panel_layout.details"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("prefs:panel_restore_details", details.rect);
                 if details.clicked() {
                     app.prefs_window.panel_restore_details = !app.prefs_window.panel_restore_details;
@@ -2906,13 +2943,13 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             });
             if app.prefs_window.panel_restore_details {
                 ui.label(egui::RichText::new(&reason).color(t.form_ink).size(t.font_small));
-                if ui_kit::button(ui, app.tr("ui.panel_layout.copy"), ui_kit::Button::Ghost).clicked() {
+                if ui_kit::button(ui, tr!(app, "ui.panel_layout.copy"), ui_kit::Button::Ghost).clicked() {
                     ui.ctx().copy_text(reason.clone());
                 }
             }
         },
     );
-    shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Alert, true, app.tr("ui.panel_layout.restore_failed")));
+    shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Alert, true, tr!(app, "ui.panel_layout.restore_failed")));
     crate::scenario::publish_target("prefs:panel_restore_error", shown.response.rect);
     ui.add_space(t.space_16);
 }
@@ -2924,8 +2961,8 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
             let mut show = |ui: &mut egui::Ui| {
                 ui_kit::settings_heading_with_tag(
                     ui,
-                    app.tr("prefs.shortcuts"),
-                    app.tr("prefs.shortcuts_intro"),
+                    tr!(app, "prefs.shortcuts"),
+                    tr!(app, "prefs.shortcuts_intro"),
                     Some(crate::settings_profiles::tag),
                 );
                 crate::keymap::page(app, ui);
@@ -2973,11 +3010,12 @@ fn space_mouse_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// A device's own app on this computer driving the view (the navigation bridge): on or off, its
 /// port, and whether an app is connected. Part of the 3D mouse Advanced section.
 fn nav_bridge(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let (label, tip, port) = (app.tr("ui.nav_bridge").to_owned(), app.tr("ui.nav_bridge_tip").to_owned(), app.tr("ui.nav_bridge_port").to_owned());
+    let (label, tip, port) =
+        (tr!(app, "ui.nav_bridge").to_owned(), tr!(app, "ui.nav_bridge_tip").to_owned(), tr!(app, "ui.nav_bridge_port").to_owned());
     let status = match (&app.space_mouse.bridge, app.preferences.nav_bridge_enabled) {
         (_, false) => None,
-        (Some(name), true) => Some((format!("{} · {name}", app.tr("ui.nav_bridge_connected")), false)),
-        (None, true) => Some((app.tr("ui.nav_bridge_waiting").to_owned(), true)),
+        (Some(name), true) => Some((format!("{} · {name}", tr!(app, "ui.nav_bridge_connected")), false)),
+        (None, true) => Some((tr!(app, "ui.nav_bridge_waiting").to_owned(), true)),
     };
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
         ui_kit::checkbox(ui, &label, &mut app.preferences.nav_bridge_enabled).backing_on_hover_text(&tip);
@@ -3080,7 +3118,7 @@ fn picture_and_boat(
     let mut boat_and_reset = |ui: &mut egui::Ui| {
         ui.vertical(|ui| {
             crate::test_boat::show(ui, boat, motion, free_orbit, horizon_lock, egui::vec2(width.max(0.0), BOAT_HEIGHT));
-            if ui_kit::button(ui, solidcraft_ui_text::tr("ui.3d_mouse_reset_view"), ui_kit::Button::Normal).clicked() {
+            if ui_kit::button(ui, tr!("ui.3d_mouse_reset_view"), ui_kit::Button::Normal).clicked() {
                 crate::test_boat::reset(boat);
             }
         });
@@ -3105,7 +3143,7 @@ fn picture_and_boat(
 fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(device) = app.space_mouse.device.clone() else {
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-            hint_under_controls(ui, solidcraft_ui_text::tr("ui.3d_mouse_buttons_no_device"), "space_mouse_buttons");
+            hint_under_controls(ui, tr!("ui.3d_mouse_buttons_no_device"), "space_mouse_buttons");
         });
         return;
     };
@@ -3113,8 +3151,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
-    // A reader that reports long presses (smed) gives every button a held job beside its short one;
-    // the others only where one is saved or a long press was seen.
+    // Readers with long-press reports offer a held job for every button; others only
+    // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
     let long_numbers: std::collections::BTreeSet<u8> = long_jobs.keys().copied().chain(app.space_mouse.seen_long.iter()).collect();
     numbers.extend(long_numbers.iter().copied());
@@ -3123,36 +3161,25 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-        hint_under_controls(ui, solidcraft_ui_text::tr("ui.3d_mouse_buttons_hint"), "space_mouse_buttons");
-        // A driver that keeps a rotation lock (smed) can be asked to switch it from here.
+        hint_under_controls(ui, tr!("ui.3d_mouse_buttons_hint"), "space_mouse_buttons");
         if let Some(mut on) = lock {
-            let label = solidcraft_ui_text::tr("ui.3d_mouse_rotation_lock").to_string();
+            let label = tr!("ui.3d_mouse_rotation_lock").to_string();
             if ui_kit::checkbox(ui, &label, &mut on).changed() {
                 app.space_mouse.lock_request = Some(on);
             }
         }
-        // The short and the held job of a button side by side, under "Press" and "Held". Preferences
-        // is never narrower than its 880 pt dialog (the window's minimum holds it), so both fit.
-        let t = Tokens::get();
-        let gap = t.space_8;
-        let row_width = ui.available_width();
-        let control_width = row_width - FORM_LABEL_WIDTH.min(row_width * 0.6) - t.space_14;
-        let half = ((control_width - gap) / 2.0).max(0.0);
-        let column = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            ui.allocate_ui_with_layout(egui::vec2(half, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_width(half);
-                add(ui);
-            });
-        };
-        if any_held {
-            let heading = |ui: &mut egui::Ui, key: &str| {
-                ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr(key)).size(t.font_small).color(t.form_dim)).truncate());
-            };
-            ui_kit::row(ui, "", |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                column(ui, &mut |ui| heading(ui, "ui.3d_mouse_buttons_press"));
-                column(ui, &mut |ui| heading(ui, "ui.3d_mouse_buttons_held"));
-            });
+    });
+    let mut columns = vec![
+        ui_kit::Column::new(tr!("ui.3d_mouse_buttons"), 1.0).flex(),
+        ui_kit::Column::new(if any_held { tr!("ui.3d_mouse_buttons_press") } else { solidcraft_ui_text::tr_label("Actions") }, 2.0).flex(),
+    ];
+    if any_held {
+        columns.push(ui_kit::Column::new(tr!("ui.3d_mouse_buttons_held"), 2.0).flex());
+    }
+    let mut shown = Vec::new();
+    ui_kit::table_fitted(ui, "space_mouse_buttons", &columns, tr!("ui.3d_mouse_buttons_hint"), |ui, table| {
+        if !ui_kit::settings_search::suppress_chrome(ui) {
+            table.headers(ui, |_, _| false);
         }
         for number in numbers {
             let mut name = crate::space_mouse::button_name(&device, number, false);
@@ -3162,9 +3189,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
             let long_name = crate::space_mouse::button_name(&device, number, true);
             let current = jobs.get(&number).cloned();
             let current_long = long_jobs.get(&number).cloned();
-            // Shift, Ctrl and Alt are held for as long as their button is down: a held job would let
-            // go of them at the long-press threshold, so there is none to pick (one saved stays
-            // changeable, so it can be taken back).
+            // Modifier keys stay down for the whole press. An existing held job
+            // remains editable so it can be removed.
             let modifier = matches!(
                 current,
                 Some(crate::space_mouse::ButtonJob::Key(
@@ -3172,55 +3198,69 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ))
             );
             let locked = modifier && current_long.is_none();
-            let long_picker = |app: &SolveApp, ui: &mut egui::Ui| {
-                ui_kit::named_control(ui, &long_name, |ui| {
-                    if locked {
-                        ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
-                            .response
-                            .backing_on_disabled_hover_text(solidcraft_ui_text::tr("ui.3d_mouse_buttons_held_modifier"));
-                        None
-                    } else {
-                        button_job_picker(app, ui, number, true, current_long.as_ref())
-                    }
-                })
-            };
-            let (choice, long_choice) = if any_held && held(number) {
-                ui_kit::row(ui, &name, |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let (mut short, mut long) = (None, None);
-                    column(ui, &mut |ui| short = button_job_picker(app, ui, number, false, current.as_ref()));
-                    column(ui, &mut |ui| long = long_picker(app, ui));
-                    (short, long)
-                })
-            } else {
-                let short = ui_kit::row(ui, &name, |ui| {
-                    if any_held {
-                        // No held job here: the press picker keeps its column's width.
-                        let mut short = None;
-                        column(ui, &mut |ui| short = button_job_picker(app, ui, number, false, current.as_ref()));
-                        short
-                    } else {
-                        button_job_picker(app, ui, number, false, current.as_ref())
+            let has_held = held(number);
+            let labels = [name.as_str(), long_name.as_str()];
+            let labels = &labels[..if has_held { 2 } else { 1 }];
+            ui_kit::settings_search::set_control(ui, &name);
+            let show = ui_kit::settings_search::visible(ui, labels);
+            let draw = |ui: &mut egui::Ui| {
+                let (mut choice, mut long_choice) = (None, None);
+                let response = table.row(ui, &number.to_string(), false, |row| {
+                    row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
+                    choice = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, number, false, current.as_ref())));
+                    if has_held {
+                        long_choice = row.cell(|ui| {
+                            ui_kit::named_control(ui, &long_name, |ui| {
+                                if locked {
+                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
+                                        .response
+                                        .backing_on_disabled_hover_text(tr!("ui.3d_mouse_buttons_held_modifier"));
+                                    None
+                                } else {
+                                    button_job_picker(app, ui, number, true, current_long.as_ref())
+                                }
+                            })
+                        });
+                    } else if any_held {
+                        row.cell(|_| {});
                     }
                 });
-                (short, None)
+                if let Some(choice) = choice {
+                    changed = true;
+                    match choice {
+                        Some(job) => jobs.insert(number, job),
+                        None => jobs.remove(&number),
+                    };
+                }
+                if let Some(choice) = long_choice {
+                    long_changed = true;
+                    match choice {
+                        Some(job) => long_jobs.insert(number, job),
+                        None => long_jobs.remove(&number),
+                    };
+                }
+                response
             };
-            if let Some(choice) = choice {
-                changed = true;
-                match choice {
-                    Some(job) => jobs.insert(number, job),
-                    None => jobs.remove(&number),
-                };
-            }
-            if let Some(choice) = long_choice {
-                long_changed = true;
-                match choice {
-                    Some(job) => long_jobs.insert(number, job),
-                    None => long_jobs.remove(&number),
-                };
+            if show {
+                ui_kit::settings_search::push_passthrough(ui);
+                let response = ui_kit::named_control(ui, &name, draw);
+                ui_kit::settings_search::pop_passthrough(ui);
+                shown.push((name.clone(), response.rect));
+                if has_held {
+                    shown.push((long_name.clone(), response.rect));
+                }
+            } else {
+                ui_kit::settings_search::run_hidden(ui, &name, draw);
+                ui_kit::settings_search::recheck(ui, labels);
             }
         }
     });
+    // Reveal through the enclosing page, after the table's viewport has finished.
+    for (name, rect) in shown {
+        ui_kit::settings_search::remember(ui, &name, rect);
+        ui_kit::settings_search::follow(ui, &name, rect);
+        crate::scenario::publish_target(&format!("dialog:row:{name}"), rect);
+    }
     if changed {
         app.preferences.space_mouse_buttons.insert(device.clone(), jobs);
     }
@@ -3230,7 +3270,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.preferences.space_mouse_buttons.contains_key(&device) || app.preferences.space_mouse_long_buttons.contains_key(&device) {
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
             ui_kit::row(ui, "", |ui| {
-                if ui_kit::button(ui, solidcraft_ui_text::tr("ui.3d_mouse_buttons_reset"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("ui.3d_mouse_buttons_reset"), ui_kit::Button::Normal).clicked() {
                     app.preferences.space_mouse_buttons.remove(&device);
                     app.preferences.space_mouse_long_buttons.remove(&device);
                 }
@@ -3243,9 +3283,9 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     match job {
-        None if long => solidcraft_ui_text::tr("ui.3d_mouse_button_as_short").to_string(),
-        None => solidcraft_ui_text::tr("ui.3d_mouse_button_nothing").to_string(),
-        Some(ButtonJob::Settings) => solidcraft_ui_text::tr("ui.3d_mouse_button_settings").to_string(),
+        None if long => tr!("ui.3d_mouse_button_as_short").to_string(),
+        None => tr!("ui.3d_mouse_button_nothing").to_string(),
+        Some(ButtonJob::Settings) => tr!("ui.3d_mouse_button_settings").to_string(),
         // The isometric view by the name its key carries on the device.
         Some(ButtonJob::View(view)) if view == "iso" => "ISO".to_string(),
         Some(ButtonJob::View(view)) => {
@@ -3346,6 +3386,17 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         Some(serde_json::Value::Bool(true)) => true,
         Some(_) => return Err("`forget_stand_up` must be true".into()),
     };
+    // Importing or following a theme turns it on, which the organization's policy has set.
+    // The saved path written back unchanged is not a change: it starts nothing and is kept.
+    let theme_locked = app.policy.locks("theme");
+    let saved_follow = rest.get("theme_follow").and_then(serde_json::Value::as_str) == Some(app.preferences.theme_follow.as_str());
+    let follows = rest.get("theme_follow").and_then(serde_json::Value::as_str).is_some_and(|path| !path.trim().is_empty()) && !saved_follow;
+    if theme_locked && (rest.contains_key("theme_import") || follows) {
+        return Err("`theme` is set by your organization's policy and cannot be changed here".into());
+    }
+    if theme_locked && saved_follow && !app.policy.locks("theme_follow") {
+        rest.remove("theme_follow");
+    }
     let mut staged = app.preferences.clone();
     let mut follow = app.prefs_window.follow.clone();
     let imported = rest
@@ -3393,7 +3444,8 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
             follow.launch = None;
             let _ = follow.poll(&staged.theme_follow, f64::NEG_INFINITY, true);
         }
-        None if rest.contains_key("theme") && !follow_locked => {
+        // Picking a theme stops following one; the organization's theme, which no pick changes, does not.
+        None if rest.contains_key("theme") && !follow_locked && !theme_locked => {
             staged.theme_follow.clear();
             follow.launch = None;
             let _ = follow.poll("", f64::NEG_INFINITY, true);
@@ -3691,6 +3743,10 @@ pub fn import_theme_bytes(app: &mut SolveApp, bytes: Vec<u8>) {
 }
 
 pub fn import_theme(app: &mut SolveApp, v: &serde_json::Value) -> Result<String, String> {
+    // Importing turns the theme on, which the organization's policy has set.
+    if app.policy.locks("theme") {
+        return Err(tr!("policy.set_by_organization").to_string());
+    }
     let theme = match v {
         serde_json::Value::String(text) => crate::theme_files::parse(text)?,
         other => crate::theme_files::from_value(other)?,
@@ -3726,7 +3782,9 @@ fn current_theme_file(app: &SolveApp) -> serde_json::Value {
 }
 
 fn active_theme_file(app: &SolveApp) -> Option<&crate::theme_files::ThemeFile> {
-    followed_theme(&app.preferences, &app.prefs_window.follow).or_else(|| {
+    // A theme the organization's policy sets wins over a followed file.
+    let followed = (!app.policy.locks("theme")).then(|| followed_theme(&app.preferences, &app.prefs_window.follow)).flatten();
+    followed.or_else(|| {
         crate::theme_files::find(
             theme_picker::active_id(&app.preferences, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark)),
             &app.preferences.custom_themes,
@@ -3927,10 +3985,10 @@ fn theme_options_text() -> ui_kit::ThemeOptionsText<'static> {
             let id = if count == 1 { "prefs.appearance.option_count_one" } else { "prefs.appearance.option_count" };
             solidcraft_ui_text::format(id, &[("count", &count.to_string())])
         },
-        more: |count| solidcraft_ui_text::format("prefs.theme_options_more", &[("count", &count.to_string())]),
-        reset: solidcraft_ui_text::tr("prefs.theme_options_reset"),
-        blur_off: solidcraft_ui_text::tr("prefs.blur_off"),
-        blur_cost: solidcraft_ui_text::tr("prefs.blur_cost"),
+        more: |count| tr!("prefs.theme_options_more", count = &count.to_string()),
+        reset: tr!("prefs.theme_options_reset"),
+        blur_off: tr!("prefs.blur_off"),
+        blur_cost: tr!("prefs.blur_cost"),
     }
 }
 
@@ -3943,27 +4001,20 @@ fn theme_options_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         .iter()
         .map(|notice| {
             let raw = app.preferences.theme_options.get(&file.id).and_then(|v| v.get(&notice.id));
-            (
-                notice.id.clone(),
-                format!("{:?}:{raw:?}", notice.kind),
-                solidcraft_ui_text::format("prefs.theme_option_invalid", &[("option", &notice.id)]),
-            )
+            (notice.id.clone(), format!("{:?}:{raw:?}", notice.kind), tr!("prefs.theme_option_invalid", option = &notice.id))
         })
         .collect();
     if file.needs_newer() {
-        problems.push(("newer".into(), file.requires.to_string(), app.tr("prefs.theme_options_newer").to_owned()));
+        problems.push(("newer".into(), file.requires.to_string(), tr!(app, "prefs.theme_options_newer").to_owned()));
     }
     for (id, identity, text) in problems {
         let key = theme_notice_key(&file.id, &id, &identity);
-        if !app.blur_session.dismissed(key)
-            && ui_kit::theme_option_notice(ui, &id, &text, solidcraft_ui_text::tr("prefs.theme_notice_dismiss"), false).1
-        {
+        if !app.blur_session.dismissed(key) && ui_kit::theme_option_notice(ui, &id, &text, tr!("prefs.theme_notice_dismiss"), false).1 {
             app.blur_session.dismiss(key);
         }
     }
     if app.blur_session.guard.notice {
-        let (undo, dismiss) =
-            ui_kit::theme_option_notice(ui, "guard", app.tr("prefs.blur_guard"), solidcraft_ui_text::tr("prefs.theme_notice_dismiss"), true);
+        let (undo, dismiss) = ui_kit::theme_option_notice(ui, "guard", tr!(app, "prefs.blur_guard"), tr!("prefs.theme_notice_dismiss"), true);
         if undo {
             app.blur_session.guard.undo();
             ui.ctx().request_repaint();
@@ -4089,14 +4140,14 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
                             ThemeOptionKind::Range { default: *default, min: *min, max: *max, step: *step, unit: unit.clone() }
                         }
                     },
-                    label: named.map(|(label, _)| app.tr(label).to_owned()).unwrap_or_else(|| text(&o.label, &o.id)),
-                    help: named.map(|(_, help)| app.tr(help).to_owned()).unwrap_or_else(|| text(&o.help, "")),
+                    label: named.map(|(label, _)| app.tr_by_id(label).to_owned()).unwrap_or_else(|| text(&o.label, &o.id)),
+                    help: named.map(|(_, help)| app.tr_by_id(help).to_owned()).unwrap_or_else(|| text(&o.help, "")),
                     parent: o.parent.clone(),
                     advanced: o.advanced,
                     section: o.section.clone(),
                     standard,
                     available: availability == crate::theme_options::Availability::Available,
-                    reason: theme_option_reason(availability).map(|reason| app.tr(reason).to_owned()),
+                    reason: theme_option_reason(availability).map(|reason| app.tr_by_id(reason).to_owned()),
                 }
             })
             .collect(),
@@ -4158,6 +4209,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
+    }
+    if !accepted::forms_cad_tolerance(&p) {
+        p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
     if !accepted::origin_plane_scale(&p) {
         p.origin_plane_scale = Prefs::default().origin_plane_scale;
@@ -4433,6 +4487,9 @@ fn prepare_preferences(
         return Err("`dimension_colour` must be null or three numbers 0…255".into());
     }
     let mut new: Prefs = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+    if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
+        return Err("unknown weld_symbol_standard".into());
+    }
     new.retain_legacy_panel_fields(base);
     migrate_gruvbox(&mut new);
     if let Some(update) = p.get("theme_options") {
@@ -4458,6 +4515,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::forms_cad_tolerance(&new) {
+        return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());
     }
     if !accepted::origin_plane_scale(&new) {
         return Err("`origin_plane_scale` must be 0.5…4".into());
@@ -4620,6 +4680,12 @@ fn prepare_preferences(
     }
     if FreeOrbitKey::parse(&new.free_orbit_key).is_none() {
         return Err("`free_orbit_key` must be none, alt or ctrl".into());
+    }
+    // The same key as `free_orbit_key` is allowed here, so a profile that sets the two one at a
+    // time never trips over the other's current value; the free-orbit key then wins and the
+    // Roll key does nothing (`decide_orbit_roll`), and Preferences greys the clash out.
+    if FreeOrbitKey::parse(&new.roll_key).is_none() {
+        return Err("`roll_key` must be none, alt or ctrl".into());
     }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
@@ -4989,6 +5055,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compact_form_editor_is_opt_in_and_resets_with_design() {
+        assert!(!super::Prefs::default().forms_compact_editor);
+        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":true})).unwrap();
+        assert!(prefs.forms_compact_editor);
+        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], true);
+        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
+        assert!(!prefs.forms_compact_editor);
+    }
+    #[test]
+    fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
+        assert!(super::Prefs::default().forms_drag_feedback);
+        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();
+        assert!(!prefs.forms_drag_feedback);
+        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_drag_feedback"], false);
+        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
+        assert!(prefs.forms_drag_feedback);
+    }
+    #[test]
+    fn form_filter_selection_preference_is_opt_in_and_resets_with_design() {
+        assert!(!super::Prefs::default().forms_preserve_selection);
+        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_preserve_selection":true})).unwrap();
+        assert!(prefs.forms_preserve_selection);
+        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_preserve_selection"], true);
+        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
+        assert!(!prefs.forms_preserve_selection);
+    }
+    #[test]
+    fn form_region_selection_defaults_on_preserves_legacy_and_resets_on_design_page() {
+        assert!(super::Prefs::default().forms_region_selection);
+        let mut p = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_region_selection":false})).unwrap();
+        assert!(!p.forms_region_selection);
+        assert_eq!(serde_json::to_value(&p).unwrap()["forms_region_selection"], false);
+        super::reset_preferences(&mut p, super::PAGE_DESIGN);
+        assert!(p.forms_region_selection);
+    }
     /// Profile operations switches the profiler when it changes, and only then: an agent's
     /// diagnostics.profile in between is not undone next frame.
     #[test]
@@ -5106,7 +5208,7 @@ mod tests {
     fn browser_leave_recovery_control_is_web_only_and_cancel_restores_it() {
         crate::i18n::install();
         let mut h = crate::scenario::Harness::new();
-        let label = solidcraft_ui_text::tr("prefs.recover_after_browser_leave").to_string();
+        let label = tr!("prefs.recover_after_browser_leave").to_string();
         h.call("ui.prefs", json!({"open": "General"}));
         h.frames(5);
         assert!(h.widget(&label).is_none());
@@ -5135,7 +5237,7 @@ mod tests {
         crate::i18n::install();
         use serde_json::json;
         assert!(!crate::prefs::Prefs::default().keep_unsaved_in_browser);
-        let label = solidcraft_ui_text::tr("prefs.keep_unsaved_in_browser").to_string();
+        let label = solidcraft_ui_text::tr_by_id("prefs.keep_unsaved_in_browser").to_string();
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"General"}));
         h.frames(5);
@@ -5145,7 +5247,7 @@ mod tests {
         h.call("ui.prefs", json!({"open":"General"}));
         h.frames(5);
         assert!(h.widget(&label).is_some(), "the web app offers it beside the other saving options");
-        let ask = solidcraft_ui_text::tr("prefs.keep_unsaved_also_asks").to_string();
+        let ask = solidcraft_ui_text::tr_by_id("prefs.keep_unsaved_also_asks").to_string();
         assert!(h.widget(&ask).is_none(), "still asking only means something once work is kept");
         let reply = h.call("ui.prefs", json!({"keep_unsaved_in_browser": true}));
         assert_eq!(reply["ok"], true, "{reply}");
@@ -5496,8 +5598,10 @@ mod tests {
             h.call("ui.prefs", json!({"open":"Layout"}));
             h.frames(20);
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
-            for (key, label) in checks {
-                let label = solidcraft_ui_text::tr(label);
+            // The window buttons' row is drawn only where the app draws its own buttons (#22848).
+            let buttons = platform::shown(&h.app, platform::Needs::OwnWindowButtons);
+            for (key, label) in checks.into_iter().filter(|(key, _)| buttons || *key != "show_window_controls") {
+                let label = solidcraft_ui_text::tr_by_id(label);
                 let check = crate::scenario::rect_of(&format!("prefs:{key}")).unwrap();
                 assert!(check.left() >= body.left() - 0.5 && check.right() <= body.right() + 0.5, "{key} at {width}: {check:?} outside {body:?}");
                 let mut text_found = false;
@@ -5956,10 +6060,35 @@ mod tests {
                             "width {width}, frame {frame}: the section reaches {}; past the panel: {wide:?}",
                             ui.min_rect().right()
                         );
+                        let viewport = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").unwrap();
+                        assert!(viewport.left() >= panel.left() && viewport.right() <= panel.right() + 0.5);
+                        assert!(
+                            crate::scenario::count_of("dialog:table:space_mouse_axes:content_width").unwrap() <= f64::from(viewport.width()) + 0.5
+                        );
+                        assert!((0..6).all(|axis| crate::scenario::rect_of(&format!("dialog:table:space_mouse_axes:{axis}")).is_some()));
                     });
                 });
                 output.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn the_3d_mouse_section_stays_inside_720p_preferences_when_hovered() {
+        for width in [1280, 1000, 900] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":width,"height":720}));
+            open_at(&mut h.app, PAGE_MOUSE3D);
+            h.frames(6);
+            reveal_preference(&mut h, "dialog:table:space_mouse_axes:viewport");
+            let viewport = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").unwrap();
+            h.call("ui.move", json!({"x":viewport.center().x,"y":viewport.center().y}));
+            h.frames(6);
+            let viewport = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").unwrap();
+            let page = crate::scenario::rect_of("prefs:page_body").unwrap();
+            assert!(page.expand(1.0).contains_rect(viewport), "{width}: hovered table fits the page");
+            assert!(crate::scenario::count_of("dialog:table:space_mouse_axes:content_width").unwrap() <= f64::from(viewport.width()) + 0.5);
         }
     }
 
@@ -6047,7 +6176,7 @@ mod tests {
         );
         assert!(waiting_for_a_record(Some(DriversPresent { smed: false, spacenavd: true, direct: true, denied: false })));
         // The texts differ, and the first one is the Calibrate hint.
-        assert_ne!(solidcraft_ui_text::tr("ui.3d_mouse_none"), solidcraft_ui_text::tr("ui.3d_mouse_calibrate_wait"));
+        assert_ne!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_none"), solidcraft_ui_text::tr_by_id("ui.3d_mouse_calibrate_wait"));
         // A confirmed device is neither (the status names it).
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -6068,7 +6197,7 @@ mod tests {
         h.app.space_mouse.device = None;
         crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_MOUSE3D);
         h.frames(5);
-        assert!(solidcraft_ui_text::tr("ui.3d_mouse_calibrate_wait").starts_with("Move the 3D mouse"));
+        assert!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_calibrate_wait").starts_with("Move the 3D mouse"));
         crate::space_mouse_calibration::start(&mut h.app);
         h.frames(3);
         assert!(h.app.space_mouse.calibrating.is_none() && h.app.prefs_window.shell.open);
@@ -6360,7 +6489,7 @@ mod tests {
                         assert!(card.contains_rect(status) && card.contains_rect(calibrate));
                         assert!(status.top() - card.top() < t.control_height, "the status belongs at the card's top");
                         assert!(calibrate.top() - status.bottom() <= t.space_24, "actions follow the status without viewport-sized space");
-                        for label in [app.tr(status_id), app.tr("ui.3d_mouse_calibrate")] {
+                        for label in [app.tr_by_id(status_id), app.tr_by_id("ui.3d_mouse_calibrate")] {
                             let mut painted = 0;
                             for clipped in &output.shapes {
                                 crate::test_support::each_shape(&clipped.shape, &mut |shape| {
@@ -6408,7 +6537,7 @@ mod tests {
     #[test]
     fn the_restore_question_is_short_and_says_what_stays() {
         crate::i18n::install();
-        let english = solidcraft_ui_text::tr("ui.3d_mouse_restore_ask");
+        let english = solidcraft_ui_text::tr_by_id("ui.3d_mouse_restore_ask");
         assert_eq!(english, "Set the 3D mouse settings back to their defaults? Your calibration and button mapping stay.");
         for catalog in crate::i18n::LOCALES {
             let text = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.3d_mouse_restore_ask");
@@ -6538,7 +6667,7 @@ mod tests {
     fn preferences_says_when_the_daemon_is_read_instead_of_the_device_asked_for() {
         crate::i18n::install();
         use SpaceMouseDriver::{Automatic, Direct, Spacenavd};
-        let note = solidcraft_ui_text::tr("ui.3d_mouse_driver_fallback").to_string();
+        let note = solidcraft_ui_text::tr_by_id("ui.3d_mouse_driver_fallback").to_string();
         assert!(note.contains("spacenavd") && note.contains("could not be opened"));
         for catalog in crate::i18n::LOCALES {
             let text = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.3d_mouse_driver_fallback");
@@ -6964,7 +7093,7 @@ mod tests {
         assert_ne!(motion_story(mapping, source, 1), motion_story(mapping, SAME_AXES, 1));
         // Not one motion per row: a motion nobody reads has no story.
         assert_eq!(motion_story(mapping, [0, 0, 0, 0, 0, 0], 3), None);
-        assert!(solidcraft_ui_text::tr("ui.3d_mouse_circles_help").contains("test model"));
+        assert!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_circles_help").contains("test model"));
     }
 
     /// The "wiggle it" hint is a visible line as well as a tooltip, only while a reader is reachable and
@@ -6972,8 +7101,8 @@ mod tests {
     #[test]
     fn a_visible_line_says_what_the_3d_mouse_waits_for() {
         crate::i18n::install();
-        assert_eq!(solidcraft_ui_text::tr("ui.3d_mouse_waiting"), "Waiting for Movement");
-        assert_eq!(solidcraft_ui_text::tr("ui.3d_mouse_reset_view"), "Reset view");
+        assert_eq!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_waiting"), "Waiting for Movement");
+        assert_eq!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_reset_view"), "Reset view");
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.space_mouse.device = None;
@@ -6983,7 +7112,7 @@ mod tests {
         h.frames(5);
         assert!(crate::scenario::rect_of("dialog:section:Device").is_some(), "the section is drawn with the kit's header");
         assert!(crate::scenario::rect_of("dialog:section:Device:count").is_none());
-        assert!(h.widget(solidcraft_ui_text::tr("ui.3d_mouse_calibrate_wait")).is_some());
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.3d_mouse_calibrate_wait")).is_some());
     }
 
     /// The boat's Reset view puts the boat back and nothing else: calibration, sensitivity, axis
@@ -7005,7 +7134,7 @@ mod tests {
         );
         assert_eq!(h.app.cam, before.0, "the document's camera");
         assert_eq!(h.app.preferences, before.1, "every setting, calibration included");
-        assert_eq!(solidcraft_ui_text::tr("ui.3d_mouse_reset_view"), "Reset view");
+        assert_eq!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_reset_view"), "Reset view");
     }
 
     /// The "wiggle it" hint exists in every catalog and is a visible line while no device is confirmed,
@@ -7013,7 +7142,7 @@ mod tests {
     #[test]
     fn the_wiggle_hint_has_text_and_shows_until_a_device_is_confirmed() {
         crate::i18n::install();
-        assert_eq!(solidcraft_ui_text::tr("ui.3d_mouse_wiggle"), "If you have one plugged in, wiggle it.");
+        assert_eq!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_wiggle"), "If you have one plugged in, wiggle it.");
         for catalog in crate::i18n::LOCALES {
             let text = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.3d_mouse_wiggle");
             assert!(!text.is_empty() && text != "ui.3d_mouse_wiggle", "{}", catalog.id);
@@ -7021,7 +7150,7 @@ mod tests {
         let mut h = changed_3d_mouse_settings(None);
         h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: false, denied: false });
         h.frames(10);
-        assert!(h.widget(solidcraft_ui_text::tr("ui.3d_mouse_calibrate_wait")).is_some(), "the reader waits for a real record");
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.3d_mouse_calibrate_wait")).is_some(), "the reader waits for a real record");
         h.app.space_mouse.device = Some("spacenavd".into());
         h.frames(10);
         assert!(crate::scenario::rect_of("prefs:space_mouse_status").is_none(), "confirmed: the real device replaces the waiting status");
@@ -7038,7 +7167,7 @@ mod tests {
                 assert!(text.chars().count() > 5 && text != key, "{} {key}", catalog.id);
             }
         }
-        assert!(solidcraft_ui_text::tr("ui.3d_mouse_denied").contains("udev"));
+        assert!(solidcraft_ui_text::tr_by_id("ui.3d_mouse_denied").contains("udev"));
         let cases = [
             // (spacenavd there, device found, denied) and whether the denied line shows.
             (false, true, true, true),
@@ -7050,10 +7179,10 @@ mod tests {
             let mut h = changed_3d_mouse_settings(None);
             h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd, direct, denied });
             h.frames(10);
-            let said = h.widget(solidcraft_ui_text::tr("ui.3d_mouse_denied_short")).is_some();
+            let said = h.widget(solidcraft_ui_text::tr_by_id("ui.3d_mouse_denied_short")).is_some();
             assert_eq!(said, shown, "spacenavd {spacenavd}, found {direct}, denied {denied}");
             let wiggle = h
-                .widget(solidcraft_ui_text::tr(if super::waiting_for_a_record(h.app.space_mouse.drivers) {
+                .widget(solidcraft_ui_text::tr_by_id(if super::waiting_for_a_record(h.app.space_mouse.drivers) {
                     "ui.3d_mouse_calibrate_wait"
                 } else {
                     "ui.3d_mouse_none"
@@ -7567,7 +7696,11 @@ mod tests {
             ("show_discord_button", json!(false), PAGE_GENERAL),
             ("browser_eye_left", json!(true), PAGE_LAYOUT),
             ("browser_components_open", json!(true), PAGE_LAYOUT),
+            ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
+            ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
+            ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
@@ -7687,7 +7820,7 @@ mod tests {
         );
         assert_eq!(WINDOW_PAGES.len(), PAGES.len());
         let groups: Vec<_> =
-            WINDOW_PAGES.iter().map(host_page).enumerate().filter_map(|(i, p)| p.group.map(|g| (i, solidcraft_ui_text::tr(g)))).collect();
+            WINDOW_PAGES.iter().map(host_page).enumerate().filter_map(|(i, p)| p.group.map(|g| (i, solidcraft_ui_text::tr_by_id(g)))).collect();
         assert_eq!(groups, [(PAGE_APPEARANCE, "Look"), (PAGE_DESIGN, "Work"), (PAGE_NAVIGATION, "Input"), (PAGE_ASSISTANT, "Extend")]);
         let mut fields = std::collections::BTreeSet::new();
         for (field, page) in FIELD_PAGES {
@@ -7697,7 +7830,7 @@ mod tests {
         let saved = serde_json::to_value(Prefs::default()).unwrap();
         assert_eq!(fields.len(), saved.as_object().unwrap().len(), "every stored field has exactly one metadata entry");
         for (i, name) in PAGES.iter().enumerate() {
-            assert_eq!(solidcraft_ui_text::tr(host_page(&WINDOW_PAGES[i]).label), *name);
+            assert_eq!(solidcraft_ui_text::tr_by_id(host_page(&WINDOW_PAGES[i]).label), *name);
             assert_eq!(host_page(&WINDOW_PAGES[i]).handle, format!("prefs:page:{name}"));
         }
     }
@@ -8425,6 +8558,23 @@ mod tests {
         assert_eq!((read.dimension_text_scale, read.dimension_colour), (1.0, None), "bad values cost only their settings");
     }
 
+    #[test]
+    fn saved_form_tolerance_migrates_before_unrelated_preference_updates() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        let default = Prefs::default().forms_cad_tolerance;
+        for invalid in [0.0, 1.01] {
+            h.app.preferences = lenient(&json!({"forms_cad_tolerance":invalid,"dimension_text_scale":1.5}));
+            assert_eq!(h.app.preferences.forms_cad_tolerance, default);
+            assert_eq!(h.app.preferences.dimension_text_scale, 1.5);
+            let out = h.call("ui.prefs", json!({"dimension_text_scale":1.2}));
+            assert!(out["error"].is_null(), "{out}");
+            assert_eq!(h.app.preferences.dimension_text_scale, 1.2);
+        }
+        let valid = lenient(&json!({"forms_cad_tolerance":0.01}));
+        assert_eq!(valid.forms_cad_tolerance, 0.01);
+    }
+
     /// #21191: Origin plane size scales the origin planes' squares in the view, from the size they
     /// take on screen by default; the origin axes keep their length. An out-of-range size is refused,
     /// and a saved one reads as 1.
@@ -8955,14 +9105,14 @@ mod tests {
         h.call("ui.prefs", json!({"open":"Sketch"}));
         h.frames(3);
         let original = h.app.preferences.clone();
-        h.app.prefs_window.shell.filter = h.app.tr("prefs.dimension_text_size").into();
+        h.app.prefs_window.shell.filter = h.app.tr_by_id("prefs.dimension_text_size").into();
         h.frames(5);
         super::reveal_preference(&mut h, "prefs:dimension_text_scale");
         let track = crate::scenario::rect_of("dialog:slider_track:Dimension text size").expect("the dimension text size slider");
         h.step(&json!({"click":[track.center().x,track.center().y]})).unwrap();
         h.frames(2);
         assert!((h.app.preferences.dimension_text_scale - 1.5).abs() < 0.06, "{}", h.app.preferences.dimension_text_scale);
-        h.app.prefs_window.shell.filter = h.app.tr("prefs.dimension_colour").into();
+        h.app.prefs_window.shell.filter = h.app.tr_by_id("prefs.dimension_colour").into();
         h.frames(5);
         super::reveal_preference(&mut h, "prefs:dimension_colour:custom");
         assert!(crate::scenario::rect_of("prefs:dimension_colour_picker").is_some(), "the colour controls are shown");
@@ -9509,7 +9659,7 @@ mod tests {
                 ("select_other_hidden", "prefs.sketch.select_other_hidden"),
                 ("manipulator_free_alt", "prefs.alt_frees_manipulators"),
             ] {
-                h.app.prefs_window.shell.filter = h.app.tr(label).into();
+                h.app.prefs_window.shell.filter = h.app.tr_by_id(label).into();
                 h.frames(5);
                 let handle = format!("prefs:{field}");
                 super::reveal_preference(&mut h, &handle);
@@ -9548,7 +9698,7 @@ mod tests {
             for (key, choice) in
                 [("previous", SketchExitView::Previous), ("keep", SketchExitView::Keep), ("unless_rotated", SketchExitView::UnlessRotated)]
             {
-                h.app.prefs_window.shell.filter = h.app.tr("prefs.sketch_exit_view").into();
+                h.app.prefs_window.shell.filter = h.app.tr_by_id("prefs.sketch_exit_view").into();
                 h.frames(5);
                 let handle = format!("prefs:sketch_exit_view:{key}");
                 super::reveal_preference(&mut h, &handle);
@@ -9562,7 +9712,7 @@ mod tests {
                 ("sketch_conflict_colour", "prefs.sketch.conflict_colour"),
                 ("hide_constraint_glyphs_zoomed_out", "prefs.sketch.hide_glyphs"),
             ] {
-                h.app.prefs_window.shell.filter = h.app.tr(label).into();
+                h.app.prefs_window.shell.filter = h.app.tr_by_id(label).into();
                 h.frames(5);
                 let handle = format!("prefs:{key}");
                 super::reveal_preference(&mut h, &handle);
@@ -9575,7 +9725,7 @@ mod tests {
                 ("bodies", solidcraft_engine::PickMode::Bodies),
                 ("faces_edges", solidcraft_engine::PickMode::Faces),
             ] {
-                h.app.prefs_window.shell.filter = h.app.tr("prefs.sketch.click_selects").into();
+                h.app.prefs_window.shell.filter = tr!(h.app, "prefs.sketch.click_selects").into();
                 h.frames(5);
                 let handle = format!("prefs:pick_bodies:{key}");
                 super::reveal_preference(&mut h, &handle);
@@ -9584,7 +9734,7 @@ mod tests {
                 assert!(!h.app.session.auto_project);
                 assert_eq!(serde_json::to_value(&h.app.preferences).unwrap(), expected);
             }
-            h.app.prefs_window.shell.filter = h.app.tr("ui.project_face_edges_sketch").into();
+            h.app.prefs_window.shell.filter = h.app.tr_by_id("ui.project_face_edges_sketch").into();
             h.frames(5);
             super::reveal_preference(&mut h, "prefs:auto_project");
             h.step(&json!({"click":{"handle":"prefs:auto_project"}})).unwrap();
@@ -9630,7 +9780,7 @@ mod tests {
             ("prefs.sketch.drawing", "sketch_auto_dimensions", "sketch_auto_locate"),
             ("prefs.sketch.snapping_guides", "sketch_tracking_guides", "sketch_tracking_points"),
         ] {
-            h.app.prefs_window.shell.filter = h.app.tr(query).into();
+            h.app.prefs_window.shell.filter = h.app.tr_by_id(query).into();
             h.frames(5);
             for enabled in [false, true, false] {
                 set(&mut h.app, &json!({(parent):enabled, (child):true})).unwrap();
@@ -9651,7 +9801,7 @@ mod tests {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
             h.call("ui.prefs", json!({"language":"en","theme":theme,"open":"Sketch"}));
-            h.app.prefs_window.shell.filter = h.app.tr("prefs.selecting").into();
+            h.app.prefs_window.shell.filter = h.app.tr_by_id("prefs.selecting").into();
             h.frames(5);
             super::reveal_preference(&mut h, "prefs:selection_shift_add_only");
             for enabled in [true, false] {
@@ -9667,8 +9817,8 @@ mod tests {
                         }
                     });
                 }
-                assert_eq!(actions.iter().filter(|text| text.as_str() == h.app.tr("prefs.add_item")).count(), usize::from(enabled));
-                assert_eq!(actions.iter().filter(|text| text.as_str() == h.app.tr("prefs.toggle_item")).count(), if enabled { 1 } else { 2 });
+                assert_eq!(actions.iter().filter(|text| text.as_str() == h.app.tr_by_id("prefs.add_item")).count(), usize::from(enabled));
+                assert_eq!(actions.iter().filter(|text| text.as_str() == h.app.tr_by_id("prefs.toggle_item")).count(), if enabled { 1 } else { 2 });
                 let primary = crate::tool_modifiers::ctrl_name_for(crate::tool_modifiers::Platform::of(&h.ctx));
                 assert!(actions.iter().any(|text| text == primary), "the live platform keycap remains visible");
             }
@@ -10164,7 +10314,7 @@ mod tests {
         let _language = solidcraft_ui_text::scope("ja");
         let choices = theme_choices(&h.app);
         let name = |id: &str| choices.iter().find(|(key, _)| key == id).unwrap().1.as_str();
-        let translated = solidcraft_ui_text::tr("ui.sheet_page.colour.blueprint");
+        let translated = solidcraft_ui_text::tr_by_id("ui.sheet_page.colour.blueprint");
         assert_ne!(translated, "Blueprint");
         assert_eq!(name("blueprint"), translated);
         assert_eq!(name(imported), "Blueprint");
@@ -10845,8 +10995,8 @@ mod tests {
         assert_eq!(h.app.autosave_minutes, 2.5);
         assert_eq!(h.app.autosave.as_ref().unwrap().interval, Duration::from_secs(150));
         h.call("ui.prefs", json!({"open":"General"}));
-        assert!(h.widget(h.app.tr("prefs.restore_page_defaults")).is_some(), "the translated Preferences caption is visible");
-        assert!(h.widget(h.app.tr("ui.restore_defaults")).is_none(), "the generic caption is absent from Preferences");
+        assert!(h.widget(h.app.tr_by_id("prefs.restore_page_defaults")).is_some(), "the translated Preferences caption is visible");
+        assert!(h.widget(h.app.tr_by_id("ui.restore_defaults")).is_none(), "the generic caption is absent from Preferences");
         h.step(&json!({"widget":"Restore page defaults"})).unwrap();
         assert_eq!(h.app.autosave_minutes, 5.0);
         assert_eq!(h.app.autosave.as_ref().unwrap().interval, Duration::from_secs(300));
@@ -11305,6 +11455,40 @@ mod tests {
     }
 
     #[test]
+    fn a_keyboard_opened_saved_layout_menu_owns_keys_and_returns_focus() {
+        let mut h = layout_page_with_a_saved_layout();
+        h.step(&json!({"click":{"handle":"prefs:panel_layout:tile:Bench setup"}})).unwrap();
+        h.frames(2);
+        let before = h.app.panel_runtime().unwrap().layout().layout().clone();
+        let list_focus = h.ctx.memory(|memory| memory.focused()).expect("clicking the saved tile focuses its list");
+        h.step(&json!({"key":"F10","shift":true})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("prefs:panel_layout:menu_replace").is_some());
+        h.step(&json!({"key":"ArrowDown"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:Delete").is_some(), "Down/Enter choose Delete within the menu");
+        assert_eq!(h.app.panel_runtime().unwrap().layout().layout(), &before);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.prefs_window.shell.open, "cancelling the confirmation keeps Preferences open");
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(list_focus), "cancelling the confirmation restores the actual saved-layout list");
+        h.step(&json!({"key":"F10","shift":true})).unwrap();
+        assert!(crate::scenario::rect_of("prefs:panel_layout:menu_replace").is_some(), "the restored list accepts Shift+F10");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.prefs_window.shell.open, "closing the menu keeps Preferences open");
+        assert!(crate::scenario::rect_of("prefs:panel_layout:menu_replace").is_none(), "Escape closes only the tile menu");
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(list_focus), "menu Escape restores the same list focus");
+        h.step(&json!({"key":"F10","shift":true})).unwrap();
+        let replace = crate::scenario::rect_of("prefs:panel_layout:menu_replace").expect("the next keyboard visit opens the menu");
+        let focused = h.ctx.memory(|memory| memory.focused()).and_then(|id| h.ctx.read_response(id)).expect("the reopened menu has a focused row");
+        assert!(replace.contains(focused.rect.center()), "the reopened menu focuses Replace rather than stale Delete: {:?}", focused.rect);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:Replace").is_some(), "closing the menu restores the list for the next keyboard visit");
+        assert_eq!(h.app.panel_runtime().unwrap().layout().layout(), &before);
+    }
+
+    #[test]
     fn deleting_a_saved_layout_from_its_menu_asks_first_and_keeps_the_panels() {
         let mut h = layout_page_with_a_saved_layout();
         let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
@@ -11693,12 +11877,12 @@ mod tests {
     /// show instead (#19749); the axes are what they save, so a later start says nothing.
     #[test]
     fn a_saved_cube_navigator_says_once_that_the_signed_axes_replace_it() {
-        let note = |app: &SolveApp| app.messages.iter().filter(|m| m.text == app.tr("ui.navigator.cube_removed")).count();
+        let note = |app: &SolveApp| app.messages.iter().filter(|m| m.text == tr!(app, "ui.navigator.cube_removed")).count();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.load_prefs(&json!({"preferences": {"navigator_style": "cube", "length_decimals": 4}}).to_string());
         assert_eq!(app.preferences.navigator_style, NavigatorStyle::Axes);
         assert_eq!(note(&app), 1);
-        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(app.tr("ui.navigator.cube_removed")));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(app, "ui.navigator.cube_removed")));
         let saved = app.prefs();
         let mut again = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         again.load_prefs(&saved);
@@ -12076,8 +12260,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let design = h.app.session.doc.to_json();
         h.call("ui.prefs", json!({"open": "Layout"}));
-        let row = h.app.tr("prefs.history_sketches").to_string();
-        let under = h.app.tr("prefs.history_sketches_under_feature").to_string();
+        let row = h.app.tr_by_id("prefs.history_sketches").to_string();
+        let under = h.app.tr_by_id("prefs.history_sketches_under_feature").to_string();
         let handle = format!("dialog:{row}:{under}");
         super::reveal_preference(&mut h, &handle);
         let at = crate::scenario::handle_at(&handle).unwrap();
@@ -12132,6 +12316,45 @@ mod tests {
     }
 
     #[test]
+    fn navigation_builtin_mappings_paint_the_shared_headerless_card_and_keycaps() {
+        for theme in ["light", "dark"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1000,"height":720}));
+            h.call("ui.prefs", json!({"language":"en","theme":theme,"open":"Navigation"}));
+            h.frames(6);
+            reveal_preference(&mut h, "dialog:table:mouse_mapping:viewport");
+            let t = Tokens::get();
+            let viewport = crate::scenario::rect_of("dialog:table:mouse_mapping:viewport").unwrap();
+            let card = h
+                .shapes
+                .iter()
+                .find(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+                })
+                .expect("built-in mappings paint the shared card");
+            assert!(card.clip_rect.expand(1.0).contains_rect(viewport));
+            assert!(
+                !h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(band)
+                if band.fill == t.text.gamma_multiply(0.08) && band.rect.intersects(viewport))),
+                "no header band"
+            );
+            assert!(!h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if ["Input", "Action"].contains(&text.galley.text()) && viewport.contains(text.pos))));
+            let first = crate::scenario::rect_of("dialog:table:mouse_mapping:0").unwrap();
+            assert!((first.top() - viewport.top()).abs() <= 0.5, "no header allocation");
+            for (index, (keys, _)) in navigation::mapping_rows(&h.app).iter().enumerate() {
+                let cell = crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}:cell:input")).unwrap();
+                for key in keys {
+                    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.text() == key && cell.contains(text.pos))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn navigation_legend_follows_all_presets_and_runtime_options_without_mutating_them() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         for preset in NAV_PRESETS {
@@ -12145,8 +12368,9 @@ mod tests {
                 assert!(preset.reverse_drag_zoom);
                 assert_eq!(preset.mode(NavButton::Middle, Modifiers::NONE), Some(NavMode::Orbit));
                 assert!(
-                    rows.iter()
-                        .any(|(keys, action)| keys.iter().any(|key| key == "Ctrl/Cmd") && action == solidcraft_ui_text::tr("prefs.gesture_zoom"))
+                    rows.iter().any(
+                        |(keys, action)| keys.iter().any(|key| key == "Ctrl/Cmd") && action == solidcraft_ui_text::tr_by_id("prefs.gesture_zoom")
+                    )
                 );
             }
             // NX lists its two-button drags (#22063).
@@ -12154,16 +12378,17 @@ mod tests {
                 let chord = |other: NavButton, mode: &str| {
                     rows.iter().any(|(keys, action)| {
                         keys == &[navigation::button_label(NavButton::Middle), navigation::button_label(other)]
-                            && action == solidcraft_ui_text::tr(mode)
+                            && action == solidcraft_ui_text::tr_by_id(mode)
                     })
                 };
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
             }
             if preset.id == TOUCHPAD_NAV {
-                assert!(rows.iter().any(|(keys, action)| keys == &[solidcraft_ui_text::tr("prefs.shift").to_owned()]
-                    && action == solidcraft_ui_text::tr("prefs.gesture_pan")));
+                assert!(rows.iter().any(|(keys, action)| keys == &[solidcraft_ui_text::tr_by_id("prefs.shift").to_owned()]
+                    && action == solidcraft_ui_text::tr_by_id("prefs.gesture_pan")));
                 assert!(
-                    rows.iter().any(|(keys, action)| keys == &["Alt/Option".to_owned()] && action == solidcraft_ui_text::tr("prefs.gesture_orbit"))
+                    rows.iter()
+                        .any(|(keys, action)| keys == &["Alt/Option".to_owned()] && action == solidcraft_ui_text::tr_by_id("prefs.gesture_orbit"))
                 );
                 assert!(!app.preferences.trackpad_pans());
             }
@@ -12171,9 +12396,62 @@ mod tests {
         choose_nav_preset(&mut app.preferences, nav_preset(crate::mouse_gesture::MOUSE_MODE));
         app.preferences.mouse_gestures.enabled = true;
         let rows = navigation::mapping_rows(&app);
-        assert!(rows.iter().any(|(_, action)| action == solidcraft_ui_text::tr("prefs.context_menu_ring")));
-        assert!(!rows.iter().any(|(keys, action)| keys.contains(&solidcraft_ui_text::tr("prefs.button_right").to_owned())
-            && action == solidcraft_ui_text::tr("prefs.gesture_orbit")));
+        assert!(rows.iter().any(|(_, action)| action == solidcraft_ui_text::tr_by_id("prefs.context_menu_ring")));
+        assert!(!rows.iter().any(|(keys, action)| keys.contains(&solidcraft_ui_text::tr_by_id("prefs.button_right").to_owned())
+            && action == solidcraft_ui_text::tr_by_id("prefs.gesture_orbit")));
+    }
+
+    #[test]
+    fn mouse_mapping_table_keeps_action_key_and_reset_edits() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"Navigation"}));
+        h.frames(6);
+        scroll_to_and_click(&mut h, "prefs:nav_button:extra1");
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.gesture_pan"}})).unwrap();
+        h.frames(3);
+        assert_eq!(nav_choice(&h.app.preferences, NavButton::Extra1), Some(NavChoice { keys: NavKeys::NONE, mode: Some(NavMode::Pan) }));
+        scroll_to_and_click(&mut h, "prefs:nav_button_keys:extra1");
+        h.step(&json!({"click":{"handle":"dialog:list:Ctrl/Cmd"}})).unwrap();
+        h.frames(3);
+        assert_eq!(
+            nav_choice(&h.app.preferences, NavButton::Extra1),
+            Some(NavChoice { keys: NavKeys { ctrl: true, ..NavKeys::NONE }, mode: Some(NavMode::Pan) })
+        );
+        let mut expected = h.app.preferences.clone();
+        expected.nav_button_map.clear();
+        scroll_to_and_click(&mut h, "prefs:nav_button_reset");
+        assert_eq!(h.app.preferences, expected, "reset only clears the button overrides");
+        assert!(crate::scenario::rect_of("dialog:table:nav_buttons:viewport").is_some());
+    }
+
+    #[test]
+    fn mouse3d_button_table_edits_and_resets_only_the_connected_device() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.space_mouse.device = Some("test mouse".into());
+        h.app.space_mouse.seen = crate::space_mouse::ButtonSet::of(1);
+        h.app.space_mouse.seen.insert(200);
+        let mapping = [(1, crate::space_mouse::ButtonJob::Settings)].into();
+        h.app.preferences.space_mouse_buttons.insert("test mouse".into(), mapping);
+        h.app.preferences.space_mouse_buttons.insert("other mouse".into(), [(1, crate::space_mouse::ButtonJob::Settings)].into());
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"3D mouse"}));
+        h.frames(6);
+        assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:200").is_some(), "buttons beyond the old 32-bit set stay listed");
+        assert!(crate::scenario::handle_at("dialog:row:Button 1").is_some(), "the former form-row click handle remains available");
+        scroll_to_and_click(&mut h, "dialog:Button 1");
+        let nothing = solidcraft_ui_text::Locale::for_language("en").text("ui.3d_mouse_button_nothing").to_owned();
+        h.step(&json!({"widget":nothing})).unwrap();
+        h.frames(3);
+        assert!(h.app.preferences.space_mouse_buttons["test mouse"].is_empty());
+        let mut expected = h.app.preferences.clone();
+        expected.space_mouse_buttons.remove("test mouse");
+        let reset = solidcraft_ui_text::Locale::for_language("en").text("ui.3d_mouse_buttons_reset").to_owned();
+        scroll_to_and_click(&mut h, &format!("dialog:button::{reset}"));
+        assert_eq!(h.app.preferences, expected);
+        assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
     #[test]
@@ -12232,6 +12510,68 @@ mod tests {
         }
     }
 
+    /// #22848: the twist and the cursor wrap are drawn only where the platform delivers them
+    /// (`platform::available`), and a hidden option keeps its saved value.
+    #[test]
+    fn navigation_shows_the_twist_and_the_cursor_wrap_only_where_they_work() {
+        use platform::{Facts, Needs, available};
+        let rows = [("prefs:trackpad_twist_turns", Needs::TrackpadTwist), ("prefs:orbit_cursor_wrap", Needs::CursorWarp)];
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.trackpad_twist_turns = true;
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        h.frames(2);
+        for (handle, needs) in rows {
+            assert_eq!(crate::scenario::handle_at(handle).is_some(), available(needs, Facts::of(&h.app)), "{handle}");
+        }
+        if cfg!(target_os = "windows") {
+            assert!(crate::scenario::handle_at("prefs:trackpad_twist_turns").is_none(), "no twist reaches the app on Windows");
+            assert!(crate::scenario::handle_at("prefs:orbit_cursor_wrap").is_some());
+        }
+        // On Linux the window system this run uses decides.
+        for window_system in ["wayland", "x11"] {
+            h.app.services.window_system = Some(window_system);
+            h.frames(2);
+            for (handle, needs) in rows {
+                assert_eq!(crate::scenario::handle_at(handle).is_some(), available(needs, Facts::of(&h.app)), "{handle} on {window_system}");
+            }
+        }
+        h.call("ui.prefs", json!({"button":"apply"}));
+        assert!(h.app.preferences.trackpad_twist_turns, "a hidden option keeps its value");
+    }
+
+    /// The window buttons' option is drawn only where the app draws its own window buttons
+    /// (`platform::available`): not on macOS, which draws its own, nor in the browser. A hidden
+    /// option keeps its saved value.
+    #[test]
+    fn layout_shows_the_window_buttons_option_only_where_the_app_draws_them() {
+        use platform::{Facts, Needs, available};
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.show_window_controls = false;
+        h.call("ui.prefs", json!({"open":"Layout"}));
+        h.frames(2);
+        let shown = crate::scenario::handle_at("prefs:show_window_controls").is_some();
+        assert_eq!(shown, available(Needs::OwnWindowButtons, Facts::of(&h.app)));
+        assert_eq!(shown, !cfg!(target_os = "macos"), "hidden on macOS only, in a desktop build");
+        h.call("ui.prefs", json!({"button":"apply"}));
+        assert!(!h.app.preferences.show_window_controls, "a hidden option keeps its value");
+    }
+
+    #[test]
+    fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
+        assert!(!old.prefer_option_drag_rotation);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:prefer_option_drag_rotation");
+        assert!(h.app.preferences.prefer_option_drag_rotation);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.prefer_option_drag_rotation);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.prefer_option_drag_rotation);
+    }
+
     #[test]
     fn orbit_cursor_wrap_defaults_on_and_can_be_turned_off() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
@@ -12256,7 +12596,7 @@ mod tests {
         assert!(old.mark_orbit_point, "saved preferences from before the option mark the point");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
-        h.step(&json!({"click":{"handle":"prefs:mark_orbit_point"}})).unwrap();
+        scroll_to_and_click(&mut h, "prefs:mark_orbit_point");
         assert!(!h.app.preferences.mark_orbit_point);
         h.call("ui.prefs", json!({"button":"apply"}));
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -13021,6 +13361,41 @@ mod tests {
     }
 
     #[test]
+    fn right_drag_orbit_picker_enables_orbit_and_persists_only_after_apply() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        choose_nav_preset(&mut h.app.preferences, nav_preset("solidworks"));
+        assert!(!h.app.preferences.right_drag_orbits);
+        let before = h.app.preferences.clone();
+        for apply in [false, true] {
+            h.call("ui.prefs", json!({"open":"Navigation"}));
+            scroll_to_and_click(&mut h, "prefs:nav");
+            h.step(&json!({"click":{"handle":"dialog:list:right-drag-orbit"}})).unwrap();
+            assert_eq!(h.app.preferences.nav, "right-drag-orbit");
+            assert!(h.app.preferences.right_drag_orbits);
+            assert!(!h.app.preferences.zoom_reverse);
+            assert_eq!(h.app.preferences.free_orbit, before.free_orbit, "orbit style remains a separate preference");
+            if apply {
+                h.call("ui.prefs", json!({"button":"apply"}));
+            }
+            h.call("ui.prefs", json!({"button":"cancel"}));
+            if !apply {
+                assert_eq!(h.app.preferences, before);
+            }
+        }
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert_eq!(restored.preferences.nav, "right-drag-orbit");
+        assert!(restored.preferences.right_drag_orbits);
+        assert_eq!(nav_mode(&restored, NavButton::Right, Modifiers::NONE), Some(NavMode::Orbit));
+        for mods in [Modifiers::CTRL, Modifiers::COMMAND] {
+            assert_eq!(nav_mode(&restored, NavButton::Right, mods), Some(NavMode::Pan));
+        }
+        assert_eq!(nav_mode(&restored, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&restored, NavButton::Left, Modifiers::NONE), None);
+    }
+
+    #[test]
     fn creo_preset_maps_navigation_and_persists() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         assert_eq!(app.preferences.nav, "fusion");
@@ -13070,9 +13445,9 @@ mod tests {
         let output = draw();
         for label in [
             "Creo",
-            solidcraft_ui_text::tr("prefs.gesture_orbit"),
-            solidcraft_ui_text::tr("prefs.gesture_pan"),
-            solidcraft_ui_text::tr("prefs.gesture_zoom"),
+            solidcraft_ui_text::tr_by_id("prefs.gesture_orbit"),
+            solidcraft_ui_text::tr_by_id("prefs.gesture_pan"),
+            solidcraft_ui_text::tr_by_id("prefs.gesture_zoom"),
         ] {
             assert!(crate::test_support::text_shapes(&output).any(|text| text.galley.text().contains(label)), "missing binding label: {label}");
         }
@@ -13547,22 +13922,22 @@ mod tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         // A first start follows the system (#10138), which is English in a test.
         assert_eq!(app.preferences.language, solidcraft_ui_text::SYSTEM);
-        assert_eq!(app.tr("ui.preferences"), "Preferences");
-        assert_eq!(app.tr("ui.extrude"), "Extrude");
+        assert_eq!(app.tr_by_id("ui.preferences"), "Preferences");
+        assert_eq!(app.tr_by_id("ui.extrude"), "Extrude");
 
         // Switch language to Japanese
         set(&mut app, &json!({"language": "ja", "history_in_browser": true})).unwrap();
         assert_eq!(app.preferences.language, "ja");
         assert!(app.preferences.history_in_browser);
-        assert_eq!(app.tr("ui.preferences"), "環境設定");
-        assert_eq!(app.tr("ui.extrude"), "押し出し");
+        assert_eq!(app.tr_by_id("ui.preferences"), "環境設定");
+        assert_eq!(app.tr_by_id("ui.extrude"), "押し出し");
 
         // Preferences round-trip
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert_eq!(other.preferences.language, "ja");
         assert!(other.preferences.history_in_browser);
-        assert_eq!(other.tr("ui.preferences"), "環境設定");
+        assert_eq!(other.tr_by_id("ui.preferences"), "環境設定");
     }
 
     /// A STEP file opened Z-up is offered to be stood up: a quarter turn about X, undoable.
@@ -13967,16 +14342,25 @@ pub(crate) fn ground_shadow_selector(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => "ui.ground_shadow_ellipse",
     };
     let mut mode = before;
-    let response = ui_kit::dropdown_menu(ui, "ground_shadow_mode", app.tr(label(mode)), |ui| {
-        for value in ["off", "ellipse", "projected"] {
-            let mut row = ui_kit::NavigationMenuRow::new(value, app.tr(label(value)), "");
-            row.selected = mode == value;
-            let choice = row.show(ui);
-            crate::scenario::publish_target(&format!("view:ground_shadow:{value}"), choice.rect);
-            if choice.clicked() {
-                mode = value;
-                ui.close();
-            }
+    let items: Vec<_> = ["off", "ellipse", "projected"]
+        .into_iter()
+        .map(|value| {
+            let mut item = ui_kit::Item::action(value, app.tr_by_id(label(value)), "");
+            item.checked = Some(mode == value);
+            item.radio = true;
+            item.aliases.push(format!("view:ground_shadow:{value}"));
+            item
+        })
+        .collect();
+    let was_open = ui_kit::dropdown_is_open(ui, "ground_shadow_mode");
+    let response = ui_kit::dropdown_menu(ui, "ground_shadow_mode", app.tr_by_id(label(mode)), |ui| {
+        if let Some(picked) = ui_kit::Menu::items(ui, ui.make_persistent_id("ground_shadow_choices"), &items, !was_open).picked {
+            mode = match picked.id.as_str() {
+                "off" => "off",
+                "projected" => "projected",
+                _ => "ellipse",
+            };
+            ui.close();
         }
     });
     crate::scenario::publish_target("prefs:ground_shadow_style", response.rect);
@@ -14503,7 +14887,7 @@ mod perspective_fov_tests {
 
     fn graphics_slider(h: &mut crate::scenario::Harness) -> egui::Rect {
         h.call("ui.prefs", json!({"open": "Graphics"}));
-        let label = solidcraft_ui_text::tr("prefs.perspective_fov");
+        let label = solidcraft_ui_text::tr_by_id("prefs.perspective_fov");
         reveal_preference(h, &format!("dialog:slider:{label}"));
         crate::scenario::rect_of(&format!("dialog:slider_track:{label}")).expect("the Field of view slider")
     }
@@ -14714,12 +15098,12 @@ mod settings_search_tests {
     fn search_finds_right_to_left_labels_typed_in_reading_order() {
         crate::i18n::install();
         let _language = solidcraft_ui_text::scope("he");
-        let label = solidcraft_ui_text::tr("prefs.bodies_folders");
+        let label = solidcraft_ui_text::tr_by_id("prefs.bodies_folders");
         assert!(matches_text("תיקיות גופים", &[label]), "the label as it is typed");
         assert!(matches_text("גופים תיקיות", &[label]), "the words swapped still match");
         assert!(matches_text("תיקיות", &[label]), "one word still matches");
         let _language = solidcraft_ui_text::scope("ar");
-        let label = solidcraft_ui_text::tr("prefs.bodies_folders");
+        let label = solidcraft_ui_text::tr_by_id("prefs.bodies_folders");
         assert!(matches_text("مجلدات الأجسام", &[label]), "the label as it is typed");
         assert!(matches_text("الأجسام مجلدات", &[label]), "the words swapped still match");
         assert!(matches_text("مجلدات", &[label]), "one word still matches");
@@ -14728,9 +15112,9 @@ mod settings_search_tests {
     #[test]
     fn the_search_field_names_the_window_it_searches() {
         crate::i18n::install();
-        let name = solidcraft_ui_text::tr("ui.preferences").to_lowercase();
+        let name = solidcraft_ui_text::tr_by_id("ui.preferences").to_lowercase();
         for id in ["prefs.search", "prefs.search_empty"] {
-            let text = solidcraft_ui_text::tr(id).to_lowercase();
+            let text = solidcraft_ui_text::tr_by_id(id).to_lowercase();
             assert!(text.contains(&name), "`{text}` should name the window `{name}`");
         }
     }
@@ -14760,7 +15144,7 @@ mod settings_search_tests {
         for lang in ["en", "en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
             let _language = solidcraft_ui_text::scope(lang);
             for (id, legacy) in cases {
-                assert!(matches_text(legacy, &[solidcraft_ui_text::tr(id)]), "{lang}: {legacy} still finds {id}");
+                assert!(matches_text(legacy, &[solidcraft_ui_text::tr_by_id(id)]), "{lang}: {legacy} still finds {id}");
             }
         }
     }
@@ -14902,7 +15286,6 @@ mod settings_search_tests {
             for (query, native) in [
                 ("Components start open", Some((Role::CheckBox, "prefs:browser_components_open"))),
                 ("Preview panel placement while dragging", Some((Role::CheckBox, "prefs:live_panel_drag_preview"))),
-                ("Menus", None),
                 ("Highlight active commands", Some((Role::CheckBox, "prefs:persistent_ribbon_pressed"))),
                 ("Show navigation bar", Some((Role::CheckBox, "prefs:navbar:show"))),
                 ("Position", None),
@@ -14938,7 +15321,7 @@ mod settings_search_tests {
         for (query, label) in [("window steps", "Window steps"), ("dimension values", "Dimension values")] {
             h.app.prefs_window.shell.filter = query.into();
             h.frames(4);
-            assert!(h.widget(h.app.tr("prefs.search_empty")).is_none(), "{query} has a result instead of the empty-results message");
+            assert!(h.widget(h.app.tr_by_id("prefs.search_empty")).is_none(), "{query} has a result instead of the empty-results message");
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
             let at = h.widget(label).unwrap_or_else(|| panic!("{label} must match {query}"));
             assert!(body.contains(egui::pos2(at[0] as f32, at[1] as f32)), "{label} is drawn in the results");
@@ -15013,7 +15396,7 @@ mod settings_search_tests {
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
             let at = h.widget(label).unwrap_or_else(|| panic!("{label} must match {query}"));
             assert!(body.contains(egui::pos2(at[0] as f32, at[1] as f32)), "{label} is drawn in the results");
-            assert!(h.widget(h.app.tr("prefs.search_empty")).is_none(), "{query} has a real result instead of the empty-results message");
+            assert!(h.widget(h.app.tr_by_id("prefs.search_empty")).is_none(), "{query} has a real result instead of the empty-results message");
             let (_, _, hits) = nav(&h.ctx);
             let matching: Vec<_> = hits.iter().filter(|hit| hit.label == label).collect();
             assert_eq!(matching.len(), 1, "{label} must have one real search result");
@@ -15061,7 +15444,7 @@ mod settings_search_tests {
             let matching: Vec<_> = hits.iter().filter(|hit| hit.label == label).collect();
             assert_eq!(matching.len(), 1, "the disabled setting has one live result");
             assert_eq!(matching[0].page, crate::prefs::PAGE_GENERAL);
-            assert!(h.widget(h.app.tr("prefs.search_empty")).is_none());
+            assert!(h.widget(h.app.tr_by_id("prefs.search_empty")).is_none());
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
             let field = crate::scenario::rect_of("prefs:check_updates").expect("the real scheduling control");
             assert!(body.contains_rect(field));
@@ -15219,6 +15602,8 @@ mod settings_search_tests {
         for theme in ["light", "dark"] {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
+            h.app.space_mouse.device = Some("test mouse".into());
+            h.app.space_mouse.seen = crate::space_mouse::ButtonSet::of(1);
             h.call("ui.resize", serde_json::json!({"width":1600,"height":1100}));
             h.call("ui.prefs", serde_json::json!({"language":"en","theme":theme}));
             for (query, page, target) in [
@@ -15234,6 +15619,9 @@ mod settings_search_tests {
                 ("Overall speed", crate::prefs::PAGE_MOUSE3D, "prefs:space_mouse_speed"),
                 ("Traced", crate::prefs::PAGE_MOUSE3D, "prefs:3d_mouse_orbit_traced"),
                 ("Position", crate::prefs::PAGE_MOUSE3D, "prefs:space_mouse_ghost_position"),
+                ("Side button (back) drag", crate::prefs::PAGE_NAVIGATION, "prefs:nav_button:extra1"),
+                ("Axis 1", crate::prefs::PAGE_MOUSE3D, "prefs:axis:Axis 1"),
+                ("Button 1", crate::prefs::PAGE_MOUSE3D, "dialog:row:Button 1"),
             ] {
                 h.call("ui.prefs", serde_json::json!({"open":"General"}));
                 h.app.prefs_window.shell.filter = query.into();
@@ -15244,10 +15632,10 @@ mod settings_search_tests {
                 let expected = if query == "Axes" { 2 } else { 1 };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
-                    assert!(matching.iter().any(|(_, hit)| hit.label == h.app.tr("prefs.navigator_turn_around")));
+                    assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));
                     matching
                         .iter()
-                        .find(|(_, hit)| hit.label == h.app.tr("prefs.navigation.axes_signed"))
+                        .find(|(_, hit)| hit.label == tr!(h.app, "prefs.navigation.axes_signed"))
                         .expect("the signed-axes choice matches Axes")
                         .0
                 } else {
@@ -15401,7 +15789,7 @@ mod settings_search_tests {
             let body = crate::scenario::rect_of("dialog:page_body");
             h.widget(label).is_some_and(|[x, y]| body.is_none_or(|body| body.contains(egui::pos2(x as f32, y as f32))))
         };
-        for query in ["Placed features", "Rest", "Boss", "Snap Fit", "Box", "Cylinder", "Cone", "Sphere", "Torus", "Coil"] {
+        for query in ["Placed features", "Rest", "Boss", "Snap Fit", "Box", "Cylinder", "Cone", "Sphere", "Torus", "Coil", "Emboss"] {
             h.app.prefs_window.shell.filter = query.into();
             h.frames(4);
             assert!(drawn(&h, "Placement handles"), "searching '{query}' should show Placement handles");
@@ -15434,7 +15822,7 @@ mod settings_search_tests {
                 h.app.prefs_window.shell.filter = query.into();
                 h.frames(5);
                 let (_, _, hits) = nav(&h.ctx);
-                let label = h.app.tr(id);
+                let label = h.app.tr_by_id(id);
                 let matches: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page && hit.label == label).collect();
                 assert_eq!(matches.len(), 1, "{language}: {query} has one real setting");
                 set_cursor(&h.ctx, matches[0].0);
@@ -15640,7 +16028,7 @@ mod kit_use_tests {
                     assert!(window.contains_rect(scenario::rect_of(action).unwrap()), "{dark}: {page}: {action}");
                 }
                 assert!(scenario::rect_of("prefs:page_body").is_some());
-                assert!(h.widget(h.app.tr("prefs.restore_page_defaults")).is_some());
+                assert!(h.widget(h.app.tr_by_id("prefs.restore_page_defaults")).is_some());
                 let footer = scenario::rect_of("dialog:pages_footer").expect("pinned profile footer");
                 assert!(nav.contains_rect(footer));
                 let profile_card = scenario::rect_of("prefs:profile:sidebar_card").expect("bordered profile card");

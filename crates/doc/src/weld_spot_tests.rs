@@ -7,9 +7,8 @@
 
 use std::f64::consts::PI;
 
-use solidcraft_kernel::affine;
-use solidcraft_kernel::services::boolean::union_copies;
-use solidcraft_kernel::services::{CheckLevel, ExactBody as Body, Order, make_box, make_sphere};
+use solidcore_record::Vec3;
+use solidcraft_kernel::{SmlibCheck, affine, box_solid, join_apart, transform_matrix, validity};
 
 use super::*;
 
@@ -44,19 +43,19 @@ const SIZES: [(f64, f64, f64); 7] = [
 const NONE: SpotStyle = SpotStyle { marks: None, ball: None, pin: None };
 
 fn volume(b: &Body) -> f64 {
-    b.volume(1e-9).unwrap()
+    b.volume_at(1e-9).unwrap()
 }
 
-/// The kernel's check, every test.
+/// The kernel's check, every test: the record's, and the kernel's own at its strictest level.
 fn check(b: &Body, what: &str) {
-    let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{what}: {}", report.text);
+    let v = validity(b);
+    assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{what}: {v:?}");
 }
 
 /// The lowest and highest height (along +Z) of a body: its tight box.
 fn extent(b: &Body) -> (f64, f64) {
-    let (lo, hi) = b.bounds().unwrap();
-    (lo[2], hi[2])
+    let bb = b.exact_bounds().unwrap();
+    (bb.min.z, bb.max.z)
 }
 
 fn spot(style: SpotStyle) -> SpotWeld {
@@ -239,7 +238,7 @@ fn a_spot_is_placed_at_its_point_along_its_normal() {
     let unit = [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0];
     for style in STYLES {
         for piece in pieces(&SpotWeld { at, normal: [1.0, 2.0, -2.0], ..spot(style) }) {
-            for v in piece.body.to_record().unwrap().0.vertices {
+            for v in &piece.body.record().vertices {
                 let p = [v.point[0] - at[0], v.point[1] - at[1], v.point[2] - at[2]];
                 let along = dot(p, unit);
                 let off = (dot(p, p) - along * along).max(0.0).sqrt();
@@ -279,12 +278,16 @@ fn bad_sizes_normals_and_styles_are_refused_as_invalid_input() {
     for style in [STYLES[1], STYLES[2]] {
         refused(&SpotWeld { thicknesses: vec![T_L, T_U, T_U], ..spot(style) });
     }
+    // an edge as wide as the band (a site's room held it there) draws no edge zone, not refused
+    let flush = pieces(&SpotWeld { style: SpotStyle { marks: Some(SpotMarks { edge: 1.0, ..MARKS }), ..NONE }, ..s.clone() });
+    assert_eq!(flush.len(), 4);
+    assert!(flush.iter().all(|p| p.zone != SpotZone::Edge));
     refused(&SpotWeld { normal: [0.0; 3], ..s.clone() });
     refused(&SpotWeld { at: [f64::NAN, 0.0, 0.0], ..s.clone() });
     let bad_marks = [
         SpotMarks { core: 0.0, ..MARKS },
         SpotMarks { band: 0.5, ..MARKS },
-        SpotMarks { edge: 1.0, ..MARKS },
+        SpotMarks { edge: 0.9, ..MARKS },
         SpotMarks { top: MarkTop::Flat { thickness: 0.0 }, ..MARKS },
         SpotMarks { top: MarkTop::Dish { rim: 0.04, middle: 0.04 }, ..MARKS },
         // deeper than its outer radius: 0.9 d deep under a radius of 0.525 d
@@ -329,7 +332,7 @@ fn finite_sizes_the_model_cannot_hold_are_refused() {
         }
     }
     // far from the origin: the spot passes the limit though each piece is small
-    refused(&SpotWeld { at: [2.0 * sweep::MAX_COORD, 0.0, 0.0], ..spot(STYLES[0]) });
+    refused(&SpotWeld { at: [2.0 * solidcraft_kernel::profiles::MAX_COORD, 0.0, 0.0], ..spot(STYLES[0]) });
 }
 
 /// The proposed diameter is `5 √t` of the thinnest sheet; fewer than two sheets, or a thickness
@@ -421,27 +424,24 @@ fn the_default_look_is_the_marks_alone() {
 // ---- where a spot sits ----
 
 /// A body and its record order.
-fn ordered(b: Body) -> (Body, Order) {
-    let (_, order) = b.to_record().unwrap();
-    (b, order)
+/// A 40 × 40 sheet from `z` up `t`, centred on the z axis.
+fn sheet(z: f64, t: f64) -> Body {
+    block([-20.0, -20.0, z], [40.0, 40.0, t])
 }
 
-/// A 40 × 40 sheet from `z` up `t`, centred on the z axis.
-fn sheet(z: f64, t: f64) -> (Body, Order) {
-    ordered(make_box([-20.0, -20.0, z], [40.0, 40.0, t]).unwrap())
+/// The box from `corner` of `size`.
+fn block(corner: [f64; 3], size: [f64; 3]) -> Body {
+    let lo = Vec3::from(corner);
+    box_solid(lo, lo + Vec3::from(size)).unwrap()
 }
 
 /// The record face of a box whose plane holds `p` (a point inside its top or bottom).
-fn face_at((b, o): &(Body, Order), p: [f64; 3]) -> usize {
-    (0..o.faces.len()).find(|&f| b.face_square_level(o, f, [0.0, 0.0, 1.0], p).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap()
+fn face_at(b: &Body, p: [f64; 3]) -> usize {
+    (0..b.face_count()).find(|&f| b.face_square_level(f, Vec3::new(0.0, 0.0, 1.0), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap()
 }
 
-fn listed<'a>(sheets: &[&'a (Body, Order)]) -> Vec<(&'a Body, &'a Order)> {
-    sheets.iter().map(|&s| (&s.0, &s.1)).collect()
-}
-
-fn site(sheets: &[&(Body, Order)], picked: usize, p: [f64; 3]) -> Result<SpotSite> {
-    spot_site(&listed(sheets), picked, face_at(sheets[picked], p), p, D)
+fn site(sheets: &[&Body], picked: usize, p: [f64; 3]) -> Result<SpotSite> {
+    spot_site(sheets, picked, face_at(sheets[picked], p), p, D)
 }
 
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
@@ -496,7 +496,7 @@ fn a_point_off_the_picked_face_is_refused() {
     let lower = sheet(0.0, 1.5);
     let upper = sheet(1.5, 1.0);
     let face = face_at(&upper, [0.0, 0.0, 2.5]);
-    assert_eq!(spot_site(&listed(&[&lower, &upper]), 1, face, [30.0, 0.0, 2.5], D), Err(SpotRefusal::PointOffFace));
+    assert_eq!(spot_site(&[&lower, &upper], 1, face, [30.0, 0.0, 2.5], D), Err(SpotRefusal::PointOffFace));
 }
 
 /// Sheets 0.5 apart are refused with the gap; sheets that overlap by 0.5 are refused.
@@ -518,7 +518,7 @@ fn sheets_apart_or_overlapping_are_refused() {
 fn a_sheet_missed_or_beyond_the_picked_face_is_refused() {
     let lower = sheet(0.0, 1.5);
     let upper = sheet(1.5, 1.0);
-    let aside = ordered(make_box([50.0, 0.0, 0.0], [5.0, 5.0, 1.0]).unwrap());
+    let aside = block([50.0, 0.0, 0.0], [5.0, 5.0, 1.0]);
     assert_eq!(site(&[&lower, &upper, &aside], 0, [0.0; 3]), Err(SpotRefusal::SheetMissed { sheet: 2 }));
     let below = sheet(-5.0, 1.0);
     assert_eq!(site(&[&lower, &upper, &below], 0, [0.0; 3]), Err(SpotRefusal::FaceNotOuter { sheet: 2 }));
@@ -528,22 +528,19 @@ fn a_sheet_missed_or_beyond_the_picked_face_is_refused() {
 #[test]
 fn a_sheet_crossed_twice_is_refused() {
     let lower = sheet(0.0, 1.5);
-    let (a, _) = sheet(1.5, 1.0);
-    let (b, _) = sheet(4.0, 1.0);
-    let twice = ordered(union_copies(&a, &b).unwrap().unwrap());
+    let twice = join_apart(&[sheet(1.5, 1.0), sheet(4.0, 1.0)]).unwrap().unwrap();
     assert_eq!(site(&[&lower, &twice], 0, [0.0; 3]), Err(SpotRefusal::SheetCrossedAgain { sheet: 1 }));
 }
 
 /// A curved picked face is not flat; a sheet tilted 5° under the line is not square to it.
 #[test]
 fn a_face_not_flat_or_not_square_is_refused() {
-    let ball = ordered(make_sphere([0.0, 0.0, 10.0], 5.0).unwrap());
+    let ball = solidcraft_kernel::profiles::ball([0.0, 0.0, 10.0], 5.0, None).unwrap();
     let lower = sheet(0.0, 1.5);
-    assert_eq!(spot_site(&listed(&[&ball, &lower]), 0, 0, [0.0, 0.0, 15.0], D), Err(SpotRefusal::FaceNotFlat { sheet: 0, face: 0 }));
+    assert_eq!(spot_site(&[&ball, &lower], 0, 0, [0.0, 0.0, 15.0], D), Err(SpotRefusal::FaceNotFlat { sheet: 0, face: 0 }));
     // a sheet whose lower face passes through (0, 0, 1.5), tilted 5° about the y axis
-    let tilted = make_box([-20.0, -20.0, 1.5], [40.0, 40.0, 1.0]).unwrap();
-    tilted.transform(&affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap()).unwrap();
-    let tilted = ordered(tilted);
+    let tilted = block([-20.0, -20.0, 1.5], [40.0, 40.0, 1.0]);
+    let tilted = transform_matrix(&tilted, affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap()).unwrap();
     let got = site(&[&lower, &tilted], 0, [0.0; 3]);
     assert!(matches!(got, Err(SpotRefusal::FaceNotSquare { sheet: 1, .. })), "{got:?}");
 }
@@ -553,7 +550,7 @@ fn a_face_not_flat_or_not_square_is_refused() {
 #[test]
 fn a_footprint_past_a_face_edge_is_refused_with_the_diameter_that_fits() {
     let lower = sheet(0.0, 1.5);
-    let small = ordered(make_box([-1.5, -1.5, 1.5], [3.0, 3.0, 1.0]).unwrap());
+    let small = block([-1.5, -1.5, 1.5], [3.0, 3.0, 1.0]);
     let got = site(&[&lower, &small], 0, [0.0; 3]);
     let Err(SpotRefusal::PastFaceEdge { sheet: 1, diameter, fits, .. }) = got else {
         panic!("{got:?}");
@@ -561,7 +558,32 @@ fn a_footprint_past_a_face_edge_is_refused_with_the_diameter_that_fits() {
     assert_eq!(diameter, D);
     assert!((fits - 3.0).abs() < 1e-9, "fits {fits}");
     let face = face_at(&lower, [0.0; 3]);
-    assert!(spot_site(&listed(&[&lower, &small]), 0, face, [0.0; 3], 2.99).is_ok());
+    assert!(spot_site(&[&lower, &small], 0, face, [0.0; 3], 2.99).is_ok());
+}
+
+/// On the 3 × 3 sheet a spot of 2.9 fits (1.45 to its band, 1.5 to the edges): taken, and its
+/// marks' edge zone is drawn to the edges, 1.5, not to 1.05 × 1.45, so it stays on the face.
+#[test]
+fn an_edge_zone_near_a_face_edge_is_drawn_only_as_far_as_the_room() {
+    let lower = sheet(0.0, 1.5);
+    let small = block([-1.5, -1.5, 1.5], [3.0, 3.0, 1.0]);
+    let face = face_at(&lower, [0.0; 3]);
+    let d = 2.9;
+    let s = spot_site(&[&lower, &small], 0, face, [0.0; 3], d).unwrap();
+    assert!((s.room - 1.5).abs() < 1e-6, "room {}", s.room);
+    let spot = SpotWeld {
+        at: s.at,
+        normal: s.normal,
+        thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
+        diameter: d,
+        style: SpotLook::Marks.style().within(d, s.room),
+    };
+    let pieces = spot_weld(&spot).unwrap();
+    assert!(pieces.iter().any(|p| p.zone == SpotZone::Edge), "{pieces:?}");
+    for p in &pieces {
+        let bb = p.body.exact_bounds().unwrap();
+        assert!(bb.max.x <= 1.5 + 1e-6 && bb.min.x >= -1.5 - 1e-6, "{:?} {:?}", p.zone, bb);
+    }
 }
 
 /// Fewer than two sheets, a picked sheet or face not listed, a point that is not finite or a
@@ -571,13 +593,344 @@ fn bad_site_input_is_refused_as_invalid_input() {
     let lower = sheet(0.0, 1.5);
     let upper = sheet(1.5, 1.0);
     let face = face_at(&lower, [0.0; 3]);
-    let both = listed(&[&lower, &upper]);
+    let both: &[&Body] = &[&lower, &upper];
     let bad = |r: Result<SpotSite>| matches!(r, Err(SpotRefusal::Invalid(_)));
-    assert!(bad(spot_site(&listed(&[&lower]), 0, face, [0.0; 3], D)));
-    assert!(bad(spot_site(&both, 2, face, [0.0; 3], D)));
-    assert!(bad(spot_site(&both, 0, 99, [0.0; 3], D)));
-    assert!(bad(spot_site(&both, 0, face, [f64::NAN, 0.0, 0.0], D)));
+    assert!(bad(spot_site(&[&lower], 0, face, [0.0; 3], D)));
+    assert!(bad(spot_site(both, 2, face, [0.0; 3], D)));
+    assert!(bad(spot_site(both, 0, 99, [0.0; 3], D)));
+    assert!(bad(spot_site(both, 0, face, [f64::NAN, 0.0, 0.0], D)));
     for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(bad(spot_site(&both, 0, face, [0.0; 3], d)));
+        assert!(bad(spot_site(both, 0, face, [0.0; 3], d)));
     }
+}
+
+// ---- on curved sheets (#21144) ----
+
+fn pline(a: [f64; 3], b: [f64; 3]) -> solidcraft_kernel::profiles::ProfileCurve {
+    solidcraft_kernel::profiles::ProfileCurve::Line { start: a, end: b }
+}
+
+/// A sphere-shell cap about +Z between radii `ri` and `ro`, out to polar angle `cap`.
+fn dome(ri: f64, ro: f64, cap: f64) -> Body {
+    let arc = |r: f64| solidcraft_kernel::profiles::ProfileCurve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 1.0, 0.0],
+        reference: [0.0, 0.0, 1.0],
+        radius: r,
+        start: 0.0,
+        end: cap,
+    };
+    let at = |r: f64| [r * cap.sin(), 0.0, r * cap.cos()];
+    let p = [pline([0.0, 0.0, ri], [0.0, 0.0, ro]), arc(ro), pline(at(ro), at(ri)), arc(ri)];
+    solidcraft_kernel::profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::TAU, true, None).unwrap()
+}
+
+/// A cylinder-shell sector about Z between radii `ri` and `ro`, `z` from -15 to 15, from angle 0
+/// to `angle`.
+fn shell(ri: f64, ro: f64, angle: f64) -> Body {
+    let p = [
+        pline([ri, 0.0, -15.0], [ro, 0.0, -15.0]),
+        pline([ro, 0.0, -15.0], [ro, 0.0, 15.0]),
+        pline([ro, 0.0, 15.0], [ri, 0.0, 15.0]),
+        pline([ri, 0.0, 15.0], [ri, 0.0, -15.0]),
+    ];
+    solidcraft_kernel::profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], angle, true, None).unwrap()
+}
+
+/// The near-side volume between the spheres of radii `a < b` about the origin within `rho` of a
+/// line through the origin.
+fn sphere_disc(a: f64, b: f64, rho: f64) -> f64 {
+    let cap = |r: f64| r.powi(3) - (r * r - rho * rho).powf(1.5);
+    std::f64::consts::TAU / 3.0 * (cap(b) - cap(a))
+}
+
+/// The face the ray from `from` along `dir` meets first in `b`, and where.
+fn first_hit(b: &Body, from: [f64; 3], dir: [f64; 3]) -> (usize, [f64; 3]) {
+    let h = b.face_hits_by_ray(from, dir).unwrap();
+    (h[0].face, h[0].point)
+}
+
+/// The unit direction at polar angle `polar` from +Z, `azimuth` round it.
+fn radial(polar: f64, azimuth: f64) -> [f64; 3] {
+    [polar.sin() * azimuth.cos(), polar.sin() * azimuth.sin(), polar.cos()]
+}
+
+/// Two flat, square sheets: the curved site is the flat site and the bodies on it are
+/// [`spot_weld`]'s, every look.
+#[test]
+fn on_flat_square_sheets_the_curved_site_and_bodies_are_the_flat_ones() {
+    let lower = sheet(0.0, 1.5);
+    let upper = sheet(1.5, 1.0);
+    let both: &[&Body] = &[&lower, &upper];
+    let p = [2.0, 3.0, 2.5];
+    let face = face_at(&upper, p);
+    let flat = spot_site(both, 1, face, p, D).unwrap();
+    let curved = spot_site_curved(both, 1, face, p, D).unwrap();
+    assert!(near(flat.at, curved.at) && near(flat.normal, curved.normal), "{flat:?} {curved:?}");
+    assert!((flat.room - curved.room).abs() < 1e-9, "{flat:?} {curved:?}");
+    for (a, b) in flat.sheets.iter().zip(&curved.sheets) {
+        assert!((a.sheet, a.near, a.far) == (b.sheet, b.near, b.far) && (a.thickness - b.thickness).abs() < 1e-9, "{a:?} {b:?}");
+    }
+    for style in STYLES {
+        let spot = SpotWeld { at: flat.at, normal: flat.normal, thicknesses: flat.sheets.iter().map(|x| x.thickness).collect(), diameter: D, style };
+        let want = pieces(&spot);
+        let got = spot_weld_on(both, &curved, D, style).unwrap();
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!((g.zone, g.side), (w.zone, w.side));
+            close(volume(&g.body), volume(&w.body), "flat stack through the curved path");
+        }
+    }
+}
+
+/// A pressed dome (concentric sphere shells, R 50 to 51.5 below, 51.5 to 52.5 above), picked on
+/// its top off the revolve seam: the line runs radially in; every mark zone is the closed-form
+/// solid between its sphere and the sphere the marks' thickness out, on the convex top and on the
+/// concave underside, each outside its sheet; the thin pin is the solid between the outer spheres
+/// within its radius; the ball is a ball.
+#[test]
+fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
+    let lower = dome(50.0, 51.5, 0.5);
+    let upper = dome(51.5, 52.5, 0.5);
+    let both: &[&Body] = &[&lower, &upper];
+    let dir = radial(0.25, 1.0);
+    let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let site = spot_site_curved(both, 1, face, p, D).unwrap();
+    assert!(site.normal.iter().zip(dir).all(|(a, b)| (a + b).abs() < 1e-9), "{site:?}");
+    let h = 0.006 * D;
+    let radii = [0.0, 0.55 * D / 2.0, D / 2.0, 1.05 * D / 2.0];
+    let marks = spot_weld_on(both, &site, D, SpotLook::Marks.style()).unwrap();
+    assert_eq!(marks.len(), 6);
+    for (i, piece) in marks.iter().enumerate() {
+        // the first sheet is the picked one: its outer face (`Lower`) is the convex top
+        let (a, b, sheet) = match piece.side {
+            SpotSide::Lower => (52.5, 52.5 + h, &upper),
+            SpotSide::Upper => (50.0 - h, 50.0, &lower),
+            SpotSide::Through => panic!("no pin in this look"),
+        };
+        let z = i % 3;
+        close(volume(&piece.body), sphere_disc(a, b, radii[z + 1]) - sphere_disc(a, b, radii[z]), "dome mark zone");
+        assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "mark {i} inside its sheet");
+        check(&piece.body, "dome mark zone");
+    }
+    let pinned = spot_weld_on(both, &site, D, SpotLook::MarksThinPin.style()).unwrap();
+    let pin: Vec<_> = pinned.iter().filter(|x| x.zone == SpotZone::Inside).collect();
+    assert_eq!(pin.len(), 1);
+    close(volume(&pin[0].body), sphere_disc(50.0, 52.5, 0.55 * D / 2.0), "dome pin");
+    let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
+    let inside: Vec<_> = ball.iter().filter(|x| x.zone == SpotZone::Inside).collect();
+    assert_eq!(inside.len(), 1);
+    close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).powi(3), "dome ball");
+}
+
+/// `∫ 2πρ h dρ` from `a` to `b` of the height `h(ρ) = s (√(rf² - ρ²) - rf)` off its tangent plane
+/// at the axis of a sphere of radius `rf` crossed by the axis: `s = 1` for a convex face (seen
+/// from outside), `-1` for a concave one.
+fn sag_volume(rf: f64, s: f64, a: f64, b: f64) -> f64 {
+    s * (2.0 * PI / 3.0 * ((rf * rf - a * a).powf(1.5) - (rf * rf - b * b).powf(1.5)) - PI * rf * (b * b - a * a))
+}
+
+/// What a dished end of depth `c` takes off a pin of radius `r` whose end is a sphere of radius
+/// `rf` crossed by the axis (`s` as in [`sag_volume`]): the pin within the end's sphere, the
+/// sphere through the rim at height 0 and `c` in on the axis.
+fn dished_end(rf: f64, s: f64, r: f64, c: f64) -> f64 {
+    let rp = (r * r + c * c) / (2.0 * c);
+    // the end's face less the sphere's cap, as heights off the tangent plane
+    let gap = |rho: f64| s * ((rf * rf - rho * rho).sqrt() - rf) - (rp - c - (rp * rp - rho * rho).sqrt());
+    // on a convex end the sphere leaves the face inside the rim: where the two cross
+    let edge = if gap(r) >= 0.0 {
+        r
+    } else {
+        let (mut lo, mut hi) = (0.0, r);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if gap(mid) > 0.0 { lo = mid } else { hi = mid }
+        }
+        lo
+    };
+    // ∫ 2πρ (rp - c - √(rp² - ρ²)) dρ from 0 to edge, the cap's heights
+    let cap = PI * (rp - c) * edge * edge - 2.0 * PI / 3.0 * (rp.powi(3) - (rp * rp - edge * edge).powf(1.5));
+    sag_volume(rf, s, 0.0, edge) - cap
+}
+
+/// The dished looks on the pressed dome: [`SpotLook::Dent`]'s three zones on the convex top and
+/// on the concave underside are each the closed-form solid between the face and the flat look's
+/// sphere placed at the point, each outside its sheet; [`SpotLook::MarksPinConcaveEnds`]' pin is
+/// the solid between the outer spheres within its radius less what each end's sphere takes (on
+/// the convex top it leaves the face inside the rim, on the concave underside it cuts the pin's
+/// wall down to the rim).
+#[test]
+fn on_a_dome_the_dished_looks_are_their_closed_form() {
+    let lower = dome(50.0, 51.5, 0.5);
+    let upper = dome(51.5, 52.5, 0.5);
+    let both: &[&Body] = &[&lower, &upper];
+    let dir = radial(0.25, 1.0);
+    let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let site = spot_site_curved(both, 1, face, p, D).unwrap();
+    // the dent's dish: 0.04 d high at the rim, 0.004 d in the middle
+    let (rim, middle) = (0.04 * D, 0.004 * D);
+    let radii = [0.0, 0.55 * D / 2.0, D / 2.0, 1.05 * D / 2.0];
+    let dent = spot_weld_on(both, &site, D, SpotLook::Dent.style()).unwrap();
+    assert_eq!(dent.len(), 6);
+    for (i, piece) in dent.iter().enumerate() {
+        // the first sheet is the picked one: its outer face (`Lower`) is the convex top
+        let (rf, s, sheet) = match piece.side {
+            SpotSide::Lower => (52.5, 1.0, &upper),
+            SpotSide::Upper => (50.0, -1.0, &lower),
+            SpotSide::Through => panic!("no pin in this look"),
+        };
+        let z = i % 3;
+        let (a, b) = (radii[z], radii[z + 1]);
+        close(volume(&piece.body), dish_zone(a, b, rim, middle, radii[3]) - sag_volume(rf, s, a, b), "dome dished zone");
+        assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "dished mark {i} inside its sheet");
+        check(&piece.body, "dome dished zone");
+    }
+    let pinned = spot_weld_on(both, &site, D, SpotLook::MarksPinConcaveEnds.style()).unwrap();
+    let pin: Vec<_> = pinned.iter().filter(|x| x.zone == SpotZone::Inside).collect();
+    assert_eq!((pinned.len(), pin.len()), (7, 1));
+    // the pin's ends: the convex top in the picked sheet (1.0 thick), the concave underside in the other (1.5)
+    let r = D / 2.0;
+    let want = sphere_disc(50.0, 52.5, r) - dished_end(52.5, 1.0, r, 0.3 * 1.0) - dished_end(50.0, -1.0, r, 0.3 * 1.5);
+    close(volume(&pin[0].body), want, "dome pin with dished ends");
+    check(&pin[0].body, "dome pin with dished ends");
+}
+
+/// Dished marks on the inside of a small pipe (R 2): the face curves up into the dish's sphere,
+/// so the marks would dip under it; the diameter named clears and builds.
+#[test]
+fn dished_marks_a_concave_face_curves_into_are_refused_with_a_diameter_that_builds() {
+    let lower = shell(2.0, 2.8, 2.5);
+    let upper = shell(2.8, 3.6, 2.5);
+    let both: &[&Body] = &[&lower, &upper];
+    let dir = [1.25_f64.cos(), 1.25_f64.sin(), 0.0];
+    let (face, p) = first_hit(&lower, [0.0; 3], dir);
+    let d = 1.2;
+    let site = spot_site_curved(both, 0, face, p, d).unwrap();
+    let got = spot_weld_on(both, &site, d, SpotLook::Dent.style());
+    let Err(SpotRefusal::DishUnderFace { sheet: 0, diameter, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(diameter, d);
+    let fits = fits.expect("a smaller dish clears the face");
+    assert!(fits < d, "fits {fits}");
+    let site = spot_site_curved(both, 0, face, p, fits).unwrap();
+    let marks = spot_weld_on(both, &site, fits, SpotLook::Dent.style()).unwrap();
+    assert_eq!(marks.len(), 6);
+    for piece in &marks {
+        let sheet = if piece.side == SpotSide::Lower { &lower } else { &upper };
+        assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "dished mark inside its sheet");
+    }
+}
+
+/// Near the dome's rim the edges lie closer to the spot's line than half the diameter: refused
+/// with twice the distance from the line to the nearest rim (on the R 50 face, 50 sin 0.03), and a
+/// spot just under it fits.
+#[test]
+fn a_spot_near_a_dome_s_rim_is_refused_with_the_distance_to_the_line() {
+    let lower = dome(50.0, 51.5, 0.5);
+    let upper = dome(51.5, 52.5, 0.5);
+    let both: &[&Body] = &[&lower, &upper];
+    let dir = radial(0.47, 1.0);
+    let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let got = spot_site_curved(both, 1, face, p, D);
+    let Err(SpotRefusal::PastFaceEdge { diameter, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(diameter, D);
+    let want = 2.0 * 50.0 * 0.03_f64.sin();
+    assert!((fits - want).abs() < 1e-6, "fits {fits} != {want}");
+    assert!(spot_site_curved(both, 1, face, p, 0.99 * want).is_ok());
+}
+
+/// A spot whose line passes a rim closer than the marks' edge zone reaches: the site's room is
+/// the distance from the line to the nearest rim, and the marks held to it
+/// ([`SpotStyle::within`]) build on both outer faces, the edge zone out to the room, each zone its
+/// closed form and outside its sheet. The nearest rim is the faying face's (the upper shell is
+/// the smaller), so neither outer face's rim cuts into a mark: marks follow the face's normals,
+/// so on a concave face a rim at the room would trim the mark's inner side.
+#[test]
+fn near_a_dome_s_rim_the_marks_held_to_the_room_build() {
+    let lower = dome(50.0, 51.5, 0.6);
+    let upper = dome(51.5, 52.5, 0.5);
+    let both: &[&Body] = &[&lower, &upper];
+    // the line 1.02 d / 2 from the upper shell's inner rim (R 51.5, 0.5 from the pole)
+    let room = 1.02 * D / 2.0;
+    let dir = radial(0.5 - (room / 51.5).asin(), 1.0);
+    let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let site = spot_site_curved(both, 1, face, p, D).unwrap();
+    assert!((site.room - room).abs() < 1e-6, "room {} != {room}", site.room);
+    let h = 0.006 * D;
+    let radii = [0.0, 0.55 * D / 2.0, D / 2.0, room];
+    let marks = spot_weld_on(both, &site, D, SpotLook::Marks.style().within(D, site.room)).unwrap();
+    assert_eq!(marks.len(), 6);
+    for (i, piece) in marks.iter().enumerate() {
+        // the first sheet is the picked one: its outer face (`Lower`) is the convex top
+        let (a, b, sheet) = match piece.side {
+            SpotSide::Lower => (52.5, 52.5 + h, &upper),
+            SpotSide::Upper => (50.0 - h, 50.0, &lower),
+            SpotSide::Through => panic!("no pin in this look"),
+        };
+        let z = i % 3;
+        close(volume(&piece.body), sphere_disc(a, b, radii[z + 1]) - sphere_disc(a, b, radii[z]), "held mark zone");
+        assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "mark {i} inside its sheet");
+        check(&piece.body, "held mark zone");
+    }
+}
+
+/// A sheet whose top curls over into a ledge beside the spot (one B-spline face): within the
+/// footprint the face turns away from the line, so it is not single-valued there; a fit, when the
+/// search names one, is a site that holds.
+#[test]
+fn a_face_curling_over_within_the_footprint_is_not_single_valued() {
+    let lower = block([-30.0, -20.0, -1.0], [60.0, 40.0, 1.0]);
+    let top = solidcraft_kernel::profiles::ProfileCurve::Nurbs {
+        degree: 3,
+        points: [(-30.0, 1.0), (-10.0, 1.0), (1.0, 1.0), (3.0, 1.0), (3.0, 4.0), (0.0, 4.0), (1.0, 5.5), (30.0, 5.5)]
+            .iter()
+            .map(|&(x, z)| [x, -20.0, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        pline([30.0, -20.0, 0.0], [-30.0, -20.0, 0.0]),
+        pline([-30.0, -20.0, 0.0], [-30.0, -20.0, 1.0]),
+        top,
+        pline([30.0, -20.0, 5.5], [30.0, -20.0, 0.0]),
+    ];
+    let upper = solidcraft_kernel::profiles::extrude_curves(&profile, [0.0, 1.0, 0.0], 40.0, true).unwrap();
+    let both: &[&Body] = &[&lower, &upper];
+    let p = [0.0, 0.0, -1.0];
+    let face = face_at(&lower, p);
+    let got = spot_site_curved(both, 0, face, p, D);
+    let Err(SpotRefusal::FaceNotSingleValued { sheet: 1, diameter, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(diameter, D);
+    if let Some(fits) = fits {
+        assert!(fits < D, "fits {fits}");
+        assert!(spot_site_curved(both, 0, face, p, fits).is_ok(), "fits {fits}");
+    }
+}
+
+/// Marks on the inside of a small pipe (R 2), thicker than its radius: the offset folds; the
+/// diameter named builds there.
+#[test]
+fn marks_thicker_than_a_concave_face_curves_are_refused_with_a_diameter_that_builds() {
+    let lower = shell(2.0, 2.8, 2.5);
+    let upper = shell(2.8, 3.6, 2.5);
+    let both: &[&Body] = &[&lower, &upper];
+    let dir = [1.25_f64.cos(), 1.25_f64.sin(), 0.0];
+    let (face, p) = first_hit(&lower, [0.0; 3], dir);
+    let d = 1.2;
+    let site = spot_site_curved(both, 0, face, p, d).unwrap();
+    // marks 2 d thick: 2.4 off the R 2 face, towards its axis
+    let style = SpotStyle { marks: Some(SpotMarks { top: MarkTop::Flat { thickness: 2.0 }, ..MARKS }), ..NONE };
+    let got = spot_weld_on(both, &site, d, style);
+    let Err(SpotRefusal::OffsetFolds { sheet: 0, diameter, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(diameter, d);
+    assert!(fits < d && fits > 0.5, "fits {fits}");
+    let site = spot_site_curved(both, 0, face, p, fits).unwrap();
+    assert_eq!(spot_weld_on(both, &site, fits, style).unwrap().len(), 6);
 }

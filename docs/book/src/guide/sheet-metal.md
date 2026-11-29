@@ -42,6 +42,39 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 Bends follow the rule's K-factor, so flat lengths match what a press brake will make. Tests
 check flat lengths against hand-computed bend allowances.
 
+### Unfolding from a press brake chart
+
+Many shops have a chart that gives the bend deduction or the bend allowance for each thickness
+and bend radius, not a K-factor. A rule can take that value instead: in Sheet Metal Rules, set
+**Unfold** to **Bend Deduction** or **Bend Allowance**, and type the chart's value for a 90° bend
+in the row that replaces K Factor. With a command, `unfold_method` is `k_factor` (the default),
+`deduction` or `allowance`, and `unfold_value` is the 90° value, a length or an expression:
+
+```json
+{"command":"sheet.manage_rules","params":{"name":"Steel 2 mm","thickness":"2 mm",
+ "bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm"}}
+```
+
+The rule works the K-factor out from the 90° value, and every bend of the rule unfolds from that
+K-factor, at any angle. At 90°, the bend allowance is BA = π/2 · (R + K·T), and the bend
+deduction is BD = 2·(R + T) − BA, for bend radius R and thickness T. So K = (2·BA/π − R)/T. The
+example above gives BA = 8 − 3.5 = 4.5 mm and K = 0.4324. `sheet.rules` lists the K-factor each
+rule works out to. A value that would make K less than 0 or more than 1 is refused, and the
+message gives the range the value must be in for that thickness and radius. The chart's value
+is for one thickness and radius, so make one rule for each line of the chart you use.
+
+Changing **Unfold** in the dialog keeps the part as it is. Going to Bend Deduction or Bend
+Allowance fills the 90° row with the value the rule's K-factor gives, for you to type the chart's
+value over. Going between the two converts the value. Going back to K Factor puts the K-factor
+the 90° value works out to in the K Factor row.
+
+Picking a material and gauge from the standard library gives the rule a new thickness, so the
+rule goes back to **K Factor**, with the pick's K-factor. Set **Unfold** again and type the
+chart's value for the new thickness. A rule pack holds K-factors only: a rule that unfolds from
+a 90° value is exported with the K-factor it works out to, so the pack gives the same flat
+pattern. A rule whose thickness, radius or 90° value is a design's parameter has no K-factor
+outside that design: the export leaves it out and names it.
+
 ## Step by step
 
 A tray: a plate with a flange up each long side, and its flat pattern.
@@ -91,10 +124,11 @@ A rule is saved in its design, and a new design starts with only the default ste
 the same rules in every design, keep them as **personal rules**, saved in your profile: open
 **Personal rules** at the top of Sheet Metal Rules.
 
-- **Save new** keeps the rule the manager shows under a name: its thickness, K factor, bend
-  radius, reliefs, gaps, corner relief shape and angle display. A bare number is saved with the
-  design's unit, so the rule makes the same sheet in a millimetre or an inch design. `Thickness`
-  and other expressions are kept as typed, and are worked out in the design the rule is used in.
+- **Save new** keeps the rule the manager shows under a name: its thickness, K factor (or its
+  unfold choice and 90° value), bend radius, reliefs, gaps, corner relief shape and angle
+  display. A bare number is saved with the design's unit, so the rule makes the same sheet in a
+  millimetre or an inch design. `Thickness` and other expressions are kept as typed, and are
+  worked out in the design the rule is used in.
 - Picking a personal rule fills the manager with it: the design's own rule of that name, or else
   a new rule. **OK** adds it to the design (or updates that rule); picking alone changes nothing.
 - The save icon beside the box saves the manager's values over the picked personal rule.
@@ -146,6 +180,16 @@ leans on out past it.
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"angle":"120 deg","position":"tangent"}}
 ```
 
+An edge flange's `offset` (Bend Offset under Advanced in the Flange dialog) moves its bend that
+much further out than its position starts it, and the base grows by the strip between: with
+`outside` and an offset of 3 mm the bend starts 3 mm past the edge, the base is 3 mm longer and
+so is the flat. A negative offset moves the bend in. The offset is a length expression, so a
+parameter can drive it, and the further bends of `then` take the first one's offset.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside","offset":"3 mm"}}
+```
+
 An edge flange takes its setback off its own edge only. Where that edge ends at an inside
 corner of the base (the base runs on past it, like the leg of an L), the rest of the base
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
@@ -155,6 +199,25 @@ far edge in the flat pattern. The bend and the flange are then free of the base,
 flat. A relief that can't be cut (a width under 0.01 mm, one as wide as the base beside the
 bend, or a slot that would cut the base apart) is left out, and the flange feature reports a
 warning saying where.
+
+An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
+`end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
+flange, its bend with it, that far short of each end of its edge. The base keeps its edge
+beyond, and the bend relief above is cut beside each end that stops short where the base runs on
+past it. `start_extension` and `end_extension` carry the flange's flat on past its bend's ends,
+from the bend's tangent line out, and the bend stays as long as its edge: a wall extended by
+R + T reaches past a neighbouring wall's outside. The start is the end you reach first walking
+along the edge with the sheet on your left, seen from the sheet's top face. All four are length
+expressions, apply to every edge of the feature and to the ends of the edge, not to the
+junctions between its segments, and are left off the further bends of `then`. They are zero or
+more.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_setback":"2 mm","end_setback":"2 mm"}}
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_extension":"4 mm","end_extension":"4 mm"}}
+```
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
