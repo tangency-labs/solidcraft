@@ -32,10 +32,9 @@ fn next_number(app: &SolveApp) -> String {
 pub fn params(state: &WeldDialog) -> Result<Value, String> {
     let p = &state.panel;
     if [&p.picks.line, &p.picks.groove, &p.picks.point, &p.picks.hole, &p.picks.ring, &p.picks.area].iter().any(|p| !p.is_empty()) {
-        return Err(solidcraft_ui_text::tr("ui.weld.create.local_picks").into());
+        return Err(tr!("ui.weld.create.local_picks").into());
     }
-    let weld_type =
-        p.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or_else(|| solidcraft_ui_text::tr("ui.weld.create.invalid_type").to_string())?;
+    let weld_type = p.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or_else(|| tr!("ui.weld.create.invalid_type").to_string())?;
     let mut size = serde_json::Map::new();
     for (key, value) in [
         ("a", &p.size.a),
@@ -81,7 +80,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
         "spans":if p.spans {
-            let count = p.span_count.trim().parse::<u32>().map_err(|_| solidcraft_ui_text::tr("ui.weld.create.invalid_spans").to_string())?;
+            let count = p.span_count.trim().parse::<u32>().map_err(|_| tr!("ui.weld.create.invalid_spans").to_string())?;
             Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch}))
         } else {None},
         "both_sides":p.both_sides,
@@ -129,8 +128,8 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                 Err(error) => d.refuse(app, error),
             }
         }
-        WeldPanelEvent::DefineSymbol => d.refuse(app, app.tr("ui.weld.create.symbol_unavailable").into()),
-        WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => d.refuse(app, app.tr("ui.weld.create.local_picks").into()),
+        WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
+        WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => d.refuse(app, tr!(app, "ui.weld.create.local_picks").into()),
         _ => {}
     }
     true
@@ -156,7 +155,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog) {
     let moved = crate::frame::dock_offset_of(ctx, side.dialog_offset_key(), d.opened);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
-    let panel = crate::ui_kit::Panel::new(app.tr("ui.weld.title"), egui::Id::unique("weld_create_panel"), anchor, drag_bounds, side, frame)
+    let panel = crate::ui_kit::Panel::new(tr!(app, "ui.weld.title"), egui::Id::unique("weld_create_panel"), anchor, drag_bounds, side, frame)
         .width(t.form_card_width + 2.0 * (t.space_24 + t.space_16));
     let frame = panel.positioned_frame(ctx);
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
