@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-ui-egui"
 description = "SolidCraft user interface (egui + wgpu): the swappable front end"
 version.workspace = true
@@ -78,6 +80,9 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
+solidcraft-mcp = { workspace = true }
+craft-plugin-wasm = { workspace = true }
+solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.

@@ -40,6 +40,19 @@ NORMAL_CONVENTION = "OpenGL +Y, +U right, +V image-up; renormalize after samplin
 AO = {"constant": 1.0, "reason": "No invented cavity occlusion or baked lighting."}
 
 
+def physical_path(path):
+    """Resolve logical manifest paths to their owning crate, including authoring writes."""
+    relative = path.relative_to(ROOT).as_posix()
+    prefix = "assets/render/starter/materials/exports/"
+    tail = relative.removeprefix(prefix)
+    owner = "render" if tail in {"SURF-001/base_color.png", "SURF-001/metallic.png",
+                                "SURF-001/roughness.png", "SURF-001/normal_open_gl.png"} else (
+        "doc" if tail == "SURF-027/base_color.png" else None)
+    if owner and relative.startswith(prefix) and (ROOT / "crates" / owner).is_dir():
+        return ROOT / "crates" / owner / "inputs" / relative
+    return path
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -307,9 +320,9 @@ def build():
                        "maps": {}})
         for role, array in maps.items():
             target = EXPORTS / item["id"] / f"{role}.png"
-            target.parent.mkdir(parents=True, exist_ok=True)
+            physical_path(target).parent.mkdir(parents=True, exist_ok=True)
             raw = png_bytes(array)
-            target.write_bytes(raw)
+            physical_path(target).write_bytes(raw)
             record["maps"][role] = {"path": target.relative_to(ROOT).as_posix(),
                 "sha256": digest(raw), "decoded_sha256": digest(array.astype(array.dtype.newbyteorder("<")).tobytes()),
                 "size_bytes": len(raw), "width": data["resolution"], "height": data["resolution"],
@@ -379,7 +392,7 @@ def validate(reproduce=False):
             path = EXPORTS / rid / f"{role}.png"
             if spec.get("path") != path.relative_to(ROOT).as_posix():
                 raise ValueError(f"{rid}: unexpected map path")
-            raw = path.read_bytes()
+            raw = physical_path(path).read_bytes()
             if len(raw) > 16 * 1024 * 1024 or digest(raw) != spec["sha256"] or len(raw) != spec["size_bytes"]:
                 raise ValueError(f"{rid}: corrupt {role}")
             with Image.open(io.BytesIO(raw)) as image:
@@ -428,7 +441,7 @@ def preview():
     for index, item in enumerate(data["items"]):
         x = gap + (index % columns) * (tile + gap)
         y = 60 + (index // columns) * (tile + label + gap)
-        with Image.open(EXPORTS / item["id"] / "base_color.png") as image:
+        with Image.open(physical_path(EXPORTS / item["id"] / "base_color.png")) as image:
             out.paste(image.resize((tile, tile)), (x, y))
         draw.text((x, y + tile + 5), item["id"] + "  " + item["name"][:21], fill=(228, 234, 240))
         draw.text((x, y + tile + 21), str(item["tile_mm"]) + " mm", fill=(153, 168, 188))

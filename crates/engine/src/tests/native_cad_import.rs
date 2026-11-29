@@ -9,7 +9,7 @@ use crate::*;
 
 const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.FCStd");
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
-const BRACKET_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 
 /// `bytes` saved as `name` in a fresh temp directory.

@@ -35,3 +35,10 @@ mutants.out*/
 /corpus/
 
 # Separately compiled original plugin example.
+
+# Generated only when staging crates for publishing.
+/crates/doc/embedded/
+/crates/engine/embedded/
+/crates/io/embedded/
+/crates/mcp/embedded/
+/crates/ui-egui/embedded/

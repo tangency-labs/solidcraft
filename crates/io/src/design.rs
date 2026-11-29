@@ -4672,7 +4672,7 @@ mod tests {
         for _ in 0..8 {
             hdr.extend_from_slice(&[128, 64, 32, 129]);
         }
-        let texture = include_bytes!("../embedded/assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let texture = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let provenance = TextureProvenance {
             author: "Original SolidCraft test".into(),
             source: "original bundled diagnostic".into(),
@@ -4710,7 +4710,7 @@ mod tests {
             render_surface::{EmbeddedSurfaceKind, EmbeddedSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceSource},
             render_texture_resources::{TextureProvenance, TextureResource},
         };
-        let source = include_bytes!("../embedded/assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let source = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let resource = TextureResource::new(
             source.clone(),
             TextureProvenance {

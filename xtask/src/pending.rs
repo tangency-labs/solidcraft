@@ -239,11 +239,6 @@ pub fn fold_attribution(root: &Path) -> Result<usize, String> {
     let Some(text) = merged_attribution(root)? else { return Ok(0) };
     let count = attribution_rows(root)?.len();
     std::fs::write(root.join("ATTRIBUTION.md"), &text).map_err(|e| format!("ATTRIBUTION.md: {e}"))?;
-    let embedded = root.join("crates/ui-egui/embedded/ATTRIBUTION.md");
-    if let Some(parent) = embedded.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&embedded, &text).map_err(|e| format!("{}: {e}", embedded.display()))?;
     for file in files_with(&root.join(ATTRIBUTION_PENDING), "md")? {
         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", show(root, &file)))?;
     }

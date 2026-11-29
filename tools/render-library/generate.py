@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,10 @@ CATALOGS = {
 ROLES = ("base_color", "normal_open_gl", "roughness", "metallic")
 
 
+# These compile-time maps are owned by the lowest crate that reads them.
+INPUT_OWNERS = {'assets/render/starter/materials/exports/SURF-001/base_color.png': 'crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png', 'assets/render/starter/materials/exports/SURF-001/normal_open_gl.png': 'crates/render/inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png', 'assets/render/starter/materials/exports/SURF-001/roughness.png': 'crates/render/inputs/assets/render/starter/materials/exports/SURF-001/roughness.png', 'assets/render/starter/materials/exports/SURF-001/metallic.png': 'crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png', 'assets/render/starter/materials/exports/SURF-027/base_color.png': 'crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png'}
+
+
 def load(relative: str) -> dict:
     value = json.loads((ROOT / relative).read_text(encoding="utf-8"))
     if not isinstance(value, dict) or not isinstance(value.get("items"), list):
@@ -35,14 +40,14 @@ def load(relative: str) -> dict:
 
 
 def checked_file(relative: str, expected: str) -> str:
-    path = (ROOT / relative).resolve()
+    path = (ROOT / INPUT_OWNERS.get(relative, relative)).resolve()
     path.relative_to(ROOT.resolve())
     if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError(f"Missing or excessive asset: {relative}")
     actual = hashlib.sha256(path.read_bytes()).hexdigest()
     if actual != expected:
         raise ValueError(f"SHA-256 mismatch: {relative}: {actual}")
-    return path.relative_to(ROOT).as_posix()
+    return relative
 
 
 def runtime_catalog_path(relative: str) -> str:
@@ -94,12 +99,18 @@ def generated() -> tuple[str, dict]:
     for kind, relative in sorted(CATALOGS.items()):
         load(relative)
         relative = runtime_catalog_path(relative)
-        text.append(f'        {q(kind)} => Some(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../{relative}"))),')
+        text.append(f'        {q(kind)} => Some(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/{relative}"))),')
     text += ["        _ => None,", "    }", "}", "", "#[cfg(feature = \"bundled-render-library\")]", "#[rustfmt::skip]",
              "pub(super) fn asset(key: &str) -> Option<(&'static [u8], &'static str)> {",
              "    match key {"]
     for key, (relative, digest) in sorted(assets.items()):
-        text.append(f'        {q(key)} => Some((include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../{relative}")), {q(digest)})),')
+        if relative in INPUT_OWNERS:
+            owner = "doc" if "SURF-027" in relative else "render"
+            accessor = "SURF_" + relative.split("SURF-")[1].split("/")[0] + "_" + Path(relative).stem.upper()
+            operand = f"solidcraft_{owner}::{accessor}"
+        else:
+            operand = f'include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/{relative}"))'
+        text.append(f'        {q(key)} => Some(({operand}, {q(digest)})),')
     text += ["        _ => None,", "    }", "}", "",
              "#[cfg(not(feature = \"bundled-render-library\"))]",
              "#[rustfmt::skip]", "pub(super) fn asset(_key: &str) -> Option<(&'static [u8], &'static str)> { None }", ""]

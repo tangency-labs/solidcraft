@@ -13,7 +13,13 @@ use solidcraft_format::build::Family;
 const FAMILIES: [Family; 2] =
     [Family { folder: "src/format", base: 22, list_prefix: "" }, Family { folder: "src/drawing/format", base: 1, list_prefix: "DRAWING_" }];
 
+mod package_inputs;
+
 fn main() {
+    if let Err(error) = package_inputs::prepare() {
+        eprintln!("package inputs: {error}");
+        std::process::exit(1);
+    }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let lists = solidcraft_format::build::lists(&manifest, &FAMILIES).unwrap_or_else(|e| panic!("{e}"));
     for folder in &lists.watch {

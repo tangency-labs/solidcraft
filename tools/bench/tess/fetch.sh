@@ -43,7 +43,7 @@ step_case() { # name, file
 }
 
 for f in "$APP"/examples/*.json "$APP"/examples/{acceptance,clean-up,regressions}/*.json; do example "$f"; done
-for f in "$APP"/tests/step-conformance/*.step; do step_case "step-sc-$(basename "$f" .step)" "$f"; done
+for f in "$APP"/tests/step-conformance/*.step "$APP"/crates/kernel/inputs/tests/step-conformance/*.step; do step_case "step-sc-$(basename "$f" .step)" "$f"; done
 step_case step-sc-rod_doubled_edge "$APP/tests/step-regressions/rod_doubled_edge.step"
 step_case step-core-rod_doubled_edge "$CORE/crates/step-brep/tests/fixtures/rod_doubled_edge.step"
 step_case step-core-discord-2026-10-30-fillet "$CORE/crates/step-brep/tests/fixtures/discord-2026-10-30-fillet.step"

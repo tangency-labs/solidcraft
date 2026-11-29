@@ -3,7 +3,7 @@
   "generator_version": "1.0.0",
   "source_path": "assets/render/starter/materials/source/recipes.json",
   "source_sha256": "9cf322cf59852d5928194b76202de70456898dcb16b4120ff5f331cd0655bc8a",
-  "generator_sha256": "ff48c4b46cee53e31c2b728cb4a66dc7dc780dc01b1c4b8ad4973c56cf0ecede",
+  "generator_sha256": "40b6cbe6b6c692b31adc398620740eb44fac116e89d73e16a2056ec536464f64",
   "license": "MIT OR Apache-2.0",
   "author": "Original SolidCraft contributor work",
   "source_inputs": "Original numerical fields; no external imagery, material library, or commercial-product output.",

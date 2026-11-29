@@ -74,16 +74,14 @@ impl Scanner<'_> {
         use proc_macro2::TokenTree;
         let tokens: Vec<_> = tokens.into_iter().collect();
         for (i, token) in tokens.iter().enumerate() {
-            if let TokenTree::Ident(name) = token {
-                if (name == "include_str" || name == "include_bytes" || name == "include")
-                    && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                {
-                    if let Some(TokenTree::Group(group)) = tokens.get(i + 2) {
-                        match syn::parse2::<syn::Expr>(group.stream()) {
-                            Ok(expr) => self.check(&expr, name.span().start().line, self.file.parent().unwrap_or(self.package)),
-                            Err(e) => self.errors.push(format!("{}:{}: {e}", self.file.display(), name.span().start().line)),
-                        }
-                    }
+            if let TokenTree::Ident(name) = token
+                && (name == "include_str" || name == "include_bytes" || name == "include")
+                && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                && let Some(TokenTree::Group(group)) = tokens.get(i + 2)
+            {
+                match syn::parse2::<syn::Expr>(group.stream()) {
+                    Ok(expr) => self.check(&expr, name.span().start().line, self.file.parent().unwrap_or(self.package)),
+                    Err(e) => self.errors.push(format!("{}:{}: {e}", self.file.display(), name.span().start().line)),
                 }
             }
             if let TokenTree::Group(group) = token {
@@ -113,11 +111,11 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-        if attr.path().is_ident("path") {
-            if let syn::Meta::NameValue(value) = &attr.meta {
-                use syn::spanned::Spanned;
-                self.check(&value.value, attr.span().start().line, &self.module_dir.clone());
-            }
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(value) = &attr.meta
+        {
+            use syn::spanned::Spanned;
+            self.check(&value.value, attr.span().start().line, &self.module_dir.clone());
         }
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -173,10 +171,12 @@ fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<
             {
                 walk(&path, package, errors)?;
             }
-        } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
-            if let Some(package) = package {
-                errors.extend(scan(package, &path, &std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?);
-            }
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && name != "tests.rs"
+            && !name.ends_with("_tests.rs")
+            && let Some(package) = package
+        {
+            errors.extend(scan(package, &path, &std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?);
         }
     }
     Ok(())
@@ -186,7 +186,6 @@ pub fn run(root: &Path) -> Result<(), String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut errors = Vec::new();
     walk(&root, None, &mut errors)?;
-    check_copies(&root)?;
     errors.sort();
     if errors.is_empty() {
         println!("package-includes: all production includes stay inside their package");
@@ -194,18 +193,6 @@ pub fn run(root: &Path) -> Result<(), String> {
     } else {
         Err(errors.join("\n"))
     }
-}
-
-// One inventory for all crate-local copies, including fixtures and generated data.
-fn check_copies(root: &Path) -> Result<(), String> {
-    for line in include_str!("../package-copies.txt").lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
-        let (copy, source) = line.split_once('\t').ok_or_else(|| format!("invalid package copy pair: {line}"))?;
-        let read = |path: &str| std::fs::read(root.join(path)).map_err(|e| format!("{path}: {e}"));
-        if read(copy)? != read(source)? {
-            return Err(format!("{copy} differs from {source}; refresh the packaged copy"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

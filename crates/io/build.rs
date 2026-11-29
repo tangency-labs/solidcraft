@@ -323,7 +323,13 @@ fn evaluation_inputs_present(root: &Path) -> bool {
         && ["Cargo.toml", "Cargo.lock", "vendor"].iter().all(|path| root.join(path).exists())
 }
 
+mod package_inputs;
+
 fn main() {
+    if let Err(error) = package_inputs::prepare() {
+        eprintln!("package inputs: {error}");
+        std::process::exit(1);
+    }
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let root = crate_dir.join("../..");
     let has_git = root.join(".git").exists();

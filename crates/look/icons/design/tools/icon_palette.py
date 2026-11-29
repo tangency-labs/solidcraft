@@ -148,15 +148,6 @@ def save_colours(path, base_revision, changes):
     try:
         with open(temporary, 'w', encoding='utf-8') as output: output.write(text)
         os.replace(temporary, path)
-        # Only repository authoring writes the packaged engine palette; isolated
-        # tool fixtures have no engine tree.
-        from pathlib import Path
-        canonical = Path(path).resolve()
-        repository = canonical.parents[4]
-        embedded = repository / 'crates/engine/embedded/crates/look/icons/design/palette.toml'
-        if canonical == repository / 'crates/look/icons/design/palette.toml' and embedded.is_file():
-            import shutil
-            shutil.copyfile(canonical, embedded)
     finally:
         if os.path.exists(temporary): os.unlink(temporary)
 

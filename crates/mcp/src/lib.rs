@@ -105,3 +105,8 @@ pub fn cleanup_scratch_dir() {
 
 #[cfg(test)]
 mod tests;
+
+/// Shared compile-time input: `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE: &str = include_str!("../inputs/skills/solidcraft-sheetmetal/reference.md");
+/// Path for file-based readers of `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/skills/solidcraft-sheetmetal/reference.md");

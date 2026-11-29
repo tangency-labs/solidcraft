@@ -623,7 +623,8 @@ fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64)> {
 #[test]
 fn press_pull_on_the_enclosure_lid_is_prompt() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
     let before = total(&s);
