@@ -2,6 +2,48 @@
 
 Status: approved by the owner in full. He approved phase 1, the seam (§12), on 2026-11-24, and on 2026-11-26 every later phase of §12 as well: "I asked for it". Phase 1 is the kernel interface in SolidCraft, the solidcore adapter behind it, and SolidCraft calling the kernel only through that interface. No second kernel is planned or being built. On 2026-11-28 he amended the body format: "basically if solidcore is deleted it should still work". A body now lives in its own kernel's form, and the record is an exchange format only (§3; the stages are in §12). The later sections describe what the seam must allow, so that the interface is right the first time; they are not a plan to add another kernel.
 
+## Why we're doing this
+
+**The problem today.** App code reaches straight into solidcore's B-rep structs: about 3,430
+references across 14 crates. That has three costs:
+
+- Any other kernel's body has to be converted into solidcore's format after every operation.
+- A refactor inside the kernel breaks app code.
+- "Any kernel can plug in" isn't really true yet.
+
+**The goal.** If solidcore were deleted, SolidCraft should still build and run on another
+kernel. I want high cohesion and low coupling:
+
+- each kernel owns its own bodies;
+- the app talks to a kernel only through `kernel-api`.
+
+**What it buys us.**
+
+- **A stable, versioned kernel contract.** That pushes solidcore to be stable too.
+- **solidcore stands on its own.** It can be tested and refactored without the app in the way.
+- **"Does it run on SolidCraft" becomes real.** A kernel plugs in through an adapter and is tested
+  on the same cases as solidcore.
+- **No conversion on every operation.** A body stays in its own kernel's form.
+
+**The risks, and how we guard against them.**
+
+- **Naming and history is the riskiest stage.** The guard is the full rig and the naming corpus,
+  plus reopening real saved designs before and after each change, with identical results.
+- **The API could copy solidcore's quirks.** The guard is a stub kernel: every call must be
+  something it can implement cleanly.
+- **The extra layer costs a little.** The guard is measuring that cost at every stage, and
+  solidcore's own path stays at zero conversions.
+
+**What changes for contributors.**
+
+- **No new direct solidcore imports in app crates.** A CI check enforces it
+  (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only shrinks: when you
+  remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
+- **Kernel geometry still goes in solidcore.** App code reaches it through `kernel-api`.
+- **Existing code isn't blocked.** It moves over stage by stage (§12).
+- **Saved designs keep working.** The timeline stays the source of truth, so any kernel replays
+  it (§3).
+
 The owner's brief (2026-11-24):
 
 > solidcore/ops is the solidcore one... then we have one in SOLIDCRAFT NOT SOLIDCORE that is where
@@ -200,6 +242,11 @@ development.
    - It also keeps names comparable, because names are worked out from picks and measures.
    - Individual services can join the trait later (a faster classifier, say), each as its own
      `OpKind`, measured like any other.
+   The record and spline services used by `solidcraft-geom` live in
+   `crates/kernel/services`, a leaf of the adapter that depends only on the public
+   SolidCore operations crate. The router depends on geom, so geom calls this leaf
+   directly. Higher layers use the same services through `solidcraft_kernel::services`.
+
 3. **Runtime services**: guard, threads and stop tokens. The router wraps every backend call in
    `guard`, so a panic in any kernel becomes `KernelError::Internal`.
 
@@ -642,6 +689,62 @@ That holds by construction and is checked on every pull request.
 - **The loopback backend** (§12, step 12) must give 180/180 identical names. Loopback is
   solidcore forced through `export` → `import` and tag-and-read history on every operation. It
   proves the exchange and the renumbering exact before any foreign kernel is involved.
+
+
+### Stage 2: names of a body another kernel holds (2026-11-28)
+
+Stage 1 (§12, "Decoupling stages") draws and picks a held body without its record. Stage 2 names
+it without its record, and resolves saved names against it. Nothing about names moves into the
+file: a saved name stays the string it is today (`F5:side:l1`, `F2:top#[F2:side:l4,F4:side:l4]`,
+`A|B~k`), and it resolves through the timeline's histories and the body's topology as today.
+Only where that topology and those histories come from changes.
+
+**What the kernel gives.** Two optional answers on `HeldBody`, both in the kernel's own ids:
+
+- **`topology()`**: regions, each a list of shells; each shell a list of oriented faces; each face
+  its loops in the kernel's stored order, each loop its oriented edges; each edge its two vertices.
+  Topology only, no geometry. This is the walk the record's canonical order is defined on
+  (`docs/native-brep.md`, "Canonical order").
+- **the op's history** as `ExactHistory`, which already exists for exact bodies (§3), over the
+  operands' kernel ids.
+
+A kernel that gives neither has the router read the record, counted, as in stages 0 and 1.
+
+**What the router does with them.** It walks the topology in canonical order (regions, shells,
+oriented faces, loops, oriented edges, vertices) and numbers faces, edges and vertices as they
+are first met. That gives a map from the kernel's ids to canonical indices with no record and no
+geometry. The walk is the same one that orders an exported record, so the numbers are the ones
+the record would have. The router renumbers the history through the map, checks it as today
+(`BodyHistory::check`: one entry per face and edge, every origin in range), and answers
+`Body::history()`. Display and pick answers (stage 1) are renumbered through the same map, so
+they no longer need the kernel to number its answers as its record does.
+
+**What the document reads.** Today naming and lookup read `record().faces[f].loops`,
+`record().edges[e].uses` and `record().vertices` (`naming.rs`, `name_lookup.rs`,
+`history_names.rs`; about 25 sites). They move onto one kernel-neutral view, `Body::topology()`:
+faces with their loops of oriented edges, edges with their faces and vertices, all in canonical
+indices. A solidcore body answers it by borrowing its record, with no copy and nothing new
+computed, so its names cannot change. A held body answers it from the renumbered topology. Every
+site keeps its order of iteration, so the strings it builds are byte-identical.
+
+**Geometric fallback names.** Names made from geometry (faces with no exact history, pieces told
+apart by place) already read the display mesh's `tri_face`. For a held body, that mesh comes from
+the kernel (stage 1) and is renumbered like everything else. These names stay marked unverified,
+as on solidcore.
+
+**What still reads the record after stage 2.** Face certificates that read a face's surface
+(`with_*_certificate`, `FaceSource`), the edge nearest a point (`Body::edge_lines`), and sheet
+metal's role rules read geometry, not topology. They move with stage 3's queries.
+
+**Gates, on every stage 2 pull request:**
+
+- the naming corpus (180/180 identical) on solidcore, and again with the loopback kernel, which
+  holds every result as a held body that answers `topology()` and its history and exports nothing
+  unless asked: the proof that names come out identical without the record;
+- the kernel rig, base against branch, 0 differ;
+- real saved designs (the corpus's `.sc` files and the action-matrix designs) opened, rebuilt and
+  saved before and after, with identical stored names and identical rebuilt bodies;
+- the record-read counter from stage 0, showing naming and lookup of a held body read no record.
 
 ---
 

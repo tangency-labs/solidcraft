@@ -4,13 +4,16 @@
 //! [`LapOps`]), beads and contours, and the cubic pieces a curve is carried into the flat by
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::develop::Develop;
 
 pub use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
+    Refusal, RuleRefusal,
 };
 
 use super::{Which, which};
@@ -83,10 +86,36 @@ pub fn retarget_corner_tail(
     kernel().retarget_corner_tail(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
 }
 
+/// The same edit with original-input boundary construction parents.
+pub fn retarget_corner_tail_with_history(
+    region: &Region2,
+    edge: [Vec2; 2],
+    anchor_origin: Vec2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<CornerTailWithHistory, CornerTailRefusal> {
+    kernel().retarget_corner_tail_with_history(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
+}
+
 /// Sets a straight flange side back, preserving holes. See [`Develop::set_back_past`].
 #[must_use]
 pub fn set_back_past(region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2> {
     kernel().set_back_past(region, from, direction, rise, height, into, by)
+}
+
+/// The same edit with original-input boundary construction parents.
+pub fn set_back_past_with_history(
+    region: &Region2,
+    from: Vec2,
+    direction: Vec2,
+    rise: f64,
+    height: f64,
+    into: Vec2,
+    by: f64,
+) -> Option<CornerTailWithHistory> {
+    kernel().set_back_past_with_history(region, from, direction, rise, height, into, by)
 }
 
 /// Where the flat is cut at one end of a bend's zone that a tear relief parts: along the zone's
@@ -97,6 +126,39 @@ pub fn set_back_past(region: &Region2, from: Vec2, direction: Vec2, rise: f64, h
 #[must_use]
 pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
     kernel().tear_slit(from, to, depth, ends, at, outline, place)
+}
+
+/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
+/// bend in space ([`Fold::bends`]), and the tabs the cuts left of the zone, each with the panel it
+/// lies flat with.
+pub type HoleBend = solidcraft_kernel_api::develop::HoleBend<Bent>;
+
+/// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
+/// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number.
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
+    kernel().flat_hole_masses(flat, holes, t)
+}
+
+/// What each perforation hole of a folded sheet, `t` thick, takes out of the body: the holes are
+/// circles (centre and radius) in the developed flat; `panels` are the sheet's panels by index,
+/// `material` each panel's material in the flat, and `bends` the bends' zones.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
+/// and the holes not supported yet.
+pub fn hole_masses(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let bends: Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> =
+        bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect();
+    kernel().hole_masses(panels, material, &bends, holes, t)
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline

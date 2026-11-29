@@ -769,6 +769,45 @@ fn a_thin_pin_on_a_cut_balls_cap_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// solidcraft#19692 (stress corpus S7991): a ball r 1200 cut flat at z = 720, its rim the
+/// circle r 960 there, less a blind hole r 115, 960 deep from z = -240, whose axis stands at
+/// x = 844.9999: its side runs 1e-4 inside the rim. Shelled closed with walls of 120, the
+/// hole's offset, r 235, stands 1e-4 inside the ball's, r 1080, where that sphere's seam
+/// meridian (+X) runs, and crosses it there at 4.3e-4 rad, at z = +-sqrt(1080^2 - 1079.9999^2)
+/// = +-0.46476. The merge of the walls traced the seam against the hole's offset and found
+/// only the crossing below the equator, so the curve's two pieces either side of the seam
+/// never met above it, and the walls did not close ("a wall of 120 mm does not fit").
+///
+/// Closed form: the cut ball, (4/3) pi 1200^3 - pi 480^2 (3 1200 - 480) / 3, less the hole,
+/// pi 115^2 960, less the void: the integral over z in [-1080, 600] of the section's area,
+/// the disc r sqrt(1080^2 - z^2) less, from z = -360, the hole's offset disc r 235 at 844.9999
+/// (the circles' arcs by Green's theorem, exact per section, integrated at 30 digits between
+/// the section's kinks, z = -891.235, -360 and +-0.46476): 1989793649.4459616.
+#[test]
+#[allow(clippy::disallowed_methods)] // the hole's seam turn places the test body, not ops geometry
+fn a_cut_ball_with_a_hole_just_inside_its_rim_shells_closed_to_its_closed_form() {
+    all_fixes();
+    let ball = make_sphere([0.0; 3], 1200.0).unwrap();
+    let above = make_box([-1201.0, -1201.0, 720.0], [2402.0, 2402.0, 1200.0]).unwrap();
+    let cut = crate::boolean::boolean(ball, above, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([0.0; 3], 115.0, 960.0).unwrap();
+    // the cylinder's seam turned 0.6131 rad about its axis, as SolidCraft's are
+    let (s, k) = det::sin_cos(0.6131_f64);
+    hole.transform(&[
+        [k, s, 0.0, 0.0],
+        [-s, k, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [844.9999, 0.0, -240.0, 1.0],
+    ])
+    .unwrap();
+    let b = crate::boolean::boolean(cut, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    shells_to(&b, &[], 120.0, 1_989_793_649.445_961_6, "cut ball and hole");
+}
+
 /// A dome: a ball r 4 centred on the top of a 60 x 40 x 25 block, half of it standing as one
 /// spherical face, shelled closed (#22788). Under half the radius the dome's inset, the ball
 /// r 4 - w, crosses the top's, the plane w below it, and the void takes the part of that ball
@@ -1024,6 +1063,27 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// The rim of a block shelled open at its top, a ring face 1.5 wide, moved down 0.2 (#6575):
+/// the wall below it is 8.5 deep, so the move leaves material, and the room test must find it.
+#[test]
+fn a_thin_rim_moves_in() {
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    shell(&b, &o, &[top(&b, &o)], -1.5).unwrap();
+    let shelled = volume(&b);
+    let o = order(&b);
+    offset_faces(&b, &o, &[top(&b, &o)], -0.2)
+        .unwrap_or_else(|e| panic!("rim moved in 0.2: {e:?}"));
+    let rim = 30.0 * 20.0 - 27.0 * 17.0;
+    assert!(
+        rel(volume(&b), shelled - 0.2 * rim) < 1e-9,
+        "{} vs {}",
+        volume(&b),
+        shelled - 0.2 * rim
+    );
+}
+
 #[test]
 fn the_top_moves_out() {
     all_fixes();
@@ -1031,6 +1091,56 @@ fn the_top_moves_out() {
     let o = order(&b);
     offset_faces(&b, &o, &[top(&b, &o)], 2.0).unwrap();
     assert!(rel(volume(&b), ABC + 2.0 * 600.0) < 1e-9);
+}
+
+/// #18301 (stress corpus S0561): a frustum r 25 at z = 0 to r 10 at z = 50 (its side falls
+/// 0.3 per mm), with a blind hole r 1.2 from z = 40 up through the top, its axis 6.5 out on
+/// +X (it reaches r 7.7). The top moved up 8 meets the extended side at r 25 - 0.3 * 58 = 7.6,
+/// inside the hole's reach: the extended hole wall leaves through the narrowing side from
+/// z0 = (25 - 7.7) / 0.3 = 57.67 up, and the hole opens into the side there. The body is the
+/// frustum r 25 to 7.6 over z 0 to 58 less the hole: the r 1.2 disc from z = 40 to z0, and above
+/// z0 the part of it inside the side's circle (`discs_overlap`).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cones_top_moved_up_past_a_holes_reach_opens_the_hole_through_the_side() {
+    all_fixes();
+    let cone = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+    let hole = make_cylinder([6.5, 0.0, 40.0], 1.2, 10.0).unwrap();
+    let b = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+    });
+    offset_faces(&b, &o, &[top], 8.0).unwrap();
+    let side = |z: f64| 25.0 - 0.3 * z;
+    let z0 = (25.0 - 7.7) / 0.3;
+    let frustum = PI * 58.0 / 3.0 * (25.0 * 25.0 + 25.0 * 7.6 + 7.6 * 7.6);
+    let hole =
+        PI * 1.2 * 1.2 * (z0 - 40.0) + integral(z0, 58.0, |z| discs_overlap(side(z), 1.2, 6.5));
+    let got = volume(&b);
+    assert!(
+        rel(got, frustum - hole) < 1e-9,
+        "{got} vs {}",
+        frustum - hole
+    );
+    // the hole's outermost line near the top is open to the outside; its axis is void, the
+    // material beside it solid
+    for (point, wanted) in [
+        ([7.65, 0.0, 57.9], crate::PointClass::Outside),
+        ([6.5, 0.0, 55.0], crate::PointClass::Outside),
+        ([6.5, 0.0, 39.0], crate::PointClass::Inside),
+        ([4.0, 0.0, 57.9], crate::PointClass::Inside),
+    ] {
+        assert_eq!(b.classify_point(point).unwrap(), wanted, "{point:?}");
+    }
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    // the body records whole: no face, edge or vertex of it names one the cut deleted
+    b.to_record().unwrap();
 }
 
 // Definitions and certificates §5: at tens of mm, coordinates within this floor agree.
@@ -3535,6 +3645,114 @@ mod drafts {
         assert!(rel(volume(&c), v) < 1e-9, "{} {v}", volume(&c));
     }
 
+    /// 40 degrees, radians.
+    const FORTY: f64 = 0.698_131_700_797_731_8;
+
+    /// A closed outline in z = 0: the uniform periodic cubic B-spline on the control points
+    /// (30, 0), (20, 15), (0, 20), (-20, 15), (-30, 0), (-20, -15), (0, -20), (20, -15), as one
+    /// clamped cubic of its eight Bezier pieces (each piece's points the B-spline's 1-4-1 and
+    /// 2-1 averages, every inner knot triple), so the outline is one curve, curvature
+    /// continuous, and the prism has one side face.
+    fn spline_outline() -> Vec<crate::sweep::Curve> {
+        let p = [
+            [30.0, 0.0],
+            [20.0, 15.0],
+            [0.0, 20.0],
+            [-20.0, 15.0],
+            [-30.0, 0.0],
+            [-20.0, -15.0],
+            [0.0, -20.0],
+            [20.0, -15.0],
+        ];
+        let at = |i: usize| p[i % p.len()];
+        let mut points = Vec::new();
+        let mut knots = vec![0.0; 4];
+        for i in 0..p.len() {
+            let (a, b, c, d) = (at(i + p.len() - 1), at(i), at(i + 1), at(i + 2));
+            let mix = |w: [f64; 4]| {
+                let x = (w[0] * a[0] + w[1] * b[0] + w[2] * c[0] + w[3] * d[0]) / 6.0;
+                let y = (w[0] * a[1] + w[1] * b[1] + w[2] * c[1] + w[3] * d[1]) / 6.0;
+                [x, y, 0.0, 1.0]
+            };
+            if i == 0 {
+                points.push(mix([1.0, 4.0, 1.0, 0.0]));
+            }
+            points.push(mix([0.0, 4.0, 2.0, 0.0]));
+            points.push(mix([0.0, 2.0, 4.0, 0.0]));
+            points.push(mix([0.0, 1.0, 4.0, 1.0]));
+            let end = if i + 1 == p.len() { 4 } else { 3 };
+            knots.extend(std::iter::repeat_n((i + 1) as f64, end));
+        }
+        vec![crate::sweep::Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        }]
+    }
+
+    /// #22809: the side of the outline above extruded 20 up, drafted 3 degrees about its
+    /// bottom, leaning in (or out, at -3 degrees): the section at height z is the outline
+    /// moved in by d = z tan 3 degrees (out, for d < 0). Moved by d along the inward normal N,
+    /// a smooth closed curve C bounds A(d) = A0 - L d + pi d^2 (Green's theorem on C + d N,
+    /// N' = -k T, the total turning 2 pi), and d stays below the outline's least radius of
+    /// curvature, so the solid is V = A0 h -+ L t h^2 / 2 + pi t^2 h^3 / 3, A0 and L read off the
+    /// undrafted prism (its volume A0 h, its area 2 A0 + L h). Still three faces, and the same
+    /// through the body's record (the wall certified again as it is read).
+    #[test]
+    fn a_spline_sides_sections_move_in_by_their_height_times_the_draft() {
+        all_fixes();
+        let h = 20.0;
+        for sense in [1.0, -1.0] {
+            let b = crate::sweep::extrude(
+                &spline_outline(),
+                Z,
+                h,
+                0.0,
+                crate::sweep::DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let a0 = volume(&b) / h;
+            let l = (b.area(1e-10).unwrap() - 2.0 * a0) / h;
+            let o = order(&b);
+            draft(&b, &o, &[curved(&b, &o)], [0.0; 3], Z, Z, sense * THREE).unwrap();
+            let t = sense * TAN_THREE;
+            let v = a0 * h - l * t * h * h / 2.0 + PI * t * t * h * h * h / 3.0;
+            assert!(rel(volume(&b), v) < 1e-7, "{sense}: {} {v}", volume(&b));
+            assert_eq!(b.counts().unwrap()[0], 3);
+            let (record, _) = b.to_record().unwrap();
+            let (back, _) = crate::Body::from_record(&record, false).unwrap();
+            assert!(rel(volume(&back), v) < 1e-7, "{sense}: {}", volume(&back));
+        }
+    }
+
+    /// The same side drafted 40 degrees in: 20 up, its sections move in by up to 16.8, past the
+    /// outline's least radius of curvature, 11.25 at (+-80/3, 0) (at the knot of the control point b =
+    /// (30, 0) between a, c = (20, -+15): the first derivative (c - a) / 2, the second a - 2b + c),
+    /// so the wall folds there.
+    /// Refused as such, the body left as it was.
+    #[test]
+    fn a_spline_side_drafted_past_its_tightest_curve_is_refused() {
+        all_fixes();
+        let b = crate::sweep::extrude(
+            &spline_outline(),
+            Z,
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let e = draft(&b, &o, &[curved(&b, &o)], [0.0; 3], Z, Z, FORTY).unwrap_err();
+        assert!(
+            matches!(e, Error::Unsupported(why) if why.contains("fold")),
+            "{e:?}"
+        );
+        assert_eq!(volume(&b), before);
+    }
+
     /// Acid-6's needle: R = 0.5, h = 1000, neutral at z = -1600, theta = 0.02 degrees.
     /// r(z) = R - (z + 1600) tan(theta), so the frustum volume is
     /// `pi h (R^2 + R r_top + r_top^2) / 3` = 364.684642297274456 mm^3;
@@ -4767,7 +4985,7 @@ fn a_ringed_countersinks_cone_moves_within_the_ring() {
 fn turned_pad(cx: f64, cy: f64, z: f64, side: f64) -> Body {
     let half = side / 2.0;
     let pad = make_box([cx - half, cy - half, z], [side, side, side]).unwrap();
-    let (s, c) = (PI / 4.0).sin_cos();
+    let (s, c) = det::sin_cos(PI / 4.0);
     pad.transform(&[
         [c, s, 0.0, 0.0],
         [-s, c, 0.0, 0.0],
@@ -4841,7 +5059,7 @@ fn a_pads_corner_on_its_faces_edge_shells_to_its_closed_form() {
                 25.0 - 2.0 * t
             };
             let inner = (4.8_f64 - 2.0 * t).max(0.0);
-            let want = 60000.0 + 4.8_f64.powi(3)
+            let want = 60000.0 + det::powi(4.8_f64, 3)
                 - (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * high
                 - inner * inner * 4.8;
             shells_to(&b, &open, t, want, &format!("pad {gap} from the edge"));
@@ -4866,9 +5084,9 @@ fn a_pads_corner_on_a_cylinders_rim_shells_to_its_closed_form() {
             .unwrap()
             .unwrap();
         let t = 0.05;
-        let want = PI * 2.25 * 4.0 + 0.36_f64.powi(3)
-            - PI * 1.45_f64.powi(2) * 3.9
-            - 0.26_f64.powi(2) * 0.36;
+        let want = PI * 2.25 * 4.0 + det::powi(0.36_f64, 3)
+            - PI * det::powi(1.45_f64, 2) * 3.9
+            - det::powi(0.26_f64, 2) * 0.36;
         shells_to(&b, &[], t, want, &format!("peg pad {gap} from the rim"));
     }
 }
@@ -4893,4 +5111,201 @@ fn a_hole_by_its_faces_edge_shells_to_its_closed_form() {
     let cavity = 58.0 * 38.0 * 23.0 - (PI * 3.4 * 3.4 - disc_segment(3.4, 1.4 + gap)) * 10.0;
     let want = 60000.0 - PI * 2.4 * 2.4 * 10.0 - cavity;
     shells_to(&b, &[], 1.0, want, "hole 0.00001 from the edge");
+}
+
+/// The ball of radius 5 about the origin less the cylinder of radius 3 along z (a napkin ring),
+/// grown by `distance` with rounded convex edges and merged, as SolidCraft #23493 calls it.
+fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
+    use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let counts = ring.counts().unwrap();
+    let grown = session::with_body("SmApiOffsetBrepFull", &ring, |k, b| {
+        let expect = crate::body::Expect::of(k, b)?;
+        let options = OffsetOptions {
+            distance,
+            extend_convex_edges: false,
+            merge_results: true,
+        };
+        match offset_brep_simple(k, b, options) {
+            Ok(made) => super::replace(k, b, made, expect),
+            Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+        }
+    })
+    .and_then(|r| r);
+    (ring, counts, grown)
+}
+
+/// The largest tolerance of `b`'s faces, edges and vertices: how far each of its faces and
+/// edges may lie from where its geometry puts it.
+fn largest_tolerance(b: &Body) -> f64 {
+    use solidcore::topology::{edge, face, vertex};
+    let all = session::read_body("tolerances", b, |_, b| {
+        let mut out = Vec::new();
+        for &f in b.face_list() {
+            out.push(face::p2::tolerance(b, f)?);
+        }
+        for &e in b.edge_list() {
+            out.push(edge::tolerance(b, e)?);
+        }
+        for &v in b.vertex_list() {
+            out.push(vertex::tolerance(b, v)?);
+        }
+        Ok(out)
+    })
+    .unwrap();
+    all.into_iter().fold(b.tolerance().unwrap(), f64::max)
+}
+
+/// SolidCraft #23493 (B1): the napkin ring grown by 1. Its rims are the circles of radius 3 at
+/// z = +-4, and the tube of radius 1 about each is part of a ring torus (1 < 3), which cannot
+/// fold, so the offset builds. The ring is revolved about z, and a point's nearest point of it
+/// lies in its own meridian half-plane, so the grown ring is the solid revolved from the
+/// meridian section S = {r >= 3, r^2 + z^2 <= 25} grown by the disc of radius 1: S, the band
+/// 2 <= r <= 3 along the hole, the band 5 <= rho <= 6 along the ball (rho^2 = r^2 + z^2,
+/// |z| <= rho 4/5), and at each rim (3, +-4) the sector of the unit disc between the two
+/// outward normals (-1, 0) and (3, +-4) / 5, the angle pi - t0 with t0 = atan(4 / 3). By Pappus
+/// the volume is 2 pi M, M the section's first moment about the axis: 128/3 (S) + 20 (hole
+/// band, 8 (3^2 - 2^2) / 2) + 728/15 (ball band, (6^3 - 5^3) / 3 2 sin t0) + 2 (3/2 (pi - t0) -
+/// 4/15) (sectors) = 332/3 + 3 (pi - t0). Each face's area is 2 pi times its meridian arc's
+/// first moment:
+/// - the ball's, the sphere of radius 6 for |z| <= 4.8: 2 pi 6 9.6;
+/// - the hole's, the cylinder of radius 2 for |z| <= 4: 2 pi 2 8;
+/// - each rim's tube, the arc of radius 1 about (3, +-4) from (2, +-4) to (3.6, +-4.8):
+///   2 pi (3 (pi - t0) - 4/5).
+///
+/// Each area is measured within its relative accuracy, and each face lies within `e`, the
+/// body's largest tolerance, of its exact surface, so to first order in `e` its area is within
+/// `e (L + |2H| A)`: `L` the length of its boundary between two faces (a seam moves both sides
+/// alike), `|2H|` a bound of twice its mean curvature (1/3 on the sphere of radius 6, 1/2 on
+/// the cylinder of radius 2, 1 + 1/2 on a tube, whose principal curvatures are 1 and
+/// cos(phi) / (3 + cos(phi)), at most 1/2 in size). The volume is within `e` times the area.
+///
+/// Topology: each face of the ring (the sphere's and the cylinder's, each with its seam) is
+/// moved onto its offset, and each rim gets a tube between them, also with its seam: 4 faces,
+/// 8 edges (the 4 circles between the faces and the 4 seams) and 4 vertices (one on each
+/// circle, where the seams meet it); V - E + F = 0, as for any closed surface of genus 1.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_napkin_ring_grows_by_its_rims_ring_tori() {
+    all_fixes();
+    let (grown, ring_counts, made) = grown_napkin_ring(1.0);
+    made.unwrap();
+    assert_eq!(ring_counts, [2, 4, 2]);
+    assert_eq!(grown.counts().unwrap(), [4, 8, 4]);
+    assert!(grown.is_manifold_solid().unwrap());
+    assert_eq!(grown.solid_count().unwrap(), 1);
+    grown.check_solid().unwrap();
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let e = largest_tolerance(&grown);
+    let turn = PI - det::atan2(4.0, 3.0);
+    let tube = 2.0 * PI * (3.0 * turn - 0.8);
+    let (wide, narrow) = (2.0 * PI * 3.6, 2.0 * PI * 2.0);
+    let o = order(&grown);
+    // each face by its box: the sphere reaches r = 6, the cylinder stays within r = 2 and
+    // |z| = 4, each tube between z = 4 and 5 on its side
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let faces: [(&str, usize, f64, f64, f64); 4] = [
+        (
+            "sphere",
+            face(&grown, &o, |bx| near(bx.max().x, 6.0)),
+            2.0 * PI * 6.0 * 9.6,
+            2.0 * wide,
+            1.0 / 3.0,
+        ),
+        (
+            "cylinder",
+            face(&grown, &o, |bx| {
+                near(bx.max().x, 2.0) && near(bx.max().z, 4.0)
+            }),
+            2.0 * PI * 2.0 * 8.0,
+            2.0 * narrow,
+            0.5,
+        ),
+        (
+            "upper tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, 4.0) && near(bx.max().z, 5.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+        (
+            "lower tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, -5.0) && near(bx.max().z, -4.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+    ];
+    let mut seen: Vec<usize> = faces.iter().map(|f| f.1).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 4, "four different faces");
+    let mut want_area = 0.0;
+    for (name, at, want, boundary, curved) in faces {
+        let measured = grown.face_area(&o, at, 1e-8).unwrap();
+        let bound = 1e-8 * want + e * (boundary + curved * want);
+        assert!(
+            (measured - want).abs() <= bound,
+            "{name}: {measured} vs {want} within {bound} (e {e})"
+        );
+        want_area += want;
+    }
+    let want_volume = 2.0 * PI * (332.0 / 3.0 + 3.0 * turn);
+    let measured = volume(&grown);
+    let bound = 1e-8 * want_volume + e * want_area;
+    assert!(
+        (measured - want_volume).abs() <= bound,
+        "volume {measured} vs {want_volume} within {bound} (e {e})"
+    );
+}
+
+/// The certificate itself on the napkin ring's rims (#23493): the tube of radius `d` faces the
+/// arc of normals from the hole's, toward the axis, to the ball's, and the rim's curvature
+/// vector points at the axis with length 1/3, so `max u . k` over the arc is 1/3: the tube is
+/// regular below `d = 3` and folds past it. At 2.9 it is proved regular from `d |k| < 1` alone;
+/// at 3.5 it folds, so it is never proved regular (whether the loose normals let the fold be
+/// proved or leave it not certified).
+#[test]
+fn the_napkin_rings_rim_tubes_are_regular_short_of_its_radius_only() {
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (d, regular) in [(2.9, true), (3.5, false)] {
+        let verdicts = session::with_body("tube_regularity", &ring, |k, b| {
+            let mut out = Vec::new();
+            for e in b.edge_list().to_vec() {
+                let Some(eu) = eu1::primary_edgeuse(b, e)? else {
+                    continue;
+                };
+                let Some(other) = eu1::radial(b, eu)? else {
+                    continue;
+                };
+                // a rim is between the two faces; a seam has one face on both sides
+                if eu1::face(b, eu)? != eu1::face(b, other)? {
+                    out.push(tube_regularity(k, b, eu, d, true)?);
+                }
+            }
+            Ok(Some(out))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(verdicts.len(), 2, "the two rims");
+        for v in verdicts {
+            assert_eq!(v == TubeRegularity::Regular, regular, "d {d}: {v:?}");
+        }
+    }
 }

@@ -62,6 +62,15 @@ enum PendingAction {
     MoveToDisplay { window: WindowId, display: usize },
 }
 
+impl Windows {
+    /// The window's device was replaced: each view window's scenes are built and uploaded again.
+    pub(crate) fn forget_uploads(&mut self) {
+        for host in &mut self.hosts {
+            host.viewport.invalidate_view_uploads();
+        }
+    }
+}
+
 struct Host {
     tab: u64,
     id: WindowId,

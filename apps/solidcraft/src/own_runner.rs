@@ -1,5 +1,7 @@
-//! The window on our own runner (`solidcraft_window_gpu::runner`) instead of eframe's, when asked
-//! for with `SOLIDCRAFT_WINDOW_RUNNER=own`. eframe stays the default.
+//! The window on our own runner (`solidcraft_window_gpu::runner`) instead of eframe's. It is the
+//! default; `SOLIDCRAFT_WINDOW_RUNNER=eframe` runs eframe's instead, and so does safe graphics
+//! mode (asked for, or entered after a failed start), so a start that fails on our runner has
+//! eframe's to fall back to ([`chosen`]).
 //!
 //! The app is the same `eframe::App`: this adapter runs it on our runner's hooks, so pop-out
 //! windows present without waiting for vsync and the blur draws through our own painter, with
@@ -15,12 +17,25 @@ use std::path::PathBuf;
 use eframe::App as _;
 use solidcraft_window_gpu::runner::{self, Created, Frame, RunOptions};
 
-/// The variable that chooses the runner (after the `SOLIDCRAFT_` prefix): `own` runs ours.
+/// The variable that chooses the runner (after the `SOLIDCRAFT_` prefix): `eframe` runs eframe's,
+/// `own` ours.
 pub const ENV: &str = "WINDOW_RUNNER";
 
-/// `SOLIDCRAFT_WINDOW_RUNNER=own` asks for our own runner.
-pub fn chosen() -> bool {
-    solidcraft_engine::geom::env::var(ENV).is_some_and(|v| v.trim().eq_ignore_ascii_case("own"))
+/// Whether the window runs on our own runner: `SOLIDCRAFT_WINDOW_RUNNER` decides when it says
+/// `eframe` or `own`; otherwise our runner, except in safe graphics mode (`safe_graphics`: asked
+/// for, or entered after a failed start), which runs eframe's, so a start our runner can't make
+/// still has a way in.
+pub fn chosen(safe_graphics: bool) -> bool {
+    chosen_from(solidcraft_engine::geom::env::var(ENV).as_deref(), safe_graphics)
+}
+
+/// [`chosen`] for the variable's value `setting`.
+fn chosen_from(setting: Option<&str>, safe_graphics: bool) -> bool {
+    match setting.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("eframe") => false,
+        Some(v) if v.eq_ignore_ascii_case("own") => true,
+        _ => !safe_graphics,
+    }
 }
 
 /// The settings file eframe keeps (`NativeOptions::persistence_path`): a RON map of strings.
@@ -126,17 +141,24 @@ impl runner::App for OnRunner {
     fn on_exit(&mut self) {
         self.app.on_exit();
     }
+    fn device_recreated(&mut self, _ctx: &egui::Context, render_state: Option<&eframe::egui_wgpu::RenderState>) {
+        self.frame.wgpu_render_state = render_state.cloned();
+        self.app.device_recreated(render_state);
+    }
 }
 
 /// Run the window on our own runner, as `eframe::run_native` would with `options` and `creator`:
 /// the same viewport, device setup, settings file and app. `x11` starts winit on X11 (Linux).
 pub fn run(
     options: eframe::NativeOptions,
-    creator: impl FnOnce(&eframe::CreationContext<'_>) -> Result<crate::App, Box<dyn std::error::Error + Send + Sync>>,
+    creator: impl FnOnce(
+        &eframe::CreationContext<'_>,
+        Option<std::sync::Arc<winit::window::Window>>,
+    ) -> Result<crate::App, Box<dyn std::error::Error + Send + Sync>>,
     x11: bool,
     wake: &crate::control_server::Wake,
 ) -> eframe::Result {
-    solidcraft_engine::note!("SolidCraft: the window runs on its own runner (SOLIDCRAFT_{ENV}=own)");
+    solidcraft_engine::note!("SolidCraft: the window runs on its own runner (SOLIDCRAFT_{ENV}=eframe runs eframe's)");
     let renderer = eframe::egui_wgpu::RendererOptions {
         msaa_samples: u32::from(options.multisampling.max(1)),
         depth_stencil_format: eframe::egui_wgpu::depth_format_from_bits(options.depth_buffer, options.stencil_buffer),
@@ -144,16 +166,19 @@ pub fn run(
         ..Default::default()
     };
     let transparent = options.viewport.transparent.unwrap_or(false);
-    let mut event_loop_builder: Option<Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<runner::UserEvent>)>> = None;
+    type BuildEventLoop = Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<runner::UserEvent>)>;
     #[cfg(all(unix, not(target_os = "macos")))]
-    if x11 {
-        event_loop_builder = Some(Box::new(|b| {
+    let event_loop_builder: Option<BuildEventLoop> = x11.then(|| {
+        Box::new(|b: &mut winit::event_loop::EventLoopBuilder<runner::UserEvent>| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             b.with_x11();
-        }));
-    }
+        }) as BuildEventLoop
+    });
     #[cfg(not(all(unix, not(target_os = "macos"))))]
-    let _ = x11;
+    let event_loop_builder: Option<BuildEventLoop> = {
+        let _ = x11;
+        None
+    };
     let settings = Settings::open(options.persistence_path.clone());
     let persist_window = options.persist_window;
     let window_settings =
@@ -164,7 +189,7 @@ pub fn run(
     let failed_in_create = failed.clone();
     let wake = wake.clone();
     let ran = runner::run(run_options, move |created: Created| {
-        let Created { ctx, render_state, waker } = created;
+        let Created { ctx, render_state, waker, window, reset } = created;
         wake.set(move || waker.run_logic());
         if let Some(memory) = settings.kv.get(EGUI_MEMORY).and_then(|m| ron::from_str::<egui::Memory>(m).ok()) {
             ctx.memory_mut(|m| *m = memory);
@@ -172,12 +197,17 @@ pub fn run(
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
         cc.storage = Some(&settings);
         cc.wgpu_render_state = render_state.clone();
-        let made = creator(&cc);
+        // eframe's `CreationContext` has no window here; the app takes ours.
+        let made = creator(&cc, window);
         drop(cc);
         let mut frame = eframe::Frame::_new_kittest();
         frame.wgpu_render_state = render_state;
         match made {
-            Ok(app) => Box::new(OnRunner { app, frame, settings, ctx, persist_window }),
+            Ok(mut app) => {
+                // A lost device is replaced here, not by a restart (`device_recovery`).
+                app.recovery.reset = Some(reset);
+                Box::new(OnRunner { app, frame, settings, ctx, persist_window })
+            }
             Err(e) => {
                 *failed_in_create.borrow_mut() = Some(e.to_string());
                 Box::new(Closing)
@@ -201,6 +231,20 @@ impl runner::App for Closing {
 
 #[cfg(test)]
 mod tests {
+    /// Our runner by default; the variable picks either one; safe graphics mode runs eframe's
+    /// unless the variable asks for ours.
+    #[test]
+    fn the_runner_is_ours_unless_eframe_is_asked_for_or_safe_mode_is_on() {
+        assert!(super::chosen_from(None, false), "the default");
+        assert!(super::chosen_from(Some(""), false));
+        assert!(super::chosen_from(Some("something else"), false), "an unknown value keeps the default");
+        assert!(!super::chosen_from(Some("eframe"), false), "the escape hatch");
+        assert!(!super::chosen_from(Some(" EFRAME "), false));
+        assert!(!super::chosen_from(None, true), "safe graphics mode falls back to eframe's");
+        assert!(super::chosen_from(Some("own"), true), "unless ours is asked for");
+        assert!(!super::chosen_from(Some("eframe"), true));
+    }
+
     /// The settings file reads back what it wrote, in eframe's format.
     #[test]
     fn the_settings_file_keeps_what_was_saved() {
