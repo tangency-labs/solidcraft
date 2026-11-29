@@ -49,6 +49,7 @@ pub struct Stage {
     pub modeled: bool,
     // What a saved stage holds without a row of its own: Edit Feature sends it back as it was.
     tip_angle: String,
+    bridge: String,
     hand: ThreadHand,
     thread_class: Option<String>,
     ease: Ease,
@@ -72,11 +73,12 @@ impl Stage {
             ..Stage::default()
         };
         match &s.hole {
-            HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, .. } => {
+            HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
                 stage.kind = 1;
                 stage.cb_diameter = cb_diameter.to_string();
                 stage.cb_depth = cb_depth.to_string();
                 stage.tip_angle = text(tip_angle);
+                stage.bridge = text(bridge);
             }
             HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
                 stage.kind = 2;
@@ -96,7 +98,10 @@ impl Stage {
         let mut p = json!({"body": self.body, "type": ty});
         crate::dialogs::put(&mut p, &[("diameter", self.diameter.trim()), ("depth", self.depth.trim()), ("tip_angle", self.tip_angle.trim())]);
         match self.kind {
-            1 => crate::dialogs::put(&mut p, &[("cb_diameter", self.cb_diameter.trim()), ("cb_depth", self.cb_depth.trim())]),
+            1 => crate::dialogs::put(
+                &mut p,
+                &[("cb_diameter", self.cb_diameter.trim()), ("cb_depth", self.cb_depth.trim()), ("bridge", self.bridge.trim())],
+            ),
             2 => crate::dialogs::put(&mut p, &[("cs_diameter", self.cs_diameter.trim()), ("cs_angle", self.cs_angle.trim())]),
             _ => {}
         }

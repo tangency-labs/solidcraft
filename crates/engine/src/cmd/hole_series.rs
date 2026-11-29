@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.hole_series", "H
     .params(HELP)];
 
 /// The keys a stage takes.
-const STAGE_KEYS: [&str; 20] = [
+const STAGE_KEYS: &[&str] = &[
     "body",
     "diameter",
     "thread",
@@ -189,7 +189,8 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
     if let (Some(t), Some(_)) = (&evaluated, expr(v, "diameter"))
         && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
     {
-        let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| at(format!("`diameter`: {e}")))?;
+        let with_unit = s.doc.with_design_unit(&diameter, Kind::Length);
+        let given = s.doc.eval(&with_unit, Kind::Length).map_err(|e| at(format!("`diameter`: {e}")))?;
         size.check_drill(given).map_err(at)?;
     }
     if given(v, "depth") && expr(v, "depth").is_none() {

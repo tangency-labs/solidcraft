@@ -247,7 +247,13 @@ impl FaceEnds<'_> {
 
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
-    thread_on_in(st, feature, None, p, ask)
+    thread_on_filtered(st, feature, None, None, p, ask)
+}
+
+/// [`thread_on`] restricted to the single body `only` when given (so a coaxial bore of the same
+/// radius on an earlier body cannot steal a Hole Series stage's thread).
+pub(super) fn thread_on_body(st: &ModelState, feature: u64, only: Option<&str>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+    thread_on_filtered(st, feature, None, only, p, ask)
 }
 
 /// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
@@ -255,6 +261,10 @@ pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk)
 /// coordinates, so two parts built alike (two screws of one size) each have a face at the same
 /// point, and without this the second part's thread went on the first part's body.
 pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+    thread_on_filtered(st, feature, component, None, p, ask)
+}
+
+fn thread_on_filtered(st: &ModelState, feature: u64, component: Option<u64>, only: Option<&str>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched is tessellated).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
@@ -262,7 +272,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         st.bodies
             .iter()
             .enumerate()
-            .filter(|(_, b)| own(b) == want_own && !super::more::beyond_cylinder_reach(b, p))
+            .filter(|(_, b)| only.is_none_or(|name| b.name == name) && own(b) == want_own && !super::more::beyond_cylinder_reach(b, p))
             .filter_map(|(i, b)| {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.cylinder_search += 1);
