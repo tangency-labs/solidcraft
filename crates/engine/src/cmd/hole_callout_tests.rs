@@ -865,23 +865,92 @@ fn a_radial_hole_in_a_cylinder_reads_its_depth() {
     assert_eq!(lines(&c), ["Ø6.00 ↧ 8.00"]);
 }
 
+/// A 100 x 30 x 8 plate (x from -50 to 50, top at z = 8) with a Ø6 through hole `H` at x = -40.
+fn plate_with_hole(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "name": "H"}));
+    assert_eq!(lines(&callout(s, "H")), ["Ø6.00 THRU"]);
+}
+
 #[test]
-fn a_hole_a_pattern_or_mirror_copies_is_not_supported_yet() {
-    let copies = [
-        ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20})),
-        ("solid.mirror", json!({"features": ["H"], "plane": "YZ"})),
-        ("solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20})),
-    ];
-    for (id, params) in copies {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
-        run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "name": "H"}));
-        assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"]);
-        run(&mut s, id, params.clone());
-        let c = callout(&mut s, "H");
-        assert_eq!(c["status"], "failed", "{id} {params}: {c}");
-        assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{id} {params}: {c}");
-    }
+fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{c}");
+}
+
+#[test]
+fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
+    // Holes at x = -40, -20, 0 and 20, all through the plate (which ends at x = 50).
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["4× Ø6.00 THRU"]);
+    assert_eq!(c["callout"]["count"], 4);
+    assert!(c["callout"].get("unlike").is_none(), "{c}");
+}
+
+#[test]
+fn a_copy_that_lands_off_the_part_is_no_hole() {
+    // Six holes 20 apart from x = -40 would end at x = 60, past the plate's end at 50: five holes.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 6, "spacing1": 20}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["5× Ø6.00 THRU"]);
+}
+
+#[test]
+fn the_copy_a_mirror_makes_of_a_hole_is_counted_and_one_on_the_plane_is_not() {
+    // Mirrored across x = 0, the hole at -40 has a twin at 40.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["2× Ø6.00 THRU"]);
+    // A hole on the plane is its own mirror image.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 15, 8], "diameter": 6, "name": "H"}));
+    run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["Ø6.00 THRU"]);
+}
+
+#[test]
+fn a_pattern_and_a_mirror_of_a_hole_count_all_their_copies() {
+    // Two holes (-40, -20) and their mirror images (20, 40): four.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
+    run(&mut s, "solid.mirror", json!({"features": ["H", "P"], "plane": "YZ"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["4× Ø6.00 THRU"]);
+}
+
+#[test]
+fn copies_that_break_through_where_the_hole_is_blind_are_told_apart() {
+    // A pocket 3 deep from x = -10 on (floor at z = 5, so 5 of the plate left). The Ø6 hole at
+    // x = -40 is 6 deep (to z = 2), and so is its copy at x = -20; those at 0 and 20 start in the
+    // pocket, and 6 deep from z = 5 is past the plate's underside: they are through, not this hole.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -5], "p1": [60, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 3, "direction": "negative", "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 6, "name": "H"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 ↧ 6.00"]);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["2× Ø6.00 ↧ 6.00"]);
+    assert_eq!(c["callout"]["unlike"], 2, "{c}");
 }
 
 #[test]
