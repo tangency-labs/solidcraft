@@ -101,6 +101,7 @@ pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
+pub mod machinability;
 pub mod measure;
 pub mod mesh;
 pub mod mesh_edit;

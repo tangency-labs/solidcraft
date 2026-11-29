@@ -29,6 +29,7 @@ pub mod forms_view_queries;
 pub mod geometry;
 pub mod hole_stacks;
 pub mod label;
+pub mod machinability;
 pub mod normal_section;
 pub mod outline;
 pub mod pcurve;

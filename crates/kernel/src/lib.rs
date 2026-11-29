@@ -100,6 +100,7 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+pub mod machinability;
 mod matchsurf;
 mod measure;
 mod memory;

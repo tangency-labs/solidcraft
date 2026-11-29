@@ -209,6 +209,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod machinability;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -711,6 +712,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
+    v.extend(machinability::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
