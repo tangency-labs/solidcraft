@@ -537,7 +537,8 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     if tris.iter().any(|[a, b, c]| (*b - *a).cross(*c - *a).normalized().is_some_and(|n| n.dot(normal) < 1.0 - 1e-6)) {
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
-        return Err(bad(cmd, format!("only planar faces can be extruded{hint}")));
+        let what = if cmd == "solid.loft" { "be loft sections" } else { "be extruded" };
+        return Err(bad(cmd, format!("only planar faces can {what}{hint}")));
     }
     // A point well inside the face: the centroid of its largest triangle.
     let inside = tris

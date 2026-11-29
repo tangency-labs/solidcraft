@@ -505,3 +505,54 @@ fn loft_rail_row_labels_are_translated() {
     let _de = solidcraft_ui_text::scope("de");
     assert_eq!(solidcraft_ui_text::tr_label("Rail 3"), "Leitkurve 3");
 }
+
+/// #21216: the Loft dialog's sections take flat faces of bodies, as Extrude's profile does: the
+/// 20 mm square top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30), a frustum
+/// 20/3 · (400 + 100 + 200). Editing the loft brings its sections back and keeps the result.
+#[test]
+fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
+    use solidcore_record::Vec3;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"})).unwrap();
+    let face = |h: &Harness, body: &str, up: bool| {
+        let st = h.app.session.model.state();
+        let b = &st.body(body).unwrap().body;
+        let f = b
+            .faces((b.size() * 2e-3).max(1e-3))
+            .unwrap()
+            .into_iter()
+            .find(|f| f.plane_normal.is_some_and(|n| (n.z > 0.99) == up && n.z.abs() > 0.99))
+            .unwrap();
+        Sel::Face { body: body.into(), index: f.index, point: Vec3::new(1.0, 2.0, if up { 10.0 } else { 30.0 }) }
+    };
+    let picks = vec![face(&h, "Low", true), face(&h, "High", false)];
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(picks.iter().all(|p| crate::dialogs::fits(d.inputs[0].accept, p)), "the sections input takes faces");
+    d.inputs[0].items = picks;
+    let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let frustum = 20.0 / 3.0 * 700.0;
+    let loft_volume = |h: &Harness| {
+        let st = h.app.session.model.state();
+        let b = st.bodies.iter().find(|b| b.name != "Low" && b.name != "High").unwrap();
+        solidcraft_kernel::measure(&b.body).unwrap().volume
+    };
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum, "{}", loft_volume(&h));
+    let sections = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = sections(&h);
+    assert_eq!(stored.len(), 2);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2);
+    ok(&mut h);
+    assert_eq!(sections(&h), stored);
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
+}

@@ -94,6 +94,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
         "solid.sweep" => &[("face", Pick), ("face_body", Body)],
+        // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
+        "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
         // revolve has no entry, so it is taken into the active frame whole (`to_active_frame`),
         // picked edge and face axes too.

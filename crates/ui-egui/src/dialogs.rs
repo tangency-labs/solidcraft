@@ -1431,7 +1431,7 @@ impl Dialog {
             ),
             "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0 }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-                vec![SelInput::new("Profiles", PROFILES | selection::POINTS, true), rail, rail2]
+                vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
             }),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
@@ -7940,7 +7940,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
             // point is a section of its own, an apex the loft closes to (#4830).
             let mut sections: Vec<Value> = Vec::new();
-            let (mut profile_sketches, mut apexes) = (Vec::new(), 0);
+            let (mut profile_sketches, mut apexes, mut faces) = (Vec::new(), 0, 0);
             for x in sels(d, 0) {
                 match x {
                     Sel::Profile { sketch, index } => {
@@ -7962,13 +7962,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                             apexes += 1;
                         }
                     }
+                    // A planar body face is a section of its own, as in Extrude (#21216).
+                    Sel::Face { body, point, .. } => {
+                        sections.push(json!({"face": pt(*point), "body": body}));
+                        faces += 1;
+                    }
                     _ => {}
                 }
             }
             profile_sketches.sort_unstable();
             profile_sketches.dedup();
-            if profile_sketches.len() + apexes < 2 {
-                return Err("pick profiles in two or more sketches, or a profile and a sketch point".into());
+            if profile_sketches.len() + apexes + faces < 2 {
+                return Err("pick profiles in two or more sketches or flat faces of bodies, or a profile and a sketch point".into());
             }
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();

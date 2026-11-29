@@ -104,6 +104,18 @@ fn world_picks_map_into_the_component() {
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
 }
 
+/// (b) A loft's face sections picked on a moved component, in the world (#21216): the block's
+/// top (z = 10) to the bottom of a block above it (z = 30), both 30 x 20, a prism 20 high.
+#[test]
+fn loft_face_sections_map_into_the_component() {
+    let mut s = moved_part();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [50, 0, 30], "operation": "new", "body_name": "Lid"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [65, 10, 10]}, {"face": [65, 10, 30], "body": "Lid"}], "body_name": "Neck"}));
+    let (lo, hi) = world_bbox(&s, "Neck");
+    assert!(near(lo, Vec3::new(50.0, 0.0, 10.0)) && near(hi, Vec3::new(80.0, 20.0, 30.0)), "{lo:?} {hi:?}");
+    assert!((volume(&mut s) - 2.0 * 6000.0 - 12000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
 /// (b) A pasted instance's pick fillets the component (every instance).
 #[test]
 fn picks_on_an_instance_map_through_its_placement() {
