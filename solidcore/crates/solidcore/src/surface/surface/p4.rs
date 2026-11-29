@@ -1270,13 +1270,14 @@ impl Surface {
             )
         };
         let line = Line::from_points(start, end, 2); // Line Ivl:[0, 1]
-        let seam = CrvOnSurf::new(
-            kernel,
-            Curve::from(line),
-            self.clone_for_evaluation()?,
-            Some(uv_domain),
-            2,
-        )?;
+                                                     // The seam is compared with exact edges on the screw. A copy that
+                                                     // drops the definition follows the fitted net and can miss those edges.
+        let surface = if self.retained_screw().is_some() {
+            self.clone_for_evaluation_keeping_definition()?
+        } else {
+            self.clone_for_evaluation()?
+        };
+        let seam = CrvOnSurf::new(kernel, Curve::from(line), surface, Some(uv_domain), 2)?;
         Ok(Some(seam))
     }
 
