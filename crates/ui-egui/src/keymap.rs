@@ -742,10 +742,10 @@ pub fn reset(app: &mut SolveApp, id: Option<&str>) {
 /// app keeps for itself, and keys one of the user's own keys already holds.
 fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
     use crate::keyboard_profiles::{DEFAULT, all, chosen};
-    let standard = app.tr("prefs.keyboard_profile_default");
+    let standard = tr!(app, "prefs.keyboard_profile_default");
     let current = chosen(app).map_or(standard, |p| p.label.as_str());
     ui.horizontal_wrapped(|ui| {
-        ui.label(app.tr("prefs.keyboard_profile")).backing_on_hover_text(app.tr("prefs.keyboard_profile_tip"));
+        ui.label(tr!(app, "prefs.keyboard_profile")).backing_on_hover_text(tr!(app, "prefs.keyboard_profile_tip"));
         if app.keymap.read_only {
             ui.label(egui::RichText::new(current).strong());
             return;
@@ -774,11 +774,8 @@ fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
         .map(|left| {
             let key = crate::ui_kit::chord_label(&left.key);
             match left.taken_by {
-                None => solidcraft_ui_text::format("prefs.keyboard_profile_reserved", &[("key", &key), ("command", command(left.command))]),
-                Some(other) => solidcraft_ui_text::format(
-                    "prefs.keyboard_profile_taken",
-                    &[("key", &key), ("command", command(left.command)), ("other", command(other))],
-                ),
+                None => tr!("prefs.keyboard_profile_reserved", key = &key, command = command(left.command)),
+                Some(other) => tr!("prefs.keyboard_profile_taken", key = &key, command = command(left.command), other = command(other)),
             }
         })
         .collect();
@@ -791,16 +788,16 @@ fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// the keyboard profile (#15302).
 fn key_source(app: &SolveApp, id: &str) -> Option<String> {
     if app.keymap.custom.contains_key(id) {
-        return Some(app.tr("keymap.changed_by_you").to_string());
+        return Some(tr!(app, "keymap.changed_by_you").to_string());
     }
     let profile = crate::keyboard_profiles::chosen(app).filter(|p| p.base.contains_key(id))?;
-    Some(solidcraft_ui_text::format("keymap.from_profile", &[("profile", &profile.label)]))
+    Some(tr!("keymap.from_profile", profile = &profile.label))
 }
 
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
-    let label = app.tr("prefs.preview_reselect_modifier");
+    let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
     if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
@@ -873,7 +870,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             Recording::MultipleKeys => {
                 app.keymap.capturing = None;
-                app.keymap.message = Some(app.tr("ui.shortcut_multiple_keys").to_string());
+                app.keymap.message = Some(tr!(app, "ui.shortcut_multiple_keys").to_string());
             }
             Recording::Complete(name) => {
                 app.keymap.capturing = None;
@@ -899,13 +896,13 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::scope(ui, |ui| {
         if !filtering {
             let t = solidcraft_theme::Tokens::get();
-            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { app.tr("install.done") };
+            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { tr!(app, "install.done") };
             let actions_width = ui_kit::ContentWidth::button(ui, edit_label)
-                + ui_kit::icon_label_width(ui, app.tr("prefs.profile_export"), Some("export_tray"), false)
+                + ui_kit::icon_label_width(ui, tr!(app, "prefs.profile_export"), Some("export_tray"), false)
                 + if app.keymap.read_only {
                     0.0
                 } else {
-                    ui_kit::icon_label_width(ui, app.tr("prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
+                    ui_kit::icon_label_width(ui, tr!(app, "prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
                 }
                 + t.space_8 * 2.0;
             ui.horizontal_wrapped(|ui| {
@@ -933,20 +930,20 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.keymap.read_only = false;
                     }
                 } else {
-                    let done = ui_kit::button(ui, app.tr("install.done"), ui_kit::Button::Primary);
+                    let done = ui_kit::button(ui, tr!(app, "install.done"), ui_kit::Button::Primary);
                     crate::scenario::publish_target("keymap:done", done.rect);
                     if done.clicked() {
                         action = Some((String::new(), "done"));
                     }
                 }
-                let export = ui_kit::icon_label_button(ui, app.tr("prefs.profile_export"), "export_tray", true, false)
+                let export = ui_kit::icon_label_button(ui, tr!(app, "prefs.profile_export"), "export_tray", true, false)
                     .backing_on_hover_text(app.tr_label("Keys, S box favorites and the toolbar, as a file"));
                 crate::scenario::publish_target("keymap:export", export.rect);
                 if export.clicked() {
                     action = Some((String::new(), "export"));
                 }
                 if !app.keymap.read_only {
-                    let import = ui_kit::icon_label_button(ui, app.tr("prefs.shortcuts_import"), "import_tray", true, false);
+                    let import = ui_kit::icon_label_button(ui, tr!(app, "prefs.shortcuts_import"), "import_tray", true, false);
                     crate::scenario::publish_target("keymap:import", import.rect);
                     if import.clicked() {
                         action = Some((String::new(), "import"));
@@ -957,14 +954,14 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::text(ui, app.tr_label("Read-only list: shortcuts can't be changed here."), ui_kit::Text::Note("shortcut_read_only"));
             }
             profile_picker(app, ui);
-            ui_kit::checkbox(ui, app.tr("ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
-                .backing_on_hover_text(app.tr("ui.sketch_keys_only_tip"));
+            ui_kit::checkbox(ui, tr!(app, "ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
+                .backing_on_hover_text(tr!(app, "ui.sketch_keys_only_tip"));
             if let Some(chosen) = outcome(app, ui) {
                 action = Some((String::new(), chosen));
             }
             if app.keymap.capturing.is_some() {
                 let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
             }
         }
         let q = if filtering { app.prefs_window.shell.filter.trim().to_lowercase() } else { app.keymap.filter.to_lowercase() };
@@ -1012,7 +1009,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 groups.push((group, vec![(c, keys, label)]));
             }
         }
-        let shortcut_title = app.tr("prefs.shortcuts").to_string();
+        let shortcut_title = tr!(app, "prefs.shortcuts").to_string();
         let mut paint = |ui: &mut egui::Ui| {
             if filtering {
                 if let Some(chosen) = outcome(app, ui) {
@@ -1020,11 +1017,11 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 if app.keymap.capturing.is_some() {
                     let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                    ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                    ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
                 }
             }
             if count == 0 {
-                ui_kit::text(ui, app.tr("keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
+                ui_kit::text(ui, tr!(app, "keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
             }
             for (group, rows) in &groups {
                 ui_kit::section_heading(ui, group);
@@ -1141,10 +1138,10 @@ fn shortcut_row(
     }
     for (slot, text, _) in &mut slots {
         if capturing && *slot == app.keymap.slot {
-            *text = app.keymap.recorder.preview().unwrap_or_else(|| app.tr("prefs.shortcuts_press").to_owned());
+            *text = app.keymap.recorder.preview().unwrap_or_else(|| tr!(app, "prefs.shortcuts_press").to_owned());
         }
     }
-    let unassigned = solidcraft_ui_text::tr("prefs.shortcuts_not_assigned");
+    let unassigned = tr!("prefs.shortcuts_not_assigned");
     let widths: Vec<f32> = slots
         .iter()
         .map(|(slot, text, assigned)| {
@@ -1304,11 +1301,7 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
     }
     if let Some((_, key, _, _)) = app.keymap.conflict.clone() {
         ui.horizontal_wrapped(|ui| {
-            let replace = ui_kit::button(
-                ui,
-                solidcraft_ui_text::format("keymap.use_anyway", &[("key", &crate::ui_kit::chord_label(&key))]),
-                ui_kit::Button::Normal,
-            );
+            let replace = ui_kit::button(ui, tr!("keymap.use_anyway", key = &crate::ui_kit::chord_label(&key)), ui_kit::Button::Normal);
             crate::scenario::publish_target("keymap:replace", replace.rect);
             if replace.clicked() {
                 chosen = Some("replace");
@@ -1786,7 +1779,7 @@ mod tests {
         h.call("ui.key", json!({"key":"SuperLeft","pressed":false,"shift":true}));
         assert!(h.widget("Shift+…").is_some(), "remove released modifiers before an ordinary key");
         h.call("ui.key", json!({"key":"ShiftLeft","pressed":false}));
-        assert!(h.widget(h.app.tr("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
+        assert!(h.widget(h.app.tr_by_id("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
         assert_eq!(effective(&h.app, "solid.chamfer"), None);
         h.call("ui.key", json!({"key":"ShiftRight","pressed":true,"shift":true}));
         h.call("ui.key", json!({"key":"C","pressed":true,"shift":true}));
@@ -2289,7 +2282,7 @@ mod tests {
         // Nothing was started yet: Repeat says so and starts nothing.
         h.step(&json!({"key": "R", "shift": true})).unwrap();
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
-        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr("ui.repeat_nothing")));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr_by_id("ui.repeat_nothing")));
         h.step(&json!({"start": "solid.box"})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_some(), "Box opens its dialog");

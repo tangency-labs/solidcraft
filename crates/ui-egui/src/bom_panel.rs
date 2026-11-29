@@ -151,7 +151,7 @@ const ALWAYS: usize = BOM_KEYS.len();
 
 /// The label of one of [`edit_keys`].
 fn field_label(key: &str) -> &str {
-    metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr(k.label))
+    metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr_by_id(k.label))
 }
 
 /// The fields a row opens with: its part properties, then its static material (what the row says
@@ -319,7 +319,7 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
     });
     ui.push_id("bom-group-children", |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        let response = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("bom.group_children"), &mut d.group_children);
+        let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     });
     if was != (d.top, d.by_definition, d.group_children) {
@@ -334,7 +334,7 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     d.reconcile_pick(rows);
     ui.separator();
     table(ui, d, rows);
-    let summary = solidcraft_ui_text::format("bom.summary", &[("rows", &rows.len().to_string()), ("placed", &text(&bom, "total_occurrences"))]);
+    let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
     d.picked.and_then(|i| rows.get(i)).cloned()
 }
@@ -352,12 +352,12 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
     }
     let columns = vec![
-        ui_kit::Column::new(solidcraft_ui_text::tr("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)),
+        ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)),
         ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)),
         ui_kit::Column::new("Description", 1.0).flex().min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4),
-        ui_kit::Column::new(solidcraft_ui_text::tr("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)),
-        ui_kit::Column::new(solidcraft_ui_text::tr("bom.column.revision"), 0.0),
-        ui_kit::Column::new(solidcraft_ui_text::tr("bom.column.definition"), 0.0),
+        ui_kit::Column::new(tr!("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)),
+        ui_kit::Column::new(tr!("bom.column.revision"), 0.0),
+        ui_kit::Column::new(tr!("bom.column.definition"), 0.0),
         ui_kit::Column::new("Material", 0.0),
         ui_kit::Column::new("Finish", 0.0),
     ];
@@ -379,7 +379,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     };
     ui.scope(|ui| {
         ui.set_max_width(available.min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
-        ui_kit::table_custom(ui, "bom", &columns, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+        ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
             table.headers(ui, |_, _| false);
             for (i, row) in rows.iter().enumerate() {
                 let picked = d.picked == Some(i);
