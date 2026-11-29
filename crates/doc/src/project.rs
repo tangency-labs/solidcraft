@@ -1323,15 +1323,17 @@ fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[Stri
     if held.len() < 2 {
         return (geom, names.to_vec(), Vec::new());
     }
-    let ends: Vec<Vec2> = held.iter().flat_map(|(_, e)| *e).collect();
     let named = names.len() == geom.len();
     let mut out = Vec::with_capacity(geom.len());
     let mut out_names = Vec::with_capacity(names.len());
     let mut pieces_of = Vec::new();
     for (i, g) in geom.into_iter().enumerate() {
         let name = names.get(i).cloned().unwrap_or_default();
+        // Only the held pieces of this edge (by its name) cut it: another edge's end near one
+        // of its knots is no place to cut it.
+        let ends: Vec<Vec2> = held.iter().filter(|(k, _)| !name.is_empty() && held_names.get(*k) == Some(&name)).flat_map(|(_, e)| *e).collect();
         let cut = match &g {
-            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } => {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } if ends.len() >= 4 => {
                 let spline = solidcraft_kernel::projection::PlanarSpline {
                     degree: usize::from(*degree),
                     knots: n.knots.clone(),
