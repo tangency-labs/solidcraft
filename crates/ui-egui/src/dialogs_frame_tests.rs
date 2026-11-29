@@ -3177,6 +3177,39 @@ fn an_edge_of_a_member_is_the_member() {
     assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
 }
 
+/// A curved face picked as a target is `{surface}`, a body that isn't a member `{body}`; a flat
+/// face is still a plane.
+#[test]
+fn a_curved_face_or_a_body_target_copes_the_member() {
+    let mut app = post_and_rail();
+    app.run("solid.cylinder", json!({"radius": 50, "height": 200, "base": [450, 0, -100], "body_name": "Pin"})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let st = app.session.world_state().unwrap();
+    let pin = st.body("Pin").unwrap();
+    let faces = pin.body.faces(0.01).unwrap();
+    let side = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
+    let top = faces.iter().find(|f| f.plane_normal.is_some()).unwrap();
+    let at = solidcore_record::Vec3::new(400.0, 0.0, 0.0);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: side.index, point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"surface": {"face": [400.0, 0.0, 0.0]}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"body": "Pin"}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: top.index, point: top.centroid }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1["to"][0]["plane"].is_object(), "{}", c[0].1);
+    // Coped to the pin's side, the rail ends on it; Edit Feature shows the body pick again.
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::Body { name: "Pin".into() }]);
+}
+
 #[test]
 fn a_changed_member_face_target_follows_its_actual_face() {
     let mut app = post_and_rail();
