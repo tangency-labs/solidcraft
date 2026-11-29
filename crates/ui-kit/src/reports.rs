@@ -165,12 +165,12 @@ pub fn report_card(
                         let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
                         let delete = crate::button_at(ui, "delete", rect, "", crate::Button::Normal);
                         crate::icons::paint_ink(ui.painter(), rect.shrink(t.form_icon_inset), "delete", t.form_error);
-                        let label = solidcraft_ui_text::tr("ui.delete");
+                        let label = solidcraft_ui_text::tr_by_id("ui.delete");
                         delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
                         actions(ReportCardAction::Delete, &delete);
                         solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:delete"), delete.rect);
                         delete.backing_on_hover_text(label);
-                        let report = crate::icon_label_button(ui, solidcraft_ui_text::tr("ui.crash_card.report"), "bug_report", true, false);
+                        let report = crate::icon_label_button(ui, solidcraft_ui_text::tr_by_id("ui.crash_card.report"), "bug_report", true, false);
                         actions(ReportCardAction::Report, &report);
                         solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:report"), report.rect);
                         let (rect, response) =
@@ -253,7 +253,7 @@ pub fn report_card(
                                     let copy_path = crate::StageBar::icon_action(ui, "copy", copy_path_label);
                                     actions(ReportCardAction::CopyPath, &copy_path);
                                     solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:copy"), copy_path.rect);
-                                    let copy = crate::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr("ui.crash_card.copy_details"));
+                                    let copy = crate::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_by_id("ui.crash_card.copy_details"));
                                     solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:copy_details"), copy.rect);
                                     if copy.clicked() {
                                         ui.ctx().copy_text(details.code.to_owned());

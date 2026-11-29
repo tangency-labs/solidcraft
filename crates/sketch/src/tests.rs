@@ -276,6 +276,35 @@ fn zero_length_keeps_the_line_constrained() {
 }
 
 #[test]
+fn equal_circles_tangent_to_parallel_lines_keep_their_freedom() {
+    for length in [4.0, 40.0, 400.0, 4000.0] {
+        let mut sk = Sketch::new();
+        let start = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let a = sk.add_line(v(0.0, 0.0), v(length, 0.0), Some(start), None, None).unwrap();
+        let b = sk.add_line(v(0.0, 10.0), v(length, 10.5), None, None, None).unwrap();
+        let c = sk.add_circle(v(length * 0.25, 5.0), 4.8, None, None).unwrap();
+        let d = sk.add_circle(v(length * 0.75, 5.3), 4.5, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Parallel { a, b }, None).unwrap();
+        for circle in [c, d] {
+            for line in [a, b] {
+                sk.add_constraint(ConstraintKind::Tangent { a: circle, b: line }, None).unwrap();
+            }
+        }
+        let before = solve(&mut sk);
+        assert!(before.ok(), "{length} mm: {before:?}");
+        assert_eq!(before.dof, 7, "{length} mm before Equal");
+
+        let equal = sk.add_constraint(ConstraintKind::Equal { a: c, b: d }, None).unwrap();
+        let after = solve(&mut sk);
+        assert!(after.ok(), "{length} mm: {after:?}");
+        assert_eq!(after.dof, before.dof, "{length} mm after Equal");
+        assert_eq!(after.redundant, vec![equal], "{length} mm");
+        assert_eq!(determined_by(&sk, 6), vec![1, 2, 3, 4, 5], "{length} mm");
+    }
+}
+
+#[test]
 fn under_constrained_reports_dof() {
     let mut sk = Sketch::new();
     let l = sk.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
@@ -3671,4 +3700,95 @@ fn a_thin_region_touching_an_outline_at_one_corner_stays_a_region() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - thin).abs() < 1e-10, "{areas:?}");
     assert!((areas[1] - (100.0 - thin)).abs() < 1e-9, "{areas:?}");
+}
+
+/// #21119: the radius of an arc that lies on the chord of its ends is at a turning point: it
+/// does not change, to first order, when the centre moves off the chord. A radius dimension on
+/// such an arc drives the sketch all the same: it takes the centre's last freedom, and the
+/// sketch is fully constrained.
+#[test]
+fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!("the line") };
+    let arc = sk.add_arc(v(10.0, 0.0), v(20.0, 0.0), v(0.0, 0.0), [None, None, None], None).unwrap();
+    let CurveKind::Arc { c, a: start, b: end } = sk.curves[arc].kind else { panic!("the arc") };
+    sk.add_constraint(Coincident { p: b, q: start }, None).unwrap();
+    sk.add_constraint(Coincident { p: a, q: end }, None).unwrap();
+    sk.add_constraint(Horizontal { l }, None).unwrap();
+    sk.add_constraint(Length { l, value: 20.0 }, None).unwrap();
+    // The half circle: the line's place and the centre's height are free.
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 3, "{rep:?}");
+    // A radius dimension on it drives: the centre cannot keep another radius on its chord.
+    sk.add_constraint(Radius { c: arc, value: 10.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+    // The half circle did not move.
+    assert_eq!(sk.points[c].pos, v(10.0, 0.0), "the centre left the chord");
+    // Another radius moves the centre off the chord: the solver has a direction to move it in.
+    if let Some(k) = sk.constraints.last_mut() {
+        k.kind.set_value(12.0);
+    }
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    let radius = sk.radius(arc).unwrap();
+    assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
+    assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
+}
+
+// Every editor spline representation must keep the loader's handle invariant, including
+// deleting the third of six tangent lines from the reported layout (#24089).
+#[test]
+fn spline_variants_round_trip_after_deleting_guides_and_points() {
+    for (control, periodic, with_handles) in [(false, false, false), (false, false, true), (false, true, true), (true, false, false)] {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0), v(20.0, 18.0), v(3.0, 15.0)]
+            .into_iter()
+            .map(|p| sk.add_point(p, None).unwrap())
+            .collect();
+        if periodic {
+            pts.push(pts[0]);
+        }
+        let spline = sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
+        if with_handles {
+            sk.add_spline_handles(spline).unwrap();
+        } else if control {
+            sk.add_spline_control_polygon(spline).unwrap();
+        }
+        let round_trip = |sk: &Sketch| {
+            sk.validate_spline_handles().unwrap();
+            let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+            back.validate_spline_handles().unwrap();
+            assert_eq!(back.curves.len(), sk.curves.len());
+        };
+        round_trip(&sk);
+        if with_handles || control {
+            let guides: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| c.spline_guide_owner() == Some("s1")).map(|(i, _)| i).collect();
+            let mut deleted = sk.clone();
+            deleted.remove_curves(&[guides[2]]);
+            round_trip(&deleted);
+            let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
+            assert!(matches!(&parent.kind, CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
+        }
+        for handle in [false, true] {
+            let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
+            let point = if handle {
+                let Some(point) = handles.get(2) else { continue };
+                *point
+            } else {
+                pts[2]
+            };
+            let mut deleted = sk.clone();
+            deleted.remove_points(&[point]);
+            round_trip(&deleted);
+            assert!(deleted.curve_index("s1").is_none());
+        }
+    }
 }

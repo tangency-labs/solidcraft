@@ -157,7 +157,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
                 sketch: None,
                 region: None,
                 caps: [None, Some(format!("face:{cap}"))],
-                cap_synonyms: [None, None],
+                cap_synonyms: Default::default(),
                 thin: None,
             };
             let tool = roles.tool(tool, None).rebuilt(feature);
@@ -182,10 +182,13 @@ struct Found {
     name: String,
 }
 
-/// What a trim cuts to: a side of a member, or a plane.
+/// What a trim cuts to: a side of a member, a plane, a point or a line (its point and unit
+/// direction).
 enum Tool {
     Member { at: Found, side: Option<Side> },
     Plane(Plane),
+    Point(Vec3),
+    Line(Vec3, Vec3),
 }
 
 /// Evaluate a `FrameTrim` feature: rebuild each member with the end that meets each target moved
@@ -209,13 +212,38 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     }
     // Each member feature laid out once.
     let mut layouts: BTreeMap<u64, Layout> = BTreeMap::new();
-    let tools = to
-        .iter()
-        .map(|t| match t {
-            TrimTarget::Member { member, side } => Ok(Tool::Member { at: find(doc, vals, f, st, &mut layouts, member)?, side: *side }),
-            TrimTarget::Plane { plane } => Ok(Tool::Plane(target_plane(doc, vals, f, st, plane, warning)?)),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Points and lines are found as a Frame Member's pairs find theirs: in this feature's frame.
+    let refs = to.iter().any(|t| matches!(t, TrimTarget::Point { .. } | TrimTarget::Line { .. }));
+    // In a block: the state they are found in borrows the model, which the members are then built into.
+    let tools = {
+        let cst = if refs { Some(crate::eval::construction_state(doc, st, f.component)?) } else { None };
+        let ctx = cst.as_ref().map(|cst| crate::construct::Ctx { doc, vals, st: cst, depth: 0, component: f.component });
+        to.iter()
+            .map(|t| match t {
+                TrimTarget::Member { member, side } => Ok(Tool::Member { at: find(doc, vals, f, st, &mut layouts, member)?, side: *side }),
+                TrimTarget::Plane { plane } => Ok(Tool::Plane(target_plane(doc, vals, f, st, plane, warning)?)),
+                TrimTarget::Point { point } => {
+                    let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
+                    let q = crate::construct::point(ctx, &point.0).map_err(|e| DocError::Invalid(format!("the point to trim to is gone ({e})")))?;
+                    if !q.is_finite() {
+                        return Err(DocError::Invalid("the point to trim to is not a finite point".into()));
+                    }
+                    Ok(Tool::Point(q))
+                }
+                TrimTarget::Line { line } => {
+                    let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
+                    // A round edge would give its axis: only a straight one is a line.
+                    if matches!(line.0, crate::construct::GeoRef::Edge { .. }) {
+                        crate::construct::straight_direction(doc, vals, ctx.st, &line.0)
+                            .map_err(|e| DocError::Invalid(format!("the edge to trim to is not a straight line ({e})")))?;
+                    }
+                    let (at, along) =
+                        crate::construct::line(ctx, &line.0).map_err(|e| DocError::Invalid(format!("the line to trim to is gone ({e})")))?;
+                    Ok(Tool::Line(at, along))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
     let mut seen = HashSet::new();
     for r in members {
         if !seen.insert(r) {
@@ -242,6 +270,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Target::Member { member: &tm.member, ends: &tr.ends, side: side.map(side_choice) }
                 }
                 Tool::Plane(pl) => Target::Plane(pl),
+                Tool::Point(at) => Target::Point(*at),
+                Tool::Line(at, along) => Target::Line { at: *at, along: *along },
             });
         }
         let cuts = solidcraft_kernel::trim_member(&laid.member, &rec.ends, end_choice(*end), &targets, gap).map_err(|why| match why {
@@ -251,6 +281,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
                 }
                 (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
+                (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
+                    DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
+                }
                 (_, why) => refused(&rec.line, why),
             },
             TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(

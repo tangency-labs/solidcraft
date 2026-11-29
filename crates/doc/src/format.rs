@@ -620,7 +620,7 @@ pub fn says_newer(text: &str) -> bool {
 /// The checks of a design's JSON that need nothing outside the part of it they are given.
 pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> {
     validate_top_level_counts(v)?;
-    check_design_numbers(v)?;
+    check_design_numbers(v, true)?;
     crate::config::validate_rules_json(v)?;
     crate::config::validate_styles_json(v)?;
     crate::face_anchor::validate_face_anchors_json(v)?;
@@ -631,6 +631,134 @@ pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> 
     validate_sketch_sizes(v)?;
     crate::format_offsets::validate_raw(v)?;
     validate_wires(v, version)
+}
+
+/// Restore display guides without changing tangent points. A failed candidate loses only
+/// its tangent data; the normal validators still check the remaining sketch strictly.
+pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    use std::collections::{BTreeMap, BTreeSet};
+    let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
+    let mut orphaned = 0;
+    for curve in &mut sketch.curves {
+        let mut orphan = false;
+        for owner in [&mut curve.spline_handle_of, &mut curve.spline_control_polygon_of] {
+            if owner.as_ref().is_some_and(|id| !splines.contains(id)) {
+                *owner = None;
+                orphan = true;
+            }
+        }
+        if orphan {
+            curve.construction = true;
+            orphaned += 1;
+        }
+    }
+    let mut guides = BTreeMap::<String, Vec<usize>>::new();
+    let mut pairs = BTreeMap::<String, BTreeSet<(usize, usize)>>::new();
+    for (i, curve) in sketch.curves.iter().enumerate() {
+        if let Some(owner) = curve.spline_guide_owner() {
+            guides.entry(owner.to_owned()).or_default().push(i);
+            if let CurveKind::Line { a, b } = curve.kind {
+                pairs.entry(owner.to_owned()).or_default().insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    if orphaned > 0 {
+        let noun = if orphaned == 1 { "line belonged to no spline; it was" } else { "lines belonged to no spline; they were" };
+        notes.push(format!("{orphaned} tangent {noun} kept as a construction line"));
+    }
+    let guide_snapshot: BTreeMap<_, Vec<_>> =
+        guides.iter().map(|(id, indices)| (id.clone(), indices.iter().filter_map(|i| sketch.curves.get(*i).cloned()).collect())).collect();
+    let original_count = sketch.curves.len();
+    let mut work = 0usize;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for spline in &mut sketch.curves {
+        let CurveKind::Spline { pts, handles, control, .. } = &spline.kind else { continue };
+        let indices = guides.get(&spline.id).map_or(&[][..], Vec::as_slice);
+        if *control || (handles.is_empty() && indices.is_empty()) {
+            continue;
+        }
+        // Only splines the repair works on count, so a large design that loads today still loads.
+        work = work.saturating_add(pts.len()).saturating_add(handles.len()).saturating_add(indices.len());
+        if work > 1_000_000 {
+            return Err(DocError::Invalid("spline handle repair exceeds the 1000000 work budget".into()));
+        }
+        // Only local points and guides are copied. Map indices in sorted order, retaining
+        // invalid references as out-of-range indices for the ordinary validator to reject.
+        let mut candidate = Sketch::new();
+        let mut local = BTreeMap::new();
+        for point in pts.iter().chain(handles) {
+            if let Some(p) = sketch.points.get(*point) {
+                let next = local.len();
+                if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(*point) {
+                    entry.insert(next);
+                    candidate.points.push(p.clone());
+                }
+            }
+        }
+        let map = |p| local.get(&p).copied().unwrap_or(usize::MAX);
+        let mut curve = spline.clone();
+        curve.kind.map_points(&map);
+        candidate.curves.push(curve);
+        // Guides are populated below from the immutable snapshot, not the whole sketch.
+        let snapshot = guide_snapshot.get(&spline.id).map_or(&[][..], Vec::as_slice);
+        for guide in snapshot {
+            let mut guide = guide.clone();
+            guide.kind.map_points(&map);
+            candidate.curves.push(guide);
+        }
+        let start = added.len();
+        let mut line_template = spline.clone();
+        line_template.kind = CurveKind::Line { a: 0, b: 0 };
+        line_template.reversed = false;
+        line_template.link = None;
+        line_template.centerline = false;
+        line_template.fixed = false;
+        line_template.infinite = false;
+        for (&a, &b) in pts.iter().zip(handles) {
+            if !pairs.get(&spline.id).is_some_and(|pairs| pairs.contains(&(a.min(b), a.max(b)))) {
+                let mut line = line_template.clone();
+                line.kind = CurveKind::Line { a, b };
+                line.id = String::new();
+                line.construction = true;
+                line.spline_handle_of = Some(spline.id.clone());
+                line.spline_control_polygon_of = None;
+                let mut local_line = line.clone();
+                local_line.kind.map_points(&map);
+                candidate.curves.push(local_line);
+                added.push(line);
+            }
+        }
+        if candidate.validate_spline_handles().is_ok() && original_count.saturating_add(added.len()) <= solidcraft_sketch::CEILING_CURVES {
+            let count = added.len() - start;
+            if count > 0 {
+                let noun = if count == 1 { "line; it was" } else { "lines; they were" };
+                notes.push(format!("spline {} was missing {count} tangent {noun} restored", spline.id));
+            }
+        } else {
+            added.truncate(start);
+            removed.extend(indices.iter().copied());
+            if let CurveKind::Spline { handles, .. } = &mut spline.kind {
+                handles.clear();
+            }
+            notes.push(format!(
+                "spline {} had invalid tangent handles; its handles and tangent lines were removed, leaving a fit-point spline",
+                spline.id
+            ));
+        }
+    }
+    // Reserve against all original identities, even those about to be removed.
+    let ids = sketch.fresh_ids_on_load("h", added.len()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    for (curve, id) in added.iter_mut().zip(ids) {
+        curve.id = id;
+    }
+    if !removed.is_empty() {
+        sketch.drop_guides_on_load(&removed);
+    }
+    sketch.curves.extend(added);
+    Ok(notes)
 }
 
 /// Bound top-level record lists before format upgrades run, so crafted older designs with
@@ -774,6 +902,16 @@ pub(crate) fn decode(
             return Err(DocError::Invalid(format!("damaged design: joint `{}` has an out-of-range base value", j.name)));
         }
     }
+    for study in &d.assembly.studies {
+        for key in &study.keys {
+            if key.exprs.len() > key.points.len() {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));
+            }
+            if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
+            }
+        }
+    }
     if !all_unique(d.features.iter().map(|f| f.id))
         || !all_unique(d.components.iter().map(|c| c.id))
         || !all_unique(d.occurrences.iter().map(|o| o.id))
@@ -789,6 +927,13 @@ pub(crate) fn decode(
             && sketch.validate_wires().is_ok()
         {
             sketch.prune_wire_constraints();
+        }
+    }
+    for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_spline_handles(sketch)? {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
         }
     }
     for feature in &d.features {
@@ -863,12 +1008,40 @@ pub(crate) fn decode(
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
+    mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, &unit_words)?;
+    for drawing in &drawings {
+        d.load_warnings.extend(drawing.load_warnings.iter().cloned());
+    }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
+/// hand-edited or generated file may leave keys out or `next_plate_key` stale. Runs on every load,
+/// not as a format step. A keyless pick takes the next key in list order, tab plates first, and
+/// `next_plate_key` ends one past the largest key, so no key is handed out twice. Duplicate keys
+/// are left for the rebuild to report.
+fn mint_plate_keys(d: &mut Document) -> Result<()> {
+    let exhausted = || DocError::Invalid("damaged design: the plate key space of a tab and slot is exhausted".into());
+    for feature in &mut d.features {
+        let crate::FeatureKind::TabSlot { tab_plates, slot_plates, next_plate_key, .. } = &mut feature.kind else { continue };
+        let largest = tab_plates.iter().chain(slot_plates.iter()).filter_map(|p| p.key).max();
+        let mut next = match largest {
+            Some(k) => k.checked_add(1).ok_or_else(exhausted)?,
+            None => 1,
+        }
+        .max(*next_plate_key);
+        for pick in tab_plates.iter_mut().chain(slot_plates.iter_mut()).filter(|p| p.key.is_none()) {
+            pick.key = Some(next);
+            next = next.checked_add(1).ok_or_else(exhausted)?;
+        }
+        *next_plate_key = next;
+    }
+    Ok(())
 }
 
 /// Take a plain JSON design's drawings out of its JSON and read each, before the design's own
@@ -1357,11 +1530,25 @@ pub const MAX_REAL: f64 = 1e9;
 /// Every number the design itself holds is in range ([`check_numbers`]). `metadata` is left
 /// alone: it is other tools' data, kept as it is and never read as a number (#1015); parsing
 /// already bounds its nesting. Engineering SI constants have their own bounded admission
-/// (e.g. E in Pa): only the exact root user-material card field bypasses the coordinate bound.
-fn check_design_numbers(v: &Value) -> Result<()> {
+/// (e.g. E in Pa) and legacy screen widths have their own checks at their exact file paths.
+fn check_design_numbers(v: &Value, raw: bool) -> Result<()> {
     let Some(root) = v.as_object() else { return check_numbers(v, "design", 0) };
     for (key, value) in root {
         if key == "metadata" {
+            continue;
+        }
+        if raw
+            && key == "features"
+            && let Some(features) = value.as_array()
+        {
+            let width_path = &[Some("sketch"), Some("wires"), None, Some("ink_width")];
+            for feature in features {
+                if feature.get("type").and_then(Value::as_str) == Some("sketch") {
+                    check_numbers_with_legacy_width(feature, 2, width_path)?;
+                } else {
+                    check_numbers(feature, "design", 2)?;
+                }
+            }
             continue;
         }
         if key != "user_materials" {
@@ -1391,6 +1578,20 @@ fn check_design_numbers(v: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Follow the path to a legacy screen width (`None` walks array entries). Only a finite number
+/// at the exact path may pass the coordinate limit. The migration converts it to a bounded
+/// physical diameter before the typed design is checked.
+fn check_numbers_with_legacy_width(value: &Value, depth: usize, path: &[Option<&str>]) -> Result<()> {
+    match (value, path) {
+        (Value::Array(items), [None, rest @ ..]) => items.iter().try_for_each(|item| check_numbers_with_legacy_width(item, depth + 1, rest)),
+        (Value::Object(fields), [Some(key), rest @ ..]) => fields.iter().try_for_each(|(name, field)| {
+            if name.as_str() == *key { check_numbers_with_legacy_width(field, depth + 1, rest) } else { check_numbers(field, "design", depth + 1) }
+        }),
+        (Value::Number(width), []) if width.as_f64().is_some_and(f64::is_finite) => Ok(()),
+        _ => check_numbers(value, "design", depth),
+    }
+}
+
 /// The range check again, on the typed design: an integer such as `9223372036854775808` passes
 /// [`check_numbers`] in the file (ids and counters are integers and may be large), but once it
 /// lands in a coordinate or size it is a float, and floats are written as floats. Integer fields
@@ -1398,7 +1599,7 @@ fn check_design_numbers(v: &Value) -> Result<()> {
 /// what is checked, not its name.
 fn check_typed_numbers(d: &Document) -> Result<()> {
     let typed = serde_json::to_value(d).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    check_design_numbers(&typed)
+    check_design_numbers(&typed, false)
 }
 
 /// Every non-integer number in a `noun`'s file, outside separately validated engineering cards,
@@ -1435,6 +1636,156 @@ fn normalise(d: &mut Document, unit_words: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
+
+    fn tangent_line_fixture() -> (Document, solidcraft_sketch::Sketch) {
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut sketch = Sketch::new();
+        // Keep the issue's point ordering and line orientation, using synthetic coordinates.
+        for n in 1..=15 {
+            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+        }
+        sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![9, 8, 3, 4, 5, 6],
+                    handles: vec![10, 11, 15, 12, 13, 14],
+                    degree: 3,
+                    control: false,
+                    periodic: false,
+                    nurbs: None,
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        for (n, a, b) in [(1, 9, 10), (2, 8, 11), (3, 3, 15), (4, 4, 12), (5, 5, 13), (6, 14, 6)] {
+            let line = sketch.add_line_pts(a, b, Some(&format!("h{n}"))).unwrap();
+            sketch.curves[line].construction = true;
+            sketch.curves[line].spline_handle_of = Some("s1".into());
+        }
+        let mut doc = Document::new("Tangent repair");
+        doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sketch.clone() }, Some("Sketch3"))
+            .unwrap();
+        (doc, sketch)
+    }
+
+    #[test]
+    fn loading_restores_a_missing_spline_tangent_line_without_changing_the_curve() {
+        use solidcraft_sketch::CurveKind;
+        let (doc, expected) = tangent_line_fixture();
+        let mut json = serde_json::to_value(doc).unwrap();
+        json["features"][0]["sketch"]["curves"].as_array_mut().unwrap().retain(|c| c["id"] != "h3");
+        let loaded = read(&json.to_string()).unwrap();
+        assert_eq!(loaded.load_warnings, ["Sketch3: spline s1 was missing 1 tangent line; it was restored"]);
+        let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+        sketch.validate_spline_handles().unwrap();
+        assert!(
+            sketch
+                .curves
+                .iter()
+                .any(|c| c.construction && c.spline_handle_of.as_deref() == Some("s1") && matches!(c.kind, CurveKind::Line { a: 3, b: 15 }))
+        );
+        let sample = |sketch: &solidcraft_sketch::Sketch, t| {
+            let CurveKind::Spline { pts, handles, .. } = &sketch.curves[0].kind else { panic!("spline") };
+            let pts: Vec<_> = pts.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            let handles: Vec<_> = handles.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            solidcraft_sketch::spline_point_with_handles(&pts, &handles, false, t)
+        };
+        for n in 0..=100 {
+            assert_eq!(sample(sketch, n as f64 / 100.0), sample(&expected, n as f64 / 100.0));
+        }
+        assert!(read(&serde_json::to_string(&loaded).unwrap()).unwrap().load_warnings.is_empty());
+    }
+
+    #[test]
+    fn repair_multiple_splines_and_surviving_guides() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let mut second = sketch.curves[0].clone();
+        second.id = "s2".into();
+        sketch.curves.push(second);
+        sketch.curves.retain(|c| c.id != "h1" && c.id != "h3");
+        let surviving = sketch.curves.iter().find(|c| c.id == "h2").unwrap().clone();
+        let constraint = sketch.add_constraint(solidcraft_sketch::ConstraintKind::Horizontal { l: 1 }, None).unwrap();
+        let notes = repair_spline_handles(&mut sketch).unwrap();
+        assert_eq!(notes.len(), 2);
+        sketch.validate_spline_handles().unwrap();
+        assert!(sketch.curves.contains(&surviving));
+        assert!(sketch.constraints.iter().any(|c| c.id == constraint));
+        let ids: std::collections::BTreeSet<_> = sketch.curves.iter().map(|c| &c.id).collect();
+        assert_eq!(ids.len(), sketch.curves.len());
+    }
+
+    #[test]
+    fn repair_periodic_and_orphan_guides() {
+        let (_, mut sketch) = tangent_line_fixture();
+        if let solidcraft_sketch::CurveKind::Spline { pts, periodic, .. } = &mut sketch.curves[0].kind {
+            pts.push(pts[0]);
+            *periodic = true;
+        }
+        sketch.curves.retain(|c| c.id != "h3");
+        let mut orphan = sketch.curves[1].clone();
+        orphan.id = "orphan".into();
+        orphan.spline_handle_of = Some("missing".into());
+        sketch.curves.push(orphan);
+        let notes = repair_spline_handles(&mut sketch).unwrap();
+        assert_eq!(notes.len(), 2);
+        sketch.validate_spline_handles().unwrap();
+        let orphan = sketch.curves.iter().find(|c| c.id == "orphan").unwrap();
+        assert!(orphan.construction && orphan.spline_guide_owner().is_none());
+    }
+
+    #[test]
+    fn repair_twenty_thousand_small_splines() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let template = sketch.curves.clone();
+        sketch.curves.clear();
+        for n in 0..20_000 {
+            let owner = format!("s{n}");
+            for (i, curve) in template.iter().enumerate() {
+                if i == 3 {
+                    continue;
+                }
+                let mut curve = curve.clone();
+                curve.id = if i == 0 { owner.clone() } else { format!("guide{n}_{i}") };
+                if i != 0 {
+                    curve.spline_handle_of = Some(owner.clone());
+                }
+                sketch.curves.push(curve);
+            }
+        }
+        assert_eq!(repair_spline_handles(&mut sketch).unwrap().len(), 20_000);
+        sketch.validate_spline_handles().unwrap();
+    }
+
+    #[test]
+    fn newer_file_save_keeps_repairs_and_unknown_curve_fields() {
+        let (doc, _) = tangent_line_fixture();
+        let mut raw = serde_json::to_value(doc).unwrap();
+        raw["format"] = serde_json::json!(DESIGN.format_string(u32::MAX));
+        let curves = raw["features"][0]["sketch"]["curves"].as_array_mut().unwrap();
+        curves.retain(|c| c["id"] != "h3");
+        curves[0]["future_field"] = serde_json::json!(42);
+        let loaded = read(&raw.to_string()).unwrap();
+        let mut saved = serde_json::to_value(&loaded).unwrap();
+        crate::newer_file::restore(&loaded, &mut saved);
+        let reloaded = read(&saved.to_string()).unwrap();
+        assert!(reloaded.load_warnings.is_empty());
+        assert_eq!(saved["features"][0]["sketch"]["curves"][0]["future_field"], 42);
+    }
+
+    #[test]
+    fn loading_discards_unrepairable_spline_handles() {
+        let (doc, _) = tangent_line_fixture();
+        for handles in [vec![10, 11, 99, 12, 13, 14], vec![10, 11, 10, 12, 13, 14], vec![10, 11]] {
+            let mut json = serde_json::to_value(&doc).unwrap();
+            json["features"][0]["sketch"]["curves"][0]["handles"] = serde_json::json!(handles);
+            let loaded = read(&json.to_string()).unwrap();
+            assert!(loaded.load_warnings[0].starts_with("Sketch3: spline s1 had invalid tangent handles"));
+            let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+            sketch.validate_spline_handles().unwrap();
+            assert!(matches!(&sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(sketch.curves.iter().all(|c| c.spline_handle_of.is_none()));
+        }
+    }
 
     #[test]
     fn captured_sketch_reference_placements_reject_damaged_metadata() {
@@ -2144,6 +2495,54 @@ mod tests {
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
     }
 
+    #[test]
+    fn opens_strokes_from_the_standalone_grease_pencil_patch() {
+        use solidcore_record::Vec3;
+        use solidcraft_sketch::{Sketch, WireSpace};
+
+        let mut document = Document::new("Studio notes");
+        let mut sketch = Sketch::new();
+        let points = [Vec3::ZERO, Vec3::X];
+        sketch.add_drawn_wire_in(&points, WireSpace::Component).unwrap();
+        sketch.view.three_d = true;
+        let plane = crate::PlaneRef::Origin { name: "XY".into() };
+        let id = document.add_feature(crate::FeatureKind::Sketch { plane, sketch }, Some("SketchGP1")).unwrap();
+        let mut file: Value = serde_json::from_str(&document.to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        // An early patch saved widths in screen points.
+        file["format_pending"] = serde_json::json!(["grease-pencil-width"]);
+        file["features"][0]["sketch"]["wires"][0]["ink_width"] = Value::from(8.0);
+        let opened = read(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_none());
+        assert_eq!(opened.sketch(id).unwrap().wires[0].ink_diameter, Some(1.0));
+        for (width, diameter) in [(1e-10, 1e-9), (1e11, 1e9)] {
+            file["features"][0]["sketch"]["wires"][0]["ink_width"] = Value::from(width);
+            let opened = read(&file.to_string()).unwrap();
+            assert_eq!(opened.sketch(id).unwrap().wires[0].ink_diameter, Some(diameter));
+        }
+        for (path, out_of_range) in
+            [("/features/0/sketch/ink_width", Value::from(1e11)), ("/features/0/sketch/wires/0/ink_width", serde_json::json!({"nested": 1e11}))]
+        {
+            let mut damaged = file.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            damaged.pointer_mut(parent).unwrap()[key] = out_of_range;
+            assert!(read(&damaged.to_string()).unwrap_err().to_string().contains("out of range"));
+        }
+
+        // The next patch added a physical diameter and color. An old screen width
+        // alongside the diameter must not override it.
+        file["format_pending"] = serde_json::json!(["grease-pencil-color", "grease-pencil-diameter", "grease-pencil-width"]);
+        let wire = &mut file["features"][0]["sketch"]["wires"][0];
+        wire["ink_diameter"] = Value::from(2.0);
+        wire["ink_color"] = serde_json::json!([235, 64, 65]);
+        let opened = read(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_none());
+        let wire = &opened.sketch(id).unwrap().wires[0];
+        assert_eq!(wire.ink_diameter, Some(2.0));
+        assert_eq!(wire.ink_color, Some([235, 64, 65]));
+        assert_eq!(wire.fit, points);
+    }
+
     /// 24 added the corner relief of an edge flange: a no-op step carries a 23 design up, a flange
     /// without a relief of its own saves as before, and one with it is saved under 24 and kept.
     #[test]
@@ -2162,6 +2561,10 @@ mod tests {
             bend_relief_shape: None,
             corners: Vec::new(),
             offset: None,
+            start_setback: None,
+            end_setback: None,
+            start_extension: None,
+            end_extension: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -2372,6 +2775,8 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: Some("0 deg".into()),
                         taper2: None,
                         corner: Default::default(),
@@ -2730,6 +3135,76 @@ mod tests {
         assert!(said.not_understood.iter().any(|what| what.contains("configs")), "{:?}", said.not_understood);
         let saved: Value = serde_json::from_str(&opened.to_json()).unwrap();
         assert_eq!(saved["configs"], value["configs"], "kept for the build that reads them");
+    }
+
+    #[test]
+    fn configuration_joint_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        use crate::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+        let mut d = Document::new("configured joint");
+        let joint_id = d.allocate_id().unwrap();
+        let origin = Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        d.assembly.joints.push(Joint {
+            id: joint_id,
+            name: "Angle1".into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(0, origin.clone()),
+            b: JointOrigin::new(1, origin),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+        d.configs.columns = vec![Column::SuppressJoint(joint_id)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Free").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.joint(joint_id).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    #[test]
+    fn configuration_folder_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        let mut d = Document::new("folder suppression");
+        let feature = d
+            .add_feature(
+                crate::FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    centred: false,
+                },
+                Some("Box1"),
+            )
+            .unwrap();
+        let group = d.allocate_id().unwrap();
+        d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
+        d.configs.columns = vec![Column::SuppressFolder(group)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Off").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.feature(feature).unwrap().suppressed);
+        assert!(opened.configuration_matches());
     }
 
     #[test]

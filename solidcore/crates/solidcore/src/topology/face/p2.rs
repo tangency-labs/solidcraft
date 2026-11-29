@@ -1568,6 +1568,36 @@ impl QueryBrep for &mut Brep {
 
 /// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
 fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
+    interior_line_points(k, b, f, 0.45, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
+}
+
+/// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
+/// 20 constant-V then 20 constant-U UV lines, each at the fraction `at` of its interval: the
+/// first only when `first_only` (that routine's point). A face no line meets inside gives none.
+///
+/// # Errors
+///
+/// As [`calculate_an_internal_point`], but for a face with no interior interval.
+pub(crate) fn interior_line_samples(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    at: f64,
+) -> Result<Vec<Point3>> {
+    interior_line_points(k, b, f, at, false)
+}
+
+/// [`interior_line_samples`] on `b` (see [`QueryBrep`]).
+fn interior_line_points<B: QueryBrep>(
+    k: &Kernel,
+    b: B,
+    f: FaceId,
+    at: f64,
+    first_only: bool,
+) -> Result<Vec<Point3>> {
     // locals
     let face = b.brep().face(f)?;
     let uv_dom = face.uv_domain;
@@ -1599,6 +1629,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
+    let mut points = Vec::new();
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
@@ -1636,7 +1667,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
                     else {
                         continue;
                     };
-                    let curve_parameter = ivl.interval.evaluate(0.45);
+                    let curve_parameter = ivl.interval.evaluate(at);
                     let Ok(uv3) = uv_crv.evaluate_point(k, curve_parameter) else {
                         continue;
                     };
@@ -1657,14 +1688,17 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
                     let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
                         continue;
                     };
-                    return Ok(p);
+                    points.push(p);
+                    if first_only {
+                        return Ok(points);
+                    }
                 }
             }
         }
     }
 
-    // arrive here when no curve classify to face
-    Err(SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
+    // arrive here when no curve classify to face: none
+    Ok(points)
 }
 
 /// The result of [`points_in_face`].

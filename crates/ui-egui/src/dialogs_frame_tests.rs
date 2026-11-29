@@ -3115,6 +3115,68 @@ fn a_face_target_is_the_exact_face_picked() {
     assert!(plane["path"].is_array(), "{}", c[0].1);
 }
 
+/// A point picked as a target is `{point}`, a sketch line `{line}`; Edit Feature shows the point
+/// again and keeps the line as saved.
+#[test]
+fn a_point_or_line_target_extends_the_member_to_it() {
+    let mut app = post_and_rail();
+    app.run("construct.point.vertex", json!({"point": {"point": [400, 30, 0]}, "name": "Stop"})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Stops"})).unwrap();
+    app.run("sketch.line", json!({"points": [[450, -50], [450, 50]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.find_feature("Stops").unwrap().id;
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"point": {"construct_point": "Stop"}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"line": {"sketch": sketch, "curve": "l1"}}]), "{}", c[0].1);
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.max.x - 450.0).abs() < 1e-6, "{b:?}");
+
+    // Edit Feature keeps the line as saved; a point shows as its pick.
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &e.kind else { panic!("not a trim") };
+    assert!(e.inputs[1].items.is_empty() && t.keep && t.kept.len() == 1, "{:?}", t.kept);
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    app.run(
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim", "params": {"members": ["Rail"], "to": {"point": {"construct_point": "Stop"}}}}),
+    )
+    .unwrap();
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into() }]);
+
+    // A saved point goes back as the feature saved it, not as the pick that shows it: the
+    // origin of the design here, a fixed point a snap leaves behind.
+    let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into() }, snap.clone())];
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
+}
+
+/// An edge or corner of a member, clicked near or caught in a window, butts the member as its
+/// body or a face does; an edge of any other body is a line.
+#[test]
+fn an_edge_of_a_member_is_the_member() {
+    let mut app = post_and_rail();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let at = solidcore_record::Vec3::new(22.5, 0.0, 22.5);
+    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: at }, Sel::Vertex { body: "Post".into(), point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+}
+
 #[test]
 fn a_changed_member_face_target_follows_its_actual_face() {
     let mut app = post_and_rail();
@@ -3311,7 +3373,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
     h.frames(3);
     let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
     for id in ["ui.gusset.negative", "ui.gusset.center", "ui.gusset.positive"] {
-        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr(id))), "{id}");
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr_by_id(id))), "{id}");
     }
 }
 
