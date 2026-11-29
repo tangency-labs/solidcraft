@@ -10429,4 +10429,78 @@ mod order_dependence_tests {
         }
         assert!(failures.is_empty(), "{failures:#?}");
     }
+
+    /// A cylinder of radius a = 2.655 about the line through the centre of the sphere of
+    /// radius R = 52.5 at polar angle 0.25 in the sphere's seam plane (y = 0) meets the
+    /// sphere in one whole circle, which crosses the seam's half plane (x > 0) at polar angles
+    /// 0.25 ± α, sin α = a / R. The circle starts at one of those two points in either order,
+    /// though the cylinder's own circles start off the seam (its x axis is the y axis): a
+    /// start off the seam left a vertex of its own on a face's rim (a sphere patch thickened
+    /// across its seam, SolidCraft's `thicken_a_sphere_patch_across_its_faces_seam`).
+    #[test]
+    fn a_whole_circle_on_a_sphere_starts_on_its_seam() {
+        let k = Kernel::default();
+        let (r, a, polar) = (52.5f64, 2.655f64, 0.25f64);
+        let dir = Vec3::new(det::sin(polar), 0.0, det::cos(polar));
+        let mut c = Cone::new_cylinder_bounded(
+            Point3::ZERO + dir * (r - 20.0),
+            Vec3::Y,
+            dir.cross(Vec3::Y),
+            a,
+            0.0,
+            360.0,
+            40.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let tube = Surface::from(c);
+        assert_eq!(tube.type_code(), CYLINDER_TYPE);
+        let ball = sphere(&k, r);
+        let alpha = det::asin(a / r);
+        let seam_points = [polar - alpha, polar + alpha]
+            .map(|p| Point3::new(r * det::sin(p), 0.0, r * det::cos(p)));
+        // A loose bound, not a derived one: the hand points and the circle's frame are some
+        // dozens of rounded operations on coordinates below 60 (measured: 1.3e-13).
+        let bound = gamma(64) * 60.0;
+        let (db, dt) = (
+            ball.natural_uv_domain_with_nurb(&k).unwrap(),
+            tube.natural_uv_domain_with_nurb(&k).unwrap(),
+        );
+        let mut failures = Vec::new();
+        for (order, out) in [
+            (
+                "sphere first",
+                ball.global_surface_intersect(&k, &db, &tube, &dt, [false; 2], None, None),
+            ),
+            (
+                "cylinder first",
+                tube.global_surface_intersect(&k, &dt, &ball, &db, [false; 2], None, None),
+            ),
+        ] {
+            let out = out.unwrap();
+            let [curve] = out.curves_3d.as_slice() else {
+                failures.push(format!("{order}: {} curves", out.curves_3d.len()));
+                continue;
+            };
+            assert!(matches!(curve.kind(), CurveKind::Ellipse(_)), "{order}");
+            let ivl = curve.natural_interval();
+            let (start, end) = (
+                curve.evaluate_point(&k, ivl.min()).unwrap(),
+                curve.evaluate_point(&k, ivl.max()).unwrap(),
+            );
+            let off = seam_points
+                .iter()
+                .map(|p| p.distance(start))
+                .fold(f64::INFINITY, f64::min);
+            eprintln!("{order}: start {start:?}, {off:e} from the nearer seam point");
+            if off > bound || start.distance(end) > bound {
+                failures.push(format!(
+                    "{order}: starts at {start:?}, {off:e} from the seam points {seam_points:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }
