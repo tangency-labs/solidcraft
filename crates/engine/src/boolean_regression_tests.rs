@@ -729,11 +729,18 @@ fn neighbour_len() -> usize {
             Some(hwm.saturating_sub(rss).min(HWM_GAP_CAP))
         })
         .unwrap_or(0);
-    (MEMORY_BOUND + gap + NEIGHBOUR_MARGIN) as usize
+    (MEMORY_BOUND + gap.saturating_sub(FREED_NEIGHBOURS.load(std::sync::atomic::Ordering::Relaxed)) + NEIGHBOUR_MARGIN) as usize
 }
+
+/// Bytes of neighbour this process has already written and freed. Each leaves its size in the
+/// peak-minus-resident gap, which the next neighbour must not cover again (it grew to 2.1 GiB).
+static FREED_NEIGHBOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Set in the child process that [`in_own_process`] runs a test in.
 const OWN_PROCESS: &str = "SOLIDCRAFT_TEST_OWN_PROCESS";
+/// Set only by [`in_own_process`], on the children it spawns. A process that has it and cannot
+/// prove it is the child fails instead of spawning again, so the chain stops at depth 1.
+const OWN_PROCESS_DEPTH: &str = "SOLIDCRAFT_TEST_OWN_PROCESS_DEPTH";
 /// The child's line on stdout when its measurement has started ([`OwnProcess::measuring`]).
 const MEASURING: &str = "own process: measuring";
 
@@ -751,8 +758,9 @@ impl OwnProcess {
 }
 
 /// The spawned child: `SOLIDCRAFT_TEST_OWN_PROCESS` is 32 lowercase hex digits and
-/// `solidcraft-own-process-{nonce}` in the temp dir contains exactly `test`. A leaked `1`, an
-/// empty value, the test name or uppercase hex is not a child.
+/// `solidcraft-own-process-{nonce}` in the temp dir holds `{parent pid}\n{test}`, with that pid
+/// this process's parent. A leaked `1`, an empty value, the test name, uppercase hex, or a nonce
+/// whose proof a dead parent left behind is not a child.
 fn is_own_process_child(test: &str) -> bool {
     let Ok(nonce) = std::env::var(OWN_PROCESS) else {
         return false;
@@ -760,7 +768,28 @@ fn is_own_process_child(test: &str) -> bool {
     if nonce.len() != 32 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return false;
     }
-    std::fs::read(own_process_proof_path(&nonce)).is_ok_and(|body| body == test.as_bytes())
+    let Ok(body) = std::fs::read_to_string(own_process_proof_path(&nonce)) else {
+        return false;
+    };
+    let Some((pid, name)) = body.split_once('\n') else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    name == test && parent_pid().is_none_or(|parent| parent == pid)
+}
+
+/// This process's parent where the system says (Unix); `None` elsewhere.
+fn parent_pid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::process::parent_id())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn own_process_proof_path(nonce: &str) -> std::path::PathBuf {
@@ -794,10 +823,12 @@ struct OwnProcessProof {
 }
 
 impl OwnProcessProof {
-    /// Writes exactly `test` (no extra newline). The caller spawns only after this returns.
+    /// Writes `{this pid}\n{test}`. The caller spawns only after this returns.
     fn create(nonce: &str, test: &str) -> Self {
-        let proof = Self { path: own_process_proof_path(nonce) };
-        std::fs::write(&proof.path, test).unwrap();
+        let path = own_process_proof_path(nonce);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let proof = Self { path };
+        std::io::Write::write_all(&mut file, format!("{}\n{test}", std::process::id()).as_bytes()).unwrap();
         proof
     }
 }
@@ -880,18 +911,24 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
     if is_own_process_child(test) {
         return Some(OwnProcess);
     }
+    // Only a spawned child has the depth marker: one that could not prove itself fails here
+    // rather than spawning a child of its own (the chain ran past 8,000 processes).
+    assert!(
+        std::env::var_os(OWN_PROCESS_DEPTH).is_none(),
+        "{test}: this process was started by in_own_process but cannot verify its proof file \
+         {OWN_PROCESS}={:?} in {} (unreadable, missing, or not this parent's); refusing to start another own process",
+        std::env::var(OWN_PROCESS).unwrap_or_default(),
+        std::env::temp_dir().display()
+    );
     let nonce = own_process_nonce();
     let _proof = OwnProcessProof::create(&nonce, test);
-    let mut args = vec!["--exact".to_string(), test.to_string(), "--nocapture".to_string(), "--test-threads=1".to_string()];
-    if std::env::args().any(|arg| arg == "--ignored") {
-        args.push("--ignored".to_string());
-    }
-    if std::env::args().any(|arg| arg == "--include-ignored") {
-        args.push("--include-ignored".to_string());
-    }
+    // `--include-ignored` always: the parent was selected, ignored or not, and `--` keeps the name
+    // from being read as a flag's value. Nothing in the parent's arguments is copied (`--skip
+    // --ignored` has `--ignored` as a value).
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(&args)
+        .args(["--include-ignored", "--exact", "--nocapture", "--test-threads=1", "--", test])
         .env(OWN_PROCESS, &nonce)
+        .env(OWN_PROCESS_DEPTH, "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -921,7 +958,9 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
     }
     drop(stdin);
     let status = child.wait().unwrap();
-    drop(neighbour);
+    if let Some(neighbour) = neighbour.take() {
+        FREED_NEIGHBOURS.fetch_add(neighbour.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     text.push_str(&errors.join().unwrap());
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
     assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
@@ -3259,4 +3298,149 @@ fn own_process_memory_bound_counts_resident_growth() {
     assert!(err.is_some(), "1100 MB resident growth must fail the 1 GiB bound when the peak moves only 200 MB, got {err:?}");
     assert!(own_work_memory_error(100 << 20, 80 << 20, 140 << 20, 110 << 20).is_none());
     assert!(own_work_memory_error(0, 0, 1 << 30, 0).is_some());
+}
+
+const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
+
+/// A fresh temp dir for one own-process regression run.
+fn own_process_scratch(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-own-process-test-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A proof left by a dead parent, in the old form (the bare name) and the new (a dead pid), plus a
+/// leaked nonce: the top-level process is not a child. It runs as a parent, with isolation.
+#[test]
+fn own_process_stale_proof_with_a_leaked_nonce_is_not_a_child() {
+    let dir = own_process_scratch("stale");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for body in [PROBE.to_string(), format!("2147483646\n{PROBE}")] {
+        std::fs::write(dir.join(format!("solidcraft-own-process-{nonce}")), &body).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", PROBE, "--nocapture", "--test-threads=1"])
+            .env("TMPDIR", &dir)
+            .env(OWN_PROCESS, nonce)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(
+            status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
+            "stale proof {body:?}: status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--ignored` as the value of `--skip` is not the flag: the child still runs the test.
+#[test]
+fn own_process_skip_value_ignored_is_not_the_flag() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", PROBE, "--skip", "--ignored", "--nocapture", "--test-threads=1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (stdout, stderr) = child_pipes(&mut child);
+    assert!(status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+/// A child that cannot read its proof (here a umask without owner read) fails with a message and
+/// spawns nothing. The run is capped: the proofs in its own temp dir are counted, and past three
+/// the whole process group is killed (the chain once ran to 8,000 processes).
+#[cfg(unix)]
+#[test]
+fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
+    use std::os::unix::process::CommandExt;
+    let dir = own_process_scratch("unreadable");
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(r#"umask 0477; exec "$0" --exact "$1" --nocapture --test-threads=1"#)
+        .arg(std::env::current_exe().unwrap())
+        .arg(PROBE)
+        .env("TMPDIR", &dir)
+        .env_remove(OWN_PROCESS)
+        .env_remove(OWN_PROCESS_DEPTH)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = child.id();
+    let start = std::time::Instant::now();
+    let (mut status, mut runaway) = (None, false);
+    while status.is_none() {
+        status = child.try_wait().unwrap();
+        let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+        if status.is_none() && (proofs > 3 || start.elapsed() > std::time::Duration::from_secs(60)) {
+            runaway = true;
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{group}")]).status();
+            let _ = child.kill();
+            status = child.wait().ok();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+    let (stdout, stderr) = child_pipes(&mut child);
+    let as_root = std::process::Command::new("id").arg("-u").output().is_ok_and(|out| out.stdout.starts_with(b"0"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!runaway, "the own-process chain kept spawning (killed)\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    // Root reads the proof whatever the mode, so only a user can see the failure.
+    if !as_root {
+        assert!(
+            status.is_some_and(|s| !s.success()) && format!("{stdout}{stderr}").contains("cannot verify its proof"),
+            "status {status:?}, {proofs} proofs\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+/// Two own-process tests in one process leave a neighbour of about 1.1 GiB each, not a second of
+/// 2.1 GiB: the first one's freed neighbour is not counted again in the peak-minus-resident gap.
+#[test]
+fn own_process_second_neighbour_does_not_grow() {
+    let name = "boolean_regression_tests::own_process_second_neighbour_does_not_grow";
+    if std::env::var_os("SOLIDCRAFT_NEIGHBOUR_INNER").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_NEIGHBOUR_INNER", "1")
+            .env_remove(OWN_PROCESS)
+            .env_remove(OWN_PROCESS_DEPTH)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_child_for(&mut child, std::time::Duration::from_secs(180));
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.is_some_and(|s| s.success()), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        return;
+    }
+    if let Some(own) = in_own_process(name) {
+        own.measuring();
+        return;
+    }
+    assert!(in_own_process(name).is_none());
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return };
+    let hwm = vm_kib_bytes(&status, "VmHWM:");
+    assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }
