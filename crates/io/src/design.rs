@@ -1500,7 +1500,7 @@ fn read_known_document<R: Read + Seek>(
                         return Err(invalid("ambiguous embedded import records and blob"));
                     }
                     let rec_name = opt.as_deref().ok_or_else(|| invalid("missing `records_blob` reference"))?;
-                    *records = Some(records_parts.get_named(reader, rec_name)?);
+                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
                 }
             }
             FeatureKind::MeshImport { meshes, .. } => {
