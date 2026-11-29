@@ -630,6 +630,16 @@ jobs:
         with:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
+      # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
+      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
+      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
+      - name: Fetch main for the batch's base
+        if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
+        run: |
+          git fetch -q --no-tags --filter=blob:none --unshallow origin +refs/heads/main:refs/remotes/origin/main \
+            || git fetch -q --no-tags --filter=blob:none --deepen=200 origin +refs/heads/main:refs/remotes/origin/main \
+            || echo "::warning title=Could not fetch main::app-geometry judges against HEAD~1 only"
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt
@@ -943,6 +953,16 @@ jobs:
         with:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
+      # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
+      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
+      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
+      - name: Fetch main for the batch's base
+        if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
+        run: |
+          git fetch -q --no-tags --filter=blob:none --unshallow origin +refs/heads/main:refs/remotes/origin/main \
+            || git fetch -q --no-tags --filter=blob:none --deepen=200 origin +refs/heads/main:refs/remotes/origin/main \
+            || echo "::warning title=Could not fetch main::app-geometry judges against HEAD~1 only"
       - name: Install a software Vulkan driver (lavapipe)
         run: |
           sudo apt-get update
