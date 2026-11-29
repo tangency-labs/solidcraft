@@ -20,7 +20,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_refusal};
+pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -490,6 +490,7 @@ fn write_container(
         return Err(cancelled());
     }
     native_cache::take_last_cache_refusal();
+    native_cache::take_last_cache_partial();
     let cache = match geometry {
         Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
             Ok(cache) => Some(cache),
@@ -2771,6 +2772,113 @@ mod tests {
         assert!(!DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
         let refusal = take_last_cache_refusal().ok_or_else(|| invalid("refusal captured after write_design_container"))?;
         assert!(refusal.contains("CoolingFin") && refusal.contains("GPU Cooler Import"), "write_design_container captured refusal: {refusal}");
+        Ok(())
+    }
+
+    /// A box the cache cannot store exactly (a paint on a face it does not have).
+    fn unencodable_box() -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.)).unwrap().with_paint(Some(
+            solidcraft_kernel::Paint {
+                opacity: 1.0,
+                faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+                name: None,
+                layer: None,
+            },
+        ))
+    }
+
+    /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
+    /// body `k` is made by feature `k + 1` (named `Body{k}`).
+    fn held_timeline_model(bodies: Vec<solidcraft_kernel::Body>, held: &[usize]) -> solidcraft_doc::SavedModel {
+        let mut model = saved_model(bodies);
+        for k in 0..held.iter().copied().max().unwrap_or(0) {
+            model.records["model_bodies"][k]["feature"] = json!(k + 1);
+        }
+        let state = |n: usize| {
+            json!({
+                "bodies": [[0, n]], "sketches": [], "body_counter": 7, "sheets": [], "construct": [], "threads": [],
+                "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": [],
+            })
+        };
+        model.records["states"] = json!(held.iter().map(|n| state(*n)).collect::<Vec<_>>());
+        model.records["features"] = json!(
+            (0..held.len())
+                .map(|i| json!({"id": i + 1, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": i}))
+                .collect::<Vec<_>>()
+        );
+        model
+    }
+
+    /// #21610: one body that fails the round-trip does not cost the whole cache. The states that
+    /// hold it are left out (a state lists all of its bodies), the others are kept and read back,
+    /// and the note names the body, its feature and why, never the design file budget.
+    #[test]
+    fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
+        let healthy = || solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.));
+        // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
+        // it away: the final state is healthy, the state of feature 2 is not.
+        let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata =
+            serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}, {"id": 3, "name": "Merge"}]}))
+                .map_err(invalid)?;
+        take_last_cache_refusal();
+        take_last_cache_partial();
+        let (manifest, _) = native_cache::encode_model(&model, &metadata, usize::MAX)?;
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        let features = manifest["model"]["features"].as_array().ok_or_else(|| invalid("features"))?;
+        let kept: Vec<bool> = features.iter().map(|f| f.get("state").is_some()).collect();
+        assert_eq!(kept, [true, false, true], "only the feature whose state holds the failing body is left out");
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(1), "the failing body is not stored");
+        let note = take_last_cache_partial().ok_or_else(|| invalid("a note of what was left out"))?;
+        assert!(note.contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{note}");
+        assert!(note.contains("1 feature left without a cached state"), "{note}");
+        assert!(!note.contains("design file budget"), "{note}");
+        assert!(take_last_cache_refusal().is_none(), "a partial cache is not a refusal");
+
+        // Written to a file and read back: the cache is there and sound, the final state is the
+        // healthy one, and the body that failed is not in it.
+        let mut doc = document();
+        assert_eq!(doc.features.len(), 3);
+        for ((feature, id), name) in doc.features.iter_mut().zip(1..).zip(["Base", "Fin Import", "Merge"]) {
+            feature.id = id;
+            feature.name = name.into();
+        }
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model))?;
+        assert!(DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
+        let back = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the partial cache reads back"))?;
+        assert_eq!(back.bodies.len(), 1);
+        assert_eq!(back.final_state()?.bodies.len(), 1);
+        assert!(take_last_cache_partial().is_some());
+        Ok(())
+    }
+
+    /// When the final state holds the body that fails, nothing sound is left to keep: no cache,
+    /// and the refusal names the body and the reason, not the design file budget (#21610).
+    #[test]
+    fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
+        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.))?;
+        let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
+        take_last_cache_partial();
+        let err = native_cache::encode_model(&model, &metadata, usize::MAX).err().ok_or_else(|| invalid("expected a refusal"))?;
+        assert!(err.to_string().contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{err}");
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a refusal reason"))?;
+        assert!(refusal.contains("CoolingFin") && refusal.contains("Fin Import") && !refusal.contains("design file budget"), "{refusal}");
+        assert!(take_last_cache_partial().is_none());
+        Ok(())
+    }
+
+    /// A model that is too big for the file is still refused for its size, and says so, not as a
+    /// body that could not be stored.
+    #[test]
+    fn a_real_size_overflow_is_still_reported_as_one() -> Result<()> {
+        let model = native_geometry();
+        take_last_cache_refusal();
+        assert!(native_cache::encode_model(&model, b"{}", 16).is_err());
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a size refusal"))?;
+        assert!(refusal.contains("room in the file") && !refusal.contains("could not be stored exactly"), "{refusal}");
         Ok(())
     }
 
