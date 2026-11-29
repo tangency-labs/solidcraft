@@ -387,6 +387,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to2,
                 to_offset2: _,
                 from_level: _,
+                pick_clamped: _,
                 to_body_apart: _,
                 picked_placements,
                 one_sided_direction: _,
