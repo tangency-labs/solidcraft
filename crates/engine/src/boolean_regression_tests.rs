@@ -2462,6 +2462,7 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
 /// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
 /// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
 fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
+    use solidcore_record::Vec2;
     let mut sketch = solidcraft_sketch::Sketch::new();
     let points: Vec<usize> =
         arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
