@@ -4841,3 +4841,26 @@ fn edit_joint_shows_and_sends_offsets_along_world_x_and_y() {
     let centre = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0];
     assert!((centre[0] - 75.0).abs() < 1e-6 && (centre[1] - 50.0).abs() < 1e-6, "the cube's centre is at {centre:?}");
 }
+
+/// On a part turned 45 degrees about Z, each of the joint's axes mixes world X and Y: an offset
+/// typed as an expression is sent as that mix of expressions, worth the mapped value, so the
+/// joint still follows its parameter (#23822).
+#[test]
+fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = [[h, h, 0.0, 0.0], [-h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let m = offset_map(&turned, 1.0).unwrap();
+    let sent = frame_offsets(&m, ["gap", "0 mm"], [4.0, 0.0]);
+    for (r, value) in sent.iter().enumerate() {
+        let text = value.as_str().unwrap_or_else(|| panic!("an expression, not {value}"));
+        assert!(text.contains("gap"), "{text}");
+        let worth = crate::length_input::eval(&app.session.doc, text, ValueKind::Length).unwrap();
+        assert!((worth - m[r][0] * 4.0).abs() < 1e-9, "{text} is {worth}");
+    }
+    // Plain numbers still go as values, and a swap of world axes keeps the text as typed.
+    assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
+    let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+}

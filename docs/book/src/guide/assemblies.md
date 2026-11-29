@@ -203,8 +203,9 @@ origin show); on a top or bottom face they are exactly world X and Y. Offset Z g
 joint's axis. The joint keeps X and Y along its first attachment's own axes, which is what
 scripts give as `offset_x` and `offset_y`; the dialog turns one into the other, so designs saved
 before keep their parts where they were. Expressions typed for X and Y follow their parameters
-just as Offset Z does where the plane is square to a world axis; elsewhere the dialog sends their
-values. Older designs keep their saved attachment
+just as Offset Z does. Where the joint's axes don't line up with world X and Y (a part turned
+45 degrees, say), the joint keeps them as a mix such as `0.7071067811865476 * (gap)`, and Edit
+Joint shows their values. Older designs keep their saved attachment
 positions, with X and Y initially zero for additional shifts from those positions. Assembly
 constraints keep their existing controls and reference geometry until changed to a plain joint.
 

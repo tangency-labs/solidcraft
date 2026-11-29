@@ -93,6 +93,7 @@ mod issue_851_tests;
 mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
+pub use solidcore_ops::joint_offset;
 mod lip;
 pub mod loft_blend;
 mod loft_rails;
