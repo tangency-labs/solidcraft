@@ -104,6 +104,16 @@ pub enum TrimTarget<'a> {
     },
     /// A plane.
     Plane(&'a Plane),
+    /// A point: the end cut square to the member through it.
+    Point(Vec3),
+    /// A line through `at` along `along`: the end cut in the plane through it nearest square to
+    /// the member ([`MemberRefusal::RunsAlong`] when it runs along the member).
+    Line {
+        /// A point on the line.
+        at: Vec3,
+        /// Its direction (any length).
+        along: Vec3,
+    },
 }
 
 /// A gusset's support or plate refused with the kernel's reason, or the kernel's own error.

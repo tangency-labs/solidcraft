@@ -968,10 +968,18 @@ fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32)
 }
 
 /// Whether opaque faces get a material finish (`finished`): the modeling viewport sends the
-/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview and
-/// captures send none.
+/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview sends
+/// none. A headless picture sends bit 1 with bit 2, which finishes only the faces whose
+/// appearance has a finish (see `only_finished`).
 fn finishes() -> bool {
     return (u32(u.sky.w) & 2u) != 0u && dot(u.sky.xyz, u.sky.xyz) > 0.25;
+}
+
+/// Whether a face without a finish keeps the plain shading, the faces with one finished: a
+/// headless picture (bit 2 of `sky.w`), whose picture must not change where the design's
+/// appearance has no finish.
+fn only_finished() -> bool {
+    return (u32(u.sky.w) & 4u) != 0u;
 }
 
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
@@ -1229,7 +1237,11 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return vec4<f32>(encoded,base.a);
     }
     if (finish && finishes()) {
-        return finished(i, n, visibility, base);
+        // A face with a finish is shaded with it; a face without one keeps the plain shading
+        // where only the faces with a finish are finished (a headless picture).
+        if (!only_finished() || (i.h >> 24u) != 0u) {
+            return finished(i, n, visibility, base);
+        }
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);
