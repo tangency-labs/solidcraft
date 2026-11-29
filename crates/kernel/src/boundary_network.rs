@@ -23,6 +23,7 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
+use crate::text::point_text;
 use crate::{KernelError, Result};
 
 /// How far apart curves of the two directions may pass and still cross (mm).
@@ -109,12 +110,6 @@ fn nurbs_of(s: &solidcore_record::brep::Surface) -> Result<NurbsSurface> {
     }
     let weights = vec![1.0; pts.len()];
     NurbsSurface::new([du, dv], [u_knots.clone(), v_knots.clone()], &pts, &weights).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))
-}
-
-/// A point for a message, each coordinate to a thousandth of a millimetre.
-pub(crate) fn point_text(p: Vec3) -> String {
-    let c = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
-    format!("({}, {}, {})", c(p.x), c(p.y), c(p.z))
 }
 
 /// The curve `c` names, of `u` or `v`.

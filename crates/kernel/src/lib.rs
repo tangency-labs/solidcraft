@@ -179,6 +179,7 @@ mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 mod tangent_edge;
+mod text;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
