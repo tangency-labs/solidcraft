@@ -1012,8 +1012,9 @@ fn sector_at_edge(
 /// Not upstream (#23570): [`find_radial_sector_between`]'s sector where the faces' binormals
 /// decide it at the edge alone (every candidate's faces at least 10° apart there), with no
 /// stepping off the edge: the edge use whose sector holds the face of `classify_eu`, among the
-/// edge uses of `e` with orientation `required_orientation`; `None` where no point of the edge
-/// decides that way (near tangency), or for a wire edge.
+/// edge uses of `e` with orientation `required_orientation`, read at the first point where
+/// every candidate reads clear and exactly one reads `Inside`; `None` where no point of the
+/// edge decides that way (near tangency), or for a wire edge.
 ///
 /// # Errors
 ///
@@ -1023,7 +1024,7 @@ pub fn find_radial_sector_at_edge(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
-    other: Option<&mut Brep>,
+    mut other: Option<&mut Brep>,
     classify_eu: EdgeuseId,
     required_orientation: OrientType,
 ) -> Result<Option<EdgeuseId>> {
@@ -1037,7 +1038,37 @@ pub fn find_radial_sector_at_edge(
     if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
         return Ok(None);
     }
-    sector_at_edge(k, b, e, &cands, other, classify_eu)
+    // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
+    // candidate is read before a point counts, so the answer does not hang on their order: a
+    // point counts only where each reads clear and exactly one reads `Inside`
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let mut inside = Vec::new();
+        let mut clear = true;
+        for &eu in &cands {
+            match radial_sector_classify_at_edge(
+                k,
+                b,
+                e,
+                param,
+                eu,
+                other.as_deref_mut(),
+                classify_eu,
+            ) {
+                Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
+                Ok(Some(_)) => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(None) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if let (true, [eu]) = (clear, inside.as_slice()) {
+            return Ok(Some(*eu));
+        }
+    }
+    Ok(None)
 }
 
 /// `FindRadialSectorOfCurve`: the radial sector of this edge containing `curve` (over

@@ -1306,11 +1306,13 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             }
         };
-        // set the new edge tolerance, unless it is one the kernel's own check refuses (not
-        // upstream, #23570): a curve that far from the edge does not run along it
+        // set the new edge tolerance, unless the measured gap grows it to one the kernel's own
+        // check refuses (not upstream, #23570): a curve that far from the edge does not run
+        // along it. A tolerance the source or the edge already carries is inherited, not grown
+        // (the rule for inherited tolerances is #23891).
         if let Some(tol) = new_tolerance {
             if let Some(limit) = a.boolean_edge_tolerance_limit() {
-                if tol >= limit {
+                if tol >= limit && src_zone_tol_3d.max(edge_zone_tol_3d) < limit {
                     return Err(SolidError::boolean(
                         OP,
                         BooleanFailure::EdgeMergeOverreaches { needed: tol, limit },
@@ -1451,7 +1453,8 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
         self.merge_context(object).map(Into::into)
     }
     /// Not upstream (#23570): the body tolerance of the result a two-B-rep boolean merges into
-    /// (its primary operand); `None` for any other caller of the merge.
+    /// (its operands' larger one, which the result takes); `None` for any other caller of the
+    /// merge.
     fn boolean_result_tolerance(&self) -> Option<f64> {
         None
     }

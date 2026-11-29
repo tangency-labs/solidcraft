@@ -1064,6 +1064,18 @@ fn void(b: &Brep, r: RegionId) -> Result<i32> {
     Ok(b.region(r)?.is_void())
 }
 
+/// Not upstream (#23570): the region's side where it is decided, `None` for an `UNSURE` (or
+/// any other undecided) flag, which gives no class and so no evidence for [`sector_conflict`].
+/// The classification itself reads the flag as upstream does (`void(..) != 0`); evidence for a
+/// refusal must be decided, so the two differ on purpose.
+fn decided_void(b: &Brep, r: RegionId) -> Result<Option<bool>> {
+    Ok(match void(b, r)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    })
+}
+
 fn common_count(
     intersector: &impl ManifoldIntersector,
     b: &Brep,
@@ -1483,11 +1495,12 @@ fn classify_edge_faces(
 /// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail
 /// no boolean: both B-reps are snapshotted ([`Brep::snapshot`]) and put back exactly after the
 /// readings, whatever they built or adjusted (trim caches, tolerances), and any error of theirs
-/// but a cancellation is no evidence. A B-rep that cannot be snapshotted gives no evidence.
+/// but a cancellation or a spent work budget is no evidence. A B-rep that cannot be snapshotted
+/// gives no evidence.
 ///
 /// # Errors
 ///
-/// A cancellation.
+/// A cancellation or a spent work budget ([`SolidError::is_cancelled`]).
 fn open_loop_evidence(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -1504,7 +1517,7 @@ fn open_loop_evidence(
     other.restore(saved_other);
     match found {
         Ok(conflict) => Ok(conflict),
-        Err(e @ SolidError::Cancelled { .. }) => Err(e),
+        Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -1533,8 +1546,8 @@ struct SectorConflict {
 /// candidate's faces at least 10° apart there; a reading stepped off the edge near tangency is
 /// not proved, §4.2, §8), and the refusal rests on a point ([`witness`]): a point of the face
 /// stepped off the edge, clear of every tolerance band, that the other operand puts on the
-/// other side. A sector not found, one through coincident faces, or one without a witness is no
-/// evidence. Union, difference and intersection.
+/// other side. A sector not found, one through coincident faces, one into a region whose side
+/// is undecided, or one without a witness is no evidence. Union, difference and intersection.
 ///
 /// # Errors
 ///
@@ -1553,17 +1566,33 @@ fn sector_conflict(
     ) {
         return Ok(None);
     }
-    let class_of = |in_other: bool, f: FaceId| -> Option<bool> {
-        let (keep, delete) = if in_other {
-            (&faces.other_keep, &faces.other_delete)
-        } else {
-            (&faces.keep, &faces.delete)
-        };
-        match (keep.contains(&f), delete.contains(&f)) {
-            (true, false) => Some(true),
-            (false, true) => Some(false),
-            _ => None,
+    // each face's recorded class, kept or deleted; a face in both lists or neither has none
+    let classes = |keep: &[FaceId], delete: &[FaceId]| -> BTreeMap<FaceId, Option<bool>> {
+        let mut map = BTreeMap::new();
+        for (list, kept) in [(keep, true), (delete, false)] {
+            for &f in list {
+                map.entry(f)
+                    .and_modify(|c: &mut Option<bool>| {
+                        if *c != Some(kept) {
+                            *c = None;
+                        }
+                    })
+                    .or_insert(Some(kept));
+            }
         }
+        map
+    };
+    let (primary_classes, other_classes) = (
+        classes(&faces.keep, &faces.delete),
+        classes(&faces.other_keep, &faces.other_delete),
+    );
+    let class_of = |in_other: bool, f: FaceId| -> Option<bool> {
+        let map = if in_other {
+            &other_classes
+        } else {
+            &primary_classes
+        };
+        map.get(&f).copied().flatten()
     };
     let pairs: Vec<(EdgeId, EdgeId)> = state
         .edges
@@ -1618,7 +1647,9 @@ fn sector_conflict(
                 let Some(region) = eu::shell_region(opposite, shell)? else {
                     continue;
                 };
-                let is_void = void(opposite, region)? != 0;
+                let Some(is_void) = decided_void(opposite, region)? else {
+                    continue;
+                };
                 if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded)
                     && witness(
                         kernels,
@@ -1742,7 +1773,9 @@ fn witness(
         let Some(EntityRef::Region(region)) = located.object() else {
             continue;
         };
-        let is_void = void(opposite, region)? != 0;
+        let Some(is_void) = decided_void(opposite, region)? else {
+            continue;
+        };
         if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded) {
             return Ok(true);
         }
