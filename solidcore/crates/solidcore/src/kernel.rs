@@ -1708,9 +1708,10 @@ impl Default for Kernel {
 /// ([`Kernel::recertify_memo`]), the loop area signs certified
 /// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
 /// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
-/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what it answers for
-/// (with the kernel inputs it read), so a hit on a kernel that did not make it returns what
-/// working it out again there returns. An application whose work moves between the kernels
+/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
+/// reads: the content it answers for, and the kernel inputs where it reads any (the trim gap
+/// bounds evaluate their pure NURBS pair only, and so carry none). A hit on a kernel that did
+/// not make it so returns what working it out again there returns. An application whose work moves between the kernels
 /// of a pool (an operation on one, the check of its result on another) gives each kernel
 /// the same [`SharedMemos`] ([`Kernel::share_memos`]); otherwise each kernel meets only what
 /// it happened to work out itself. A kernel's per-call state (the body its check is on, the
