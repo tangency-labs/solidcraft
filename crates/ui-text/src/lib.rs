@@ -560,7 +560,7 @@ pub fn format(id: &str, args: &[(&str, &str)]) -> String {
 /// Format a shared message in the current language, with embedded English for headless hosts.
 pub fn format_with_shared_english(id: &str, args: &[(&str, &str)]) -> String {
     static SHARED: Catalog = Catalog::new(ENGLISH_ID, "English", SHARED_ENGLISH);
-    let text = tr(id);
+    let text = tr_by_id(id);
     let template = if text == id { SHARED.messages().get(id).map_or(id, String::as_str) } else { text };
     interpolate(template, args)
 }
