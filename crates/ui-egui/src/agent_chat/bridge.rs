@@ -101,7 +101,7 @@ fn resolve<'a>(tabs: &'a [Tab], document: Option<&IdOrName>) -> Result<&'a Tab, 
     let rules: [&dyn Fn(&Tab) -> bool; 4] =
         [&|t| t.document_id == key, &|t| t.tab_id.to_string() == key, &|t| t.path.as_deref() == Some(key.as_str()), &|t| t.title == key];
     for rule in rules {
-        let hits: Vec<&Tab> = tabs.iter().filter(|t| rule(*t)).collect();
+        let hits: Vec<&Tab> = tabs.iter().filter(|t| rule(t)).collect();
         match hits.as_slice() {
             [] => {}
             [one] => return Ok(*one),
