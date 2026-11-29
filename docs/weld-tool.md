@@ -132,3 +132,11 @@ plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
+
+Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
+returns where a weld can run between them, from planar faces and straight edges:
+inside corners (an edge of one part on a face of the other: T, corner and lap joints)
+and flush joints (an edge of each side by side, the faces beside them flush: butt and
+edge joints), each with its faces, its straight run and the signed gap at the run's
+ends (negative where the parts overlap). It proposes no weld type. The default reach is
+5 mm. Curved faces and edges are not searched yet.
