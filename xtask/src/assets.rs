@@ -72,6 +72,7 @@ const COLLECTED_OUTSIDE_ASSETS: &[&str] = &[
     "crates/look/src/pointer.rs",
     "crates/look/src/compass.rs",
     "crates/ui-egui/src/icons/",
+    "crates/viewport/src/app_icon.rs",
 ];
 
 fn needs_attribution(path: &str) -> bool {

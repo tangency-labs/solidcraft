@@ -59,8 +59,7 @@ mod textconv;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-#[path = "../../../assets/icons/app/shared/source/app_icon.rs"]
-mod app_icon;
+use solidcraft_viewport::app_icon;
 
 use solidcraft_engine::Session;
 use solidcraft_engine::view::Guides;

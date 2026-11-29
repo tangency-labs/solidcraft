@@ -8,6 +8,7 @@ assets/icons/ui/design/svg/help/help_mirror.svg
 assets/icons/ui/design/svg/help/help_pattern_circular.svg
 assets/icons/ui/design/svg/help/help_pattern_rectangular.svg
 assets/icons/ui/design/svg/help/help_sweep.svg
+assets/models/test_boat.bin
 assets/samples/exports/0.png
 assets/samples/exports/1.png
 assets/samples/exports/2.png
