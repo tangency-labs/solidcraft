@@ -311,8 +311,8 @@ fn number_parsing_works_with_and_without_host_maths() {
             (r#"parse_float(" 1e3 ")"#, json!(1000.0)),
             (r#""1e3".parse_float()"#, json!(1000.0)),
             (r#"parse_int("+5")"#, json!(5)),
-            (r#"try { parse_int("x") } catch (e) { -1 }"#, json!(-1)),
-            (r#"try { parse_int("1", 37) } catch (e) { -2 }"#, json!(-2)),
+            (r#"let r = 0; try { r = parse_int("x"); } catch (e) { r = -1; } r"#, json!(-1)),
+            (r#"let r = 0; try { r = parse_int("1", 37); } catch (e) { r = -2; } r"#, json!(-2)),
         ] {
             assert_eq!(rt.run(src, &quiet()).unwrap().value, expected, "{src}");
         }
