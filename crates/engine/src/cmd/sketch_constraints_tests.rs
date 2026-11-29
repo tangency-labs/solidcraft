@@ -946,8 +946,11 @@ fn line_symmetry_mirrors_supporting_lines_and_undoes_in_one_step() {
             // Reflecting l in x = 0 gives x = 3 + y/5.
             assert!((p.x - (3.0 + p.y / 5.0)).abs() < 1e-6, "{p:?}");
         }
-        // Project (5, 14) onto (3, 0) + t * (2, 10): t = 144/104 = 18/13.
-        assert!(end.dist(Vec2::new(75.0 / 13.0, 180.0 / 13.0)) < 1e-6, "the far end moved to {end:?}");
+        // r's midpoint (4, 7) projects onto (3, 0) + t * (2, 10) at t = 72/104, and r keeps its own length
+        // sqrt(200) along that support, so its far end is the midpoint plus half of sqrt(200/104) * (2, 10).
+        let (mid_t, half) = (72.0 / 104.0, (200.0f64 / 104.0).sqrt() / 2.0);
+        let expected = Vec2::new(3.0 + 2.0 * (mid_t + half), 10.0 * (mid_t + half));
+        assert!(end.dist(expected) < 1e-6, "the far end moved to {end:?}, expected {expected:?}");
         let (a, b) = line_ends(&sk, "l");
         assert!((end.dist(start) - b.dist(a)).abs() > 2.0, "the two segments keep different lengths");
     };
@@ -1014,6 +1017,32 @@ fn line_symmetry_aligns_perpendicular_segments_without_collapsing_them() {
             // Reflection across the Y axis maps x = -3 to x = 3 and leaves y = 2 invariant.
             let offset = if fixed == "l" { p.x - 3.0 } else { p.y - 2.0 };
             assert!(offset.abs() < 1e-6, "{fixed} fixed: {p:?}");
+        }
+    }
+}
+
+/// A segment keeps its own length however close to perpendicular it starts to the mirrored support,
+/// at any scale: it turns onto the mirror of the support's direction instead of being projected.
+#[test]
+fn line_symmetry_keeps_the_length_of_a_nearly_perpendicular_segment_at_any_scale() {
+    for scale in [1e-3, 1.0, 1000.0] {
+        for deg in [0.0f64, 1.0, 30.0, 60.0, 89.0, 89.99, 89.9999, 89.99999, 90.0] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[-3.0 * scale, 0.0], [-3.0 * scale, 10.0 * scale]], "ids": ["l"]}));
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let length = 10.0 * scale;
+            run(&mut s, "sketch.line", json!({"points": [[3.0 * scale, 0.0], [3.0 * scale + length * sin, length * cos]], "ids": ["r"]}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l"}));
+            let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+            let what = format!("scale {scale}, {deg} degrees");
+            assert_eq!(reply["sketch"]["solved"], true, "{what}");
+            let (a, b) = line_ends(&sketch(&s), "r");
+            assert!((a.dist(b) - length).abs() <= 1e-9 * length, "{what}: length {length} became {}", a.dist(b));
+            // Reflecting the vertical support across the Y axis leaves it vertical, at x = 3 * scale.
+            assert!((b.x - a.x).abs() <= 1e-9 * length, "{what}: direction {a:?} to {b:?}");
+            for p in [a, b] {
+                assert!((p.x - 3.0 * scale).abs() <= 1e-9 * length, "{what}: {p:?} is off the mirrored support");
+            }
         }
     }
 }

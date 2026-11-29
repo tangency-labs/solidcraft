@@ -4384,16 +4384,13 @@ fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> R
     Ok(vec![id])
 }
 
-/// When both closest projections nearly coincide, seed a turn that keeps the line's size.
-/// The held solve still has to satisfy the sketch's other constraints.
+/// Seed the moving line onto the mirror of the source's support, turned to its direction and
+/// keeping its own length, at any angle and any scale (the solve alone would project it and
+/// keep only `len * cos(angle)`). The held solve still has to satisfy the sketch's other constraints.
 fn seed_perpendicular_symmetry(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usize) -> Option<Sketch> {
     let (a0, a1) = line_pts(sk, a)?;
     let (o, e) = line_pts(sk, l)?;
-    let (b0, b1) = line_pts(sk, b)?;
-    let target = mirror_target(a0, a1, o, e, b0, b1)?;
-    if target.projection > solidcraft_geom::EPS && !shrank_to_point(b0.dist(b1), target.projection) {
-        return None;
-    }
+    let target = mirror_target(a0, a1, o, e)?;
     let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(l)], false);
     seed_line_on(sk, rep, b, &hold, target.anchor, target.direction)
 }

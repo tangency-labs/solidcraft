@@ -12,18 +12,16 @@ pub struct MirrorTarget {
     pub anchor: Vec2,
     /// The unit direction of the mirrored support.
     pub direction: Vec2,
-    /// How far the line `b` (`b0`..`b1`) reaches along `direction`.
-    pub projection: f64,
 }
 
-/// Mirror line `a` (`a0`..`a1`) about the axis through `o` and `e`; `b0`..`b1` is the line that will
-/// take the mirror's place. `None` when the axis or the mirrored line has no direction.
-pub fn mirror_target(a0: Vec2, a1: Vec2, o: Vec2, e: Vec2, b0: Vec2, b1: Vec2) -> Option<MirrorTarget> {
+/// Mirror line `a` (`a0`..`a1`) about the axis through `o` and `e`. The line that takes the
+/// mirror's place is turned onto `direction` and keeps its own length, however close to
+/// perpendicular it starts. `None` when the axis or the mirrored line has no direction.
+pub fn mirror_target(a0: Vec2, a1: Vec2, o: Vec2, e: Vec2) -> Option<MirrorTarget> {
     let axis = (e - o).normalized()?;
     let reflect = |v: Vec2| axis * (2.0 * v.dot(axis)) - v;
     let direction = reflect(a1 - a0).normalized()?;
-    let projection = direction.dot(b1 - b0).abs();
-    Some(MirrorTarget { anchor: o + reflect(a0 - o), direction, projection })
+    Some(MirrorTarget { anchor: o + reflect(a0 - o), direction })
 }
 
 /// The supports a symmetry axis can take so lines `a` (`a0`..`a1`) and `b` (`b0`..`b1`) mirror each
