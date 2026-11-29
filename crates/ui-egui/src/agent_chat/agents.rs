@@ -298,9 +298,22 @@ impl Entry {
 
 /// Every agent the chat can use: the installed ones found, then the ones the user added.
 pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
+    entries_with(
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.detection.as_ref(),
+        &app.agent_chat.login_results,
+        &app.preferences,
+    )
+}
+
+pub(super) fn entries_with(
+    #[cfg(not(target_arch = "wasm32"))] detection: Option<&super::discover::Detection>,
+    login_results: &std::collections::HashMap<String, bool>,
+    preferences: &crate::prefs::Prefs,
+) -> Vec<Entry> {
     let mut out = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(d) = &app.agent_chat.detection {
+    if let Some(d) = detection {
         out.extend(d.found.iter().map(|f| Entry {
             id: f.id.to_string(),
             name: f.name.to_string(),
@@ -320,10 +333,10 @@ pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
             install: f.install,
         }));
     }
-    out.extend(app.preferences.agents.iter().map(Entry::from_config));
+    out.extend(preferences.agents.iter().map(Entry::from_config));
     for entry in &mut out {
         if entry.kind == Kind::Acp
-            && let Some(signed_in) = app.agent_chat.login_results.get(&entry.id)
+            && let Some(signed_in) = login_results.get(&entry.id)
         {
             entry.login = if *signed_in { "signed_in" } else { "signed_out" };
         }
@@ -334,8 +347,12 @@ pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
 /// The agent a conversation uses: the one picked in the panel, else the default, else the first.
 pub fn current(app: &crate::SolveApp) -> Option<Entry> {
     let all = entries(app);
+    pick_entry(&all, app.agent_chat.agent_id.as_deref(), &app.preferences.agent_default)
+}
+
+pub(super) fn pick_entry(all: &[Entry], agent_id: Option<&str>, default_id: &str) -> Option<Entry> {
     let pick = |id: &str| all.iter().find(|e| e.id == id).cloned();
-    app.agent_chat.agent_id.as_deref().and_then(pick).or_else(|| pick(&app.preferences.agent_default)).or_else(|| all.first().cloned())
+    agent_id.and_then(pick).or_else(|| pick(default_id)).or_else(|| all.first().cloned())
 }
 
 /// The permission mode for an agent: its own, else the global one.

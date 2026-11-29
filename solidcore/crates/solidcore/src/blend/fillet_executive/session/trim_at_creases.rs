@@ -84,6 +84,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::ids;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
@@ -1057,6 +1058,61 @@ fn pieces_in_face_to_ends(
         }
     }
     Ok(events)
+}
+
+/// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
+/// from a probe at least `clearance` from every edge of the piece, when its first probe
+/// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
+/// when `inner` is clear of them (its class stands) or no probe of the piece is.
+///
+/// The piece's edges are its creases and rails: each lies on a face of the target, within
+/// the trim's tolerance. A probe within the target's zone tolerance and the trim's `on_tol`
+/// of one of them can classify on the target's boundary because it is beside that edge,
+/// whatever the piece does away from it. `CalculateAnInternalPoint` puts its point at a
+/// fixed fraction of the piece's first interior UV interval, so how far it lies from the
+/// piece's edges scales with the part, while `clearance` does not: on a small enough part
+/// the same piece's probe came within it of a crease (a sliver of a round past a 1.2 mm
+/// slab, at 1.7e-5 from its crease with the wall at half the size it built at). The probe
+/// taken instead is the sample of `face::p2::interior_line_samples` (at the middle of each
+/// interior interval of the same UV lines) farthest from the piece's edges, by the exact
+/// closest point on each edge's curve: a sample that far from every edge and still on the
+/// boundary is the piece itself lying on it, away from its creases.
+fn classify_clear_of_piece_edges(
+    k: &Kernel,
+    sheet: &mut Brep,
+    p: FaceId,
+    target: &mut Brep,
+    inner: Point3,
+    clearance: f64,
+) -> Result<Option<(bool, bool)>> {
+    let edges = face::p4::edges(sheet, p, None, false, None)?;
+    // the distance from `q` to the nearest edge of the piece; none when an edge gives no
+    // closest point (unmeasured: taken as no clearance)
+    let gap = |q: Point3, sheet: &Brep| -> Result<Option<f64>> {
+        let mut nearest = f64::INFINITY;
+        for &e in &edges {
+            match crate::query::edge::closest_point(k, sheet, e, q)? {
+                Some(c) => nearest = nearest.min(c.distance),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(nearest))
+    };
+    if gap(inner, sheet)?.is_some_and(|d| d > clearance) {
+        return Ok(None);
+    }
+    let mut best: Option<(f64, Point3)> = None;
+    for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
+        if let Some(d) = gap(q, sheet)? {
+            if d > clearance && best.is_none_or(|(b, _)| d > b) {
+                best = Some((d, q));
+            }
+        }
+    }
+    match best {
+        Some((_, q)) => Ok(Some(in_material(k, target, q)?)),
+        None => Ok(None),
+    }
 }
 
 /// Whether `q`, the crossing of `edge_curve` with the face, is the meet this crease stops
@@ -2443,7 +2499,23 @@ impl FilletSession<'_> {
                 .domain;
                 face::p2::set_uv_domain(&mut sheet, p, &domain)?;
                 let inner = face::p2::calculate_an_internal_point(k, &mut sheet, p)?;
-                let (inside, on_boundary) = in_material(k, self.objects.target, inner)?;
+                let (mut inside, mut on_boundary) = in_material(k, self.objects.target, inner)?;
+                if on_boundary {
+                    // #19696: a probe next to the piece's own edges is no evidence
+                    let clearance =
+                        brep_zone_tol_3d(k, self.objects.target, SmallTopoType::NormalSize)
+                            + on_tol;
+                    if let Some(class) = classify_clear_of_piece_edges(
+                        k,
+                        &mut sheet,
+                        p,
+                        self.objects.target,
+                        inner,
+                        clearance,
+                    )? {
+                        (inside, on_boundary) = class;
+                    }
+                }
                 if on_boundary {
                     if let Some(&i) = round_of.get(&s) {
                         if let (Some(&edge_id), Some(curve)) =

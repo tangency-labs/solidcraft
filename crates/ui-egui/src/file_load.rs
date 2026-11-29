@@ -411,6 +411,8 @@ impl Running {
 
 #[derive(Default)]
 pub struct FileLoad {
+    import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
+    import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
     pub(crate) home_at_start: bool,
     /// Interactive importer refusals, each kept until the person acknowledges it.
@@ -471,7 +473,20 @@ impl FileLoad {
         self.warm = None;
     }
     /// Signal the running request's cancellation and release its slot; queued requests go on.
+    fn cancel_import_question(&mut self) {
+        use solidcraft_engine::plugin::import_consent::Answer;
+        if let Some(question) = self.import_question.take() {
+            let _ = question.reply.send(Answer::Cancel);
+        }
+        if let Some(questions) = self.import_questions.take() {
+            for question in questions.try_iter() {
+                let _ = question.reply.send(Answer::Cancel);
+            }
+        }
+    }
+
     pub(crate) fn cancel_running(&mut self) {
+        self.cancel_import_question();
         if let Some(r) = &self.running {
             r.progress.cancel();
             if self.warm.as_ref().is_some_and(|(serial, _)| *serial == r.request.serial) {
@@ -899,6 +914,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // A value that is no boolean stays in the options, for the engine's own check of them.
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session).then(|| app.docs.active_tab());
     let request = Request {
         path: path.into(),
         kind,
@@ -913,7 +929,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         param_check,
         note: None,
         serial: crate::operations::serial(),
-        tab: None,
+        tab,
         tries: 0,
         new_tab_at,
         auto_verify: false,
@@ -986,6 +1002,7 @@ fn start(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
+    app.file_load.cancel_import_question();
     answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
@@ -1046,6 +1063,13 @@ fn start(app: &mut SolveApp) {
     // A file an importer plugin reads opens with the plugins the user installed and left on.
     scratch.plugin_state = app.session.plugin_state.clone();
     scratch.plugin_state.user.dialog_folders = request.plugin_folders.as_deref().cloned();
+    scratch.plugin_state.user.import_prompt = None;
+    if interactive_import_prompt(&request) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scratch.plugin_state.user.import_prompt = Some(solidcraft_engine::plugin::import_consent::Prompt::new(tx));
+        app.file_load.import_questions = Some(rx);
+    }
+
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
     scratch.plugin_limits = app.session.plugin_limits;
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
@@ -1207,6 +1231,7 @@ fn start_staged(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
+    app.file_load.cancel_import_question();
     answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
@@ -1675,6 +1700,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         && r.ready.is_some()
     {
         let land = landing(app, r);
+        app.file_load.cancel_import_question();
         match land {
             Land::Wait => {
                 if let Some(running) = app.file_load.running.take() {
@@ -1782,6 +1808,8 @@ fn provisional_tab(app: &SolveApp, r: &Running) -> Option<u64> {
 
 /// The app's shared message card, with plugin-controlled content rendered as plain text.
 pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
+    show_import_question(app, ctx);
+
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
     let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error else { return };
     let (closed, action) =
@@ -1795,6 +1823,42 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
+    }
+}
+
+pub(crate) fn interactive_import_prompt(request: &Request) -> bool {
+    request.kind == Kind::Open && request.reply.is_none() && request.scope.is_none() && request.chat_turn.is_none()
+}
+
+fn show_import_question(app: &mut SolveApp, ctx: &egui::Context) {
+    use solidcraft_engine::plugin::import_consent::Answer;
+    if app.file_load.running.is_none() {
+        app.file_load.cancel_import_question();
+        return;
+    }
+    if app.file_load.import_question.is_none() {
+        app.file_load.import_question = app.file_load.import_questions.as_ref().and_then(|rx| rx.try_recv().ok());
+    }
+    let Some(question) = &app.file_load.import_question else { return };
+    let message = solidcraft_ui_text::Locale::for_language(&app.preferences.language)
+        .format("plugin_import.folder_question", &[("plugin", question.plugin.as_str()), ("folder", question.folder.as_str())]);
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_import_folder"), "status_warning", app.tr("plugin_import.folder_title"))
+        .actions(app.tr("plugin_import.folder_once"), app.tr("plugin_import.folder_cancel"), Some(app.tr("plugin_import.folder_always")))
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &message, ui_kit::Text::Report("message", false));
+        });
+    app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
+    let answer = match action {
+        ui_kit::Action::Ok => Some(Answer::Once),
+        ui_kit::Action::Apply => Some(Answer::Always),
+        ui_kit::Action::Cancel => Some(Answer::Cancel),
+        _ if closed => Some(Answer::Cancel),
+        _ => None,
+    };
+    if let Some(answer) = answer
+        && let Some(question) = app.file_load.import_question.take()
+    {
+        let _ = question.reply.send(answer);
     }
 }
 
@@ -1857,6 +1921,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
     }
     match r.request.kind {
+        Kind::Open if r.request.chat_turn.is_some() && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) => Land::Wait,
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,
@@ -3802,5 +3867,49 @@ M30
         assert_eq!(asked(&app, "a.stp", None), Some(Value::Bool(true)), "a folder while they are on");
         assert_eq!(asked(&app, "a.step", Some(false)), Some(Value::Bool(false)), "the caller's choice stays");
         assert_eq!(asked(&app, "a.stl", None), None, "a mesh has no folders");
+    }
+    #[test]
+    fn interactive_import_folder_question_draws_a_dialog() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.file_load.running = Some(Running {
+            request: Request::new("assembly.smp", Kind::Open),
+            base: app.session.doc.clone(),
+            base_revision: app.session.revision,
+            before: Vec::new(),
+            rx,
+            phase: Arc::new(AtomicU8::new(0)),
+            progress: Arc::new(Progress::default()),
+            preview_rx: None,
+            preview: None,
+            partial_rx: None,
+            built: None,
+            staged: None,
+            ready: None,
+            sketch: None,
+        });
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.file_load.import_question =
+            Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
+        let ctx = crate::fonts::test_context();
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        assert!(app.viewport.dialog_rect.is_some());
+        assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
+        let request = Request::new("next.step", Kind::Open);
+        app.file_load.queued.push_back(request);
+        app.file_load.cancel_running();
+        assert_eq!(answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
+        assert!(app.file_load.import_question.is_none(), "canceling the open drops its question");
+        start_staged(&mut app);
+        assert_eq!(app.file_load.running.as_ref().unwrap().request.path, "next.step");
+        let (sender, questions) = std::sync::mpsc::channel();
+        let (reply, next_answer) = std::sync::mpsc::channel();
+        sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
+        app.file_load.import_questions = Some(questions);
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
+        assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
+        app.file_load.cancel_running();
+        assert_eq!(next_answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
     }
 }
