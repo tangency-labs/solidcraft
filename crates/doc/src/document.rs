@@ -3295,7 +3295,9 @@ pub enum FeatureKind {
     /// meet, each keeping the side its point is on (`extend` extends one that stops short of the
     /// other to meet it), are sewn into `a.body` (`b.body` is then gone), and the seam between
     /// them is rounded with a fillet of `radius`. `trim` says what is left of the two surfaces: both
-    /// cut back and sewn (the default), only `a`, or neither (the round alone, a new body).
+    /// cut back and sewn (the default), only `a`, or neither (the round alone, a new body). One of
+    /// `a` and `b` may name a solid body: the round rolls on its face at the point and the solid
+    /// is left as it was; `both` and `first` then cut back only the surface and sew it to the round.
     SurfaceFillet {
         #[walk(picks_faces)]
         a: FaceAt,
