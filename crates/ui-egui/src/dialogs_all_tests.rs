@@ -4547,3 +4547,73 @@ fn editing_a_coil_plane_then_clearing_profile_keeps_the_explicit_axis() {
     }
     assert_eq!(h.app.session.doc.to_json(), authored);
 }
+
+#[test]
+fn editing_parameter_tapped_holes_keeps_automatic_and_explicit_drills() {
+    for explicit in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        let mut p = json!({"position":[10,10,10],"thread":"size_name","depth":8});
+        if explicit {
+            p["diameter"] = json!("4.2 mm");
+        }
+        h.app.run("solid.hole", p).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"M6"})).unwrap();
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        if let Kind::Hole { depth, opts, .. } = &mut d.kind {
+            assert_eq!(opts.drill.is_some(), explicit);
+            *depth = "7 mm".into();
+        } else {
+            panic!("expected Hole dialog");
+        }
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert_eq!(p["thread"], "size_name");
+            assert_eq!(p.get("diameter").is_some(), explicit);
+            if explicit {
+                assert_eq!(p["diameter"], "4.2 mm");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
+    for source in ["size_name", "size_name + ''"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        // The blind hole ends at z=2. Reopening on the drilled body can pick that
+        // floor, so repick the original top face when applying the depth edit.
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        let top = face_sel(&h.app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,10,10],"thread":source,"depth":8})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        d.inputs[0].items = vec![top];
+        let Kind::Hole { depth, .. } = &mut d.kind else { panic!("expected Hole") };
+        *depth = "7 mm".into();
+        for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
+            assert_eq!(p["params"]["thread"], source);
+            assert!(p["params"].get("diameter").is_none());
+            h.app.run(&cmd, p).unwrap();
+        }
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"M6"})).unwrap();
+        let saved = &h.app.session.doc.feature(id).unwrap().kind;
+        assert!(matches!(saved, solidcraft_engine::doc::FeatureKind::Hole { auto_thread_diameter: true, thread: Some(t), .. } if t == source));
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let drill = solidcraft_engine::doc::parse_tapped_thread("M6").unwrap().tap_drill;
+        let wall =
+            solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, solidcore_record::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
+        assert!(wall.internal && (2.0 * wall.radius - drill).abs() < 1e-8);
+        // The diagram derives the same drill, while the command retains the expression.
+        let d = for_feature(&h.app, id, None).unwrap();
+        let Kind::Hole { diameter, opts, .. } = &d.kind else { panic!("expected Hole") };
+        assert_eq!(crate::dialogs_hole::bore_diameter(&h.app.session.doc, diameter, opts, &|_, _| None), Some(drill));
+        h.app.session.doc_mut().set_text_param("size_name", "unknown_size", None).unwrap();
+        let error = preview_commands(&h.app, &d).unwrap_err();
+        assert!(error.contains("unknown tapped thread `unknown_size`"), "{error}");
+    }
+}
