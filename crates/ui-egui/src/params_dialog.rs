@@ -477,7 +477,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
     let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    let shown = panel.window(ctx).show(ctx, |ui| {
+    panel.window(ctx).show(ctx, |ui| {
         outcome = panel.feature_with_left(
             ui,
             ui_kit::FeatureOptions {
@@ -520,7 +520,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             apply_held(app, &mut d, &all);
         }
     }
-    SIZE.apply(ctx, resize, shown.as_ref().map(|r| r.response.rect), panel.last_body_height(ctx), viewport);
+    SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
     // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
     // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
@@ -1595,17 +1595,17 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             prefixes.push(first);
         }
     }
-    for prefix in prefixes {
-        if let Ok(v) = app.session.execute("parameters.complete", &json!({ "prefix": prefix })) {
-            for s in v["suggestions"].as_array().into_iter().flatten() {
-                let text = s["text"].as_str().unwrap_or_default().to_string();
-                if !text.is_empty() && !all.iter().any(|x| x.text == text) {
-                    all.push(Suggestion {
-                        text,
-                        kind: s["kind"].as_str().unwrap_or_default().into(),
-                        detail: s["detail"].as_str().unwrap_or_default().into(),
-                    });
-                }
+    // The first of each text is kept: a set, as the list holds up to 200 names a prefix.
+    let mut seen = std::collections::HashSet::new();
+    for v in solidcraft_engine::parameter_completions(&app.session, &prefixes) {
+        for s in v["suggestions"].as_array().into_iter().flatten() {
+            let text = s["text"].as_str().unwrap_or_default().to_string();
+            if !text.is_empty() && seen.insert(text.clone()) {
+                all.push(Suggestion {
+                    text,
+                    kind: s["kind"].as_str().unwrap_or_default().into(),
+                    detail: s["detail"].as_str().unwrap_or_default().into(),
+                });
             }
         }
     }

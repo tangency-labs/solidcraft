@@ -1125,6 +1125,33 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // text field, and while a dimension's text is being edited, so those keep the keyboard.
     let space_pan =
         (inside || primary_down) && !ui.ctx().text_edit_focused() && !crate::dim_view::editing() && ui.input(|i| i.key_down(egui::Key::Space));
+    // Keep the mouse binding until a 3D Brush stroke can take the drag.
+    if app.preferences.prefer_option_drag_rotation
+        && app.viewport.primary_nav.is_some()
+        && app.viewport.nav.is_none()
+        && !space_pan
+        && !middle
+        && !secondary_down
+        && !had_touch
+        && !touch.active
+        && picking
+        && crate::viewport::option_only(mods)
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && !crate::render_workspace::active(app)
+        && !crate::select_other::is_open(app)
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(p) = ui.input(|i| i.pointer.press_origin().filter(|_| i.focused))
+        && rect.contains(p)
+        && !on_control(p)
+        && !crate::shell::covered(app, p)
+    {
+        let proj = projection(app, rect);
+        let joint_handle = |p| crate::joint_handles::owns_pointer(app, &proj, p);
+        if !joint_handle(p) && !(inside && hover.is_some_and(joint_handle)) && crate::brush_3d::can_rotate_at(app, &proj, p) {
+            app.viewport.primary_nav = None;
+        }
+    }
     if zoom_held {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
     } else if space_pan {
@@ -4933,6 +4960,33 @@ mod tests {
             assert_eq!(turned, turns, "{caps:?}");
             assert_eq!(app.cam.target != before.target, !turns, "{caps:?}: pans where it doesn't turn");
         }
+    }
+
+    #[test]
+    fn maya_alt_drag_on_a_free_part_orbits_with_stroke_rotation_enabled() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let part = h.app.run("component.create", json!({"name": "Free", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.call("ui.prefs", json!({"nav": "maya", "prefer_option_drag_rotation": true}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [0, 0, 0], "distance": 200}));
+        h.settle();
+
+        let [x, y] = h.at(&json!({"world": [28, 5, 10]})).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(x as f32, y as f32));
+        assert!(hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::Face { .. })));
+        let camera = h.app.cam.back();
+        let placement = h.app.session.occurrence_placement(&[part]).unwrap().world;
+        let undo = h.app.session.undo.len();
+        h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x + 40.0, "y1": y + 40.0, "alt": true, "steps": 12}));
+
+        assert_ne!(h.app.cam.back(), camera);
+        assert_eq!(h.app.session.occurrence_placement(&[part]).unwrap().world, placement);
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]

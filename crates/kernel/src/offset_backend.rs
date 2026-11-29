@@ -33,6 +33,10 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 /// thickness, where it has one.
 fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     match e {
+        // Offset Face has no wall: what it moves in is the picked face.
+        SmError::NoRoom if op == "offset faces" => {
+            KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
+        }
         SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         SmError::WallsTouch => {
@@ -137,9 +141,12 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.record())?
     {
-        let input = sb.check(CheckLevel::All).is_ok_and(|c| !c.is_valid());
-        let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-        return Err(failed(name, what, detail));
+        let input = sb.check(CheckLevel::All);
+        if !crate::validation::inherited(&detail, std::slice::from_ref(&input)) {
+            let input = input.is_ok_and(|c| !c.is_valid());
+            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
+            return Err(failed(name, what, detail));
+        }
     }
     let history = match (ob, or) {
         (Some(ob), Some(or)) => r.history().map_err(|e| failed(name, "history", e))?.history(&[ob], &or).map(Some).unwrap_or_else(|e| {
