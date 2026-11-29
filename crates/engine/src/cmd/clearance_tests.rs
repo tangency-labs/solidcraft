@@ -1908,3 +1908,21 @@ fn pairs_refuses_what_does_not_make_pairs() {
     let r = run(&mut s, "inspect.clearance", json!({"pairs": null, "bodies": ["A"]}));
     assert_eq!(r["bodies"], 1, "{r}");
 }
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body, so `unchecked_count` is not zero.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    let r = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(r["overlaps"], json!([]), "{r}");
+    let unchecked = r["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|x| x.starts_with("open body")) && u["b"].is_string()), "{r}");
+    assert_ne!(r["unchecked_count"], json!(0), "{r}");
+}

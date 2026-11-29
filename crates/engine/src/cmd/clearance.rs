@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
      below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
-     nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
+     nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
@@ -576,7 +576,18 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let pa = PlacedMeshRef { mesh: ma, transform: *ta, mesh_bounds: a.mesh_bounds() };
             let pb = PlacedMeshRef { mesh: mb, transform: *tb, mesh_bounds: b.mesh_bounds() };
             let incomplete_pair = flag(&incomplete, i) || flag(&incomplete, j);
-            Ok(measure_pair((i, &ba.body, &pa), a, (j, &bb.body, &pb), b, gap, min_volume, tolerance, incomplete_pair, &masses))
+            Ok(measure_pair(
+                (i, &ba.body, &pa),
+                a,
+                (j, &bb.body, &pb),
+                b,
+                gap,
+                min_volume,
+                tolerance,
+                incomplete_pair,
+                ba.is_surface() || bb.is_surface(),
+                &masses,
+            ))
         });
         if let Ok(mut cache) = s.clearance_cache.lock() {
             for (&k, r) in chunk.iter().zip(&measured) {
@@ -876,6 +887,7 @@ fn measure_pair(
     min_volume: f64,
     tolerance: f64,
     incomplete_pair: bool,
+    open_pair: bool,
     masses: &[super::interference::MassSlot],
 ) -> PairResult {
     let mut out = PairResult::default();
@@ -908,6 +920,19 @@ fn measure_pair(
     };
     let touching = mesh.is_some_and(|m| m.distance <= slack);
     let may_overlap = touching || holds(pa, pb) || holds(pb, pa) || (incomplete_pair && !solidcraft_kernel::apart(ka, kb).unwrap_or(false));
+    if may_overlap && open_pair {
+        // An open body (surface body, open shell) encloses no volume: the intersection boolean
+        // measures none, and an empty result would read as clear. Reported, with the distance
+        // unless the pair is only nested (a boundary distance misleads for a sheet inside material).
+        out.unchecked = Some(super::interference::OPEN_BODY_NOT_CHECKED.to_string());
+        if touching && let Ok(Some(mut d)) = solidcraft_kernel::body_distance(a, b, f64::INFINITY) {
+            if d.distance < tolerance {
+                d.distance = 0.0;
+            }
+            out.distance = Some(d);
+        }
+        return out;
+    }
     if may_overlap {
         intersect_pair((ia, ka, a), (ib, kb, b), min_volume, tolerance, incomplete_pair, masses, &mut out);
         if out.unchecked.is_some() {

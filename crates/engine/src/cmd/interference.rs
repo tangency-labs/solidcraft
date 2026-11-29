@@ -28,6 +28,10 @@ pub(crate) const DEFAULT_BUDGET_S: f64 = 240.0;
 const MAX_BUDGET_S: f64 = 86_400.0;
 /// Why a mesh body is listed under `unchecked` (here and in `inspect.clearance`).
 pub(super) const MESH_NOT_CHECKED: &str = "mesh body: not checked";
+/// Why a pair with an open body (surface body, open shell) is listed under `unchecked` (here and
+/// in `inspect.clearance`): no volume is enclosed, so no overlap volume can be measured.
+pub(super) const OPEN_BODY_NOT_CHECKED: &str =
+    "open body: not checked (a surface or open shell encloses no volume, so an overlap cannot be measured)";
 /// Most pairs listed under `slowest`.
 const SLOWEST: usize = 8;
 
@@ -139,12 +143,25 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
+    // Pairs with an open body (a surface body, an open shell): the intersection of solids
+    // measures a volume, which such a body does not enclose, so an empty result proves nothing.
+    let mut open_pairs: Vec<(String, String)> = Vec::new();
     for (k, (&(i, j), exact)) in pairs.iter().zip(need_exact).enumerate() {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { continue };
+        if a.is_surface() || b.is_surface() {
+            // Only a pair the exact contact test says does not meet (no triangle contact, no
+            // containment either way) is clear.
+            if matches!(exact, Ok(false)) {
+                cleared += 1;
+            } else {
+                open_pairs.push((a.name.clone(), b.name.clone()));
+            }
+            continue;
+        }
         if !exact.unwrap_or(true) {
             cleared += 1;
             continue;
         }
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { continue };
         let envelope = envelopes.is_envelope(&a.name) || envelopes.is_envelope(&b.name);
         jobs.push(Job {
             pair: k,
@@ -172,6 +189,9 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|b| placed(Unchecked { a: b.name.clone(), b: None, reason: MESH_NOT_CHECKED.to_string(), distance_mm: None, exact: None }))
         .collect();
+    for (a, b) in open_pairs {
+        unchecked.push(placed(Unchecked { a, b: Some(b), reason: OPEN_BODY_NOT_CHECKED.to_string(), distance_mm: None, exact: None }));
+    }
     let (mut hits, mut timed) = (Vec::new(), Vec::new());
     let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
     for ((a, b), d) in done {
