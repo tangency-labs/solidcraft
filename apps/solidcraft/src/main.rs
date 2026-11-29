@@ -19,8 +19,7 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_os = "macos"))]
-#[path = "../../../assets/icons/app/shared/source/app_icon.rs"]
-mod app_icon;
+use solidcraft_viewport::app_icon;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
