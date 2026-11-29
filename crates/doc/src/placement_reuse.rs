@@ -503,6 +503,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             references,
             old_surface_start: _,
             hardware: _,
+            face_as_drawn: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
