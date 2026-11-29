@@ -327,8 +327,15 @@ fn path_bytes(paths: &[String]) -> usize {
     paths.iter().fold(0usize, |bytes, path| bytes.saturating_add(path.len()))
 }
 
-pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<()> {
-    walk_component_cycles(root, source, paths, None).map(|_| ())
+/// Check a new link from the design saved at `root` to `source`: only a loop through `root` is
+/// refused. A loop below `source` that `root` is not part of is not this link's doing.
+/// `Ok(false)`: the check stopped at a limit.
+///
+/// A session with no file (`root` is `None`) has no destination to come back to, so there any loop
+/// below `source` is still refused: `a_long_acyclic_link_graph_opens_and_can_be_inserted` expects
+/// it. Whether that should also pass is a decision for the driver (#1511, second half).
+pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
+    walk_component_cycles(root, source, paths, None, root.is_none())
 }
 
 /// Check the component paths as they will be stored at `path`. A move will also
@@ -338,13 +345,16 @@ pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, rem
         return Ok(true);
     }
     let removed = removed.map(|old| link_location(Path::new(old), Some(path)).0);
-    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref())
+    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false)
 }
 
 /// Walk only the component dependency graph. A missing or unavailable descendant cannot be read,
 /// and the component can still carry its saved bodies. Every visited edge goes through the same
 /// network and folder policy as a regular component link, before resolving any file alias.
-fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>) -> crate::Result<bool> {
+///
+/// `any_loop`: report a loop anywhere below `source` (the open warning); otherwise only one that
+/// leads back to the destination, the design being written or linked into.
+fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>, any_loop: bool) -> crate::Result<bool> {
     let mut active = BTreeMap::new();
     let mut finished = BTreeSet::new();
     let mut stack = Vec::new();
@@ -402,7 +412,11 @@ fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, 
         // alias's folder. Elsewhere the folder still determines a file's outgoing links.
         let start = if destination.as_ref() == Some(&location.0) { Some(0) } else { active.get(&location).copied() };
         if let Some(start) = start {
-            return Err(component_cycle_error(stack.iter().skip(start).map(|frame| frame.file.clone()).chain([file])));
+            if destination.as_ref() == Some(&location.0) || any_loop {
+                return Err(component_cycle_error(stack.iter().skip(start).map(|frame| frame.file.clone()).chain([file])));
+            }
+            // A loop that does not pass through the destination: not closed by this write.
+            continue;
         }
         if removed == Some(location.0.as_path()) || !finished.insert(location.clone()) || !solidcraft_io::is_design_path(&shown) {
             continue;
@@ -429,8 +443,12 @@ pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String>
         return None;
     }
     let paths = doc.links.values().map(|link| link.path.clone()).collect();
-    match check_component_cycles(Some(path), Path::new(path), paths) {
+    match walk_component_cycles(Some(path), Path::new(path), paths, None, true) {
         Err(error @ crate::EngineError::LinkCycle { .. }) => Some(format!("The design opened with its saved linked bodies. {error}")),
+        Ok(false) => {
+            let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+            Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]))
+        }
         _ => None,
     }
 }

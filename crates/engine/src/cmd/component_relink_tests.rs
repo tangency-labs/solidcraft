@@ -3840,6 +3840,94 @@ fn copy_refuses_to_close_a_link_cycle_without_creating_the_destination() {
     assert_transfer_preserves_files_on_link_cycle("file.copy", "copy-link-cycle");
 }
 
+/// Saves `design` with a link to each of `links` (a file name, kept as written), by hand: linking
+/// into a loop is refused, so the files the loop is built from are written, not inserted.
+fn design_linking(path: &Path, links: &[&str]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0]}));
+    let mut doc = (*s.doc).clone();
+    for (id, link) in (1u64..).zip(links) {
+        doc.links.insert(id, solidcraft_doc::DesignLink { path: (*link).into(), feature: 1, ..Default::default() });
+    }
+    std::fs::write(path, solidcraft_io::write_design(&doc).unwrap()).unwrap();
+}
+
+/// B links C and C links B, both saved: a loop on disk below B.
+fn loop_below_b(dir: &Path) -> PathBuf {
+    design_linking(&dir.join("b.sc"), &["c.sc"]);
+    design_linking(&dir.join("c.sc"), &["b.sc"]);
+    dir.join("b.sc")
+}
+
+#[test]
+fn a_loop_below_b_does_not_block_linking_b_into_an_unrelated_design() {
+    let dir = folder("loop-below-insert");
+    let b = loop_below_b(&dir);
+    let a = dir.join("a.sc");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0]}));
+    run(&mut s, "file.save", json!({"path": a}));
+    // A has no links, so the new edge A -> B closes no loop: B never reaches A.
+    let inserted = s.execute("component.insert_design", &json!({"path": b}));
+    assert!(inserted.is_ok(), "{}", inserted.unwrap_err());
+    assert_eq!(s.doc.links.len(), 1);
+    // A loop through the target still refuses: C is linked from B and links B.
+    let mut in_loop = Session::default();
+    run(&mut in_loop, "doc.open", json!({"path": dir.join("c.sc")}));
+    let error = in_loop.execute("component.insert_design", &json!({"path": b})).unwrap_err();
+    assert!(matches!(error, crate::EngineError::LinkCycle { .. }), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn save_as_and_copy_of_a_design_linking_into_a_loop_are_not_refused() {
+    let dir = folder("loop-below-save-as");
+    loop_below_b(&dir);
+    let x = dir.join("x.sc");
+    design_linking(&x, &["b.sc"]);
+    let mut open = Session::default();
+    let opened = run(&mut open, "doc.open", json!({"path": x}));
+    assert!(opened["link_warning"].is_string(), "{opened}");
+    let (y, z) = (dir.join("y.sc"), dir.join("z.sc"));
+    let saved = open.execute("file.save_as", &json!({"path": y}));
+    assert!(saved.is_ok(), "{}", saved.unwrap_err());
+    let copied = Session::default().execute("file.copy", &json!({"path": x, "destination": z}));
+    assert!(copied.is_ok(), "{}", copied.unwrap_err());
+    for file in [&y, &z] {
+        let doc = solidcraft_io::read_design(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(doc.links.len(), 1, "{}", file.display());
+    }
+    // Writing into the loop itself is still refused: C -> B -> C.
+    let error = Session::default().execute("file.copy", &json!({"path": x, "destination": dir.join("c.sc")}));
+    assert!(error.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_loop_past_the_edge_limit_is_never_silent_on_insert_or_open() {
+    let dir = folder("loop-past-limit");
+    let (a, b) = (dir.join("a.sc"), dir.join("b.sc"));
+    // B: 65,537 links to a missing file (one past the walk limit), then a link back to A.
+    let mut bs = Session::default();
+    run(&mut bs, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [0, 0, 0]}));
+    let mut doc = (*bs.doc).clone();
+    for id in 0..=65_536u64 {
+        doc.links.insert(id, solidcraft_doc::DesignLink { path: "missing.sc".into(), feature: 1, ..Default::default() });
+    }
+    doc.links.insert(65_537, solidcraft_doc::DesignLink { path: "a.sc".into(), feature: 1, ..Default::default() });
+    std::fs::write(&b, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+    part(&a, 10);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": a}));
+    let inserted = run(&mut s, "component.insert_design", json!({"path": b}));
+    let warnings = inserted["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("b.sc") && w.contains("reached its limit"))), "{inserted}");
+    run(&mut s, "file.save", json!({}));
+    let reopened = run(&mut Session::default(), "doc.open", json!({"path": a}));
+    assert!(reopened["link_warning"].as_str().is_some_and(|w| w.contains("a.sc") && w.contains("reached its limit")), "{reopened}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn transfer_with_missing_links(command: &str, filename: &str, link_count: u64) -> Value {
     let dir = folder(&format!("{command}-{filename}-{link_count}"));
     let source = dir.join("assembly.sc");

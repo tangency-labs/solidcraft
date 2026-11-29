@@ -1451,7 +1451,8 @@ fn read_link(file: &Path, own: Option<&str>, any: bool) -> Result<Vec<u8>> {
 /// any chain of links. The walk reads only the link lists of the designs it visits.
 fn read_link_checked(file: &Path, own: Option<&str>) -> Result<Vec<u8>> {
     let bytes = read_link(file, own, false)?;
-    check_link_candidate(file, own, &bytes)?;
+    // Linking is refused only for a proven loop; an unfinished check is reported where it matters.
+    let _ = check_link_candidate(file, own, &bytes)?;
     Ok(bytes)
 }
 
@@ -1464,12 +1465,13 @@ fn link_failure(e: EngineError) -> (String, Option<Vec<String>>) {
     (e.to_string(), cycle)
 }
 
-fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<()> {
+/// Whether the check finished (`false`: it stopped at a limit, so no loop was ruled out).
+fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<bool> {
     // A source that can't be read gets its usual detailed error when it is imported.
-    if let Ok(paths) = solidcraft_io::read_design_link_paths(bytes) {
-        check_component_cycles(own, file, paths)?;
+    match solidcraft_io::read_design_link_paths(bytes) {
+        Ok(paths) => check_component_cycles(own, file, paths),
+        Err(_) => Ok(true),
     }
-    Ok(())
 }
 
 /// Read a configuration selector before any I/O. An explicit null follows the saved state.
@@ -2663,10 +2665,11 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A design file's links must not lead back to this design, whether the definition is
     // reused or new. A source that can't be read is told of when it is imported (or reused as is).
+    let mut check_incomplete = false;
     let mut preread = match (&source, &importer) {
         (Source::File(file), None) => match read_link(file, s.path.as_deref(), false) {
             Ok(bytes) => {
-                check_link_candidate(file, s.path.as_deref(), &bytes)?;
+                check_incomplete = !check_link_candidate(file, s.path.as_deref(), &bytes)?;
                 Some(bytes)
             }
             Err(e @ EngineError::LinkCycle { .. }) => return Err(e),
@@ -2759,6 +2762,10 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         sf.warnings.extend(notes);
     }
     sf.warnings.extend(image_warnings);
+    if check_incomplete {
+        let shown = source.file().and_then(|f| f.file_name()).and_then(|n| n.to_str()).unwrap_or("the design");
+        sf.warnings.push(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", shown)]));
+    }
     let read = FileDigests::of(&bytes, importer.is_some()).current().to_string();
     let name = str_(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or(design_name);
     let mut create = json!({"name": name, "activate": false});
