@@ -2738,7 +2738,10 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
     for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
         let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], theta, true)
             .unwrap_or_else(|e| panic!("theta {theta}: {e:?}"));
-        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "theta {theta}");
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "theta {theta}"
+        );
         assert_eq!(body.counts().unwrap(), [6, 12, 8], "theta {theta}");
         let (record, order) = body.to_record().unwrap();
         let exact = theta / 2.0 * (25.0 - 4.0);
