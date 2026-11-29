@@ -2484,7 +2484,10 @@ fn no_window(
         // The software try also runs eframe's window runner, unless one was asked for: a start
         // without a safe graphics record (`--control`, no settings folder) gets no safe graphics
         // mode to bring eframe's back (`own_runner::chosen`).
-        if solidcraft_engine::geom::env::var(own_runner::ENV).is_none() {
+        // Only `own` or `eframe` is a choice; anything else is no choice and gets eframe's too.
+        let named = solidcraft_engine::geom::env::var(own_runner::ENV)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("own") || v.trim().eq_ignore_ascii_case("eframe"));
+        if !named {
             command.env(format!("{}{}", solidcraft_engine::geom::env::PREFIX, own_runner::ENV), "eframe");
         }
         match command.status() {

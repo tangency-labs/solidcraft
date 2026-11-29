@@ -21,10 +21,12 @@ import sys
 import tempfile
 import time
 
+# Each case: its name, its environment, and whether the log must say our own runner ran it.
 CASES = [
-    ("default (our own window runner)", {}),
-    ("eframe window runner", {"SOLIDCRAFT_WINDOW_RUNNER": "eframe"}),
+    ("default (our own window runner)", {}, True),
+    ("eframe window runner", {"SOLIDCRAFT_WINDOW_RUNNER": "eframe"}, False),
 ]
+OWN_RUNNER = "runs on its own runner"
 
 
 def free_port() -> int:
@@ -33,13 +35,15 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def run_case(app: str, name: str, extra: dict) -> tuple[bool, str, float]:
+def run_case(app: str, name: str, extra: dict, own: bool) -> tuple[bool, str, float]:
     root = pathlib.Path(tempfile.mkdtemp(prefix="solidcraft-startup-"))
     try:
         home = root / "home"
         crashes = root / "crashes"
+        settings = root / "settings"
         home.mkdir()
         crashes.mkdir()
+        settings.mkdir()
         port = free_port()
         token = "5ca1ab1e" * 4  # the app takes 32 hex characters or more
         env = dict(os.environ)
@@ -48,9 +52,12 @@ def run_case(app: str, name: str, extra: dict) -> tuple[bool, str, float]:
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local" / "share"),
             "SOLIDCRAFT_CRASH_DIR": str(crashes),
+            # Ahead of HOME and XDG: the caller's own settings folder is never used.
+            "SOLIDCRAFT_SETTINGS_DIR": str(settings),
             "SOLIDCRAFT_CONTROL_TOKEN": token,
         })
-        env.pop("SOLIDCRAFT_WINDOW_RUNNER", None)
+        for inherited in ("SOLIDCRAFT_WINDOW_RUNNER", "SOLIDCRAFT_SAFE_MODE", "SOLIDCRAFT_RENDERER"):
+            env.pop(inherited, None)
         env.update(extra)
         start = time.monotonic()
         # The app's output goes to a file: a pipe nobody reads would fill and stall it.
@@ -92,6 +99,8 @@ def run_case(app: str, name: str, extra: dict) -> tuple[bool, str, float]:
         err = (root / "app.log").read_text(errors="replace")
         if ok and any(crashes.rglob("report.json")):
             ok, why = False, "a crash report was written"
+        if ok and (OWN_RUNNER in err) != own:
+            ok, why = False, f"the log {'does not say' if own else 'says'} '{OWN_RUNNER}'"
         if not ok:
             print(err[-4000:])
         return ok, why, first
@@ -106,10 +115,10 @@ def main() -> int:
     app = sys.argv[1]
     runs = int(sys.argv[sys.argv.index("--runs") + 1]) if "--runs" in sys.argv else 1
     failed = []
-    for name, extra in CASES:
+    for name, extra, own in CASES:
         times = []
         for _ in range(runs):
-            ok, why, first = run_case(app, name, extra)
+            ok, why, first = run_case(app, name, extra, own)
             if not ok:
                 print(f"FAIL: {name}: {why}")
                 failed.append(name)

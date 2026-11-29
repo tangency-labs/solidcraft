@@ -49,7 +49,8 @@ pop-out window, the title bar, the window's size or place), start SolidCraft wit
 SOLIDCRAFT_WINDOW_RUNNER=eframe solidcraft
 ```
 
-On Windows, set it for one launch in PowerShell with `$env:SOLIDCRAFT_WINDOW_RUNNER="eframe"; & "C:\Program Files\SolidCraft\solidcraft.exe"`.
+On Windows, run it once from PowerShell in a PowerShell of its own, so the setting doesn't stay for
+later launches: `powershell -NoProfile -Command '$env:SOLIDCRAFT_WINDOW_RUNNER="eframe"; & "C:\Program Files\SolidCraft\solidcraft.exe"'`.
 
 ## "Using software rendering because the graphics driver failed a start-up test"
 

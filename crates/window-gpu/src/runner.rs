@@ -323,6 +323,16 @@ impl Shared {
             state.init_accesskit(event_loop, &window, self.proxy.clone());
             egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, true);
             let commands = std::mem::take(&mut viewport.deferred_commands);
+            // A show or hide asked for before the window existed decides whether it shows after
+            // its first frame; the last one counts.
+            let shows = commands
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    ViewportCommand::Visible(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(shows);
             egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, commands, &window, &mut viewport.actions);
             if id == ViewportId::ROOT
                 && let Some(settings) = self.restore.take()
