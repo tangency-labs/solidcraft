@@ -452,9 +452,90 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
     /// those crossings were the check's only refusal; empty otherwise.
     bands_crossing_past_ends: Vec<EdgeId>,
+    /// (not upstream, tangency-labs/solidcraft#17346 / #2546) Active tight-corner bridges where
+    /// a constant circular round of radius `R` crosses a smaller same-convexity vertical corner
+    /// cylinder `r < R` (concave pocket corner or convex outer corner) between two planar walls
+    /// square to the base plane.
+    tight_corner_bridges:
+        BTreeMap<FilletSolverId, crate::blend::blend_corner::tight_corner::TightCornerBridge>,
 }
 
 impl SessionObjects<'_> {
+    /// Detects all active tight-corner corner bridges across the session's live solvers.
+    fn detect_tight_corner_bridges(&mut self, k: &Kernel) -> Result<()> {
+        use crate::blend::blend_corner::tight_corner::detect_bridge_for_solver;
+        let SessionObjects {
+            target,
+            solvers,
+            tight_corner_bridges,
+            ..
+        } = self;
+        tight_corner_bridges.clear();
+
+        let mut vertex_solvers: BTreeMap<VertexId, Vec<(FilletSolverId, bool)>> = BTreeMap::new();
+        let mut candidates = Vec::new();
+        for (index, slot) in solvers.iter().enumerate() {
+            let Some(solver) = slot.as_ref() else {
+                continue;
+            };
+            let Ok(id_u32) = u32::try_from(index) else {
+                continue;
+            };
+            let sid = FilletSolverId(id_u32);
+            let (rolls, law) = ball_regular::rolls_a_ball(solver);
+            let is_const_circ = rolls && !law;
+            let Some(eu0) = solver.base().edgeuse(0)? else {
+                continue;
+            };
+            let Some(edge_id) = crate::topology::edgeuse::p1::edge(target, eu0)? else {
+                continue;
+            };
+            let (sv, ev) = crate::topology::edge::start_end_vertices(target, edge_id)?;
+            for v in [sv, ev].into_iter().flatten() {
+                let entry = vertex_solvers.entry(v).or_default();
+                if !entry.iter().any(|(existing, _)| *existing == sid) {
+                    entry.push((sid, is_const_circ));
+                }
+            }
+            if is_const_circ {
+                candidates.push(sid);
+            }
+        }
+
+        let incident = |v: VertexId| -> Vec<(FilletSolverId, bool, &FilletSolver)> {
+            let Some(list) = vertex_solvers.get(&v) else {
+                return Vec::new();
+            };
+            list.iter()
+                .filter_map(|&(sid, is_cc)| {
+                    solvers
+                        .get(sid.0 as usize)
+                        .and_then(Option::as_ref)
+                        .map(|s| (sid, is_cc, s.base()))
+                })
+                .collect()
+        };
+
+        for sid in candidates {
+            let Some(solver) = solvers.get(sid.0 as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            if let Some(bridge) =
+                detect_bridge_for_solver(k, target, sid, solver.base(), &incident)?
+            {
+                tight_corner_bridges.insert(sid, bridge);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(bridge_solver_id, side)` if `v` is one of the two Join vertices of an active
+    /// tight-corner corner bridge.
+    fn find_tight_corner_bridge_for_vertex(&self, v: VertexId) -> Option<(FilletSolverId, usize)> {
+        self.tight_corner_bridges
+            .iter()
+            .find_map(|(&sid, bridge)| bridge.side_of_vertex(v).map(|side| (sid, side)))
+    }
     /// The edges of the session's blends other than solver `id`'s: where a chain runs on into
     /// the next round.
     fn other_blends_edges(&mut self, id: FilletSolverId) -> Result<Vec<EdgeId>> {
@@ -623,6 +704,19 @@ impl SessionObjects<'_> {
         let index = id.0 as usize;
         if index >= self.solvers.len() {
             return Err(invalid("solver is not live in this session"));
+        }
+        if let Some(bridge) = self.tight_corner_bridges.get_mut(&id) {
+            let solver = self
+                .solvers
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| invalid("solver is not live in this session"))?;
+            return crate::blend::blend_corner::tight_corner::build_bridge_solver_geom(
+                k,
+                &mut self.pseudo,
+                bridge,
+                solver.base(),
+            );
         }
         let (before, rest) = self.solvers.split_at_mut(index);
         let (current, after) = rest
@@ -1897,6 +1991,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
+                tight_corner_bridges: BTreeMap::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -3124,6 +3219,7 @@ impl<'target> FilletSession<'target> {
         k: &mut Kernel,
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
+        self.objects.detect_tight_corner_bridges(k)?;
         let res = self
             .executive
             .create_fillet_brep(k, &mut self.objects, error_info);
@@ -3144,6 +3240,7 @@ impl<'target> FilletSession<'target> {
     pub fn preview_fillet_surfaces(&mut self, k: &mut Kernel) -> Result<Vec<Option<Surface>>> {
         // NER(m_pTargetBrep) comes first upstream; a session always has its target
         self.create_corners(k, None)?;
+        self.objects.detect_tight_corner_bridges(k)?;
         self.executive
             .preview_fillet_geometry(k, &mut self.objects)?;
         let mut surfaces = Vec::new();
@@ -3751,11 +3848,46 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             setback_refusal,
             extended_surfaces,
             set_back_fills,
+            tight_corner_bridges,
             ..
         } = self;
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's (#17346): a Join corner flanking a tight-corner corner bridge sets its
+        // exact 3D elliptical seam curve and exact 2D UV trim curves before corner edge solving.
+        if corner
+            .blend
+            .is_some_and(crate::blend::blend_corner::BlendCorner::is_join)
+        {
+            if let Some((bridge_id, side)) = corner.filleted_vertex().and_then(|v| {
+                tight_corner_bridges
+                    .iter()
+                    .find_map(|(&sid, b)| b.side_of_vertex(v).map(|s| (sid, s)))
+            }) {
+                if let Some(bridge) = tight_corner_bridges.get(&bridge_id) {
+                    let [flank0, flank1] = bridge.flank_solvers;
+                    let flank_id = if side == 0 { flank0 } else { flank1 };
+                    let bridge_solver = solvers
+                        .get(bridge_id.0 as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| invalid("tight-corner bridge solver is not live"))?;
+                    let flank_solver = solvers
+                        .get(flank_id.0 as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| invalid("tight-corner flanking solver is not live"))?;
+                    crate::blend::blend_corner::tight_corner::build_bridge_join_edge(
+                        k,
+                        pseudo,
+                        corner,
+                        bridge,
+                        side,
+                        bridge_solver.base(),
+                        flank_solver.base(),
+                    )?;
+                }
+            }
+        }
         // The fork's (WR-697, 32fd80a): a blend corner's Mitre turn makes its mitre
         // exact where the rounds' class allows (SmBlendCorner::CalcCornerEdgeGeom), before
         // the edges' own kinds compute the rest
@@ -4471,6 +4603,15 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
+        if self.tight_corner_bridges.contains_key(&id) {
+            return Ok((
+                ball_regular::BallStation {
+                    check: ball_regular::BallCheck::Regular,
+                    ..ball_regular::BallStation::default()
+                },
+                true,
+            ));
+        }
         let current = self
             .solvers
             .get_mut(id.0 as usize)
@@ -4916,6 +5057,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
+        if self.tight_corner_bridges.contains_key(&id) {
+            return Ok(None);
+        }
         // the other blends' edges, where a chain runs on into the next round (#2403's ball
         // triangle)
         let joined = self.other_blends_edges(id)?;
@@ -4973,6 +5117,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
+        if self.tight_corner_bridges.contains_key(&id) {
+            return Ok(None);
+        }
         // the other blends' edges, where a chain runs on into the next round
         let joined = self.other_blends_edges(id)?;
         let current = self
@@ -5001,6 +5148,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
+        if self.tight_corner_bridges.contains_key(&id) {
+            return Ok(None);
+        }
         let current = self
             .solvers
             .get_mut(id.0 as usize)
@@ -9607,6 +9757,61 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
         };
+        // Not the fork's (#17346): a Join corner flanking a tight-corner corner bridge places
+        // its wall vertex at U_i and its floor vertex at the exact sharp-corner floor apex P.
+        let bridge_match = {
+            let corner_ref = self
+                .corners
+                .get(id.0 as usize)
+                .ok_or_else(|| invalid("corner is not live"))?;
+            if corner_ref
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_join)
+            {
+                corner_ref
+                    .filleted_vertex()
+                    .and_then(|v| self.find_tight_corner_bridge_for_vertex(v))
+            } else {
+                None
+            }
+        };
+        if let Some((bridge_id, side)) = bridge_match {
+            let SessionObjects {
+                target,
+                pseudo,
+                solvers,
+                corners,
+                tight_corner_bridges,
+                ..
+            } = self;
+            let corner_ref = corners
+                .get(id.0 as usize)
+                .ok_or_else(|| invalid("corner is not live"))?;
+            if let Some(bridge) = tight_corner_bridges.get(&bridge_id) {
+                let [flank0, flank1] = bridge.flank_solvers;
+                let flank_id = if side == 0 { flank0 } else { flank1 };
+                let bridge_solver = solvers
+                    .get(bridge_id.0 as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| invalid("tight-corner bridge solver is not live"))?;
+                let flank_solver = solvers
+                    .get(flank_id.0 as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| invalid("tight-corner flanking solver is not live"))?;
+                if crate::blend::blend_corner::tight_corner::set_bridge_join_vertices(
+                    k,
+                    target,
+                    pseudo,
+                    corner_ref,
+                    bridge,
+                    side,
+                    bridge_solver.base(),
+                    flank_solver.base(),
+                )? {
+                    return Ok(());
+                }
+            }
+        }
         // Not the fork's (#2406): an End at a smooth vertex that can wait for its rails'
         // rollover (the rollover follows the corners' edges, not in a cliff overflow)
         let rolled_end = {

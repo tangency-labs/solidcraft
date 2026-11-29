@@ -86,6 +86,7 @@ pub mod separate_ends;
 pub mod setback;
 pub mod support_ball;
 pub mod swept;
+pub mod tight_corner;
 
 const OP_CLASSIFY: &str = "blend::blend_corner::classify";
 const OP_EXACT: &str = "blend::blend_corner::exact_mitre_curve";
@@ -678,7 +679,7 @@ pub(crate) fn foot_on_surface(
 
 /// `sm_BernsteinProduct21`: the product of two polynomials in Bernstein form on [0, 1], of
 /// degrees 2 (`q`) and 1 (`l`): the cubic's Bernstein coefficients.
-fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
+pub(crate) fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
     [
         q[0] * l[0],
         (q[0] * l[1] + 2.0 * q[1] * l[0]) / 3.0,
@@ -694,7 +695,7 @@ fn foot(p: Point3, plane: &BlendQuadric) -> Point3 {
 
 /// A rational B-spline of one span (`SmBSplineCurve::CreateCanonical`, end
 /// multiplicities `degree + 1` on `knots`).
-fn rational_span(
+pub(crate) fn rational_span(
     dim: u64,
     degree: usize,
     points: &[Point3],

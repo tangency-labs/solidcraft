@@ -25,7 +25,7 @@ use super::record::{
     LeaderMapRecord, MixedCornerRecord, MixedSideRecord, NurbsCurveRecord, NurbsSurfaceRecord,
     ParameterMapRecord, PlaneRecord, ProceduralBlendRecord, QuadricKindRecord, QuadricRecord,
     RadiusRecord, RevolutionRecord, SetbackCornerRecord, SetbackRoundRecord, SupportKindRecord,
-    SupportRecord, SweptCornerRecord,
+    SupportRecord, SweptCornerRecord, TightCornerRecord,
 };
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
@@ -1206,6 +1206,24 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 net: surface_record(&form)?,
             }))
         }
+        CornerDefinition::TightCorner(d) => {
+            let Some(form) = as_b_spline(k, surface)? else {
+                return Err(SolidError::surface(
+                    OP_CORNER_TO,
+                    SurfaceFailure::NoBSplineForm,
+                ));
+            };
+            let s = d.spec();
+            CornerRecord::TightCorner(TightCornerRecord {
+                axis_origin: xyz(s.axis_origin),
+                base_normal: xyz(s.base_normal),
+                wall_normals: [xyz(s.wall_normals[0]), xyz(s.wall_normals[1])],
+                corner_radius: s.corner_radius,
+                round_radius: s.round_radius,
+                tol: d.tol(),
+                net: surface_record(&form)?,
+            })
+        }
     })
 }
 
@@ -1327,6 +1345,20 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                 r.conic_side as usize,
                 r.tol,
             )?);
+            return Ok(net);
+        }
+        CornerRecord::TightCorner(r) => {
+            use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            let spec = TightCornerSpec {
+                axis_origin: p(r.axis_origin),
+                base_normal: p(r.base_normal),
+                wall_normals: [p(r.wall_normals[0]), p(r.wall_normals[1])],
+                corner_radius: r.corner_radius,
+                round_radius: r.round_radius,
+            }
+            .from_stored()?;
+            let mut net = Surface::from(surface_of(&r.net)?);
+            net.set_corner_definition(CornerDefinition::tight_corner(spec, r.tol)?);
             return Ok(net);
         }
     };

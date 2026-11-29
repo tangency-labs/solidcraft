@@ -53,6 +53,7 @@
 use std::sync::Arc;
 
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
+use crate::blend::blend_corner::tight_corner::TightCornerSpec;
 use crate::blend::blend_setback::{
     containment_kept, fill_hole_counted, Face, Fill, FillStats, Round,
 };
@@ -85,6 +86,8 @@ pub enum CornerKind {
     Setback,
     /// A Mixed corner's face.
     Mixed,
+    /// A tight-corner bridge patch (#17346 / #2546).
+    TightCorner,
 }
 
 impl CornerKind {
@@ -97,6 +100,7 @@ impl CornerKind {
             Self::End => "end",
             Self::Setback => "setback",
             Self::Mixed => "mixed",
+            Self::TightCorner => "tight-corner",
         }
     }
 }
@@ -220,6 +224,42 @@ pub struct MixedDefinition {
     pub(crate) tol: f64,
 }
 
+/// A tight-corner bridge patch's definition (#17346 / #2546): a round of radius `R >= r`
+/// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
+/// outer corner) between two planar walls square to the base plane, represented by the exact
+/// `3 x 3` rational biquadratic Bézier patch derived from `spec`.
+#[derive(Debug, Clone, Copy)]
+pub struct TightCornerDefinition {
+    /// The exact geometric specification of the corner.
+    pub(crate) spec: TightCornerSpec,
+    /// The tolerance the construction matched the net within.
+    pub(crate) tol: f64,
+}
+
+impl TightCornerDefinition {
+    /// The exact geometric specification.
+    #[must_use]
+    pub const fn spec(&self) -> TightCornerSpec {
+        self.spec
+    }
+
+    /// The construction tolerance.
+    #[must_use]
+    pub const fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
+        let patch = self.spec.patch()?;
+        match net_distance(&patch, &form_of(k, net)?) {
+            Some(d) if d <= self.tol => Ok(d),
+            _ => Err(refuse(
+                "a tight corner's net is not its exact biquadratic patch",
+            )),
+        }
+    }
+}
+
 /// A blend corner's face's definition.
 #[derive(Debug, Clone)]
 pub enum CornerDefinition {
@@ -233,6 +273,8 @@ pub enum CornerDefinition {
     Setback(SetbackDefinition),
     /// A Mixed corner's face.
     Mixed(MixedDefinition),
+    /// A tight-corner bridge patch (#17346 / #2546).
+    TightCorner(TightCornerDefinition),
 }
 
 /// A support kept as its surface, any definition of its own dropped (definitions never
@@ -856,6 +898,22 @@ impl CornerDefinition {
         Ok(Self::Setback(SetbackDefinition { fill, patch }))
     }
 
+    /// A tight-corner bridge patch's definition (#17346 / #2546).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an invalid spec or a tolerance not finite and positive.
+    pub fn tight_corner(spec: TightCornerSpec, tol: f64) -> Result<Self> {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight corner's tolerance must be finite and positive",
+            ));
+        }
+        let spec = spec.from_stored()?;
+        Ok(Self::TightCorner(TightCornerDefinition { spec, tol }))
+    }
+
     /// The kind.
     #[must_use]
     pub const fn kind(&self) -> CornerKind {
@@ -865,6 +923,7 @@ impl CornerDefinition {
             Self::End(_) => CornerKind::End,
             Self::Setback(_) => CornerKind::Setback,
             Self::Mixed(_) => CornerKind::Mixed,
+            Self::TightCorner(_) => CornerKind::TightCorner,
         }
     }
 
@@ -872,7 +931,10 @@ impl CornerDefinition {
     /// Setback's patch is the B-spline its rule makes.
     #[must_use]
     pub const fn is_exact(&self) -> bool {
-        matches!(self, Self::Ball(_) | Self::Swept(_) | Self::End(_))
+        matches!(
+            self,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_)
+        )
     }
 
     /// The net's certified distance from the definition: 0 for an exact kind (the net is
@@ -885,6 +947,7 @@ impl CornerDefinition {
             Self::Ball(_) | Self::Swept(_) | Self::End(_) => 0.0,
             Self::Setback(d) => d.fill.tol,
             Self::Mixed(d) => d.tol,
+            Self::TightCorner(d) => d.tol,
         }
     }
 
@@ -892,7 +955,7 @@ impl CornerDefinition {
     #[must_use]
     pub fn order(&self) -> u32 {
         match self {
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) => 1,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_) => 1,
             Self::Setback(d) => u32::try_from(d.fill.order).unwrap_or(u32::MAX),
             Self::Mixed(d) => u32::from(!d.bilinear),
         }
@@ -917,7 +980,11 @@ impl CornerDefinition {
     pub const fn as_swept(&self) -> Option<&SweptDefinition> {
         match self {
             Self::Swept(d) => Some(d),
-            Self::Ball(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -926,7 +993,11 @@ impl CornerDefinition {
     pub const fn as_ball(&self) -> Option<&BallDefinition> {
         match self {
             Self::Ball(d) => Some(d),
-            Self::Swept(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Swept(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -935,7 +1006,11 @@ impl CornerDefinition {
     pub const fn as_end(&self) -> Option<&EndDefinition> {
         match self {
             Self::End(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::Setback(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::Setback(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -944,7 +1019,11 @@ impl CornerDefinition {
     pub const fn as_setback(&self) -> Option<&SetbackDefinition> {
         match self {
             Self::Setback(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Mixed(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::End(_)
+            | Self::Mixed(_)
+            | Self::TightCorner(_) => None,
         }
     }
 
@@ -953,7 +1032,22 @@ impl CornerDefinition {
     pub const fn as_mixed(&self) -> Option<&MixedDefinition> {
         match self {
             Self::Mixed(d) => Some(d),
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Setback(_) => None,
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::TightCorner(_) => None,
+        }
+    }
+
+    /// A tight-corner bridge patch's definition.
+    #[must_use]
+    pub const fn as_tight_corner(&self) -> Option<&TightCornerDefinition> {
+        match self {
+            Self::TightCorner(d) => Some(d),
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::Setback(_) | Self::Mixed(_) => {
+                None
+            }
         }
     }
 
@@ -970,6 +1064,7 @@ impl CornerDefinition {
             Self::End(d) => d.recertify(k, net),
             Self::Setback(d) => d.recertify(k, net),
             Self::Mixed(d) => d.recertify(k, net),
+            Self::TightCorner(d) => d.recertify(k, net),
         }
     }
 
@@ -1059,6 +1154,18 @@ impl CornerDefinition {
                 d.common
                     .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
                 d.transform(rotate_n_move);
+            }
+            Self::TightCorner(d) => {
+                d.spec.axis_origin = point(d.spec.axis_origin);
+                d.spec.base_normal = rotate_n_move
+                    .transform_vector(d.spec.base_normal)
+                    .unitize()?;
+                for n in &mut d.spec.wall_normals {
+                    *n = rotate_n_move.transform_vector(*n).unitize()?;
+                }
+                d.spec.corner_radius *= factor;
+                d.spec.round_radius *= factor;
+                d.tol *= factor;
             }
         }
         Ok(())
