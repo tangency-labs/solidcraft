@@ -3711,6 +3711,116 @@ fn pcurves_a_few_microns_past_the_height_a_cone_form_ends_at_are_put_on_the_form
     assert!(gap <= tol && (gap - 0.8 * tol).abs() < 1e-9, "{gap}");
 }
 
+/// The turn, in degrees, of a spline pcurve's control polygon at each interior knot of the
+/// curve's degree's multiplicity: there the curve is a chain of Bézier pieces, the knot's control
+/// point is the joint, and the polygon's turn at it is the curve's.
+fn joint_turns(c: &Curve2) -> Vec<f64> {
+    let Curve2::Spline { knots, points } = c else { panic!("{c:?}") };
+    let degree = knots.len() - points.len() - 1;
+    let mut turns = Vec::new();
+    let mut i = degree + 1;
+    while i < points.len() {
+        let m = knots[i..].iter().take_while(|&&k| k == knots[i]).count();
+        if m == degree {
+            let (a, p, b) = (points[i - 2], points[i - 1], points[i]);
+            let (s, t) = ([p[0] - a[0], p[1] - a[1]], [b[0] - p[0], b[1] - p[1]]);
+            turns.push(det::atan2(s[0] * t[1] - s[1] * t[0], s[0] * t[0] + s[1] * t[1]).to_degrees().abs());
+        }
+        i += m;
+    }
+    turns
+}
+
+/// A cylinder of radius 10 and a cone of half angle 60 degrees, each with the height its form's
+/// height moves the surface by per unit along its line (1 and cos 60 degrees).
+fn labels_along_their_height() -> [(BSurface, f64); 2] {
+    let frame = || Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let half_angle = std::f64::consts::FRAC_PI_3;
+    [
+        (BSurface::Cylinder { frame: frame(), radius: 10.0 }, 1.0),
+        (BSurface::Cone { frame: frame(), radius_at_origin: 5.0, half_angle }, det::cos(half_angle)),
+    ]
+}
+
+#[test]
+fn a_smooth_pcurve_whose_crest_runs_past_the_height_a_form_ends_at_keeps_its_joints_smooth() {
+    // Three cubic pieces joined smoothly (each joint's knot of multiplicity 3, its control point the
+    // middle of its two neighbours) rise to a crest just past the top of the form: the fifth and
+    // sixth control points lie 0.3 and 0.8 of the height's reach above it, both joints below. The
+    // pcurve's ends are inside. Moving the two crest points down onto the top, and not the joints
+    // beside them, turned the curve at both joints. Each is moved with its joint and the joint's
+    // other neighbour, by its own move: the joints stay smooth and every point is on the form.
+    let tol = 1e-3;
+    for (label, per_height) in labels_along_their_height() {
+        let domain = [[0.2, 1.0], [1.0, 4.0]];
+        let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+        let top = 4.0;
+        let ranges = solidcore_ops::label::surface_natural(&f);
+        assert!(matches!(ranges.get(1), Some(Natural::Range(_, b)) if *b == top), "{ranges:?}");
+        let reach = tol * per_height;
+        let (u0, u1) = (crate::kernel::form::param(0.3), crate::kernel::form::param(0.9));
+        let u = |i: u32| u0 + (u1 - u0) * f64::from(i) / 9.0;
+        let (crest_a, crest_b) = (top + 0.3 * reach, top + 0.8 * reach);
+        let v = [top - 0.010, top - 0.006, top - 0.002, 0.0, crest_a, crest_b, 0.0, top - 0.003, top - 0.007, top - 0.010];
+        let mut points: Vec<[f64; 2]> = (0..10).map(|i| [u(i), v[i as usize]]).collect();
+        points[3] = [0.5 * (points[2][0] + points[4][0]), 0.5 * (points[2][1] + points[4][1])];
+        points[6] = [0.5 * (points[5][0] + points[7][0]), 0.5 * (points[5][1] + points[7][1])];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        let crest = Curve2::Spline { knots, points };
+        assert!(joint_turns(&crest).iter().all(|t| *t < 1e-9), "{:?}", joint_turns(&crest));
+        let mut pcs = vec![vec![crest.clone()]];
+        let moved = onto_form(&f, &label, domain, tol, &mut pcs);
+        let turns = joint_turns(&pcs[0][0]);
+        assert!(turns.iter().all(|t| *t < 1e-9), "{label:?}: the joints turn by {turns:?} degrees");
+        assert_eq!(moved, 6, "{label:?}: the two crest points, each with its joint's other two");
+        let (Curve2::Spline { points: before, .. }, Curve2::Spline { points: after, .. }) = (&crest, &pcs[0][0]) else { panic!() };
+        let by = [0.0, 0.0, -0.3 * reach, -0.3 * reach, -0.3 * reach, -0.8 * reach, -0.8 * reach, -0.8 * reach, 0.0, 0.0];
+        for ((p, q), by) in before.iter().zip(after).zip(by) {
+            assert_eq!(q[0], p[0], "{label:?}");
+            assert!((q[1] - (p[1] + by)).abs() < 1e-12 && q[1] <= top, "{label:?}: {p:?} to {q:?}");
+        }
+        assert_eq!([after[4][1], after[5][1]], [top, top], "{label:?}: the crest is put on the top");
+    }
+}
+
+#[test]
+fn a_pcurves_points_beside_a_joint_move_together() {
+    let groups = |knots: &[f64], count: usize| crate::assembly::joint_groups(knots, count);
+    // Three cubic pieces: each joint with the points either side of it.
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    assert_eq!(groups(&cubic, 10), [vec![0], vec![1], vec![2, 3, 4], vec![5, 6, 7], vec![8], vec![9]]);
+    // A cubic with single inner knots is smooth whatever its points: each alone.
+    assert_eq!(groups(&[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], 6), (0..6).map(|i| vec![i]).collect::<Vec<_>>());
+    // Two quadratic pieces share the joint's neighbours with the next: one group past the ends.
+    assert_eq!(groups(&[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0], 7), [vec![0], vec![1, 2, 3, 4, 5], vec![6]]);
+    // A line, and knots that do not fit the count: each alone.
+    assert_eq!(groups(&[0.0, 0.0, 1.0, 1.0], 2), [vec![0], vec![1]]);
+    assert_eq!(groups(&[0.0, 1.0], 4), (0..4).map(|i| vec![i]).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_pcurves_end_and_a_piece_past_the_height_a_form_ends_at_are_put_on_it() {
+    // One cubic piece whose end lies 0.4 of the height's reach past the top of the form (an edge's
+    // end fitted a few microns past its vertex): the end is put on the top. One whose last span
+    // lies past it, its end 0.4 and the point before 0.2 of the reach: a single piece has no joint
+    // to turn at, so each is put on the top on its own.
+    let tol = 1e-3;
+    for (label, per_height) in labels_along_their_height() {
+        let domain = [[0.2, 1.0], [1.0, 4.0]];
+        let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+        let top = 4.0;
+        let reach = tol * per_height;
+        let u = crate::kernel::form::param(0.5);
+        let cubic = |v: [f64; 4]| Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: v.map(|v| [u, v]).to_vec() };
+        let end_past = cubic([3.0, 3.4, 3.8, top + 0.4 * reach]);
+        let span_past = cubic([3.0, 3.6, top + 0.2 * reach, top + 0.4 * reach]);
+        let mut pcs = vec![vec![end_past], vec![span_past]];
+        assert_eq!(onto_form(&f, &label, domain, tol, &mut pcs), 3, "{label:?}: the two ends and the point before one");
+        assert_eq!(pcs[0][0], cubic([3.0, 3.4, 3.8, top]), "{label:?}");
+        assert_eq!(pcs[1][0], cubic([3.0, 3.6, top, top]), "{label:?}");
+    }
+}
+
 /// A kernel making the missing pcurves as SMLib makes some: each a straight line in (u, v)
 /// between the true parameters of its edge's ends on the face's NURBS form, with no regard for
 /// the form's range (a cylinder face; the angle unwrapped to the turn the face's domain is on).

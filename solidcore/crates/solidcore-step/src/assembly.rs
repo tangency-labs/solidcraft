@@ -2943,48 +2943,83 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// `tolerance` past it: a pcurve control point past the form's end by no more than the form
 /// parameter of that angle (less than the angle: a quarter's parameter changes by at most 1/√2
 /// per radian, [`form_reach`]) is moved onto the end. Along a cylinder's or cone's height the form
-/// ends where the domain does, and a pcurve's end fitted a few µm past it (an edge's end that lies
-/// within its tolerance of the vertex, not on it) is moved onto it where that height moves the
-/// surface by no more than `tolerance`. A B-spline is a convex combination of its
-/// control points, so each pcurve then lies on the form, and the face's domain, which ends at
-/// the form's, holds it; the pcurve moves by no more than its points did, a gap the edges'
-/// tolerances are measured to cover (`raise_edges`). A point further out is left as it is, for
-/// the record check to refuse. The number of control point coordinates moved.
+/// ends where the domain does, and a pcurve fitted a few µm past it (an edge's end that lies
+/// within its tolerance of the vertex, not on it, or a rim whose middle rises a little over the
+/// face) is moved onto it where that height moves the surface by no more than `tolerance`. There a
+/// point is moved together with the points beside a joint it is part of ([`joint_groups`]), all by
+/// the move the farthest of them needs: a B-spline turns only at a knot of its degree's
+/// multiplicity, at the joint point, where the points either side of it are in line, and moving
+/// some of the three and not the others would put a corner in a smooth pcurve (a kink SMLib's
+/// check refuses), while the three moved alike stay in line. A B-spline is a convex combination of
+/// its control points, so each pcurve then lies on the form, and the face's domain, which ends at
+/// the form's, holds it (SMLib's check refuses a pcurve past its face's domain); the pcurve moves
+/// by no more than its points did, a gap the edges' tolerances are measured to cover
+/// (`raise_edges`). A point further out, or one whose joint's move would take a point beside it
+/// past its share of the reach, is left as it is, for the record check to refuse. The number of
+/// control point coordinates moved.
 pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2], tolerance: f64, pcs: &mut [Vec<Curve2>]) -> usize {
     let reach = form_reach(label, domain[1], tolerance);
     let ranges = solidcore_ops::label::surface_natural(form);
+    let height = matches!(label, BSurface::Cylinder { .. } | BSurface::Cone { .. });
     let mut moved = 0;
-    // A move along one direction by its whole reach moves the surface by up to `tolerance`; moves
-    // along both add (the triangle inequality), so a point is moved along a second direction only
-    // while the two moves' shares of their reaches sum to at most one.
-    let mut onto = |p: &mut [f64; 2]| {
-        let mut spent = 0.0;
+    for c in pcs.iter_mut().flatten() {
+        let (joints, mut points) = match &*c {
+            Curve2::Spline { knots, points } => (joint_groups(knots, points.len()), points.iter().map(|p| Some(*p)).collect::<Vec<_>>()),
+            Curve2::RationalSpline { knots, homogeneous } => {
+                (joint_groups(knots, homogeneous.len()), homogeneous.iter().map(|h| (h[2] > 0.0).then(|| [h[0] / h[2], h[1] / h[2]])).collect())
+            }
+        };
+        let singles: Vec<Vec<usize>> = (0..points.len()).map(|i| vec![i]).collect();
+        // A move along one direction by its whole reach moves the surface by up to `tolerance`;
+        // moves along both add (the triangle inequality), so a point is moved along a second
+        // direction only while the two moves' shares of their reaches sum to at most one.
+        let mut spent = vec![0.0_f64; points.len()];
         for (d, reach) in reach.iter().enumerate() {
-            let (Some(Natural::Range(a, b)), Some(x)) = (ranges.get(d), p.get_mut(d)) else { continue };
-            let end = if *x < *a {
-                *a
-            } else if *x > *b {
-                *b
-            } else {
+            let Some(Natural::Range(a, b)) = ranges.get(d) else { continue };
+            if *reach <= 0.0 {
                 continue;
+            }
+            // The end a point lies past, and the move onto it.
+            let past = |p: Option<[f64; 2]>| {
+                let x = p?.get(d).copied()?;
+                if x < *a {
+                    Some((*a, *a - x))
+                } else if x > *b {
+                    Some((*b, *b - x))
+                } else {
+                    None
+                }
             };
-            let share = (*x - end).abs() / *reach;
-            if *reach > 0.0 && spent + share <= 1.0 {
-                spent += share;
-                *x = end;
-                moved += 1;
+            for group in if height && d == 1 { &joints } else { &singles } {
+                let needs: Vec<(usize, f64, f64)> =
+                    group.iter().filter_map(|&i| past(points.get(i).copied().flatten()).map(|(end, by)| (i, end, by))).collect();
+                let Some(&(far, end, by)) = needs.iter().max_by(|x, y| x.2.abs().total_cmp(&y.2.abs())) else { continue };
+                let share = by.abs() / *reach;
+                let fits = |i: usize| spent.get(i).is_some_and(|s| s + share <= 1.0);
+                if needs.iter().any(|n| n.2.signum() != by.signum()) || !group.iter().all(|&i| fits(i)) {
+                    continue;
+                }
+                for &i in group {
+                    let (Some(Some(p)), Some(s)) = (points.get_mut(i), spent.get_mut(i)) else { continue };
+                    let Some(x) = p.get_mut(d) else { continue };
+                    *x = if i == far { end } else { *x + by };
+                    *s += share;
+                    moved += 1;
+                }
             }
         }
-    };
-    for c in pcs.iter_mut().flatten() {
         match c {
-            Curve2::Spline { points, .. } => points.iter_mut().for_each(&mut onto),
+            Curve2::Spline { points: out, .. } => {
+                for (o, p) in out.iter_mut().zip(&points) {
+                    if let Some(p) = p {
+                        *o = *p;
+                    }
+                }
+            }
             Curve2::RationalSpline { homogeneous, .. } => {
-                for h in homogeneous.iter_mut().filter(|h| h[2] > 0.0) {
-                    let mut p = [h[0] / h[2], h[1] / h[2]];
-                    let before = p;
-                    onto(&mut p);
-                    if p != before {
+                for (h, p) in homogeneous.iter_mut().zip(&points) {
+                    let Some(p) = p else { continue };
+                    if *p != [h[0] / h[2], h[1] / h[2]] {
                         (h[0], h[1]) = (p[0] * h[2], p[1] * h[2]);
                     }
                 }
@@ -2992,6 +3027,48 @@ pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2]
         }
     }
     moved
+}
+
+/// The control points of a pcurve of `count` points on `knots` that [`onto_form`] moves together:
+/// at each interior knot of the degree's multiplicity (where the curve is a chain of Bézier pieces
+/// and may turn), the joint point and the points either side of it, merged where two such
+/// groups share a point (a quadratic's or a polyline's); every other point alone. Every point is
+/// in one group; all alone where the knots do not fit the count.
+pub(crate) fn joint_groups(knots: &[f64], count: usize) -> Vec<Vec<usize>> {
+    let mut group: Vec<usize> = (0..count).collect();
+    if let Some(degree) = knots.len().checked_sub(count + 1).filter(|d| *d > 0) {
+        let mut i = degree + 1;
+        while let Some(&k) = knots.get(i).filter(|_| i < count) {
+            let m = knots.iter().skip(i).take_while(|&&x| x == k).count();
+            if m == degree && i >= 2 && i < count {
+                // The joint is point i - 1, between points i - 2 and i: one group.
+                let ids: Vec<usize> = [i - 2, i - 1, i].iter().filter_map(|&j| group.get(j).copied()).collect();
+                let into = ids.iter().copied().min().unwrap_or(i - 1);
+                for g in &mut group {
+                    if ids.contains(g) {
+                        *g = into;
+                    }
+                }
+            }
+            i += m.max(1);
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    for (i, g) in group.iter().enumerate() {
+        match seen.iter().position(|s| s == g) {
+            Some(at) => {
+                if let Some(o) = out.get_mut(at) {
+                    o.push(i);
+                }
+            }
+            None => {
+                seen.push(*g);
+                out.push(vec![i]);
+            }
+        }
+    }
+    out
 }
 
 /// A spline face's pcurves put on the surface's knot range where they run a little past it, when
