@@ -171,6 +171,7 @@ fn classify_curve_surface_xsect_point(
     uv: Point2,
     t: f64,
     edge_tolerance: Option<f64>,
+    tolerance: Option<f64>,
 ) -> Result<XsectPointClass> {
     let c = p4::classify_curve_surface_xsect_point_with(
         k,
@@ -181,6 +182,7 @@ fn classify_curve_surface_xsect_point(
         uv,
         t,
         edge_tolerance,
+        tolerance,
     )?;
     Ok(XsectPointClass {
         guess: c.found_guess.then_some((c.new_uv_guess, c.new_t_guess)),
@@ -869,6 +871,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
                     hit.uv,
                     hit.t,
                     None,
+                    Some(self.base.tolerance_3d),
                 );
                 // status ignored upstream (SE)
                 if let Some(XsectPointClass {
@@ -1558,6 +1561,7 @@ fn is_coincident_point<O>(
         uv,
         t,
         edge_tolerance,
+        None,
     )?;
     Ok(class.point_type == TsectCurveType::Coincident)
 }

@@ -769,6 +769,45 @@ fn a_thin_pin_on_a_cut_balls_cap_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// solidcraft#19692 (stress corpus S7991): a ball r 1200 cut flat at z = 720, its rim the
+/// circle r 960 there, less a blind hole r 115, 960 deep from z = -240, whose axis stands at
+/// x = 844.9999: its side runs 1e-4 inside the rim. Shelled closed with walls of 120, the
+/// hole's offset, r 235, stands 1e-4 inside the ball's, r 1080, where that sphere's seam
+/// meridian (+X) runs, and crosses it there at 4.3e-4 rad, at z = +-sqrt(1080^2 - 1079.9999^2)
+/// = +-0.46476. The merge of the walls traced the seam against the hole's offset and found
+/// only the crossing below the equator, so the curve's two pieces either side of the seam
+/// never met above it, and the walls did not close ("a wall of 120 mm does not fit").
+///
+/// Closed form: the cut ball, (4/3) pi 1200^3 - pi 480^2 (3 1200 - 480) / 3, less the hole,
+/// pi 115^2 960, less the void: the integral over z in [-1080, 600] of the section's area,
+/// the disc r sqrt(1080^2 - z^2) less, from z = -360, the hole's offset disc r 235 at 844.9999
+/// (the circles' arcs by Green's theorem, exact per section, integrated at 30 digits between
+/// the section's kinks, z = -891.235, -360 and +-0.46476): 1989793649.4459616.
+#[test]
+#[allow(clippy::disallowed_methods)] // the hole's seam turn places the test body, not ops geometry
+fn a_cut_ball_with_a_hole_just_inside_its_rim_shells_closed_to_its_closed_form() {
+    all_fixes();
+    let ball = make_sphere([0.0; 3], 1200.0).unwrap();
+    let above = make_box([-1201.0, -1201.0, 720.0], [2402.0, 2402.0, 1200.0]).unwrap();
+    let cut = crate::boolean::boolean(ball, above, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([0.0; 3], 115.0, 960.0).unwrap();
+    // the cylinder's seam turned 0.6131 rad about its axis, as SolidCraft's are
+    let (s, k) = det::sin_cos(0.6131_f64);
+    hole.transform(&[
+        [k, s, 0.0, 0.0],
+        [-s, k, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [844.9999, 0.0, -240.0, 1.0],
+    ])
+    .unwrap();
+    let b = crate::boolean::boolean(cut, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    shells_to(&b, &[], 120.0, 1_989_793_649.445_961_6, "cut ball and hole");
+}
+
 /// A dome: a ball r 4 centred on the top of a 60 x 40 x 25 block, half of it standing as one
 /// spherical face, shelled closed (#22788). Under half the radius the dome's inset, the ball
 /// r 4 - w, crosses the top's, the plane w below it, and the void takes the part of that ball
