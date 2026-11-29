@@ -511,11 +511,6 @@ fn measure(
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
-    // Material a later feature put across the mouth, in the counterbore's space or in the bore, off
-    // the axis the rays above run on, is a lip or a web the callout's depth does not describe.
-    if filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth) {
-        return Ok(Resolution::Failed { reason: "a later feature closes part of the hole's start or puts material inside the hole".into() });
-    }
     let extent = match depth {
         Some(depth) if now.floor => Extent::Blind { depth },
         _ => Extent::Through,
@@ -531,6 +526,13 @@ fn measure(
         return Ok(Resolution::Failed {
             reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
         });
+    }
+    // Material a later feature put across the mouth, in the counterbore's space or in the bore, off
+    // the axis the rays above run on, is a lip or a web the callout's depth does not describe. It
+    // comes after the check above: a through hole closed at its exit by a join is the blind hole
+    // that check names, and the join's material in the hole's way is that same closure.
+    if filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth) {
+        return Ok(Resolution::Failed { reason: "a later feature closes part of the hole's start or puts material inside the hole".into() });
     }
     let callout = HoleCallout {
         count: spots.len(),
