@@ -1175,7 +1175,7 @@ fn a_place_that_turns_unreadable_or_over_a_cap_or_comes_back_counts_as_changed()
 
 /// Makes `file` unreadable to other readers until the closure returned runs: held open with no
 /// sharing on Windows, its permissions taken away elsewhere.
-fn hold(file: &Path) -> impl FnOnce() {
+fn hold(file: &Path) -> impl FnOnce() + use<> {
     #[cfg(windows)]
     let held = {
         use std::os::windows::fs::OpenOptionsExt;
