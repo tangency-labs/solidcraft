@@ -757,7 +757,7 @@ fn partial_guide_selection_copies_all_guides_and_repeated_pastes_are_independent
         let points: Vec<Vec<usize>> = owners
             .iter()
             .map(|owner| {
-                let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(owner).unwrap()].kind else { unreachable!() };
+                let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(owner).unwrap()].kind else { panic!("expected a spline") };
                 pts.iter().chain(handles).copied().collect()
             })
             .collect();
@@ -803,9 +803,9 @@ fn replace_spline_remaps_guide_owners_with_and_without_keep_ids() {
                 let CurveKind::Spline { pts: original_pts, handles: original_handles, .. } =
                     &original.curves[original.curve_index(&spline).unwrap()].kind
                 else {
-                    unreachable!()
+                    panic!("expected a spline")
                 };
-                let CurveKind::Spline { pts, handles, .. } = &owner.kind else { unreachable!() };
+                let CurveKind::Spline { pts, handles, .. } = &owner.kind else { panic!("expected a spline") };
                 for (a, b) in original_pts.iter().chain(original_handles).zip(pts.iter().chain(handles)) {
                     assert_eq!(original.points[*a].id, sk.points[*b].id);
                 }
