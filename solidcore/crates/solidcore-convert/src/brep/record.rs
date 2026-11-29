@@ -67,7 +67,7 @@ fn with_definition(
     surface: &solidcore::surface::surface::Surface,
     label: r::Surface,
     form: Option<r::Surface>,
-    tol: f64,
+    face_tolerance: f64,
 ) -> R<(r::Surface, Option<r::Surface>)> {
     let net = form.as_ref().unwrap_or(&label);
     if !matches!(
@@ -78,13 +78,14 @@ fn with_definition(
     }
     if let Some(definition) = face_definition(k, surface)? {
         // an offset is written with the bound it proves from the numbers it writes, and only within
-        // the face's approximation tolerance: a net the face cannot take is refused, not written
+        // the face's own tolerance (the certified net is within it of the definition): a face whose
+        // tolerance is below its net's bound is refused, not written
         if let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(o) = &definition
         {
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(o.bound <= tol) {
+            if !(o.bound <= face_tolerance) {
                 return Err(Unsupported::Invalid(
-                    "an offset's certified net is not within the face's approximation tolerance",
+                    "an offset's certified bound is above the face's tolerance",
                 ));
             }
         }
@@ -224,6 +225,13 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             solidcore::topology::face::p2::tolerance(b, f)?,
             tolerances.body,
         );
+        // the face's own tolerance, or the record's where it has none (as the approximation reads it)
+        let own = solidcore::topology::face::p2::tolerance(b, f)?;
+        let face_tolerance = if own.is_finite() && own > 0.0 {
+            own
+        } else {
+            tolerances.body
+        };
         let surface = match surface.kind() {
             SurfaceKind::OffsetSurface(offset) => {
                 certified = certified_offset_surface(k, offset, tol)?.0;
@@ -237,7 +245,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             surface,
             crate::record_surface(made.surface)?,
             made.nurbs.map(crate::record_surface).transpose()?,
-            tol,
+            face_tolerance,
         )?;
         let mut face = Face {
             surface: label,

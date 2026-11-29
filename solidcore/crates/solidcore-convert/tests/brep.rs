@@ -16,12 +16,14 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::Point2;
+use solidcore::offset::offset_executive::p1::OffsetExecutive;
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::prism::extrude::extrude_region;
 use solidcore::prism::profile::{Loop2, Region2, Seg2};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::edge::NotificationStores;
 use solidcore::topology::integrity;
 use solidcore::{Brep, Vec3};
 use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Order, Unsupported};
@@ -1749,4 +1751,49 @@ fn an_implicit_offset_wall_goes_round_as_its_certified_net() {
         };
         assert_eq!(faces(&again), faces(&record), "d = {d}");
     }
+}
+
+/// A face whose tolerance is below the certified bound of its offset net is refused by name: the
+/// net is within its bound of the definition, and the record states no bound above the face's own
+/// tolerance.
+#[test]
+fn an_offset_net_with_a_bound_above_the_face_tolerance_is_refused_by_name() {
+    let mut k = kernel();
+    let mut body = elliptic_cylinder(&mut k, 40.0, 15.0, 10.0);
+    let options = OffsetOptions {
+        distance: 2.0,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let mut offset = offset_brep_simple(&mut k, &mut body, options).unwrap();
+    // the walls become their certified nets, as a shell or a thicken leaves them
+    let (mut records, mut attributes) = (
+        solidcore::topology::topology::NotifyRecords::new(),
+        AttributeStore::default(),
+    );
+    OffsetExecutive::replace_implicit_offsets(
+        &mut k,
+        &mut offset,
+        1e-5,
+        &mut NotificationStores {
+            records: &mut records,
+            attributes: &mut attributes,
+            key_of: &solidcore::topology::loopuse::notify_ref,
+        },
+    )
+    .unwrap();
+    let faces = solidcore::topology::brep::p1::faces(&offset, None).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-5, false, false).unwrap();
+    }
+    // a face tolerance at the operation's, the bound's: the walls are written
+    to_record(&mut k, &mut offset).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-12, false, false).unwrap();
+    }
+    let error = to_record(&mut k, &mut offset).unwrap_err().to_string();
+    assert!(
+        error.contains("an offset's certified bound is above the face's tolerance"),
+        "{error}"
+    );
 }
