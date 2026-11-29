@@ -60,6 +60,15 @@ pub enum ChamferSize {
     Chord(f64),
 }
 
+/// Why a chain of two distances was built as today's chamfer of offsets, whose sizes hold
+/// only at the wedge they were measured at, instead of setbacks held at every station
+/// (#13710): a warning for the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetbacksKept {
+    /// The setbacks were proved to cross (`NoRoom(SetbacksCross)`).
+    Cross,
+}
+
 /// What a chamfer's sizes are held as along its edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChamferKind {

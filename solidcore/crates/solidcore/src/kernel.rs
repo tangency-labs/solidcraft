@@ -1646,6 +1646,16 @@ pub struct Kernel {
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
     /// definition. `None` (the default) marks and keeps nothing; it changes no result.
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
+    /// Not upstream (#13710): while `Some`, each chamfer pass that built a chain as today's
+    /// offsets chamfer instead of setbacks appends an edge of that chain, as it was in the
+    /// pass's target, with why (`SetbacksKept`), for the caller's warning. `None` (the default) keeps nothing; it changes no
+    /// result.
+    pub setbacks_cross_log: Option<
+        Vec<(
+            crate::topology::EdgeId,
+            crate::surface::procedural_blend::chamfer::SetbacksKept,
+        )>,
+    >,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
     /// stations and side angles, and the one kept), for tests that replay the choice.
@@ -1817,6 +1827,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
+            setbacks_cross_log: None,
             // (building cache trees makes no corner patches)
             coons_tangency_log: RefCell::new(None),
             // (the caller's profiler: the copy's scopes record into its tree)
@@ -1880,6 +1891,7 @@ impl Kernel {
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,
+            setbacks_cross_log: None,
             coons_tangency_log: RefCell::new(None),
             #[cfg(feature = "profile")]
             profiler: crate::profile::Profiler::default(),

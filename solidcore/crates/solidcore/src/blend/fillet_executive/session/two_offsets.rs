@@ -139,6 +139,74 @@ fn on_plane(b: &crate::Brep, u: EdgeuseId) -> Result<bool> {
         .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
 }
 
+/// What a chamfer's routing reads of one support (#13710, `prepare_chamfers_kept`): a plane
+/// (its normal), a cylinder or cone (its axis), another surface the setback path builds on,
+/// or one it does not build on yet (a blend by its definition, whose net and not its
+/// definition the proofs would enclose; a surface without NURBS data).
+#[derive(Debug, Clone, Copy)]
+enum SupportClass {
+    Plane(crate::math::Vec3),
+    Coaxial {
+        axis: crate::math::Vec3,
+        origin: crate::math::Vec3,
+    },
+    Other,
+    NotYet,
+}
+
+/// The class of edge use `u`'s face's surface.
+fn support_class(k: &Kernel, b: &crate::Brep, u: EdgeuseId) -> Result<SupportClass> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(SupportClass::NotYet);
+    };
+    let Some(s) = crate::topology::face::p2::surface(b, face)? else {
+        return Ok(SupportClass::NotYet);
+    };
+    if matches!(s.kind(), SurfaceKind::ProceduralBlend(_))
+        || crate::blend::fillet_section::station::as_b_spline(k, s)?.is_none()
+    {
+        return Ok(SupportClass::NotYet);
+    }
+    Ok(match AnalyticSupport::of(s).map(|a| a.implicit()) {
+        Some(Implicit::Plane { normal, .. }) => SupportClass::Plane(normal),
+        Some(Implicit::Cone { origin, axis, .. }) => SupportClass::Coaxial { axis, origin },
+        _ => SupportClass::Other,
+    })
+}
+
+/// Whether an edge between supports of classes `a` and `b` is in setbacks' exact class:
+/// each support's section by the plane square to the edge a straight line through the edge
+/// point, at one wedge all along, where one pair of offsets of a ball meets the supports at
+/// the setbacks (`(d_2 - d_1 cos w) / sin w` and `(d_1 - d_2 cos w) / sin w`): two planes; a
+/// plane square to a cylinder's or cone's axis (the edge a parallel circle, the station planes
+/// its meridian planes, the sections the plane's radius and the ruling); two cylinders or
+/// cones on one axis. `tol` is the sine of the angle two directions are parallel within.
+fn exact_class(a: SupportClass, b: SupportClass, tol: f64) -> bool {
+    use SupportClass as C;
+    let parallel = |x: crate::math::Vec3, y: crate::math::Vec3| x.cross(y).length() <= tol;
+    match (a, b) {
+        (C::Plane(_), C::Plane(_)) => true,
+        (C::Plane(n), C::Coaxial { axis, .. }) | (C::Coaxial { axis, .. }, C::Plane(n)) => {
+            parallel(n, axis)
+        }
+        (
+            C::Coaxial {
+                axis: a1,
+                origin: o1,
+            },
+            C::Coaxial {
+                axis: a2,
+                origin: o2,
+            },
+        ) => {
+            let apart = o2 - o1;
+            parallel(a1, a2) && apart.cross(a1).length() <= tol * (1.0 + apart.length())
+        }
+        _ => false,
+    }
+}
+
 /// The wedge edge `index`'s chamfer is measured at. `wedges` are the wedges at the edges'
 /// middles, `between_planes` which edges lie between two planes, `alike` which edges are one
 /// chamfer with it (its tangent chain's, of its size).
@@ -254,6 +322,54 @@ fn wedge_at(k: &Kernel, b: &mut crate::Brep, u0: EdgeuseId, u1: EdgeuseId, t: f6
         .unitize()?;
     // clamp: constant bounds, the lower below the upper (cannot panic)
     Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
+}
+
+/// Whether a setback foot near `near` at setback `d` from the edge's jet `jet` lies on face
+/// `face` of `b` as the trace finds it there: the foot solved on the face's own surface
+/// (`setback_foot`, from `near` dropped on it) converging with its parameters inside the face
+/// by the face's own containment test: the deferred Join's test of a foot on the face beyond
+/// its own.
+pub(crate) fn setback_foot_on(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    face: crate::topology::FaceId,
+    near: crate::math::Point3,
+    jet: &crate::blend::fillet_section::setback_station::EdgeJet,
+    d: f64,
+    tol: f64,
+) -> Result<bool> {
+    use crate::intersect::point_class::{PointClassType, PointClassification};
+    use crate::query::face::p2::{point_classify, PointClassifyOptions};
+    let Some(surface) = b.face(face)?.surface.clone() else {
+        return Ok(false);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let found = crate::blend::fillet_custom_solver::surface_global_point_solve(
+        k,
+        &surface,
+        None,
+        &domain,
+        near,
+        crate::math::EFF_ZERO_SQ,
+    )?;
+    let Some(&start) = found.first() else {
+        return Ok(false);
+    };
+    let Some(foot) =
+        crate::blend::fillet_section::setback_station::setback_foot(k, &surface, jet, d, start)?
+    else {
+        return Ok(false);
+    };
+    let mut pc = PointClassification::new(tol);
+    point_classify(
+        k,
+        b,
+        face,
+        foot.uv,
+        &mut pc,
+        PointClassifyOptions::default(),
+    )?;
+    Ok(pc.point_class() == PointClassType::Face)
 }
 
 impl FilletSession<'_> {
@@ -490,6 +606,37 @@ impl FilletSession<'_> {
         sizes: &[ChamferSize],
         along: &[crate::topology::FaceId],
     ) -> Result<Vec<[f64; 2]>> {
+        self.prepare_chamfers_kept(k, edges, sizes, along, &[])
+    }
+
+    /// [`Self::prepare_chamfers_along`], each chain of two distances routed (#13710): a chamfer
+    /// of setbacks held at every station ([`ChamferDefinition::of_setbacks`]), the one
+    /// definition, unless
+    /// - every edge of it is in setbacks' exact class (two planes, a plane square to a
+    ///   cylinder's or cone's axis, two coaxial cylinders or cones: [`exact_class`]), where
+    ///   today's offsets are the setbacks exactly and stay;
+    /// - a support of it is one the setback path does not build on yet (a blend by its
+    ///   definition, a surface without NURBS data), where today's chamfer stays;
+    /// - or one of its edges is in `kept`: a chain whose setbacks were proved to cross
+    ///   (`NoRoom(SetbacksCross)`), which the caller builds as today's offsets instead,
+    ///   saying so.
+    ///
+    /// A chain is the edges of one tangent chain and one size, as today's chamfer measures
+    /// them. A distance and an angle, a chord and a knife edge stay today's. A routed edge's
+    /// entry in the returned offsets is its setbacks `[support 1, support 2]` (it has no
+    /// offsets).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::prepare_chamfers_along`].
+    pub fn prepare_chamfers_kept(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+        kept: &[EdgeId],
+    ) -> Result<Vec<[f64; 2]>> {
         check_lists(OP_ALONG, edges.len(), &[(sizes.len(), false)])?;
         if !(along.is_empty() || along.len() == edges.len()) {
             return Err(SolidError::blend(
@@ -505,6 +652,7 @@ impl FilletSession<'_> {
         let mut wedges = Vec::new();
         let mut between_planes = Vec::new();
         let mut knife = Vec::new();
+        let mut classes = Vec::new();
         let knife_tol = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
         for &id in edges {
             let u0 = self.blendable_edgeuse(k, id)?;
@@ -514,6 +662,7 @@ impl FilletSession<'_> {
             // a knife edge has no wedge: none to measure, and none its chain could take
             let is_knife = is_knife_edge(k, target, id, knife_tol)?;
             knife.push(is_knife);
+            classes.push([support_class(k, target, u0)?, support_class(k, target, u1)?]);
             if is_knife {
                 wedges.push(0.0);
                 between_planes.push(false);
@@ -534,6 +683,43 @@ impl FilletSession<'_> {
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
         let chains = chains_among(k, target, edges, TANGENCY)?;
+        // each edge's kind (#13710): its chain of one size routed as a whole
+        let parallel_tol = det::sin(knife_tol);
+        let mut routed = Vec::new();
+        for index in 0..edges.len() {
+            let size = value(OP_ALONG, sizes, index)?;
+            let knife_at = |i: usize| knife.get(i).copied().unwrap_or(true);
+            if knife_at(index) || !matches!(size, ChamferSize::Distances(_)) {
+                routed.push(false);
+                continue;
+            }
+            let mut all_exact = true;
+            let mut route = true;
+            for other in 0..edges.len() {
+                let alike = chains.get(index) == chains.get(other)
+                    && !knife_at(other)
+                    && value(OP_ALONG, sizes, other)? == size;
+                if !alike {
+                    continue;
+                }
+                let [a, b] = classes
+                    .get(other)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                let id = edges
+                    .get(other)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if matches!(a, SupportClass::NotYet)
+                    || matches!(b, SupportClass::NotYet)
+                    || kept.contains(&id)
+                {
+                    route = false;
+                }
+                all_exact &= exact_class(a, b, parallel_tol);
+            }
+            routed.push(route && !all_exact);
+        }
         // each edge's wedge: its chain's, past where unequal sizes fold (`unfolded_wedge`)
         let mut measured = Vec::new();
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
@@ -575,7 +761,11 @@ impl FilletSession<'_> {
             }
             let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);
             let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
-            if let (false, Ok([d1, d2])) = (on_chain.iter().any(planes), setbacks) {
+            // (a routed chain holds its setbacks at every station: no wedge to move up)
+            let routed_here = routed.get(index).copied().unwrap_or(false);
+            if let (false, false, Ok([d1, d2])) =
+                (routed_here, on_chain.iter().any(planes), setbacks)
+            {
                 if d1 != d2 {
                     let mut tolerance = 0.0_f64;
                     for &other in &on_chain {
@@ -690,6 +880,16 @@ impl FilletSession<'_> {
                 asked.setbacks(),
                 self.objects.target.tolerance(),
             )?;
+            if routed.get(index).copied().unwrap_or(false) {
+                // a chamfer of setbacks: the distances as asked, swapped onto the supports
+                let d = if on_second { [b, a] } else { [a, b] };
+                first.push(d[0]);
+                second.push(d[1]);
+                chamfers.push(Some(ChamferDefinition::of_setbacks(
+                    ChamferSize::Distances(d),
+                )?));
+                continue;
+            }
             let chamfer = if on_second {
                 let size = match asked.size {
                     ChamferSize::Distances(_) | ChamferSize::DistanceAngle { .. } => {
@@ -1876,22 +2076,20 @@ mod tests {
                 true,
             )
             .unwrap();
-            let cut = [
+            let at = |x: f64| 20.0 + slope * x;
+            let mut cut = vec![
                 Point3::new(-30.0, -5.0, -5.0),
                 Point3::new(30.0, -5.0, -5.0),
-                Point3::new(30.0, 20.0 + 30.0 * slope, -5.0),
-                Point3::new(-30.0, 20.0 - 30.0 * slope, -5.0),
+                Point3::new(30.0, at(30.0), -5.0),
             ];
-            let profile =
-                std::array::from_fn::<_, 4, _>(|i| line(cut[i], cut[(i + 1) % cut.len()]));
-            let cutter = crate::sweep::api_brep::create_linear_sweep(
-                k,
-                &profile.each_ref().map(Some),
-                Vec3::Z,
-                25.0,
-                true,
-            )
-            .unwrap();
+            cut.push(Point3::new(-30.0, at(-30.0), -5.0));
+            let profile: Vec<Curve> = (0..cut.len())
+                .map(|i| line(cut[i], cut[(i + 1) % cut.len()]))
+                .collect();
+            let profile: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+            let cutter =
+                crate::sweep::api_brep::create_linear_sweep(k, &profile, Vec3::Z, 25.0, true)
+                    .unwrap();
             crate::boolean::api_brep::boolean_difference(k, bar, cutter).unwrap()
         }
 
@@ -2002,6 +2200,40 @@ mod tests {
         #[test]
         fn the_square_cut_bar_s_rim_chamfered_by_setbacks_has_no_piece() {
             cut_bar_holds_its_setbacks(0.0, 0.2, 8);
+        }
+
+        /// The end's rim edges of a cut bar: the edges on the cut (y >= 18), by their points.
+        fn bar_rim(k: &Kernel, b: &Brep) -> Vec<EdgeId> {
+            crate::topology::brep::p1::edges(b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| along_edge(k, b, e).iter().all(|q| q.y > 18.0 && q.y < 23.0))
+                .collect()
+        }
+
+        /// #21518's bar cut at 4.32 degrees: every foot at every vertex lies on a face
+        /// (on its own, or across the rounds' tangent seams), so the rim's chain routes through
+        /// setbacks: twelve chamfers of setbacks (eight edges, four pieces at the deferred
+        /// Joins, as `the_cut_bar_s_rim_chamfered_by_setbacks_holds_them_and_rolls_over_at_its_arcs`
+        /// derives).
+        #[test]
+        fn the_uncreased_cut_bar_s_rim_routes_through_setbacks() {
+            let slope = (22.266243 - 17.733757) / 60.0;
+            let mut k = fixed_kernel();
+            let mut b = cut_bar(&mut k, slope);
+            let rim = bar_rim(&k, &b);
+            assert_eq!(rim.len(), 8);
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_chamfers_along(&k, &rim, &[ChamferSize::Distances([0.2, 0.2])], &[])
+                .unwrap();
+            s.create_corners(&k, None).unwrap();
+            for corner in s.fillet_corners().unwrap() {
+                s.set_corner_bevel(corner, true).unwrap();
+            }
+            s.do_filleting(&mut k, None).unwrap();
+            drop(s);
+            assert!(closed(&b));
+            assert_eq!(setback_faces(&k, &b).len(), 12);
         }
 
         /// A foot crossing a smooth seam mid-edge: a slab, the profile x in [0, 40], y in [-5, 30]

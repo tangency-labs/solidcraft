@@ -389,12 +389,39 @@ impl SetbackFs {
         } else {
             (s + (s - ivl.max())).max(ivl.max() + tenth)
         };
-        if let Some(continued) =
-            current.create_extended_curve(target, ContinuityType::CInfinity, true)?
-        {
-            self.curve_based.extended = Some(continued);
+        // (#13710) where the curve cannot be continued that far (a rational piece whose
+        // weight would reach 0 first), as far as s itself, else it stays as it is
+        for target in [target, s] {
+            if let Some(continued) =
+                ignored(current.create_extended_curve(target, ContinuityType::CInfinity, true))?
+                    .flatten()
+            {
+                self.curve_based.extended = Some(continued);
+                return Ok(());
+            }
         }
         Ok(())
+    }
+
+    /// The edge's parameters the trace's stations may reach (#13710): the edge's interval
+    /// continued past each end by the trace's own extension, foot 0 moving at most
+    /// `STATION_EXTENSION_FACTOR` stand-offs (`do_law_intersection_with`), turned into s by
+    /// the edge's speed at that end, and at least the curve as it stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of the edge's evaluation.
+    pub fn reach_interval(&mut self, k: &Kernel) -> Result<Extent1d> {
+        let (lo, hi) = (self.edge_interval.min(), self.edge_interval.max());
+        let reach = crate::intersect::surface_intersector::p4::STATION_EXTENSION_FACTOR
+            * self.setbacks[0].max(self.setbacks[1]);
+        let (v_lo, v_hi) = (self.jet(k, lo)?.d1.length(), self.jet(k, hi)?.d1.length());
+        let natural = self.edge_curve()?.natural_interval();
+        let past = |v: f64| if v > 0.0 { reach / v } else { 0.0 };
+        Ok(Extent1d::from_min_max(
+            natural.min().min(lo - past(v_lo)),
+            natural.max().max(hi + past(v_hi)),
+        ))
     }
 
     /// The edge's parameter nearest `pnt` (the foot's station: `(S − C) · C′ = 0` there),
@@ -871,8 +898,7 @@ impl SetbackFs {
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] without an edge curve; those of the evaluations.
-    pub fn station_leader(&self, k: &Kernel) -> Result<StationLeader> {
-        let interval = self.edge_curve()?.natural_interval();
+    pub fn station_leader(&mut self, k: &Kernel) -> Result<StationLeader> {
         let original = self
             .curve_based
             .original
@@ -880,9 +906,16 @@ impl SetbackFs {
             .ok_or_else(|| SolidError::invalid_input(OP, "no edge curve"))?;
         let start = original.evaluate_point(k, self.edge_interval.min())?;
         let end = original.evaluate_point(k, self.edge_interval.max())?;
+        let closed = start.distance(end) <= self.curve_based.solver.approx_tol_3d;
+        // a closed edge's stations run its one period, the curve as it stands
+        let interval = if closed {
+            self.edge_curve()?.natural_interval()
+        } else {
+            self.reach_interval(k)?
+        };
         Ok(StationLeader {
             interval,
-            closed: start.distance(end) <= self.curve_based.solver.approx_tol_3d,
+            closed,
             stand_off: self.setbacks[0].max(self.setbacks[1]),
         })
     }

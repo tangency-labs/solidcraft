@@ -118,7 +118,7 @@ mod surface;
 mod tangent_rollover;
 mod trace_reach;
 mod trim_at_creases;
-mod two_offsets;
+pub(crate) mod two_offsets;
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
 const OP: &str = "blend::fillet_executive::session";
@@ -7116,6 +7116,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             prepared_straight.insert((b, *face_a), built);
                             built
                         };
+                        eprintln!("GATEPROBE a {a} b {b} face {face_a:?} prep {} {} cand {:?}", prep_a.is_some(), prep_b.is_some(), match (prep_a, prep_b) { (Some(x), Some(y)) => Some(planar_bands::overlap_candidate(&x, &y)?), _ => None });
                         if let (Some(pa), Some(pb)) = (prep_a, prep_b) {
                             if planar_bands::overlap_candidate(&pa, &pb)?
                                 && self.planar_bands_overlap(

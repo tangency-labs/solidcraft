@@ -22,7 +22,6 @@
 use super::{inward, Band, BandContact, CornerBand, OP};
 use crate::blend::fillet_executive::FitKind;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::blend::BandInput;
 use crate::error::{Result, SolidError};
 use crate::intersect::api_intersectors::curve_crossings;
 use crate::kernel::Kernel;
@@ -684,17 +683,7 @@ pub(super) fn retained_contact(
         + widths;
     let rounding = crate::nurbs::math::gamma(32) * coord_scale;
     let overlapping = rounding.is_finite() && rounding < widths && (widths - total_gap) > rounding;
-    let rho = a
-        .offsets
-        .first()
-        .copied()
-        .ok_or_else(|| super::missing(BandInput::FirstOffset))?
-        .abs();
-    let equal = !as_scale
-        && a.offsets
-            .iter()
-            .chain(b.offsets.iter())
-            .all(|offset| (offset.abs() - rho).abs() <= EFF_ZERO * (1.0 + rho));
+    let (rho, equal) = super::radius_fit(a, b, as_scale)?;
     let (size, kind) = if equal {
         (rho * scale, FitKind::Radius)
     } else {

@@ -55,7 +55,7 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
-use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
+use solidcore::blend::fillet_executive::session::{FilletBody, FilletObject, FilletSession};
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
@@ -67,7 +67,7 @@ use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
-use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+use solidcore::surface::procedural_blend::chamfer::{ChamferSize, SetbacksKept};
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{
@@ -297,6 +297,12 @@ pub struct Blended {
     /// native face list, as the kernel's fillet sessions mark them; every other face of the
     /// result is a face of the body, kept or cut back.
     pub made: Vec<usize>,
+    /// A warning (#13710): the chamfer chains built as today's chamfer of offsets, whose sizes
+    /// hold only at the wedge they were measured at, instead of setbacks held at every
+    /// station, each by one of its edges (by index in the body's native edge list) with why:
+    /// its setbacks were proved to cross. Empty when
+    /// every chain held its setbacks, and for any blend other than a chamfer.
+    pub setbacks_kept: Vec<(usize, SetbacksKept)>,
 }
 
 /// The second size of [`chamfer_sides`].
@@ -953,6 +959,7 @@ fn prepare(
     edges: &[EdgeId],
     section: Section<'_>,
     laws: Vec<FilletLaw>,
+    kept: &[EdgeId],
 ) -> solidcore::Result<()> {
     let circular = [FilletSurfaceGeneratorType::Circular];
     match (section, laws) {
@@ -978,9 +985,9 @@ fn prepare(
         (Section::Chord(sizes), _) => {
             s.prepare_per_edge_constant_distance(k, edges, sizes, &circular, 1, 1.0)
         }
-        (Section::Chamfer { sizes, along }, _) => {
-            s.prepare_chamfers_along(k, edges, sizes, along).map(|_| ())
-        }
+        (Section::Chamfer { sizes, along }, _) => s
+            .prepare_chamfers_kept(k, edges, sizes, along, kept)
+            .map(|_| ()),
     }
 }
 
@@ -1026,6 +1033,7 @@ fn corners(
 }
 
 /// What one pass of the session was asked.
+#[derive(Clone)]
 struct Pass<'a> {
     edges: &'a [EdgeId],
     section: Section<'a>,
@@ -1078,6 +1086,75 @@ fn pass(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    if !p.section.chamfer() {
+        return pass_kept(k, b, p, stopped, &[], &mut None);
+    }
+    // (#13710) a chamfer chain whose setbacks are proved to cross is built as today's
+    // chamfer of offsets, and logged for the caller's warning: the pass again on the body put
+    // back as it came in, that chain kept, once per chain at most. Any other failure is the
+    // pass's.
+    let mut kept: Vec<EdgeId> = Vec::new();
+    loop {
+        let (done, crossed) = b.with_rollback(
+            |b| {
+                let mut crossed = None;
+                let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut crossed)?;
+                Ok((done, crossed))
+            },
+            |r| !matches!(r, Ok((Err(_), Some(_)))),
+        )?;
+        let Some(at) = crossed.filter(|_| done.is_err()) else {
+            if let (true, Some(log)) = (done.is_ok(), k.setbacks_cross_log.as_mut()) {
+                log.extend(kept.iter().map(|&e| (e, SetbacksKept::Cross)));
+            }
+            return Ok(done);
+        };
+        // the chain of the edge the session failed on, else every edge of the pass
+        let more: Vec<EdgeId> = match at {
+            CrossedAt(Some(e)) if !kept.contains(&e) => vec![e],
+            _ => p
+                .edges
+                .iter()
+                .copied()
+                .filter(|e| !kept.contains(e))
+                .collect(),
+        };
+        if more.is_empty() {
+            return Ok(done);
+        }
+        kept.extend(more);
+    }
+}
+
+/// Whether `e`, or a failure it was caused by, is the proof that a chamfer's setbacks cross
+/// (`NoRoom(SetbacksCross)`).
+fn setbacks_cross(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.blend_failure() == Some(&BlendFailure::NoRoom(NoRoomReason::SetbacksCross)) {
+            return true;
+        }
+        at = x.cause();
+    }
+    false
+}
+
+/// Where a pass's session failed on setbacks proved to cross: the target's edge it failed on,
+/// `None` where it names none.
+#[derive(Clone, Copy)]
+struct CrossedAt(Option<EdgeId>);
+
+/// [`pass`] with the chamfer chains of `kept` built as today's offsets
+/// ([`FilletSession::prepare_chamfers_kept`]). Where the session fails on setbacks proved to
+/// cross, `crossed` is set to the edge it failed on (`None` inside where it names none).
+fn pass_kept(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    kept: &[EdgeId],
+    crossed: &mut Option<CrossedAt>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let before = face_set(b);
     let mut fit_edge = None;
     let done = {
@@ -1095,7 +1172,7 @@ fn pass(
             ChamferCorner::Mitre => solidcore::blend::blend_corner::BlendChamferCorner::Mitre,
             ChamferCorner::Facet => solidcore::blend::blend_corner::BlendChamferCorner::Facet,
         });
-        let prepared = prepare(k, &mut s, p.edges, p.section, p.laws);
+        let prepared = prepare(k, &mut s, p.edges, p.section, p.laws, kept);
         let prepared_ok = prepared.is_ok();
         // a set-back vertex is no Ball: its corner is the one the setback is set on
         if !p.section.chamfer() {
@@ -1140,6 +1217,9 @@ fn pass(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
+                    if setbacks_cross(&e) {
+                        *crossed = Some(CrossedAt(failed_edge(&s)));
+                    }
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -1154,6 +1234,9 @@ fn pass(
             },
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
+                if setbacks_cross(&e) {
+                    *crossed = Some(CrossedAt(failed_edge(&s)));
+                }
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
@@ -1236,6 +1319,14 @@ fn pass(
         }
     }
     Ok(Ok(Made { faces, patches }))
+}
+
+/// The target's edge the session's error info names as the one it failed on.
+fn failed_edge(s: &FilletSession<'_>) -> Option<EdgeId> {
+    match s.error_info().edge {
+        Some(FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))) => Some(e),
+        _ => None,
+    }
 }
 
 /// [`pass`] whose refusals are the operation's (a corner refused is [`Error::CornerRefused`]).
@@ -2083,6 +2174,7 @@ fn blend_impl_in(
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
+                    setbacks_kept: Vec::new(),
                 });
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
@@ -2219,6 +2311,7 @@ fn crossing_in_turns(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                setbacks_kept: Vec::new(),
             }));
         }
     }
@@ -2358,10 +2451,13 @@ fn blend_session(
         // the faces the blend makes, as the kernel's fillet sessions mark them: its log on for
         // this blend, whatever the caller had it at, and put back after
         let outer = k.blend_face_log.replace(BlendFaceLog::default());
+        let outer_cross = k.setbacks_cross_log.replace(Vec::new());
+        let native = b.edge_list().to_vec();
         let ran = blend_on_body(
             k, b, order, kind, edges, each, setbacks, corners, options, crossing,
         );
         let ours = std::mem::replace(&mut k.blend_face_log, outer);
+        let crossed = std::mem::replace(&mut k.setbacks_cross_log, outer_cross);
         let made: HashSet<FaceId> = ours
             .iter()
             .flat_map(|log| log.sessions.iter().flatten())
@@ -2371,6 +2467,14 @@ fn blend_session(
             if let (Some(log), Some(ours)) = (k.blend_face_log.as_mut(), ours) {
                 log.sessions.extend(ours.sessions);
             }
+            let mut kept: Vec<(usize, SetbacksKept)> = crossed
+                .iter()
+                .flatten()
+                .filter_map(|&(e, why)| native.iter().position(|&n| n == e).map(|i| (i, why)))
+                .collect();
+            kept.sort_unstable_by_key(|&(i, why)| (i, why as u8));
+            kept.dedup();
+            blended.setbacks_kept = kept;
             blended.made = b
                 .face_list()
                 .iter()
@@ -2440,6 +2544,7 @@ fn blend_on_body(
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
+                setbacks_kept: Vec::new(),
             }));
         }
     }
@@ -2470,6 +2575,7 @@ fn blend_on_body(
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
+                    setbacks_kept: Vec::new(),
                 }));
             }
         }
@@ -2490,6 +2596,7 @@ fn blend_on_body(
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
+                    setbacks_kept: Vec::new(),
                 }));
             }
             let sizes: Vec<ChamferSize> = each
@@ -2519,6 +2626,7 @@ fn blend_on_body(
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
+                setbacks_kept: Vec::new(),
             }));
         }
     };
@@ -2631,6 +2739,7 @@ fn blend_on_body(
                         dropped: rolled_dropped,
                         holes: Vec::new(),
                         made: Vec::new(),
+                        setbacks_kept: Vec::new(),
                     }));
                 }
                 Err(e) if e.is_cancelled() => return Err(e),
@@ -2683,6 +2792,7 @@ fn blend_on_body(
                             dropped,
                             holes: Vec::new(),
                             made: Vec::new(),
+                            setbacks_kept: Vec::new(),
                         }));
                     }
                     Err(e) if e.is_cancelled() => return Err(e),
@@ -2725,6 +2835,7 @@ fn blend_on_body(
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
+                    setbacks_kept: Vec::new(),
                 }))
             }
             Err(e) => Ok(Err(e)),
@@ -2740,6 +2851,7 @@ fn blend_on_body(
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
+            setbacks_kept: Vec::new(),
         }));
     }
     // each corner opened: its patch removed, the edges round its hole in the result's
@@ -2783,6 +2895,7 @@ fn blend_on_body(
         dropped,
         holes,
         made: Vec::new(),
+        setbacks_kept: Vec::new(),
     }))
 }
 

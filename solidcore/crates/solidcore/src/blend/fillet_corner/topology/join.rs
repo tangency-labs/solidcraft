@@ -735,6 +735,38 @@ fn setback_seam_sides(
         };
         let mut t = crate::query::api_queries::edge_closest_point(k, target, seam, from)?.parameter;
         let mut s = fs.station_of(k, vertex_point)?;
+        // A safeguarded Newton. s stays within the stations the trace covers: the edge, and
+        // past its ends the trace's own extension (foot 0 moves at most
+        // STATION_EXTENSION_FACTOR stand-offs, as `do_law_intersection_with` steps it; the
+        // edge's speed at its ends turns that into s), to which the solver's edge is
+        // extended here as the trace extends it, never farther. t stays within the seam edge
+        // (a closed seam's taken round its period). A step that leaves its bracket goes half
+        // way to the bracket's end instead. An extension or evaluation that fails is an
+        // ordinary failure of the solve: the sections decide nothing (`soft_crossing`).
+        let s_ivl = fs.reach_interval(k)?;
+        let t_ivl = edge::interval(target, seam)?;
+        let t_closed = edge::is_closed(target, seam)?;
+        let bracketed = |x: f64, from: f64, lo: f64, hi: f64| {
+            if x < lo {
+                0.5 * (from + lo)
+            } else if x > hi {
+                0.5 * (from + hi)
+            } else {
+                x
+            }
+        };
+        let wrap = |x: f64| {
+            let period = t_ivl.max() - t_ivl.min();
+            if t_closed && period > 0.0 && x.is_finite() {
+                t_ivl.min() + (x - t_ivl.min()).rem_euclid(period)
+            } else {
+                x
+            }
+        };
+        if !s.is_finite() {
+            return Ok(None);
+        }
+        s = s.max(s_ivl.min()).min(s_ivl.max());
         let mut converged = false;
         for _ in 0..crate::geom::krawczyk::NEWTON_STEPS {
             let pv = curve.evaluate(k, t, 1, false, false)?;
@@ -757,8 +789,14 @@ fn setback_seam_sides(
             if !(dt.is_finite() && ds.is_finite()) {
                 return Ok(None);
             }
-            t -= dt;
-            s -= ds;
+            let t_next = if t_closed {
+                wrap(t - dt)
+            } else {
+                bracketed(t - dt, t, t_ivl.min(), t_ivl.max())
+            };
+            let s_next = bracketed(s - ds, s, s_ivl.min(), s_ivl.max());
+            let (dt, ds) = (t_next - t, s_next - s);
+            (t, s) = (t_next, s_next);
             if dt.abs() <= crate::blend::fillet_section::station::STATION_STEP * (1.0 + t.abs())
                 && ds.abs() <= crate::blend::fillet_section::station::STATION_STEP * (1.0 + s.abs())
             {
@@ -846,6 +884,28 @@ fn setback_seam_sides(
             Err(_) => Ok(None),
         }
     };
+    // whether blend `fs`'s foot `near` at V on its face `own`, past the seam, lies on face
+    // `onto` as the trace finds it there
+    let rolls_onto = |target: &mut Brep,
+                      fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                      own: FaceId,
+                      onto: FaceId,
+                      near: crate::math::Point3|
+     -> Result<bool> {
+        let rail = fs
+            .curve_based
+            .solver
+            .find_index_of_rail_on_face(target, Some(own))?;
+        let Some(&d) = fs.setbacks.get(rail) else {
+            return Ok(false);
+        };
+        let s = fs.station_of(k, vertex_point)?;
+        let jet = fs.jet(k, s)?;
+        let tol = fs.curve_based.solver.approx_tol_3d;
+        crate::blend::fillet_executive::session::two_offsets::setback_foot_on(
+            k, target, onto, near, &jet, d, tol,
+        )
+    };
     let (mut fs0, mut fs1) = (fs0, fs1);
     let tol = fs0
         .curve_based
@@ -931,8 +991,13 @@ fn setback_seam_sides(
         if !defer {
             continue;
         }
-        let a_native = soft(inside(target, &fs0, fa, pa))? && soft(inside(target, &fs0, fa, pb))?;
-        let b_native = soft(inside(target, &fs1, fb, pb))? && soft(inside(target, &fs1, fb, pa))?;
+        // each blend's own foot inside its own face, and the other's, rolled over the seam,
+        // on that face as the trace finds it there (`setback_foot_on`: the one classification
+        // of a foot past its own face, which the chamfer's routing reads too)
+        let a_native =
+            soft(inside(target, &fs0, fa, pa))? && soft(rolls_onto(target, &mut fs1, fb, fa, pb))?;
+        let b_native =
+            soft(inside(target, &fs1, fb, pb))? && soft(rolls_onto(target, &mut fs0, fa, fb, pa))?;
         let native = match (a_native, b_native) {
             (true, false) => fa,
             (false, true) => fb,
