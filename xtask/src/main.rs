@@ -157,10 +157,12 @@ commands:
                   xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
                   on stale lines; prints the listed count per crate. --print writes the sites
                   found, in the list's format
-  ui-text-ids [--base REF]
+  ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
-                  the base (as app-geometry picks it); a branch started before #20255 is warned
+                  the base (as app-geometry picks it); a branch started before #20255 is warned.
+                  --add-imports instead puts back, in the files changed since the base, the
+                  `use solidcraft_ui_text::tr` (and `format as trf`) lines #20255 removed
   test [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once
                   (and the doc tests alongside); SOLIDCRAFT_TEST_JOBS=N bounds concurrent test

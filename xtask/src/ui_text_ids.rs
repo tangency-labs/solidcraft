@@ -10,6 +10,12 @@
 //! The base is the one `app-geometry` uses: `git merge-base HEAD REF` with `--base REF`, else
 //! `git merge-base HEAD origin/main`, else `HEAD~1` (a pull request's or merge group's merge).
 //!
+//! `--add-imports` helps such a branch build after it takes in `main`: #20255 also removed the
+//! `use solidcraft_ui_text::tr;` (and `format as trf`) lines of the files it rewrote, so a file the
+//! branch changed can call `tr("…")` with no `tr` in scope. It adds those `use` lines to each Rust
+//! file the branch changed since the base that calls the function without one; `cargo fmt`
+//! merges them. It changes no call.
+//!
 //! A branch started before #20255 merged is only warned, so it keeps landing: on a pull request,
 //! one opened before then (`created_at` in the event GitHub gives the job); locally, a branch
 //! whose first commit was written before then. Merge groups and pushes to `main` warn too: their
@@ -27,10 +33,11 @@ const ROOTS: &[&str] = &["apps", "crates"];
 const SKIPPED: &[&str] = &["crates/ui-text/", "crates/ui-text-macros/"];
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
-    let base_ref = match args {
+    let (add_imports, args): (bool, Vec<&str>) = (args.contains(&"--add-imports"), args.iter().copied().filter(|a| *a != "--add-imports").collect());
+    let base_ref = match args[..] {
         [] => None,
-        ["--base", r] => Some(*r),
-        _ => return Err(format!("ui-text-ids: unknown arguments {args:?}; usage: cargo xtask ui-text-ids [--base REF]")),
+        ["--base", r] => Some(r),
+        _ => return Err(format!("ui-text-ids: unknown arguments {args:?}; usage: cargo xtask ui-text-ids [--add-imports] [--base REF]")),
     };
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git").arg("-C").arg(root).args(args).stderr(Stdio::null()).output().ok()?;
@@ -46,6 +53,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
         },
     };
+    if add_imports {
+        return add_missing_imports(root, &base);
+    }
     let mut added: Vec<String> = Vec::new();
     for path in rust_files(root) {
         let Ok(now) = std::fs::read_to_string(root.join(&path)) else { continue };
@@ -148,6 +158,76 @@ fn rust_files(root: &Path) -> Vec<String> {
     files
 }
 
+/// `--add-imports`: the `use` lines #20255 removed, back in each Rust file changed since `base`
+/// that calls `tr(…)` or `trf(…)` as a free function with no such name in scope.
+fn add_missing_imports(root: &Path, base: &str) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--name-only", base, "--"])
+        .args(ROOTS.iter().map(|r| format!(":(glob){r}/**/*.rs")))
+        .output()
+        .map_err(|e| format!("ui-text-ids: git diff: {e}"))?;
+    let changed: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    let mut fixed = 0;
+    for path in changed.iter().filter(|p| !SKIPPED.iter().any(|s| p.starts_with(s))) {
+        let file = root.join(path);
+        let Ok(source) = std::fs::read_to_string(&file) else { continue };
+        let Some(with_imports) = with_imports(&source) else { continue };
+        std::fs::write(&file, with_imports).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("ui-text-ids: added the text imports to {path}");
+        fixed += 1;
+    }
+    eprintln!("ui-text-ids: {fixed} file(s) given imports; run `cargo fmt`, then `cargo check` names anything left");
+    Ok(())
+}
+
+/// `source` with `use solidcraft_ui_text::tr;` and `use solidcraft_ui_text::format as trf;` added
+/// after its last top-level `use` (or its inner attributes and docs) where it calls that name
+/// as a free function and neither imports nor defines it; `None` when it needs neither.
+fn with_imports(source: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let code: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.starts_with("//")).collect();
+    let in_scope = |name: &str| {
+        code.iter().any(|l| {
+            let words = || l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            ((l.starts_with("use ") || l.starts_with("pub use ") || l.starts_with("pub(crate) use ")) && words().any(|w| w == name))
+                || l.contains(&format!("fn {name}(")) || l.contains(&format!("fn {name}<"))
+        })
+    };
+    let wanted: Vec<&str> = [("tr", "use solidcraft_ui_text::tr;"), ("trf", "use solidcraft_ui_text::format as trf;")]
+        .into_iter()
+        .filter(|(name, _)| !in_scope(name) && code.iter().any(|l| free_calls(l, name)))
+        .map(|(_, line)| line)
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let at = match lines.iter().rposition(|l| l.starts_with("use ") || l.starts_with("pub use ") || l.starts_with("pub(crate) use ")) {
+        // The end of that `use`, which may run over several lines.
+        Some(last) => lines[last..].iter().position(|l| l.trim_end().ends_with(';')).map_or(last, |n| last + n) + 1,
+        None => lines.iter().position(|l| !(l.starts_with("//!") || l.starts_with("#![") || l.trim().is_empty())).unwrap_or(0),
+    };
+    let mut out: Vec<&str> = lines[..at].to_vec();
+    out.extend(wanted);
+    out.extend(&lines[at..]);
+    let mut text = out.join("\n");
+    if source.ends_with('\n') {
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// Whether the line `code` calls `name(` as a free function: not a method (`.tr(`), a path
+/// (`ui_text::tr(`) or part of a longer name.
+fn free_calls(code: &str, name: &str) -> bool {
+    let call = format!("{name}(");
+    code.match_indices(&call).any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
+    })
+}
+
 /// The lines of `source` with a string-key `tr` call, trimmed, once per call they hold.
 fn key_lines(source: &str) -> Vec<String> {
     let mut lines = Vec::new();
@@ -222,6 +302,21 @@ mod tests {
         assert!(new_lines(&before, &lines(&[r#"tr("ui.b")"#, r#"tr("ui.a")"#])).is_empty(), "moved, not added");
         assert_eq!(new_lines(&before, &lines(&[r#"tr("ui.a")"#, r#"tr("ui.a")"#])), lines(&[r#"tr("ui.a")"#]), "a second copy is added");
         assert!(key_lines("// tr(\"ui.a\") in a comment\nlet x = 1;").is_empty());
+    }
+
+    #[test]
+    fn missing_text_imports_are_added_after_the_last_use() {
+        let source = "//! Docs.\n\nuse egui::Ui;\nuse crate::{\n    a,\n    b,\n};\n\nfn f(ui: &mut Ui) {\n    ui.label(tr(\"ui.a\"));\n    ui.label(trf(\"ui.b\", &[]));\n}\n";
+        let fixed = with_imports(source).unwrap();
+        assert_eq!(
+            fixed,
+            "//! Docs.\n\nuse egui::Ui;\nuse crate::{\n    a,\n    b,\n};\nuse solidcraft_ui_text::tr;\nuse solidcraft_ui_text::format as trf;\n\nfn f(ui: &mut Ui) {\n    ui.label(tr(\"ui.a\"));\n    ui.label(trf(\"ui.b\", &[]));\n}\n"
+        );
+        assert_eq!(with_imports(&fixed), None, "already imported");
+        assert_eq!(with_imports("use solidcraft_ui_text::{format as trf, tr};\nfn f() { tr(\"ui.a\"); trf(\"ui.b\", &[]); }\n"), None);
+        assert_eq!(with_imports("fn tr(id: &str) -> &str { id }\nfn f() { tr(\"ui.a\"); }\n"), None, "a local helper");
+        assert_eq!(with_imports("fn f(app: &App) { app.tr(\"ui.a\"); solidcraft_ui_text::tr(\"ui.b\"); tr!(\"ui.c\"); }\n"), None);
+        assert_eq!(with_imports("fn f() {\n    tr(\"ui.a\");\n}\n").unwrap(), "use solidcraft_ui_text::tr;\nfn f() {\n    tr(\"ui.a\");\n}\n");
     }
 
     #[test]
