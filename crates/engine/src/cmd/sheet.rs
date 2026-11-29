@@ -68,6 +68,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          position?: inside|outside|middle|material_outside|tangent (where the bend starts: the outer virtual sharp on the edge (default), \
          the bend starting at the edge (bend_outside is the same), half way, the inner virtual sharp on the edge, \
          or the bend's outer face tangent to the edge's face (below 90 deg the bend's end on that face)), \
+         offset? (how far each bend moves out past its position, the panel growing by that strip; negative moves it in; default 0), \
          start_setback?, end_setback? (how far each flange, its bend with it, stops short of its edge's start and end, the start met first walking along the edge with the sheet on the left; \
          the rule's bend relief is cut beside each end it stops short of; default 0), \
          start_extension?, end_extension? (how far each flange's flat runs on past its bend's start and end, the bend staying as long as the edge; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
@@ -533,6 +534,9 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     if ty != "edge" && p.get("then").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`then` (further bends) is only for edge flanges"));
     }
+    if ty != "edge" && p.get("offset").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`offset` is only for edge flanges (it moves an edge flange's bend out past its position)"));
+    }
     if ty != "edge"
         && let Some(key) = SET_BACKS.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null()))
     {
@@ -650,6 +654,11 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(c) = &corner_relief {
                 check_expr(s, c, Kind::Length, cmd, "corner_relief")?;
             }
+            // How far the bends move out past their position; none is saved as nothing.
+            let offset = expr(p, "offset");
+            if let Some(o) = &offset {
+                check_expr(s, o, Kind::Length, cmd, "offset")?;
+            }
             let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| expr(p, key));
             for (key, value) in SET_BACKS.iter().zip([&start_setback, &end_setback, &start_extension, &end_extension]) {
                 if let Some(v) = value {
@@ -674,6 +683,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     height_from: height_from.clone(),
                     bend_relief_shape: bend_relief_shape.clone(),
                     corners,
+                    offset: offset.clone(),
                     start_setback,
                     end_setback,
                     start_extension,
@@ -703,6 +713,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         height_from: height_from.clone(),
                         bend_relief_shape: bend_relief_shape.clone(),
                         corners: Vec::new(),
+                        offset: offset.clone(),
                         start_setback: None,
                         end_setback: None,
                         start_extension: None,

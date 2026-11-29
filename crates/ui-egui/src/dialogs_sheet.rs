@@ -418,6 +418,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 position: usize,
                 /// Edge flanges: where the height is measured from (index into `HEIGHT_FROM`).
                 height_from: usize,
+                /// Edge flanges: how far the bends move out past their position; empty for none.
+                offset: String,
                 /// Edge flanges: the start and end set-backs, then the start and end extensions
                 /// (`FLANGE_ENDS`); empty for none.
                 ends: Box<[String; 4]>,
@@ -578,6 +580,7 @@ fn new_flange(app: &SolveApp, ty: usize) -> Sm {
         radius: String::new(),
         position: 0,
         height_from: 0,
+        offset: String::new(),
         ends: Box::default(),
         orientation: 1,
         symmetric: false,
@@ -986,6 +989,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             radius,
             position,
             height_from,
+            offset,
             ends,
             orientation,
             symmetric,
@@ -1094,6 +1098,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     }
                     crate::ui_kit::section(ui, "flange_advanced", "Advanced", false, |ui| {
                         enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
+                        enter |= hint_row(ui, "Bend Offset", offset, solidcraft_ui_text::tr_label("none"));
                         for ((_, label), value) in FLANGE_ENDS.iter().zip(ends.iter_mut()) {
                             enter |= hint_row(ui, label, value, solidcraft_ui_text::tr_label("none"));
                         }
@@ -1938,6 +1943,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             radius,
             position,
             height_from,
+            offset,
             ends,
             orientation,
             symmetric,
@@ -1958,7 +1964,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 1 => {
                     let mut p = json!({"type": "edge", "edges": flange_edges_segmented(inputs, own, segments)?, "height": height, "angle": angle,
                         "position": POSITIONS.get(*position).copied().unwrap_or("inside")});
-                    put(&mut p, &[("radius", radius)]);
+                    put(&mut p, &[("radius", radius), ("offset", offset)]);
                     for ((key, _), value) in FLANGE_ENDS.iter().zip(ends.iter()) {
                         put(&mut p, &[(key, value)]);
                     }
@@ -2281,6 +2287,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             height_from,
             bend_relief_shape,
             corners,
+            offset,
             start_setback,
             end_setback,
             start_extension,
@@ -2334,6 +2341,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                     .as_deref()
                     .and_then(|name| HEIGHT_FROM.iter().position(|h| h.eq_ignore_ascii_case(name.trim())))
                     .unwrap_or(0),
+                offset: offset.as_deref().map(str::to_string).unwrap_or_default(),
                 ends: Box::new(
                     [start_setback, end_setback, start_extension, end_extension].map(|e| e.as_deref().map(str::to_string).unwrap_or_default()),
                 ),

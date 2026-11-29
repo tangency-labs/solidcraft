@@ -567,6 +567,10 @@ pub struct FlangeParams {
     /// face; below 90° the bend's end on that face). Default: inside.
     #[serde(default)]
     pub position: Option<FlangePosition>,
+    /// Edge: how far each bend moves out past where `position` starts it, away from the panel it
+    /// stands on, the panel growing by the strip between; negative moves it in. Default: 0.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
     /// Edge: how far each flange, its bend with it, stops short of its edge's start (met first
     /// walking along the edge with the sheet on the left). Default: 0.
     #[serde(default)]
