@@ -2855,7 +2855,8 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
             assert_eq!(
                 fillet_variable_from(&b, e, at, 1, &knots, &radii),
                 Err(Error::Unsupported(
-                    "a radius law that ends at another radius than it starts at, on a closed edge"
+                    "a radius law that ends at another radius than it starts at, on a closed edge \
+                     (give both ends one radius)"
                 )),
                 "{at:?} {radii:?}"
             );

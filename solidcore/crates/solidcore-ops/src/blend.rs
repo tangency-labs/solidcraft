@@ -4367,17 +4367,6 @@ fn fillet_variable_impl(
         if order.is_some() && !b.edge_list().contains(&e) {
             return Ok(Err(Error::Argument));
         }
-        // a closed edge's two ends are one vertex: a law ending at another radius than it
-        // starts at asks for both radii there, so no round has it
-        if radii.first() != radii.last() {
-            if let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? {
-                if s == t {
-                    return Ok(Err(Error::Unsupported(
-                        "a radius law that ends at another radius than it starts at, on a closed edge",
-                    )));
-                }
-            }
-        }
         let reversed = match start {
             VariableStart::Vertex(start) => {
                 let Some(&v) = b.vertex_list().get(start) else {
@@ -4399,6 +4388,14 @@ fn fillet_variable_impl(
                 point_distance(hi, point)?.value < point_distance(lo, point)?.value
             }
         };
+        // a closed edge's two ends are one vertex: a law ending at another radius than it
+        // starts at asks for both radii there, so no round has it
+        if radii.first() != radii.last() && edge::is_closed(b, e)? {
+            return Ok(Err(Error::Unsupported(
+                "a radius law that ends at another radius than it starts at, on a closed edge \
+                 (give both ends one radius)",
+            )));
+        }
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
