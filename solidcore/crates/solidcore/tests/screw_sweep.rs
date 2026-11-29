@@ -1345,7 +1345,10 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         assert!(s.walls.iter().any(|&(_, c)| c == curve), "curve {curve}");
     }
     assert!(s.walls.iter().all(|&(_, c)| c < corners.len()));
-    // a B-spline wall of curve i turns through the radii that curve spans
+    // A B-spline wall of curve i lies over the radii and heights that curve spans. The two
+    // flanks span the same radii, so the height decides: a point's height less its turn's
+    // rise is its profile's height plus whole pitches.
+    const PITCH: f64 = 1.6;
     for &(face, curve) in &s.walls {
         let surface = face::p2::surface(&s.brep, face).unwrap().unwrap();
         let Some(sweep) = surface.procedural_sweep() else {
@@ -1353,13 +1356,24 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         };
         let net = sweep.net();
         let dom = net.natural_uv_domain();
-        let uv = Point2::new(dom.u_interval().mid(), dom.v_interval().mid());
-        let p = sweep.definition().evaluate_definition_point(uv).unwrap();
-        let (r_a, r_b) = (corners[curve].0, corners[(curve + 1) % corners.len()].0);
-        let r = det::hypot(p.x, p.y);
-        assert!(
-            r >= r_a.min(r_b) - 1e-9 && r <= r_a.max(r_b) + 1e-9,
-            "curve {curve}: radius {r}"
-        );
+                let (a, b) = (corners[curve], corners[(curve + 1) % corners.len()]);
+                let (z_lo, z_span) = (a.1.min(b.1).rem_euclid(PITCH), (a.1 - b.1).abs());
+        let v_span = dom.v_interval();
+        for j in 0..=4 {
+            let v = v_span.min() + v_span.length() * f64::from(j) / 4.0;
+            let uv = Point2::new(dom.u_interval().mid(), v);
+            let p = sweep.definition().evaluate_definition_point(uv).unwrap();
+            let r = det::hypot(p.x, p.y);
+            assert!(
+                r >= a.0.min(b.0) - 1e-9 && r <= a.0.max(b.0) + 1e-9,
+                "curve {curve}: radius {r}"
+            );
+            let turn = p.y.atan2(p.x).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+            let z_in_profile = (p.z - PITCH * turn - z_lo).rem_euclid(PITCH);
+            assert!(
+                z_in_profile <= z_span + 1e-9 || z_in_profile >= PITCH - 1e-9,
+                "curve {curve}: height {} is not the curve's", p.z
+            );
+        }
     }
 }
