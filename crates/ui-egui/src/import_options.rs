@@ -22,6 +22,12 @@
 //! preference existed, and turning the preference off must not take its choices away. A board
 //! chosen to insert opens as a design of its own, as it always has (`doc.open` reads boards).
 //!
+//! An IFC file is asked here too, with one option: whether its elements come in as mesh bodies
+//! (the default) or as exact solids where the file describes an extrusion or an opening the kernel
+//! can build. It follows the preference like the other formats, and opens as a design of its own
+//! (`doc.open` reads it and keeps its building model for `ifc.model` and `ifc.element`), also when
+//! chosen to insert ([`crate::file_load::begin`]).
+//!
 //! Only interactive entry points ask ([`crate::file_load::begin`]): a script, the control channel
 //! or MCP calls the commands with their own options and never meets this dialog.
 
@@ -912,5 +918,31 @@ mod tests {
         assert!(names(&direct).iter().any(|n| n == "Copper F.Cu"), "{:?}", names(&direct));
         assert_eq!(size(&h.app.session), size(&direct), "the board's thickness reached the import");
         let _ = std::fs::remove_dir_all(board.parent().unwrap());
+    }
+
+    /// An IFC file asks how its elements come in (mesh bodies first), and one chosen to insert
+    /// opens as a design of its own, whether or not the options are asked: `doc.open` reads IFC,
+    /// no insert command does.
+    #[test]
+    fn an_ifc_file_asks_how_its_elements_come_in_and_opens_as_a_design() {
+        let mut ifc = Values::for_path("house.ifc", &[], &Map::new()).expect("IFC imports");
+        let shown: Vec<(&str, Choice)> = ifc.fields.iter().map(|f| (f.param, f.initial.clone())).collect();
+        assert_eq!(shown, [("representation", Choice::Choice(0))], "mesh bodies first");
+        assert!(ifc.params().is_empty(), "untouched, it opens as `doc.open` opens it");
+        ifc.fields[0].value = Choice::Choice(1);
+        assert_eq!(Value::Object(ifc.params()), json!({"representation": "brep"}));
+
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.insert_path_async("house.ifc");
+        let held = app.import_options.clone().expect("asked");
+        assert_eq!((held.values.format, held.insert, held.tab), ("ifc", false, None), "an insert opens it");
+        assert!(app.file_load.idle(), "nothing is read before the answer");
+
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.ask_import_options = false;
+        app.insert_path_async("house.ifc");
+        assert!(app.import_options.is_none(), "the preference turns the question off");
+        let commands: Vec<&str> = app.file_load.operations().iter().map(|o| o.command).collect();
+        assert_eq!(commands, ["doc.open"], "an insert opens it, asked or not");
     }
 }

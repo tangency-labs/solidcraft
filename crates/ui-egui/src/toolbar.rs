@@ -652,6 +652,7 @@ impl FileAction {
             Self::VerifySignature => {
                 crate::verify_job::start(app);
             }
+            Self::Export("ifc") => crate::ifc_dialog::open_export(app),
             Self::Export(extension) => export(app, extension),
             Self::ExportMesh(format) => crate::dialogs_save_mesh::start_with_format(app, format),
             Self::Command(command) => app.start(command),
@@ -775,6 +776,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             "export",
             vec![
                 row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
+                row("export_ifc", tr!(app, "ifc.export.menu"), "", "export", shown),
                 row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
             ],
         ),
@@ -924,6 +926,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_stl" => FileAction::Command("file.export_stl").run(app),
         "file.export_3mf" => FileAction::Command("file.export_3mf").run(app),
         "file.export_step" => FileAction::Command("file.export_step").run(app),
+        "export_ifc" => FileAction::Export("ifc").run(app),
         "file.export_view_dxf" => FileAction::Command("file.export_view_dxf").run(app),
         "file.export_obj" => FileAction::Command("file.export_obj").run(app),
         "file.export_urdf" => FileAction::Command("file.export_urdf").run(app),
@@ -1096,6 +1099,10 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
         "mjcf" => export_as(app, "xml", Some("mjcf")),
         _ => export_as(app, ext, None),
     }
+}
+
+pub(crate) fn export_with_format(app: &mut SolveApp, ext: &str, format: &str) {
+    export_as(app, ext, Some(format));
 }
 
 /// Each format's own export command, started from its key, command search or the File menu,
@@ -3756,6 +3763,30 @@ mod header_report_tests {
         assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
     }
 
+    #[test]
+    fn file_menu_exports_ifc_with_the_chosen_schema() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let path = h.dir.join("Bracket.ifc");
+        let picked = path.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(picked.to_string_lossy().into_owned())))));
+
+        h.frames(3);
+        for handle in ["appbar:file", "menu:file.menu.export", "menu:file.menu.cad_2d", "menu:export_ifc"] {
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+        }
+        h.frames(2);
+        assert!(h.app.ifc_export.is_some());
+        h.step(&json!({"widget": "IFC4X3"})).unwrap();
+        h.frames(1);
+        h.step(&json!({"widget": "Export"})).unwrap();
+        h.settle();
+
+        let output = std::fs::read_to_string(path).unwrap();
+        assert!(output.contains("FILE_SCHEMA(('IFC4X3_ADD2'));"), "the selected IFC schema was not written");
+    }
+
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
     /// that file by Save (no rename behind the user's back); Save As offers `.sc` and leaves it.
     #[test]
@@ -3869,6 +3900,7 @@ mod header_report_tests {
             FileAction::SaveAs,
             FileAction::SaveJson,
             FileAction::ExportMesh("stl"),
+            FileAction::Export("ifc"),
             FileAction::Export("step"),
             FileAction::Export("json"),
             FileAction::Command("document.metadata"),
@@ -4004,6 +4036,7 @@ mod header_report_tests {
         assert!(!all.iter().any(|item| item.id == "save_json"), "JSON remains in Save As without a duplicate row");
         for id in [
             "file.export_step",
+            "export_ifc",
             "file.export_view_dxf",
             "file.export_3mf",
             "file.export_stl",
@@ -4026,6 +4059,7 @@ mod header_report_tests {
         assert_eq!(solidcraft_engine::find_command("file.export_obj").unwrap().icon, "export", "OBJ's mesh accent is local to File");
         for id in [
             "file.export_step",
+            "export_ifc",
             "file.export_view_dxf",
             "export_glb",
             "export_usd",
@@ -4042,7 +4076,10 @@ mod header_report_tests {
         for item in on_home.iter().filter(|item| {
             item.id.starts_with("file.export_")
                 || item.id.starts_with("file.insert_")
-                || matches!(item.id.as_str(), "export_json" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design")
+                || matches!(
+                    item.id.as_str(),
+                    "export_json" | "export_glb" | "export_usd" | "export_ifc" | "pointcloud.insert" | "component.insert_design"
+                )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
         }
@@ -4684,7 +4721,7 @@ mod home_tests {
         let state = |h: &crate::scenario::Harness| {
             let files = std::fs::read_dir(&h.dir).map_or(0, |d| d.count());
             let doc = serde_json::to_value(&*h.app.session.doc).unwrap();
-            let busy = (h.app.tool.is_some(), h.app.dialog.is_some(), h.app.ui.palette_open);
+            let busy = (h.app.tool.is_some(), h.app.dialog.is_some(), h.app.ifc_export.is_some(), h.app.ui.palette_open);
             (
                 doc,
                 h.app.session.undo.len(),
@@ -4709,17 +4746,14 @@ mod home_tests {
             let name = if cmd { format!("Ctrl+{key}") } else { key.to_string() };
             actions.push((name, Box::new(move |h| drop(h.call("ui.key", json!({"key": key, "cmd": cmd}))))));
         }
-        for item in ["Insert STEP…", "Insert Mesh…", "Save", "Save As…", "Export STL…", "Export STEP…", "Export 3MF…", "Export OBJ…", "Export URDF…"]
-        {
+        // The entire Insert and Export submenus are disabled on Home.
+        for item in ["file.menu.insert", "save", "save_as", "file.menu.export"] {
             actions.push((
                 format!("File › {item}"),
                 Box::new(move |h| {
                     h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_file_menu"), false));
-                    click(h, "appbar:folder");
-                    // A same-named File navigation action is now present: target the menu row explicitly.
-                    if let Some(at) = crate::scenario::handle_at(&format!("menu:{item}")) {
-                        h.call("ui.click", json!({"x":at.x,"y":at.y}));
-                    }
+                    click(h, "appbar:file");
+                    click(h, &format!("menu:{item}"));
                 }),
             ));
         }

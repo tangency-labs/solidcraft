@@ -622,6 +622,9 @@ impl SolveApp {
 }
 
 pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
+    // An IFC file is a design of its own, as a KiCad board is (`crate::import_options::ask`): no
+    // insert command reads it, so one chosen to insert opens.
+    let insert = insert && !solidcraft_engine::io::is_ifc_path(path);
     // Only interactive entry points ask for options. MCP and scripts use begin_request directly.
     if !insert && crate::plugin_menu::offer_import(app, path) {
         return;

@@ -1213,7 +1213,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         // Every foreign file Import takes, from the format registry (#7328).
         FileAction::Import => app.pick_open_for(&solidcraft_engine::io::formats::import_extensions(true), |app, path| {
             if let Some(path) = path {
-                app.open_path_async(&path);
+                app.open_chosen_file(&path);
             }
         }),
         FileAction::Save => {
