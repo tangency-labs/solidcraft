@@ -35,9 +35,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
-use super::{Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, Start, component_bodies, mismatch, resolve_on_part};
+use super::{Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, Start, Vec3, component_bodies, mismatch, resolve_on_part};
 use crate::{
     Document, IDENTITY, LinkTree, MAX_PLACEMENT_DEPTH, Mat, ModelState, Occurrence, apply_point, apply_vector, is_placement, mat_inverse, mat_mul,
 };
