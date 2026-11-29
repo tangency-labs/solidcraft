@@ -63,12 +63,13 @@ use super::{
 };
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::error::boolean::BooleanFailure;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d, ScaledZero};
+use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d, ScaledZero, LARGE_SMALL_SIZE_RATIO};
 use crate::intersect::point_class::{
     object_zone_tol_3d, BrepMergeWithIdentity, ClassGeometry, ClassObject, ClassObjectKind,
     MergeOutputs, PointClassType as Pc, PointClassification, Precedence,
@@ -1305,8 +1306,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             }
         };
-        // set the new edge tolerance
+        // set the new edge tolerance, unless the measured gap grows it to one the kernel's own
+        // check refuses (not upstream, #23570): a curve that far from the edge does not run
+        // along it. A tolerance the source or the edge already carries is inherited, not grown
+        // (the rule for inherited tolerances is #23891).
         if let Some(tol) = new_tolerance {
+            if let Some(limit) = a.boolean_edge_tolerance_limit() {
+                if tol >= limit && src_zone_tol_3d.max(edge_zone_tol_3d) < limit {
+                    return Err(SolidError::boolean(
+                        OP,
+                        BooleanFailure::EdgeMergeOverreaches { needed: tol, limit },
+                    ));
+                }
+            }
             a.set_edge_tolerance(e, tol)?;
         }
 
@@ -1440,6 +1452,12 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
     ) -> Option<MergeContextWithIdentity<'_, O>> {
         self.merge_context(object).map(Into::into)
     }
+    /// Not upstream (#23570): the body tolerance of the result a two-B-rep boolean merges into
+    /// (its operands' larger one, which the result takes); `None` for any other caller of the
+    /// merge.
+    fn boolean_result_tolerance(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// `pc.MergeIntoObject(srcPoint)` on the B-rep a [`MergeIntervalBrep`] hands out for the
@@ -1552,6 +1570,12 @@ pub(super) trait Imprint<O: ClassObject> {
     ) -> Result<(O, Option<O>)>;
     /// `pEdge->SetTolerance(tol)` (defaults: only if larger, cascade to boundaries).
     fn set_edge_tolerance(&mut self, edge: O, tolerance: f64) -> Result<()>;
+    /// Not upstream (#23570): in a two-B-rep boolean, the edge tolerance pointer test 59 refuses
+    /// on its result ([`LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance); `None`
+    /// anywhere else (seam splitting, healing, a curve imprint, a read-only adapter), where the
+    /// merge grows an edge's tolerance as upstream does. The rest of validity §8's rule at the
+    /// imprint's growth sites (a built result's tolerance is its certified bound) is #23891.
+    fn boolean_edge_tolerance_limit(&self) -> Option<f64>;
     /// `pVertex->SetExact(exact)`.
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()>;
     /// `pVertex->RefreshTolerance(FALSE)`.
@@ -1680,6 +1704,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         Err(read_only(
             "SmBrep mutable owning context (SmEdge::SetTolerance)",
         ))
+    }
+    fn boolean_edge_tolerance_limit(&self) -> Option<f64> {
+        None
     }
     fn set_vertex_exact(&mut self, _vertex: O, _exact: bool) -> Result<()> {
         Err(read_only(
@@ -1966,6 +1993,11 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
             return Err(wrong_target("handle does not name an edge"));
         };
         topo_edge::set_tolerance(ctx.brep, e, tolerance, true, true)
+    }
+    fn boolean_edge_tolerance_limit(&self) -> Option<f64> {
+        self.g
+            .boolean_result_tolerance()
+            .map(|t| LARGE_SMALL_SIZE_RATIO * t)
     }
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()> {
         let (ctx, _) = context_with(&mut *self.g, vertex, &[])?;

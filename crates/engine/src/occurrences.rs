@@ -133,6 +133,22 @@ impl VisibilityIndex {
     }
 }
 
+/// The bodies' names in the placed design, by body and placement ([`Session::placed_body_names`]).
+pub(crate) type PlacedNames = std::collections::HashMap<(String, Vec<u64>), String>;
+
+/// How much of their own opacity the bodies drawn below 100% keep ([`Session::display_opacity`]),
+/// by name in the placed design.
+pub(crate) struct OpacityCache {
+    /// The design the bodies were placed by and the model they are of. Weak: their addresses are
+    /// not used again while the answers are kept, and neither is kept alive or copied on an edit
+    /// for them.
+    doc: std::sync::Weak<solidcraft_doc::Document>,
+    model: std::sync::Weak<solidcraft_doc::ModelState>,
+    /// The percentages set, kept so that a change of them is another allocation.
+    set: std::sync::Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
+    factors: std::collections::HashMap<String, f64>,
+}
+
 /// How many entries of the hidden lists a visibility answer had to walk, and how many the
 /// index was built from. The browser asks about every joint of the design on every frame, so
 /// the answer must not cost more as the design grows (#3892); the counters make that cost
@@ -232,6 +248,37 @@ thread_local! {
     /// How many (placement, body) pairs [`Session::bodies_hidden_by_parents`] has looked at on
     /// this thread (tests).
     pub(crate) static HIDDEN_BY_PARENTS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Session::design_hidden`] has worked its set out on this thread (tests).
+    pub(crate) static DESIGN_HIDDEN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bodies the browser's eyes hide, as a drawing view that shows only what the design shows
+/// leaves them out (#22107): each by the occurrences that place it and its definition's body name,
+/// the pair a view's shown body carries ([`crate::drawing_view::Shown`]). A body's own eye, a hidden
+/// placement above it and a hidden folder or group it is in hide it; an open sketch doesn't, so a
+/// drawing doesn't change while someone sketches ([`Session::design_hidden`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DesignHidden(std::collections::HashMap<Vec<u64>, std::collections::HashSet<String>>);
+
+impl DesignHidden {
+    /// Whether it hides body `body` placed by `path`.
+    pub fn hides(&self, path: &[u64], body: &str) -> bool {
+        self.0.get(path).is_some_and(|bodies| bodies.contains(body))
+    }
+
+    /// Whether it hides nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// [`Session::design_hidden`]'s last answer, and what it was worked out from.
+pub(crate) struct DesignHiddenCache {
+    revision: u64,
+    bodies: Vec<String>,
+    paths: Vec<Vec<u64>>,
+    folders: Vec<String>,
+    hidden: std::sync::Arc<DesignHidden>,
 }
 
 /// How many placement paths [`PlacementIndex`] names before it stops remembering more.
@@ -389,7 +436,13 @@ impl Session {
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
         let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
-        if self.visibility.hidden_bodies.is_empty() && before_isolate.is_empty() && shown_before.is_none_or(|s| s.is_empty()) && selected.is_empty() {
+        if self.visibility.hidden_bodies.is_empty()
+            && before_isolate.is_empty()
+            && shown_before.is_none_or(|s| s.is_empty())
+            && selected.is_empty()
+            && self.visibility.opacity.bodies().is_empty()
+            && self.opacity_base.bodies().is_empty()
+        {
             return;
         }
         if rename.is_none() {
@@ -412,15 +465,24 @@ impl Session {
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
         let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
+        let owners = previous.model_body_components(state);
+        let mut by_component: std::collections::HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = std::collections::HashMap::new();
+        for (body, owner) in state.bodies.iter().zip(owners) {
+            by_component.entry(owner).or_default().push(body);
+        }
         for (component, path, _) in previous.placements() {
-            for body in state.bodies.iter().filter(|body| previous.model_body_component(body) == component) {
+            for body in by_component.get(&component).into_iter().flatten().copied() {
                 let old = before.name(&body.name, component, &path);
                 let source = rename.filter(|(old, _)| *old == body.name).map_or(body.name.as_str(), |(_, new)| new);
                 let new = after.name(source, component, &path);
                 if old != new {
                     destinations.insert(new.clone());
                 }
-                if hidden.contains(old.as_str()) || selected.contains(old.as_str()) {
+                if hidden.contains(old.as_str())
+                    || selected.contains(old.as_str())
+                    || self.visibility.opacity.bodies().contains_key(&old)
+                    || self.opacity_base.bodies().contains_key(&old)
+                {
                     names.insert(old, new);
                 }
             }
@@ -442,6 +504,13 @@ impl Session {
             shown.retain_mut(remap);
             before.shown_bodies = shown.into_iter().collect();
         }
+        for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
+            let mut opacity = (**set).clone();
+            opacity.rename_bodies(&names, &destinations);
+            if opacity != **set {
+                *set = opacity.into();
+            }
+        }
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
@@ -452,6 +521,48 @@ impl Session {
                 name.clone_from(new);
             }
         }
+    }
+
+    /// Every body's name in the placed design, by the body and the placement that shows it.
+    pub(crate) fn placed_body_names(&self) -> PlacedNames {
+        let st = self.model.state();
+        let components = self.doc.model_body_components(&st);
+        let names = solidcraft_doc::WorldNames::new(&self.doc, &st);
+        let mut out = PlacedNames::new();
+        for (component, path, _) in self.doc.placements() {
+            for body in st.bodies.iter().zip(&components).filter(|(_, c)| **c == component).map(|(b, _)| b.name.as_str()) {
+                out.insert((body.to_string(), path.clone()), names.name(body, component, &path));
+            }
+        }
+        out
+    }
+
+    /// The bodies' display opacity follows their names through a move of placements (`moves`: each
+    /// one's path before and after), which can change how a body in them is told apart from its
+    /// copies. `before`: their names before the move.
+    pub(crate) fn follow_moved_body_opacity(&mut self, before: &PlacedNames, moves: &[(Vec<u64>, Vec<u64>)]) {
+        if self.visibility.opacity.bodies().is_empty() {
+            return;
+        }
+        let mut renamed = std::collections::BTreeMap::new();
+        for ((body, path), new) in self.placed_body_names() {
+            let mut was = path;
+            for (old, new) in moves.iter().rev() {
+                if let Some(rest) = was.strip_prefix(new.as_slice()) {
+                    was = old.iter().chain(rest).copied().collect();
+                }
+            }
+            if let Some(old) = before.get(&(body, was)).filter(|old| **old != new) {
+                renamed.insert(old.clone(), new);
+            }
+        }
+        if renamed.is_empty() {
+            return;
+        }
+        let destinations = renamed.values().cloned().collect();
+        let mut opacity = (*self.visibility.opacity).clone();
+        opacity.rename_bodies(&renamed, &destinations);
+        self.visibility.opacity = opacity.into();
     }
 
     /// Visibility keeps construction names, while undo history keeps feature ids. Follow the
@@ -858,6 +969,15 @@ impl Session {
         self.occurrence_placement(&path).map(|p| p.world).unwrap_or(IDENTITY)
     }
 
+    /// The active component's placement as occurrence ids from the top: the one it was activated
+    /// at while that still leads to it, else its first. Empty for the design.
+    pub fn active_path(&self) -> Vec<u64> {
+        match &self.active_occurrence_path {
+            Some(path) if self.doc.path_placement(path).is_some_and(|(component, _)| component == self.active_component) => path.clone(),
+            _ => self.doc.first_path(self.active_component),
+        }
+    }
+
     pub fn occurrence_visible(&self, path: &[u64]) -> bool {
         !self.visibility.hidden_occurrences.iter().any(|hidden| path.starts_with(hidden))
     }
@@ -1069,6 +1189,119 @@ impl Session {
         !self.bodies_hidden_by_parents().contains(name)
     }
 
+    /// How much of its appearance's opacity a body is drawn with in the modelling view, 0 to 1
+    /// (`browser.opacity`): its own percentage times those of the placements above it. 0 is not
+    /// drawn. The one answer for every view that draws with it; renders, exports and modelling
+    /// commands read appearances and [`Session::body_visible`], never this.
+    ///
+    /// Inlined, so that with nothing set the answer costs the caller no call (as for
+    /// [`Session::body_visible`]).
+    #[inline]
+    pub fn display_opacity(&self, name: &str) -> f64 {
+        if self.visibility.opacity.is_empty() { 1.0 } else { self.display_opacity_set(name) }
+    }
+
+    fn display_opacity_set(&self, name: &str) -> f64 {
+        use std::sync::Arc;
+        let model = self.model.state();
+        let Ok(mut cache) = self.opacity_cache.lock() else {
+            return self.display_opacities(&model).get(name).copied().unwrap_or(1.0);
+        };
+        let set = &self.visibility.opacity;
+        let current = |c: &OpacityCache| {
+            Arc::ptr_eq(&c.set, set) && std::ptr::eq(c.doc.as_ptr(), Arc::as_ptr(&self.doc)) && std::ptr::eq(c.model.as_ptr(), Arc::as_ptr(&model))
+        };
+        if !cache.as_ref().is_some_and(current) {
+            let factors = self.display_opacities(&model);
+            *cache = Some(OpacityCache { doc: Arc::downgrade(&self.doc), model: Arc::downgrade(&model), set: set.clone(), factors });
+        }
+        cache.as_ref().and_then(|c| c.factors.get(name).copied()).unwrap_or(1.0)
+    }
+
+    /// [`Session::display_opacity`] of every body below 1. The bodies are grouped by component
+    /// once, as for [`Session::bodies_hidden_by_parents`].
+    fn display_opacities(&self, st: &solidcraft_doc::ModelState) -> std::collections::HashMap<String, f64> {
+        let set = &self.visibility.opacity;
+        let mut out = std::collections::HashMap::new();
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (b, component) in st.bodies.iter().zip(self.doc.model_body_components(st)) {
+            by_component.entry(component).or_default().push(&b.name);
+        }
+        let names = solidcraft_doc::WorldNames::new(&self.doc, st);
+        for (component, path, _) in self.doc.placements() {
+            let Some(bodies) = by_component.get(&component) else { continue };
+            let placed = set.placement_factor(&path);
+            // With no body of its own below 100% a placement at 100% has nothing to name.
+            if placed >= 1.0 && set.bodies().is_empty() {
+                continue;
+            }
+            for &body in bodies {
+                let name = names.name(body, component, &path);
+                let factor = placed * f64::from(set.body(&name)) / 100.0;
+                if factor < 1.0 {
+                    out.insert(name, factor);
+                }
+            }
+        }
+        out
+    }
+
+    /// The bodies the design shows hidden, for a drawing view that follows the browser's eyes
+    /// (#22107): [`Session::body_visible`]'s rule less what is about an open sketch (its rolled-off
+    /// bodies, [`Session::body_removed_later`]), so a drawing doesn't flicker while someone sketches.
+    ///
+    /// Kept until the design or its hidden lists change, and handed back as the same `Arc` while the
+    /// set is the same, so a view drawn from it stays up to date through a selection or any other
+    /// change that moves the revision alone.
+    pub fn design_hidden(&self) -> std::sync::Arc<DesignHidden> {
+        let v = &self.visibility;
+        let Ok(mut cache) = self.design_hidden_cache.lock() else {
+            // The lock is poisoned: worked out each time.
+            return std::sync::Arc::new(self.work_out_design_hidden());
+        };
+        if let Some(c) = cache.as_ref()
+            && c.revision == self.revision
+            && c.bodies == v.hidden_bodies
+            && c.paths == v.hidden_occurrences
+            && c.folders == v.hidden_folders
+        {
+            return c.hidden.clone();
+        }
+        let now = self.work_out_design_hidden();
+        let hidden = match cache.as_ref() {
+            Some(c) if *c.hidden == now => c.hidden.clone(),
+            _ => std::sync::Arc::new(now),
+        };
+        *cache = Some(DesignHiddenCache {
+            revision: self.revision,
+            bodies: v.hidden_bodies.clone(),
+            paths: v.hidden_occurrences.clone(),
+            folders: v.hidden_folders.clone(),
+            hidden: hidden.clone(),
+        });
+        hidden
+    }
+
+    /// [`Session::design_hidden`]'s set, worked out: every body the design places that its own eye,
+    /// a hidden placement above it or a hidden folder or group hides.
+    fn work_out_design_hidden(&self) -> DesignHidden {
+        #[cfg(test)]
+        DESIGN_HIDDEN_BUILDS.with(|n| n.set(n.get() + 1));
+        let v = &self.visibility;
+        if v.hidden_bodies.is_empty() && v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() {
+            return DesignHidden::default();
+        }
+        let by_parents =
+            if v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() { Default::default() } else { self.bodies_hidden_by_parents() };
+        let mut out: std::collections::HashMap<Vec<u64>, std::collections::HashSet<String>> = std::collections::HashMap::new();
+        for (name, body, _, path, _) in self.doc.body_frames_with_source(&self.model.state()) {
+            if by_parents.contains(&name) || self.body_hidden_itself(&name) {
+                out.entry(path).or_default().insert(body);
+            }
+        }
+        DesignHidden(out)
+    }
+
     /// Is the body hidden itself (its own eye; a placement, folder or group may still hide it)?
     fn body_hidden_itself(&self, name: &str) -> bool {
         if let Some(cache) = self.visibility_index() {
@@ -1256,7 +1489,8 @@ impl Session {
         // Keep the view flags for a live occurrence that a pattern has temporarily taken out
         // of the model, while still pruning paths that were actually deleted.
         let shown = std::mem::take(&mut self.visibility.shown_component_origins);
-        if hidden.is_empty() && shown.is_empty() {
+        let opacity = self.visibility.opacity.clone();
+        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -1267,10 +1501,15 @@ impl Session {
                 self.occurrence_placement(path).is_ok()
             }
         };
-        let hidden = hidden.into_iter().filter(kept).collect();
-        let shown = shown.into_iter().filter(kept).collect();
+        let hidden = hidden.into_iter().filter(&kept).collect();
+        let shown = shown.into_iter().filter(&kept).collect();
+        let mut pruned = (*opacity).clone();
+        pruned.retain_placements(kept);
         self.visibility.hidden_occurrences = hidden;
         self.visibility.shown_component_origins = shown;
+        if pruned != *opacity {
+            self.visibility.opacity = pruned.into();
+        }
     }
 }
 

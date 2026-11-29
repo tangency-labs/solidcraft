@@ -742,6 +742,12 @@ fn device_name(name: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
+/// Public form of [`device_name`] for callers that rename reserved stems (export / split-to-files)
+/// instead of refusing the whole path.
+pub fn is_windows_device_name(name: &str) -> bool {
+    device_name(name)
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]

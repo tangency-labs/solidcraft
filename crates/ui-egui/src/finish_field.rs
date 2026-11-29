@@ -4,7 +4,7 @@
 //! panel both edit a finish through [`editor`].
 
 use crate::ui_kit;
-use solidcraft_ui_text::tr;
+use solidcraft_ui_text::tr_by_id;
 
 /// The message ids of the common finishes, in the order the list shows them. Each message is the
 /// finish as it is written into the design (a colour or grade stays in the text).
@@ -21,7 +21,7 @@ const COMMON: [&str; 8] = [
 
 /// The common finishes in the current language, in the order the list shows them.
 pub fn common() -> impl Iterator<Item = &'static str> {
-    COMMON.iter().map(|id| tr(id))
+    COMMON.iter().map(|id| tr_by_id(id))
 }
 
 /// The common finishes as they are written into a design (what a pick stores), in the list's order:
@@ -30,9 +30,14 @@ pub fn common() -> impl Iterator<Item = &'static str> {
 /// `solidcraft_ui_text::bidi`), and stored that way it would read backwards everywhere else. A
 /// message the language lacks reads in English, as it does on screen.
 pub fn common_values() -> Vec<String> {
-    let catalog = solidcraft_ui_text::locale().catalog();
-    let english = solidcraft_ui_text::Locale::for_language("en").catalog();
-    COMMON.iter().map(|id| catalog.messages().get(*id).or_else(|| english.messages().get(*id)).map_or(id.to_string(), String::clone)).collect()
+    common_values_in(solidcraft_ui_text::locale())
+}
+
+/// [`common_values`] in `locale`. Read through `Locale::reading`, not the catalog's JSON, which a
+/// release build leaves out for every language but English and the right-to-left ones.
+fn common_values_in(locale: solidcraft_ui_text::Locale) -> Vec<String> {
+    let english = solidcraft_ui_text::Locale::for_language("en");
+    COMMON.iter().map(|id| locale.reading(id).or_else(|| english.reading(id)).unwrap_or(id).to_string()).collect()
 }
 
 /// The finish's text field with its pick list at the right. Returns whether the text changed.
@@ -40,7 +45,7 @@ pub fn common_values() -> Vec<String> {
 pub fn editor(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     let was = value.clone();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui_kit::compact_dropdown_menu(ui, ("sc_finish_common", id), tr("ui.finish.pick"), |ui| {
+        ui_kit::compact_dropdown_menu(ui, ("sc_finish_common", id), tr!("ui.finish.pick"), |ui| {
             for (i, (finish, stored)) in common().zip(common_values()).enumerate() {
                 let option = ui_kit::list_picker(ui, &format!("finish_common_{i}"), finish, *value == stored);
                 crate::scenario::publish_handle(&format!("dialog:Finish:{finish}"), option.rect.center());
@@ -94,9 +99,25 @@ mod tests {
             for (id, value) in COMMON.iter().zip(&stored) {
                 let reading = catalog.messages().get(*id).or_else(|| english.messages().get(*id)).unwrap();
                 assert_eq!(value, reading, "{language} {id}");
-                shown_differs |= tr(id) != reading;
+                shown_differs |= tr_by_id(id) != reading;
             }
             assert!(shown_differs, "{language}: some finish is drawn in display order, or this test proves nothing");
         }
+    }
+
+    /// A release build embeds no JSON for most languages and reads them from their tables. A pick
+    /// there still stores the finish in the language the list shows, and a finish saved in that
+    /// language still shows as picked: German read as a release build reads it gives the same
+    /// finishes as its JSON, not the English ones.
+    #[test]
+    fn a_picked_finish_is_stored_in_the_shown_language_when_the_catalog_has_no_json() {
+        static GERMAN_AS_RELEASED: solidcraft_ui_text::Catalog =
+            solidcraft_ui_text::Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        crate::i18n::install();
+        let released = common_values_in(solidcraft_ui_text::Locale::new(&GERMAN_AS_RELEASED));
+        let with_json = common_values_in(solidcraft_ui_text::Locale::for_language("de"));
+        let english = common_values_in(solidcraft_ui_text::Locale::for_language("en"));
+        assert_eq!(released, with_json);
+        assert_ne!(released, english, "German has the finishes in German, or this test proves nothing");
     }
 }

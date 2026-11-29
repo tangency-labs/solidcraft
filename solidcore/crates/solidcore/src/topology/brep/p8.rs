@@ -235,6 +235,32 @@ pub fn create_face_in_region_from_surface(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<FaceInRegion> {
+    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, false)
+}
+
+/// [`create_face_in_region_from_surface`] with strict vertex matching (comparing against
+/// `vertex_tolerance` rather than `2 * zone_tol`) for narrow linear-sweep walls in
+/// `(zone_tol, 2 * zone_tol]`.
+pub(crate) fn create_face_in_region_from_surface_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    surface: Option<Surface>,
+    uv_domain: &Extent2d,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<FaceInRegion> {
+    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, true)
+}
+
+fn create_face_in_region_from_surface_impl(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    surface: Option<Surface>,
+    uv_domain: &Extent2d,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+    strict_vertex_tol: bool,
+) -> Result<FaceInRegion> {
     // check inputs
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
 
@@ -270,18 +296,33 @@ pub fn create_face_in_region_from_surface(
             loop_points: Vec::new(),
         };
         let keep = k.fixes.keep_exact_pcurves.then_some(true);
-        let made = p7::make_face_with_curves(
-            k,
-            b,
-            region,
-            input,
-            surface,
-            uv_domain,
-            OrientType::Same,
-            keep,
-            fenv.this_face,
-            fenv.env,
-        )
+        let made = if strict_vertex_tol {
+            p7::make_face_with_curves_strict(
+                k,
+                b,
+                region,
+                input,
+                surface,
+                uv_domain,
+                OrientType::Same,
+                keep,
+                fenv.this_face,
+                fenv.env,
+            )
+        } else {
+            p7::make_face_with_curves(
+                k,
+                b,
+                region,
+                input,
+                surface,
+                uv_domain,
+                OrientType::Same,
+                keep,
+                fenv.this_face,
+                fenv.env,
+            )
+        }
         .map_err(caused(|class| TopologyFailure::FaceNotMade { class }))?;
 
         // set m_bRectangularTrim = TRUE
@@ -1447,6 +1488,7 @@ mod tests {
     use super::*;
     use crate::error::{SM_ERR, SM_ERR_NULL_POINTER};
     use crate::geom::attribute::AttributeStore;
+    use crate::math::det;
     use crate::math::Point2;
     use crate::surface::plane::Plane;
 
@@ -1544,7 +1586,7 @@ mod tests {
                     .unwrap());
                 area += crate::mass::integrator::properties::face_area(k, b, face, 1e-6).unwrap();
             }
-            let expected = 4.0 * std::f64::consts::PI.powi(2);
+            let expected = 4.0 * det::powi(std::f64::consts::PI, 2);
             eprintln!("horn quarter area {area}, expected {expected}");
             assert!((area - expected).abs() < 1e-3, "{area}");
         });

@@ -7,7 +7,8 @@
 //! nothing, so the Cut does what it did before. Once the user changes a tick, OK sends the ticked
 //! bodies as the feature's `targets`, whichever component each is in. With every body in one
 //! component there is no list. Extrude has its own Target Bodies pick and is left alone. A feature
-//! being edited keeps the targets it was saved with.
+//! being edited keeps the targets it was saved with, except a saved New Body changed to Join, Cut
+//! or Intersect, which takes the shown bodies as a new feature does (`op_auto::scope_targets`).
 
 use serde_json::{Value, json};
 
@@ -119,7 +120,7 @@ pub(crate) fn scope(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) ->
             continue;
         }
         if ticked.is_empty() {
-            return Err(solidcraft_ui_text::tr("dialog.no_cut_body").to_string());
+            return Err(tr!("dialog.no_cut_body").to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(ticked.clone()));

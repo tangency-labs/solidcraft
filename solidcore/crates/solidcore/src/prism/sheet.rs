@@ -9,16 +9,17 @@
 
 use std::collections::HashMap;
 
-use super::profile::{simple_loops, Loop2, Region2, Seg2};
+use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
+use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
-use crate::topology::{edge, Brep, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "prism::sheet::sheet_regions";
 const OP_LOOPS: &str = "prism::sheet::region_loops";
@@ -45,6 +46,44 @@ pub struct RegionLoops {
     pub holes: Vec<Loop2>,
 }
 
+/// A loop with aligned segment data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopWithData<T> {
+    /// Geometry.
+    pub boundary: Loop2,
+    /// One datum per segment.
+    pub data: Vec<T>,
+}
+
+/// A region with aligned boundary data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionWithData<T> {
+    /// Geometry.
+    pub region: Region2,
+    /// Outer segment data.
+    pub outer: Vec<T>,
+    /// Hole segment data.
+    pub holes: Vec<Vec<T>>,
+}
+
+/// Normalized simple loops with original segment data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionLoopsWithData<T> {
+    /// Material loops.
+    pub material: Vec<LoopWithData<T>>,
+    /// Hole loops.
+    pub holes: Vec<LoopWithData<T>>,
+}
+
+/// Sheet readback retaining the actual edge of every segment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SheetRegionsWithData<T> {
+    /// Canonically ordered regions.
+    pub regions: Vec<RegionWithData<T>>,
+    /// Whether faces share a vertex.
+    pub touching: bool,
+}
+
 fn refused(reason: &'static str) -> SolidError {
     SolidError::Unsupported {
         operation: OP,
@@ -64,28 +103,87 @@ fn refused(reason: &'static str) -> SolidError {
 /// `Unsupported` where a loop's turning is not proved by its signed area's bound; those of the
 /// area.
 pub fn region_loops(region: &Region2, tol: f64) -> Result<RegionLoops> {
-    let mut out = RegionLoops::default();
+    let outer = region.outer.segs.iter().map(|_| ()).collect::<Vec<_>>();
+    let holes = region
+        .holes
+        .iter()
+        .map(|h| h.segs.iter().map(|_| ()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let out = region_loops_with_data(region, &outer, &holes, tol)?;
+    Ok(RegionLoops {
+        material: out.material.into_iter().map(|lp| lp.boundary).collect(),
+        holes: out.holes.into_iter().map(|lp| lp.boundary).collect(),
+    })
+}
+
+/// The same normalization carrying aligned data through reversals and splits.
+///
+/// # Errors
+/// The geometric normalization's errors, or unaligned boundary data.
+pub fn region_loops_with_data<T: Clone>(
+    region: &Region2,
+    outer: &[T],
+    holes: &[Vec<T>],
+    tol: f64,
+) -> Result<RegionLoopsWithData<T>> {
+    if outer.len() != region.outer.segs.len()
+        || holes.len() != region.holes.len()
+        || holes
+            .iter()
+            .zip(&region.holes)
+            .any(|(data, lp)| data.len() != lp.segs.len())
+    {
+        return Err(refused("unaligned planar boundary data"));
+    }
+    let mut out = RegionLoopsWithData {
+        material: Vec::new(),
+        holes: Vec::new(),
+    };
     let near = tol * 10.0;
-    let oriented = |lp: &Loop2, ccw: bool| -> Result<Loop2> {
+    let oriented = |lp: &Loop2, data: &[T], ccw: bool| -> Result<LoopWithData<T>> {
         let positive = lp.signed_area()?.sign().ok_or(SolidError::Unsupported {
             operation: OP_LOOPS,
             reason: "a loop whose turning its area does not decide",
         })?;
         Ok(if positive == ccw {
-            lp.clone()
+            LoopWithData {
+                boundary: lp.clone(),
+                data: data.to_vec(),
+            }
         } else {
-            lp.reversed()
+            LoopWithData {
+                boundary: lp.reversed(),
+                data: data.iter().rev().cloned().collect(),
+            }
         })
     };
-    let loops = std::iter::once(oriented(&region.outer, true))
-        .chain(region.holes.iter().map(|h| oriented(h, false)))
+    let loops = std::iter::once(oriented(&region.outer, outer, true))
+        .chain(
+            region
+                .holes
+                .iter()
+                .zip(holes)
+                .map(|(h, data)| oriented(h, data, false)),
+        )
         .collect::<Result<Vec<_>>>()?;
     for lp in loops {
-        let keyed = lp.segs.into_iter().map(|s| (s.start(), s)).collect();
-        for piece in simple_loops(keyed, |a, b| a.distance(*b) < near) {
+        let keyed = lp
+            .boundary
+            .segs
+            .into_iter()
+            .zip(lp.data)
+            .map(|(s, data)| (s.start(), s, data))
+            .collect();
+        for (piece, data) in simple_loops_with_data(keyed, |a, b| a.distance(*b) < near) {
             match piece.signed_area()?.sign() {
-                Some(true) => out.material.push(piece),
-                Some(false) => out.holes.push(piece.reversed()),
+                Some(true) => out.material.push(LoopWithData {
+                    boundary: piece,
+                    data,
+                }),
+                Some(false) => out.holes.push(LoopWithData {
+                    boundary: piece.reversed(),
+                    data: data.into_iter().rev().collect(),
+                }),
                 None => {
                     return Err(SolidError::Unsupported {
                         operation: OP_LOOPS,
@@ -96,6 +194,74 @@ pub fn region_loops(region: &Region2, tol: f64) -> Result<RegionLoops> {
         }
     }
     Ok(out)
+}
+
+/// A loop's straight pieces, read from their curves, made to meet their neighbours: at each
+/// vertex where an edge starts (`corners`, the vertex for the first piece of each edge) a line
+/// ending a hair from the next piece is carried onto it, onto the next piece's start where that
+/// is a curve (whose ends its curve fixes) and onto the vertex where both are lines. A boolean
+/// that merges a vertex with a corner a hair away keeps each edge's curve and moves the vertex,
+/// so the curves of two edges that share it end up to the edges' tolerance apart; read as they
+/// are, the loop is no longer closed at a finer tolerance (SolidCraft #23209). `tols` holds the
+/// tolerance each piece was read at (its edge's): a line end moves by no more than its own
+/// tolerance, so a line stays within it of its curve. A join that would move a line further (a
+/// line welded to a curve read at a looser tolerance) stays as read, and so do lines that would
+/// shrink to a point.
+pub(super) fn weld_lines<T>(
+    segs: &mut [(Option<VertexId>, Seg2, T)],
+    corners: &[Option<Point2>],
+    tols: &[f64],
+) {
+    let n = segs.len();
+    for j in 0..n {
+        let i = j.checked_sub(1).unwrap_or_else(|| n.saturating_sub(1));
+        if i == j {
+            continue;
+        }
+        let (
+            Some(Some(vertex)),
+            Some((_, prev, _)),
+            Some((_, next, _)),
+            Some(&tol_i),
+            Some(&tol_j),
+        ) = (
+            corners.get(j),
+            segs.get(i),
+            segs.get(j),
+            tols.get(i),
+            tols.get(j),
+        )
+        else {
+            continue;
+        };
+        let (prev, next) = (*prev, *next);
+        if prev.end() == next.start() {
+            continue;
+        }
+        let at = match (&prev, &next) {
+            (Seg2::Line { .. }, Seg2::Line { .. }) => *vertex,
+            (Seg2::Line { .. }, _) => next.start(),
+            (_, Seg2::Line { .. }) => prev.end(),
+            _ => continue,
+        };
+        let keeps = |s: &Seg2, a: Point2, b: Point2| !matches!(s, Seg2::Line { .. }) || a != b;
+        if !keeps(&prev, prev.start(), at) || !keeps(&next, at, next.end()) {
+            continue;
+        }
+        // a line end moves by at most the line's own tolerance
+        let within = |s: &Seg2, from: Point2, tol: f64| {
+            !matches!(s, Seg2::Line { .. }) || from.distance(at) <= tol
+        };
+        if !within(&prev, prev.end(), tol_i) || !within(&next, next.start(), tol_j) {
+            continue;
+        }
+        if let Some((_, Seg2::Line { b, .. }, _)) = segs.get_mut(i) {
+            *b = at;
+        }
+        if let Some((_, Seg2::Line { a, .. }, _)) = segs.get_mut(j) {
+            *a = at;
+        }
+    }
 }
 
 /// The faces of the planar sheet `b` as regions of `frame`: each face's loops read exactly
@@ -113,20 +279,85 @@ pub fn region_loops(region: &Region2, tol: f64) -> Result<RegionLoops> {
 /// `Unsupported` for a face not on a plane parallel to the frame, an edge not read exactly in
 /// it, a hole held by no piece or not decided; those of the topology walk.
 pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<SheetRegions> {
+    planar_face_regions(k, b, frame, tol, |_, _| Ok(true))
+}
+
+/// As [`sheet_regions`], over the faces of `b` that `keep` keeps: it is asked each face with its
+/// surface's natural unit normal (`None` for a face not on a plane) and keeps it, skips it or
+/// refuses the read. A kept face must be on a plane parallel to the frame, else the read is
+/// refused as in [`sheet_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions`], and `keep`'s.
+pub(crate) fn planar_face_regions(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+) -> Result<SheetRegions> {
+    let out = planar_face_regions_with_data(k, b, frame, tol, keep, |_, _| ())?;
+    Ok(SheetRegions {
+        regions: out.regions.into_iter().map(|r| r.region).collect(),
+        touching: out.touching,
+    })
+}
+
+/// Reads the same sheet, carrying data from each actual live edge through loop
+/// splitting, reversal and canonical ordering. The callback receives the live edge ID
+/// and whether its readback produced exactly one segment covering that edge;
+/// false marks emitted subpieces.
+///
+/// # Errors
+/// Those of the geometric sheet readback.
+pub fn sheet_regions_with_data<T: Clone>(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    data: impl Fn(EdgeId, bool) -> T,
+) -> Result<SheetRegionsWithData<T>> {
+    planar_face_regions_with_data(k, b, frame, tol, |_, _| Ok(true), data)
+}
+
+/// [`sheet_regions_with_data`] over the faces `keep` keeps, as in [`planar_face_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions_with_data`], and `keep`'s.
+fn planar_face_regions_with_data<T: Clone>(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+    data: impl Fn(EdgeId, bool) -> T,
+) -> Result<SheetRegionsWithData<T>> {
     let (_, _, _, n) = super::profile::axes(frame);
     let mut work = READ_WORK;
     let mut owner: HashMap<VertexId, usize> = HashMap::new();
-    let mut out = SheetRegions::default();
+    let mut out = SheetRegionsWithData {
+        regions: Vec::new(),
+        touching: false,
+    };
     for (f, face) in get_faces(b)?.into_iter().enumerate() {
         let surface = b
             .face(face)?
             .surface
             .as_ref()
             .ok_or_else(|| refused("a face without a surface"))?;
-        let SurfaceKind::Plane(plane) = surface.kind() else {
+        let normal = match surface.kind() {
+            SurfaceKind::Plane(plane) => Some(plane.evaluate_normal()),
+            _ => None,
+        };
+        if !keep(face, normal)? {
+            continue;
+        }
+        let Some(normal) = normal else {
             return Err(refused("a face not on a plane"));
         };
-        let up = plane.evaluate_normal().dot(n);
+        let up = normal.dot(n);
         if up.abs() < 1.0 - 1e-9 {
             return Err(refused("a face not in the plane of the regions"));
         }
@@ -134,7 +365,8 @@ pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Sh
         let mut pieces = Vec::new();
         let mut uses = loops.edges.iter().zip(&loops.orientations);
         for &count in &loops.edge_counts {
-            let mut segs: Vec<(Option<VertexId>, Seg2)> = Vec::new();
+            let mut segs: Vec<(Option<VertexId>, Seg2, T)> = Vec::new();
+            let mut tols: Vec<f64> = Vec::new();
             for (&e, o) in uses.by_ref().take(count) {
                 let forward = matches!(o, OrientType::Same);
                 let ed = b.edge(e)?;
@@ -157,27 +389,53 @@ pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Sh
                 let tol = tol.max(edge::tolerance(b, e)?);
                 let read = planar_pieces(k, &run, frame, tol, &mut work, true)
                     .ok_or_else(|| refused("an edge not read exactly in the plane"))?;
+                // The callback's flag distinguishes one whole-edge segment from
+                // emitted subpieces; merged source sets cannot name each subpiece.
+                let whole = read.len() == 1;
                 // the first piece of the edge starts on the use's first vertex
                 let start = if forward { v0 } else { v1 };
+                tols.extend(std::iter::repeat_n(tol, read.len()));
                 segs.extend(
                     read.into_iter()
                         .enumerate()
-                        .map(|(i, s)| ((i == 0).then_some(start), s)),
+                        .map(|(i, s)| ((i == 0).then_some(start), s, data(e, whole))),
                 );
                 for v in [v0, v1] {
                     out.touching |= *owner.entry(v).or_insert(f) != f;
                 }
             }
-            for piece in simple_loops(segs, |a, b| a.is_some() && a == b) {
-                pieces.push(if up > 0.0 { piece } else { piece.reversed() });
+            let corners = segs
+                .iter()
+                .map(|(v, _, _)| match v {
+                    Some(v) => Ok(Some(to_local(frame, b.vertex(*v)?.point))),
+                    None => Ok(None),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            weld_lines(&mut segs, &corners, &tols);
+            for (piece, data) in simple_loops_with_data(segs, |a, b| a.is_some() && a == b) {
+                pieces.push(if up > 0.0 {
+                    LoopWithData {
+                        boundary: piece,
+                        data,
+                    }
+                } else {
+                    LoopWithData {
+                        boundary: piece.reversed(),
+                        data: data.into_iter().rev().collect(),
+                    }
+                });
             }
         }
         let first = out.regions.len();
         let mut holes = Vec::new();
         for piece in pieces {
-            match piece.signed_area()?.sign() {
-                Some(true) => out.regions.push(Region2 {
-                    outer: piece,
+            match piece.boundary.signed_area()?.sign() {
+                Some(true) => out.regions.push(RegionWithData {
+                    region: Region2 {
+                        outer: piece.boundary,
+                        holes: Vec::new(),
+                    },
+                    outer: piece.data,
                     holes: Vec::new(),
                 }),
                 Some(false) => holes.push(piece),
@@ -186,31 +444,34 @@ pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Sh
         }
         for hole in holes {
             let mid = hole
+                .boundary
                 .segs
                 .first()
                 .map(|s| s.point_at(0.5))
                 .ok_or_else(|| refused("an empty loop"))?;
             let mut best: Option<(f64, usize)> = None;
             for (i, r) in out.regions.iter().enumerate().skip(first) {
-                if r.outer
+                if r.region
+                    .outer
                     .holds(mid)
                     .ok_or_else(|| refused("a hole whose place is not decided"))?
                 {
-                    let area = r.outer.signed_area()?.value;
+                    let area = r.region.outer.signed_area()?.value;
                     if best.is_none_or(|(a, _)| area < a) {
                         best = Some((area, i));
                     }
                 }
             }
             let (_, i) = best.ok_or_else(|| refused("a hole outside its face's material"))?;
-            out.regions
+            let region = out
+                .regions
                 .get_mut(i)
-                .ok_or_else(|| refused("a hole outside its face's material"))?
-                .holes
-                .push(hole);
+                .ok_or_else(|| refused("a hole outside its face's material"))?;
+            region.region.holes.push(hole.boundary);
+            region.holes.push(hole.data);
         }
     }
-    canonical(&mut out.regions, tol)?;
+    canonical_with_data(&mut out.regions, tol)?;
     Ok(out)
 }
 
@@ -221,21 +482,48 @@ pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Sh
 /// the larger loop first where two share it. Points compare by
 /// [`point_key`] on the grid of `tol`, so coordinates that differ by rounding only (a vertical
 /// edge whose ends' x differ in the last bits) compare equal and the next coordinate decides.
-fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
+fn canonical_with_data<T>(regions: &mut Vec<RegionWithData<T>>, tol: f64) -> Result<()> {
     let mut keyed = Vec::new();
     for mut r in std::mem::take(regions) {
-        let key = start_at_smallest(&mut r.outer, tol)?;
+        let key = start_at_smallest_with_data(&mut r.region.outer, &mut r.outer, tol)?;
+        if r.holes.len() != r.region.holes.len() {
+            return Err(refused("unaligned planar boundary data"));
+        }
         let mut holes = Vec::new();
-        for mut h in std::mem::take(&mut r.holes) {
-            let k = start_at_smallest(&mut h, tol)?;
-            holes.push((k, h));
+        for (mut h, mut data) in std::mem::take(&mut r.region.holes)
+            .into_iter()
+            .zip(std::mem::take(&mut r.holes))
+        {
+            let k = start_at_smallest_with_data(&mut h, &mut data, tol)?;
+            holes.push((k, h, data));
         }
         holes.sort_by(|a, b| by_key(&a.0, &b.0));
-        r.holes = holes.into_iter().map(|(_, h)| h).collect();
+        let (loops, data) = holes.into_iter().map(|(_, h, data)| (h, data)).unzip();
+        r.region.holes = loops;
+        r.holes = data;
         keyed.push((key, r));
     }
     keyed.sort_by(|a, b| by_key(&a.0, &b.0));
     regions.extend(keyed.into_iter().map(|(_, r)| r));
+    Ok(())
+}
+
+/// [`canonical_with_data`] for regions that carry no segment data.
+pub(crate) fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
+    let mut with: Vec<RegionWithData<()>> = std::mem::take(regions)
+        .into_iter()
+        .map(|region| RegionWithData {
+            outer: vec![(); region.outer.segs.len()],
+            holes: region
+                .holes
+                .iter()
+                .map(|h| vec![(); h.segs.len()])
+                .collect(),
+            region,
+        })
+        .collect();
+    canonical_with_data(&mut with, tol)?;
+    regions.extend(with.into_iter().map(|r| r.region));
     Ok(())
 }
 
@@ -279,7 +567,10 @@ fn by_key(a: &Key, b: &Key) -> std::cmp::Ordering {
 /// its bits), then turns `lp` to start at the segment whose start point has the smallest
 /// [`point_key`] on the grid of `tol` (the first such), and returns that key with the size of
 /// the loop's area.
-fn start_at_smallest(lp: &mut Loop2, tol: f64) -> Result<Key> {
+fn start_at_smallest_with_data<T>(lp: &mut Loop2, data: &mut Vec<T>, tol: f64) -> Result<Key> {
+    if lp.segs.len() != data.len() {
+        return Err(refused("unaligned planar boundary data"));
+    }
     for s in &mut lp.segs {
         if let Seg2::Arc { start, .. } = s {
             *start = principal(*start);
@@ -296,5 +587,13 @@ fn start_at_smallest(lp: &mut Loop2, tol: f64) -> Result<Key> {
     let segs = std::mem::take(&mut lp.segs);
     let (before, after): (Vec<_>, Vec<_>) = segs.into_iter().enumerate().partition(|(j, _)| *j < i);
     lp.segs = after.into_iter().chain(before).map(|(_, s)| s).collect();
+    let values = std::mem::take(data);
+    let (before, after): (Vec<_>, Vec<_>) =
+        values.into_iter().enumerate().partition(|(j, _)| *j < i);
+    *data = after
+        .into_iter()
+        .chain(before)
+        .map(|(_, value)| value)
+        .collect();
     Ok((k, lp.signed_area()?.value.abs()))
 }

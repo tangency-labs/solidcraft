@@ -16,15 +16,15 @@ pub fn open(app: &mut SolveApp, sketch: u64) {
 }
 
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, r12: &mut bool) {
-    crate::ui_kit::text(ui, app.tr("dxf.sketch_version"), crate::ui_kit::Text::Note("version"));
-    for (value, key, label) in [(false, "ac1015", "dxf.sketch_ac1015"), (true, "r12", "dxf.sketch_r12")] {
-        let r = crate::ui_kit::list_picker(ui, key, app.tr(label), *r12 == value);
+    crate::ui_kit::text(ui, tr!(app, "dxf.sketch_version"), crate::ui_kit::Text::Note("version"));
+    for (value, key, label) in [(false, "ac1015", tr!(app, "dxf.sketch_ac1015")), (true, "r12", tr!(app, "dxf.sketch_r12"))] {
+        let r = crate::ui_kit::list_picker(ui, key, label, *r12 == value);
         crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
         if r.clicked() {
             *r12 = value;
         }
     }
-    crate::ui_kit::text(ui, app.tr("dxf.sketch_version_help"), crate::ui_kit::Text::Note("version help"));
+    crate::ui_kit::text(ui, tr!(app, "dxf.sketch_version_help"), crate::ui_kit::Text::Note("version help"));
 }
 
 /// Remember the version, then ask where to write the file. A cancelled picker writes nothing.

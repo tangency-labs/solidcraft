@@ -54,6 +54,7 @@
 //! | [`curve_through`]            | `develop::curve_through`             |
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
+//! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -65,11 +66,13 @@
 mod bead;
 mod chart;
 mod contour;
+mod corner_tail;
 mod flat;
 mod fold;
 pub mod hermite;
 mod holes;
 mod layout;
+mod perforation;
 pub(crate) mod plane;
 mod refusal;
 mod rigid;
@@ -84,11 +87,16 @@ pub use bead::{
     MIN_BEND_RISE,
 };
 pub use contour::{offset_closed_contour, offset_contour, ContourRefusal};
+pub use corner_tail::{
+    retarget_corner_tail, retarget_corner_tail_with_history, set_back_past,
+    set_back_past_with_history, CornerTailParent, CornerTailWithHistory,
+};
 pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};
 pub use holes::{note_beside, same_circle, Circle};
 pub use layout::{crossings, curve_through, develop};
-pub use refusal::{JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+pub use perforation::{flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal};
+pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use rigid::{Rigid2, Rigid3};
 pub use sheet::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip,

@@ -157,7 +157,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
                 sketch: None,
                 region: None,
                 caps: [None, Some(format!("face:{cap}"))],
-                cap_synonyms: [None, None],
+                cap_synonyms: Default::default(),
                 thin: None,
             };
             let tool = roles.tool(tool, None).rebuilt(feature);
@@ -296,7 +296,11 @@ fn target_plane(
     warning: &mut Option<String>,
 ) -> Result<Plane> {
     let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) else { return doc.resolve_plane_in(vals, plane, 0, f.component, Some(st)) };
-    let fst = crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?;
+    let fst = if crate::eval::plane_outer_reads_geometry(plane) {
+        crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?
+    } else {
+        crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?
+    };
     let (pl, note) = doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?;
     if let Some(note) = note {
         crate::eval::append_warning(warning, note);

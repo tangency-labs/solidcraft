@@ -26,6 +26,8 @@ pub(crate) struct HostSaving {
     copy: Session,
     original_path: Option<String>,
     original_name: String,
+    /// Preparing Save As can rename the scratch design and advance its own revision.
+    original_revision: u64,
     value: Value,
     reply: Option<Sender<Value>>,
     check: Option<solidcraft_engine::schema::ParamCheck>,
@@ -43,10 +45,10 @@ pub fn host_path_pending(app: &SolveApp, path: &str) -> bool {
 /// The browser's saved-file time cannot supersede this revision's kept copy.
 pub fn protects_host_recovery(app: &SolveApp, session: &Session) -> bool {
     app.host_save_left_dirty.contains(&session.uid)
-        || app
-            .host_saves
-            .iter()
-            .any(|save| save.copy.uid == session.uid && (save.copy.revision != session.revision || save.copy.visibility != session.visibility))
+        || app.host_saves.iter().any(|save| {
+            save.copy.uid == session.uid
+                && (save.original_revision != session.revision || save.copy.visibility != session.visibility || session.forms_prototype.is_some())
+        })
 }
 
 impl Saving {
@@ -63,7 +65,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
-        app.set_status(solidcraft_ui_text::format("ui.edit_in_place_save_waits", &[("name", &name)]), true);
+        app.set_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
@@ -127,6 +129,7 @@ pub(crate) fn start_host(
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     let original_path = app.session.path.clone();
     let original_name = app.session.doc.name.clone();
+    let original_revision = app.session.revision;
     let mut copy = app.session.scratch();
     copy.path.clone_from(&original_path);
     if let Some(level) = check {
@@ -138,7 +141,7 @@ pub(crate) fn start_host(
         return Err("a save to this file is already in progress".into());
     }
     let done = persist(path, bytes);
-    app.host_saves.push(HostSaving { command, done, copy, original_path, original_name, value, reply, check });
+    app.host_saves.push(HostSaving { command, done, copy, original_path, original_name, original_revision, value, reply, check });
     Ok(())
 }
 
@@ -185,11 +188,11 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
     } else if let Some(path) = copy.path.as_deref() {
         app.home.add_recent(path);
         crate::home::remember_session(&mut app.home, &copy);
-        let status = app.tr("ui.design_saved").replace("{path}", path);
+        let status = tr!(app, "ui.design_saved", path = crate::display_user_path(path));
         app.set_status(status, false);
     }
     if dirty && let Some(path) = copy.path.as_deref() {
-        let status = app.tr("ui.browser_saved_earlier").replace("{path}", path);
+        let status = tr!(app, "ui.browser_saved_earlier", path = crate::display_user_path(path));
         app.set_status(status, false);
     }
     show_warning(app, &result);
@@ -252,7 +255,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     if cancelled {
         // Not an error: the file is as it was, and the design still has its changes to save.
         let name = solidcraft_ui_text::tr_command(command, crate::command_label(command)).to_string();
-        app.set_status(solidcraft_ui_text::format("operations.cancelled", &[("name", &name)]), false);
+        app.set_status(tr!("operations.cancelled", name = &name), false);
     } else {
         finish_result(app, command, &r);
     }
@@ -338,6 +341,22 @@ mod tests {
         assert_eq!(owner.doc.features.len(), 2);
         assert!(owner.is_dirty() && super::protects_host_recovery(&h.app, owner));
         assert!(!h.app.session.is_dirty());
+    }
+
+    #[test]
+    fn a_form_started_during_a_browser_save_keeps_its_recovery_copy() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        let path = h.dir.join("Host.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path":path})));
+        assert!(!super::protects_host_recovery(&h.app, &h.app.session));
+        h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
+        assert!(super::protects_host_recovery(&h.app, &h.app.session));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.session.forms_prototype.is_some() && h.app.session.is_dirty());
+        assert!(super::protects_host_recovery(&h.app, &h.app.session));
     }
 
     #[test]
@@ -606,7 +625,7 @@ mod tests {
         let shown = |h: &crate::scenario::Harness| {
             h.app.operations.rows(crate::operations::frame_ms(&h.ctx)).find(|(r, _)| r.key == "save:file.save_as").and_then(|(r, _)| r.status())
         };
-        assert_eq!(shown(&h), Some(solidcraft_ui_text::tr("operations.cancelling").to_string()), "drawn while it stops");
+        assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.cancelling").to_string()), "drawn while it stops");
         // The worker stops before replacing the file: cancelled, not an error, still unsaved.
         finish.send((h.app.session.scratch(), Err(format!("{}: save cancelled", path.display())), true)).unwrap();
         super::tick(&mut h.app, false);
@@ -616,7 +635,7 @@ mod tests {
         assert_eq!(listed["finished"][0]["outcome"], "cancelled", "{listed}");
         // Its row fades out saying it was cancelled, not still cancelling.
         h.frame();
-        assert_eq!(shown(&h), Some(solidcraft_ui_text::tr("operations.stopped").to_string()));
+        assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.stopped").to_string()));
     }
 
     /// A design holding binary data (here a plugin's file) can't be a plain JSON design: Save As
@@ -637,5 +656,98 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    #[test]
+    fn display_user_path_preserves_native_paths_and_strips_browser_virtual_mounts() {
+        for native in [
+            r"D:\Downloads\Flute key.sc",
+            r"C:\Users\name\My Folder\part.sc",
+            r"\\server\share\My Part.sc",
+            "/home/user/My Designs/part.sc",
+            "/Users/alice/Downloads/Flute key.sc",
+            "/tmp/solidcraft/Bracket.sc",
+            "part.step",
+        ] {
+            assert_eq!(crate::display_user_path(native), native, "{native}");
+        }
+        assert_eq!(crate::display_user_path("/disk/1a2191f9b73-1f28c3be09888/Flute key.sc"), "Flute key.sc");
+        assert_eq!(crate::display_user_path("/disk/abc123/Sub Folder/Flute key.sc"), "Sub Folder/Flute key.sc");
+        assert_eq!(crate::display_user_path("/opfs/Flute key.sc"), "Flute key.sc");
+        assert_eq!(crate::display_user_path("/opfs/Sub Folder/Flute key.sc"), "Sub Folder/Flute key.sc");
+        assert_eq!(crate::display_user_path("/downloads/Bracket.step"), "Bracket.step");
+        assert_eq!(crate::display_user_path("/upload/Bracket.step"), "Bracket.step");
+        for malformed in [
+            "/disk/",
+            "/disk/id",
+            "/disk/id/",
+            "/disk//Flute key.sc",
+            "/disk/id//Flute key.sc",
+            "/disk/design.solidcraft",
+            "/opfs/",
+            "/downloads/",
+            "/upload/",
+        ] {
+            assert_eq!(crate::display_user_path(malformed), malformed, "{malformed}");
+        }
+    }
+
+    /// #22699: saving through a browser virtual mount (`/disk/<id>/...` or `/opfs/...`) shows
+    /// the human-readable file name in the save toast without leaking the synthetic mount prefix,
+    /// while native desktop paths stay intact.
+    #[test]
+    fn browser_disk_save_toast_strips_virtual_mount_and_native_keeps_full_path() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let disk_path = "/disk/1a2191f9b73-1f28c3be09888/Flute key.sc";
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": disk_path})));
+        let (sent_path, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(sent_path, disk_path);
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.session.path.as_deref(), Some(disk_path));
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Saved Flute key.sc", false)));
+
+        // Browser OPFS save also strips its internal prefix.
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": "/opfs/Flute key.sc"})));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Saved Flute key.sc", false)));
+
+        // Background-tab completion and dirty-during-save notices strip `/disk/<id>/` too.
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": disk_path})));
+        crate::documents::new_tab(&mut h.app);
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Saved Flute key.sc", false)));
+
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": disk_path})));
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(
+            h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)),
+            Some(("Saved Flute key.sc. Newer changes are still unsaved.", false))
+        );
+
+        // Native desktop paths (Windows drive letters & spaces, Unix paths) remain unchanged.
+        let mut native = crate::scenario::Harness::new();
+        for path in [r"D:\Downloads\Flute key.sc", "/home/user/My Designs/Flute key.sc"] {
+            native.app.session.path = Some(path.into());
+            native.app.finish_command("file.save", &Ok(json!({"path": path})));
+            let expected = format!("Saved {path}");
+            assert_eq!(native.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((expected.as_str(), false)));
+        }
+
+        // Export toasts strip `/downloads/` while keeping native paths intact.
+        crate::toolbar::exported(&mut h.app, "/downloads/Flute key.step", &json!({}));
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Exported Flute key.step", false)));
+        crate::toolbar::exported(&mut h.app, r"D:\Downloads\Flute key.step", &json!({}));
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((r"Exported D:\Downloads\Flute key.step", false)));
     }
 }

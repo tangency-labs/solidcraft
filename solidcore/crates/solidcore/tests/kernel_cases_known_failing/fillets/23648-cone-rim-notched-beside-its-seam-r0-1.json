@@ -1,0 +1,5 @@
+{
+  "fails": "call 7 (blend_dropping) refused: no room",
+  "issue": "tangency-labs/solidcraft#23648",
+  "reason": "refused before the corners (RailBelowResolution): the rim's 2.788e-5 piece between the cone's seam and the notch is shorter than the blend's resolution 8e-5, so its rails are within it at every size; the same part with the notch turned clear of the seam builds"
+}

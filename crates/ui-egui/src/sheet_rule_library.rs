@@ -10,7 +10,7 @@
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr;
 use solidcraft_engine::doc::sheet_library::{self as library, BendMethod, PackRule, RulePack};
-use solidcraft_ui_text::tr;
+use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -64,7 +64,7 @@ fn slot<'a>(values: &'a mut [String], key: &str) -> Option<&'a mut String> {
 
 /// The manager's bend radius (mm) for a sheet `thickness` mm thick, worked out as the rule
 /// would: `Thickness` in it is that thickness.
-fn radius_mm(values: &[String], doc: &Document, thickness: f64) -> Option<f64> {
+pub(crate) fn radius_mm(values: &[String], doc: &Document, thickness: f64) -> Option<f64> {
     let text = RULE_FIELDS.iter().position(|(k, _)| *k == "bend_radius").and_then(|index| values.get(index))?;
     let (vals, _) = doc.param_values();
     let unit = expr::length_unit_or_mm(&doc.units);
@@ -85,7 +85,15 @@ fn radius_mm(values: &[String], doc: &Document, thickness: f64) -> Option<f64> {
 /// display stay as the manager shows them; a pack's own radius and K-factor are taken. Returns
 /// the notes the section shows.
 fn fill(sm: &mut Sm, entry: &PackRule, doc: &Document, method: BendMethod) -> Vec<(String, bool)> {
-    let Sm::Rules { pick, name, values, material, active, loaded, .. } = sm else { return Vec::new() };
+    let Sm::Rules { pick, name, values, unfold, material, active, loaded, .. } = sm else { return Vec::new() };
+    // The pick gives a new thickness and its K-factor. A 90° bend deduction or allowance was the
+    // chart's value for the old thickness, so the rule unfolds from its K-factor again (#6794).
+    *unfold = crate::dialogs_sheet::unfold_index("k_factor");
+    // The 90° value was for the old thickness too: cleared, so a later switch to Bend Deduction
+    // or Bend Allowance starts from the pick's K-factor.
+    if let Some(value) = slot(values, "unfold_value") {
+        value.clear();
+    }
     if let Some(thickness) = slot(values, "thickness") {
         *thickness = crate::length_input::stored(doc, &entry.rule.thickness);
     }
@@ -123,10 +131,12 @@ fn estimate(values: &mut [String], entry: &PackRule, doc: &Document, method: Ben
             *slot = format!("{k:.2}");
         }
         notes.push((
-            tr("sheet.library.k_estimate")
-                .replace("{k}", &format!("{k:.2}"))
-                .replace("{method}", tr(METHOD_KEYS.get(method_index(method)).copied().unwrap_or("")))
-                .replace("{ratio}", &format!("{:.2}", r / thickness)),
+            tr!(
+                "sheet.library.k_estimate",
+                k = &format!("{k:.2}"),
+                method = tr_by_id(METHOD_KEYS.get(method_index(method)).copied().unwrap_or("")),
+                ratio = &format!("{:.2}", r / thickness)
+            ),
             false,
         ));
     }
@@ -134,7 +144,7 @@ fn estimate(values: &mut [String], entry: &PackRule, doc: &Document, method: Ben
         && r < min - 1e-9
     {
         let min = format!("{min:.2} mm");
-        notes.push((tr("sheet.library.under_minimum").replace("{material}", &entry.rule.material).replace("{min}", &min), true));
+        notes.push((tr!("sheet.library.under_minimum", material = &entry.rule.material, min = &min), true));
     }
     notes
 }
@@ -155,7 +165,7 @@ fn picker(ui: &mut egui::Ui, id: &str, key: &str, display: &str, options: &[Stri
             }
         });
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr(key));
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr_by_id(key));
             info.current_text_value = Some(display.to_string());
             info
         });
@@ -168,9 +178,9 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
     let id = panel_id();
     let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
     ui_kit::section(ui, "sheet_rule_library", "sheet.library.title", false, |ui| {
-        ui_kit::text(ui, tr("sheet.library.scope"), Text::Report("sheet_library_scope", false));
+        ui_kit::text(ui, tr!("sheet.library.scope"), Text::Report("sheet_library_scope", false));
         let materials: Vec<String> = library::standard_materials().into_iter().map(str::to_string).collect();
-        let display = if state.material.is_empty() { tr("sheet.library.select_material").to_string() } else { state.material.clone() };
+        let display = if state.material.is_empty() { tr!("sheet.library.select_material").to_string() } else { state.material.clone() };
         let mut chosen = None;
         picker(ui, "sheet_library_material", "sheet.library.material", &display, &materials, &mut chosen);
         if let Some(material) = chosen.and_then(|index| materials.get(index)) {
@@ -186,7 +196,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             // Gauges or metric thicknesses: an inch design lists gauges first, any other metric.
             let inches = matches!(doc.units.trim(), "in" | "inch" | "ft");
             let series = state.series.unwrap_or(if inches { 0 } else { 1 });
-            let names: Vec<String> = SERIES_KEYS.iter().map(|k| tr(k).to_string()).collect();
+            let names: Vec<String> = SERIES_KEYS.iter().map(|k| tr_by_id(k).to_string()).collect();
             let mut chosen_series = None;
             picker(ui, "sheet_library_series", "sheet.library.series", names.get(series).map_or("", String::as_str), &names, &mut chosen_series);
             if let Some(index) = chosen_series {
@@ -196,8 +206,10 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             let gauges: Vec<&PackRule> = library::standard_gauges(&state.material).into_iter().filter(|r| is_metric(r) == (series == 1)).collect();
             let labels: Vec<String> = gauges.iter().map(|r| gauge_label(r)).collect();
             // The box shows the gauge alone; its menu gives each one's thickness too.
-            let display =
-                gauges.iter().find(|r| r.rule.name == state.picked).map_or_else(|| tr("sheet.library.select_gauge").to_string(), |r| r.gauge.clone());
+            let display = gauges
+                .iter()
+                .find(|r| r.rule.name == state.picked)
+                .map_or_else(|| tr!("sheet.library.select_gauge").to_string(), |r| r.gauge.clone());
             let mut chosen = None;
             picker(ui, "sheet_library_gauge", "sheet.library.gauge", &display, &labels, &mut chosen);
             let method = BendMethod::ALL.get(state.method).copied().unwrap_or_default();
@@ -205,7 +217,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
                 state.picked.clone_from(&entry.rule.name);
                 state.notes = fill(sm, entry, doc, method);
             }
-            let methods: Vec<String> = METHOD_KEYS.iter().map(|k| tr(k).to_string()).collect();
+            let methods: Vec<String> = METHOD_KEYS.iter().map(|k| tr_by_id(k).to_string()).collect();
             let shown = methods.get(state.method).cloned().unwrap_or_default();
             let mut chosen = None;
             picker(ui, "sheet_library_method", "sheet.library.method", &shown, &methods, &mut chosen);
@@ -228,10 +240,10 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
                     state.request = Some(request);
                 }
             };
-            button(ui, "import", tr("sheet.library.import"), true, Request::Import);
-            button(ui, "export", tr("sheet.library.export"), can_export, Request::Export);
+            button(ui, "import", tr!("sheet.library.import"), true, Request::Import);
+            button(ui, "export", tr!("sheet.library.export"), can_export, Request::Export);
         });
-        ui_kit::text(ui, tr("sheet.library.pack_scope"), Text::Report("sheet_library_pack_scope", false));
+        ui_kit::text(ui, tr!("sheet.library.pack_scope"), Text::Report("sheet_library_pack_scope", false));
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
@@ -242,7 +254,7 @@ pub(crate) fn run_request(ctx: &egui::Context, app: &mut SolveApp) {
     let id = panel_id();
     let Some(request) = ctx.data_mut(|data| data.get_temp_mut_or_default::<PanelState>(id).request.take()) else { return };
     match request {
-        Request::Import => app.pick_file(tr("sheet.library.pack_kind"), &["json", "csv"], |app, path| {
+        Request::Import => app.pick_file(tr!("sheet.library.pack_kind"), &["json", "csv"], |app, path| {
             if let Some(path) = path {
                 let (message, error) = import(app, &path);
                 app.set_status(message, error);
@@ -260,45 +272,66 @@ pub(crate) fn run_request(ctx: &egui::Context, app: &mut SolveApp) {
 fn import(app: &mut SolveApp, path: &str) -> (String, bool) {
     let bytes = match solidcraft_engine::io::vfs::read(path, library::MAX_PACK_BYTES) {
         Ok(bytes) => bytes,
-        Err(e) => return (format!("{}: {e}", tr("sheet.library.import_failed")), true),
+        Err(e) => return (format!("{}: {e}", tr!("sheet.library.import_failed")), true),
     };
     let read = match library::read(&bytes) {
         Ok(read) => read,
-        Err(e) => return (format!("{}: {e}", tr("sheet.library.import_failed")), true),
+        Err(e) => return (format!("{}: {e}", tr!("sheet.library.import_failed")), true),
     };
     let rules: Vec<_> = read.pack.rules.iter().map(|r| r.rule.clone()).collect();
     let (added, left_out) = app.preferences.personal_sheet_rules.import(&rules);
-    let mut message = tr("sheet.library.imported").replace("{count}", &added.to_string());
+    let mut message = tr!("sheet.library.imported", count = &added.to_string());
     if !left_out.is_empty() {
         message.push(' ');
-        message.push_str(&tr("sheet.library.left_out").replace("{names}", &left_out.join(", ")));
+        message.push_str(&tr!("sheet.library.left_out", names = &left_out.join(", ")));
     }
     if !read.skipped.is_empty() {
         message.push(' ');
-        message.push_str(&tr("sheet.library.skipped").replace("{fields}", &read.skipped.join(", ")));
+        message.push_str(&tr!("sheet.library.skipped", fields = &read.skipped.join(", ")));
     }
     (message, false)
 }
 
 fn export(app: &mut SolveApp, path: &str) -> (String, bool) {
     let (rules, left_out) = app.preferences.personal_sheet_rules.sheet_rules();
-    let count = rules.len();
-    if count == 0 {
-        // Every personal rule has values a newer version saved: nothing this version can write.
-        return (tr("sheet.library.export_newer").replace("{names}", &left_out.join(", ")), true);
+    // A rule that unfolds from a 90° value goes in with the K-factor it works out to. One whose
+    // value reads a design's parameters has no K-factor outside that design: left out and named.
+    let mut needs_design = Vec::new();
+    let rows: Vec<PackRule> = rules
+        .into_iter()
+        .filter_map(|rule| {
+            let name = rule.name.clone();
+            let row = PackRule::of(rule);
+            if row.is_none() {
+                needs_design.push(name);
+            }
+            row
+        })
+        .collect();
+    let mut not_written = Vec::new();
+    if !left_out.is_empty() {
+        not_written.push(tr!("sheet.library.export_newer", names = &left_out.join(", ")));
     }
-    let pack = RulePack { rules: rules.into_iter().map(PackRule::of).collect(), ..RulePack::default() };
+    if !needs_design.is_empty() {
+        not_written.push(tr!("sheet.library.export_needs_design", names = &needs_design.join(", ")));
+    }
+    let count = rows.len();
+    if count == 0 {
+        // No personal rule this version can write as a pack row.
+        return (not_written.join(" "), true);
+    }
+    let pack = RulePack { rules: rows, ..RulePack::default() };
     let text = if path.to_lowercase().ends_with(".csv") { library::write_csv(&pack) } else { library::write_json(&pack) };
     match solidcraft_engine::io::vfs::write(path, text.as_bytes()) {
         Ok(()) => {
-            let mut message = tr("sheet.library.exported").replace("{count}", &count.to_string());
-            if !left_out.is_empty() {
+            let mut message = tr!("sheet.library.exported", count = &count.to_string());
+            for note in &not_written {
                 message.push(' ');
-                message.push_str(&tr("sheet.library.export_newer").replace("{names}", &left_out.join(", ")));
+                message.push_str(note);
             }
             (message, false)
         }
-        Err(e) => (format!("{}: {e}", tr("sheet.library.export_failed")), true),
+        Err(e) => (format!("{}: {e}", tr!("sheet.library.export_failed")), true),
     }
 }
 

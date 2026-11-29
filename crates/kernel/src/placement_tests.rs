@@ -305,6 +305,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 #[test]
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
+    assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
     let (c, s) = (0.6f64.cos(), 0.6f64.sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
@@ -335,6 +336,10 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(twice.record.pending() && placed.record.pending());
     // Read: exactly the eager move's record.
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
+    let shared = placed.shared_record();
+    assert_eq!(*shared, eager(&turn));
+    assert!(std::sync::Arc::ptr_eq(&shared, &placed.clone().shared_record()), "the placed record is moved once and shared by clones");
+    assert!(!placed.record.pending(), "sharing exact geometry resolves the lazy placement");
     assert_eq!(*placed.record(), eager(&turn));
     assert_topology(&source, &placed, turn);
     let both: [[f64; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| turn[i][k] * shift[k][j]).sum()));
@@ -364,4 +369,19 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert_eq!(shown, both);
     let _ = again.mesh(&crate::MeshTolerance::chord(1e-2)).unwrap();
     assert!(again.record.pending(), "meshed from the part's display");
+}
+
+/// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
+/// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
+/// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.
+#[test]
+fn a_translation_past_the_coordinate_ceiling_is_refused() {
+    let body = crate::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 8.0).unwrap();
+    let shift = |tx: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [tx, 0.0, 0.0, 1.0]];
+    let err = transform_matrix(&body, shift(1e12)).unwrap_err();
+    assert!(err.to_string().contains("excessive coordinate"), "{err}");
+    let near = transform_matrix(&body, shift(1e9)).unwrap();
+    assert!(near.record.pending(), "a 1e9 translation stays lazy");
+    let short = transform_matrix(&body, shift(10.0)).unwrap();
+    assert!(short.record.pending(), "a 10 mm translation stays lazy");
 }

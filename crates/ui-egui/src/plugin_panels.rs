@@ -11,7 +11,7 @@ use solidcraft_engine::plugin::shader::{Shader, ShaderKind};
 use crate::SolveApp;
 use crate::plugin_shaders::Pending;
 
-const UNREADABLE: &str = "prefs.panel_shader_failed";
+const UNREADABLE: solidcraft_ui_text::Msg = msg!("prefs.panel_shader_failed");
 
 struct Active {
     key: String,
@@ -58,7 +58,7 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some(rs) = state.render.clone() else { return };
-    if rs.device_lost.is_lost() {
+    if solidcraft_viewport_egui::window_device(&rs).lost.is_lost() {
         // The shader may be why the driver gave up: off before the app restarts.
         app.plugin_panels.failed = Some(key.clone());
         app.preferences.panel_shader.clear();
@@ -164,7 +164,7 @@ pub(crate) fn forget(app: &mut SolveApp, plugin: &str) {
 
 fn missing(app: &mut SolveApp, key: &str) {
     app.plugin_panels.failed = Some(key.to_owned());
-    let message = format!("{} {key}: {}", solidcraft_ui_text::tr(UNREADABLE), solidcraft_ui_text::tr("prefs.background_shader_missing"));
+    let message = format!("{} {key}: {}", solidcraft_ui_text::tr(UNREADABLE), tr!("prefs.background_shader_missing"));
     log::warn!("{message}");
     app.set_status(message, true);
 }

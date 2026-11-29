@@ -2956,6 +2956,259 @@ fn nudge_line_angles(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
     }
 }
 
+/// How close to its chord an arc's centre must lie for the arc to count as an exact half circle:
+/// the radius of such an arc is at a turning point, where it does not change, to first order,
+/// when the centre moves off the chord.
+const CHORD_TOL: f64 = 1e-9;
+/// The fraction of its radius an arc's centre is moved off its chord to lift that turning point:
+/// big enough for the row a radius dimension adds to be clear of the rank analysis' tolerance,
+/// small enough that the pose it reads is the sketch's own.
+const ARC_LIFT: f64 = 1e-3;
+
+/// An arc whose centre lies on the chord of its ends: an exact half circle.
+struct ChordArc {
+    /// The arc's index.
+    arc: usize,
+    /// The centre's point.
+    centre: usize,
+    /// The centre's position.
+    at: Vec2,
+    /// The arc's radius.
+    radius: f64,
+    /// The unit vector off the chord, towards the side the arc's material is not on.
+    off: Vec2,
+}
+
+impl ChordArc {
+    /// Whether a driving radius or diameter dimension asks the arc for a radius other than the
+    /// one it measures now: the solver has to move the centre off the chord to reach it, and it
+    /// has no direction to do it where the centre lies on the chord.
+    fn wants_another_radius(&self, sk: &Sketch) -> bool {
+        sk.constraints.iter().filter(|k| !k.driven).any(|k| {
+            let want = match k.kind {
+                ConstraintKind::Radius { c, value } if c == self.arc => value,
+                ConstraintKind::Diameter { c, value } if c == self.arc => value / 2.0,
+                _ => return false,
+            };
+            // A dimension's value is rounded to six decimals: a difference under a millionth of
+            // the radius is the same radius, not another one.
+            (want - self.radius).abs() > 1e-6 * self.radius.max(1.0)
+        })
+    }
+}
+
+/// The arcs whose centre lies on the chord of their ends and that a driving radius or diameter
+/// sizes.
+///
+/// The radius of such an arc is at a turning point: it does not change, to first order, when the
+/// centre moves off the chord. A radius dimension on it adds no rank there, and the solver has
+/// no direction to move the centre in.
+///
+/// The way off the chord is towards the side the arc's material is not on, so that the arc
+/// stays a cap over its chord when its radius grows.
+fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
+    let state = State { sk, lay, x };
+    // The arcs a driving radius or diameter sizes, in one pass over the constraints: the scan
+    // runs on every solve, and a sketch may hold tens of thousands of curves and constraints.
+    let mut sized: Vec<usize> = Vec::new();
+    for k in sk.constraints.iter().filter(|k| !k.driven) {
+        match k.kind {
+            ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => sized.push(c),
+            _ => {}
+        }
+    }
+    sized.sort_unstable();
+    sized.dedup();
+    let mut out = Vec::new();
+    for (arc, curve) in sk.curves.iter().enumerate() {
+        if sized.binary_search(&arc).is_err() {
+            continue;
+        }
+        let CurveKind::Arc { c, a, b } = curve.kind else { continue };
+        let (centre, radius) = state.round(arc);
+        let (pa, pb) = (state.p(a), state.p(b));
+        let Some(chord) = (pb - pa).normalized() else { continue };
+        // The centre on the chord: between its ends, and no distance from its line.
+        let along = (centre - pa).dot(chord);
+        if !(along > 0.0 && along < (pb - pa).len()) || (centre - pa).cross(chord).abs() > radius * CHORD_TOL {
+            continue;
+        }
+        // The arc's material: the middle of its sweep.
+        let sweep = ((pb - centre).angle() - (pa - centre).angle()).rem_euclid(std::f64::consts::TAU);
+        let middle = centre + Vec2::from_angle((pa - centre).angle() + sweep / 2.0) * radius;
+        let side = if chord.cross(middle - pa) >= 0.0 { -chord.perp() } else { chord.perp() };
+        out.push(ChordArc { arc, centre: c, at: centre, radius, off: side });
+    }
+    out
+}
+
+/// The fraction of an arc's own lift that a moved centre has to leave on every chord it lies on.
+///
+/// The row a radius dimension adds is the chord's direction while the centre is on the chord, and
+/// the arc's own row and the chord's length row span that direction: the dimension is then called
+/// redundant. Off the chord the row has across the chord a component of this size, and the
+/// analysis' tolerance (a millionth of the row) is clear of it.
+const LIFT_MIN: f64 = 1e-2;
+
+/// A centre that several arcs use: their lifts add up, and the centre has to leave every chord
+/// they lie on.
+///
+/// The sum of the lifts can be parallel to one of the chords: the lifts of two arcs whose
+/// normals are opposite cancel along their chords, and the centre would stay on one of them,
+/// where the radius of the arc over it is at a turning point again.
+struct SharedCentre {
+    /// The centre's variable.
+    v: usize,
+    /// Where the centre is now.
+    at: Vec2,
+    /// The arcs that use it, in the order they were found: the unit normal of their chord and the
+    /// size of their lift.
+    arcs: Vec<(Vec2, f64)>,
+}
+
+impl SharedCentre {
+    /// The lift of the centre: the sum of the lifts of the arcs that use it, when that sum leaves
+    /// every chord they lie on; the lift that leaves them all best otherwise.
+    fn lift(&self) -> Vec2 {
+        // The sum of the lifts, in the order the arcs were found.
+        let mut sum = Vec2::ZERO;
+        for (off, m) in &self.arcs {
+            sum += *off * *m;
+        }
+        if self.arcs.len() == 1 || leaves_all(&self.arcs, sum) {
+            return sum;
+        }
+        // The lift of one of the arcs, the first one winning a tie: the lifts of two arcs whose
+        // chords are the same line cancel each other, and the first one is kept then, so that the
+        // centre still leaves that line.
+        let mut best = Vec2::ZERO;
+        let mut best_dist = -1.0_f64;
+        for (off, m) in &self.arcs {
+            let d = *off * *m;
+            let dist = leaves(&self.arcs, d);
+            if dist > best_dist {
+                best = d;
+                best_dist = dist;
+            }
+        }
+        if best_dist >= LIFT_MIN {
+            return best;
+        }
+        // No single lift leaves every chord: the direction that leaves them all best, at the size
+        // of the largest lift.
+        let u = best_direction(&self.arcs);
+        u * self.arcs.iter().map(|(_, m)| *m).fold(0.0_f64, f64::max)
+    }
+}
+
+/// How far a candidate leaves every chord of a centre, relative to the lift the arc over that
+/// chord makes on its own: the smallest of the distances. Zero when the centre stays on one of
+/// the chords.
+fn leaves(arcs: &[(Vec2, f64)], d: Vec2) -> f64 {
+    arcs.iter().map(|(off, m)| d.dot(*off).abs() / m.max(f64::MIN_POSITIVE)).fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the candidate leaves every chord of the centre by at least [`LIFT_MIN`] of the lift the
+/// arc over that chord makes on its own.
+fn leaves_all(arcs: &[(Vec2, f64)], d: Vec2) -> bool {
+    leaves(arcs, d) >= LIFT_MIN
+}
+
+/// The direction that leaves every chord of a centre as far as possible: the unit vector that
+/// maximises the smallest of its distances to the chords, relative to the lift each of them
+/// would make on its own.
+///
+/// That maximum is where two of those distances are equal (the direction is perpendicular to the
+/// sum or to the difference of their normals) or where one of them is at its largest (the
+/// direction is that normal).
+fn best_direction(arcs: &[(Vec2, f64)]) -> Vec2 {
+    let mut best = Vec2::ZERO;
+    let mut best_dist = -1.0_f64;
+    let mut consider = |u: Vec2| {
+        let Some(u) = u.normalized() else { return };
+        let dist = leaves(arcs, u);
+        if dist > best_dist {
+            best = u;
+            best_dist = dist;
+        }
+    };
+    // The normal of a chord, where its own distance is at its largest.
+    for (off, _) in arcs {
+        consider(*off);
+    }
+    // Where two of the distances are equal.
+    for (i, (off, m)) in arcs.iter().enumerate() {
+        let a = *off / *m;
+        for (other, other_m) in &arcs[i + 1..] {
+            let b = *other / *other_m;
+            consider((a - b).perp());
+            consider((a + b).perp());
+        }
+    }
+    // The side of the first arc's material that the centre stays away from.
+    if let Some((off, _)) = arcs.first()
+        && best.dot(*off) < 0.0
+    {
+        best = -best;
+    }
+    best
+}
+
+/// Move the centres of the arcs a little off their chord: their radius is at a turning point
+/// there, and a radius dimension on them has no direction to work with.
+///
+/// The arcs that share a centre lift it together: the lift of a centre is the sum of the lifts
+/// of the arcs that use it, so that it leaves every chord it lies on. The sum can be parallel to
+/// one of the chords, and the centre would stay on it, where the radius of the arc over it is at
+/// a turning point again; the lift that leaves every chord best is used then.
+fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
+    // The centres that share a lift, in the order they were found, and the index of each of them
+    // in that vector: the lookup is a map, so the scan stays linear in the number of arcs.
+    let mut lifts: Vec<SharedCentre> = Vec::new();
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for a in arcs {
+        let Some(v) = lay.pvar.get(a.centre).copied().flatten() else { continue };
+        let m = a.radius * ARC_LIFT;
+        match index.get(&v) {
+            Some(&i) => lifts[i].arcs.push((a.off, m)),
+            None => {
+                index.insert(v, lifts.len());
+                lifts.push(SharedCentre { v, at: a.at, arcs: vec![(a.off, m)] });
+            }
+        }
+    }
+    for c in lifts {
+        set_point(x, c.v, c.at + c.lift());
+    }
+}
+
+/// The pose a little off the sketch's own, where the arcs that lie on their chord have their
+/// centres off them: `None` when the sketch has no such arc.
+///
+/// The radius of an arc that lies on its chord is at a turning point, so a dimension on it adds
+/// no rank there. The pose is the one the analysis reads; the geometry the sketch keeps is the
+/// one the solve left.
+fn lifted_pose(sk: &Sketch, lay: &Layout, x: &[f64]) -> Option<Vec<f64>> {
+    let arcs = chord_arcs(sk, lay, x);
+    if arcs.is_empty() {
+        return None;
+    }
+    let mut y = x.to_vec();
+    lift_arc_centres(lay, &mut y, &arcs);
+    Some(y)
+}
+
+/// The pose the solver starts from for the arcs a dimension asks for another radius: the centre
+/// of an arc that lies on its chord has no direction to move off it (the radius is at a turning
+/// point there), so it is moved a little off the chord before the iteration.
+fn nudge_arc_centres(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
+    let arcs: Vec<ChordArc> = chord_arcs(sk, lay, x).into_iter().filter(|a| a.wants_another_radius(sk)).collect();
+    if arcs.is_empty() {
+        return;
+    }
+    lift_arc_centres(lay, x, &arcs);
+}
+
 /// Continuation steps an edit in sixty-fourths of it: the smallest sub-step is one of them.
 const SUBSTEPS: usize = 64;
 /// The dense LM work one value edit may spend over all its solves (#17905).
@@ -3831,10 +4084,12 @@ fn solve_inner(
         if x != x0 {
             let mut plain = x0.clone();
             nudge_line_angles(sk, &lay, &mut plain);
+            nudge_arc_centres(sk, &lay, &mut plain);
             unseeded = Some(plain);
         }
     }
     nudge_line_angles(sk, &lay, &mut x);
+    nudge_arc_centres(sk, &lay, &mut x);
 
     // The blocks, and per block whether it reads a constant point.
     let (blocks, reads_constant) = build_blocks(sk, &lay, &on_curve);
@@ -4045,6 +4300,11 @@ fn solve_inner(
             }
         }
     };
+    // The pose the analysis reads: the sketch's own, with the centres of the arcs that lie on
+    // their chord a little off them. The radius of such an arc is at a turning point, where it
+    // does not change, to first order, when the centre moves off the chord: a dimension on it
+    // adds no rank there.
+    let mut lifted = lifted_pose(sk, &lay, &x);
     for (_, vars, bis) in &comps {
         if oversized(vars) {
             continue;
@@ -4110,18 +4370,23 @@ fn solve_inner(
             Some(anchor) if floating => Pin::Floating(anchor),
             _ => Pin::Anchored,
         };
-        let pin_flags = pinned(sk, &lay, &sub, vars, &mut x, &|_| true, pin);
+        let pose: &mut [f64] = match lifted.as_mut() {
+            Some(v) => v,
+            None => &mut x,
+        };
+        let pin_flags = pinned(sk, &lay, &sub, vars, &mut *pose, &|_| true, pin);
         let rest = unpinned(vars, &pin_flags, pin.anchor());
         columns(&mut col, &rest, vars);
         let reading = blocks_reading(&sub, &rest);
-        let (_, j, _) = local_system(sk, &lay, &reading, &mut x, &col, rest.len());
+        let (_, j, _) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
         let (rest_det, rest_rank) = if j.rows > 0 { determined_vars(&j, 1e-7) } else { (vec![false; rest.len()], 0) };
-        let nearby = Nearby { blocks: &reading, rest: &rest, col: &col }.determined(sk, &lay, &x, &j, &rest_det, rest_rank);
+        let nearby =
+            Nearby { blocks: &reading, rest: &rest, col: &col }.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank);
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
         rank += comp_rank;
         // More rows than rank: some constraint may be implied by the others.
         if analysis == Analysis::Full && r.len() > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
-            let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, None);
+            let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
             for ((b, _), d) in sub.iter().zip(dependent) {
                 if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
                     && !redundant.contains(&c.id)
@@ -4409,6 +4674,7 @@ mod typed_dimension_tests {
             kind: ConstraintKind::Midpoint { p, l: circle },
             param: None,
             driven: false,
+            driven_param: None,
             text: None,
         });
         let rep = solve(&mut sk);
@@ -4542,5 +4808,78 @@ mod touch_gap_tests {
     fn a_crossing_is_not_a_touch() {
         let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).sin()).collect();
         assert!(touch_gap(&gaps, false).abs() > 0.5);
+    }
+}
+
+#[cfg(test)]
+mod lift_unit_tests {
+    use super::*;
+
+    /// The fraction of an arc's own lift that the moved centre has to leave on every chord it
+    /// lies on. The test states it here, and not with the solver's own constant, so that a
+    /// change of that constant shows up here.
+    const LEAVES: f64 = 1e-2;
+
+    /// #21119: the lift of a centre that several arcs share has to leave every chord the centre
+    /// lies on. The sum of the lifts can be parallel to one of the chords: the lifts of two arcs
+    /// whose normals are opposite cancel along their chords, and the centre would stay on one of
+    /// them, where the radius of the arc over it is at a turning point again.
+    #[test]
+    fn the_lift_of_a_shared_centre_leaves_every_chord() {
+        // The centre at the origin: the first chord along the x axis (the radius 8), the second
+        // from (-8, 6) to (8, -6) (the radius 10). The two chords are not perpendicular.
+        let mut sk = Sketch::new();
+        let centre = sk.add_point(Vec2::ZERO, None).unwrap();
+        let a1 = sk.add_point(Vec2::new(8.0, 0.0), None).unwrap();
+        let b1 = sk.add_point(Vec2::new(-8.0, 0.0), None).unwrap();
+        let arc1 = sk.add_arc(Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(-8.0, 0.0), [Some(centre), Some(a1), Some(b1)], None).unwrap();
+        let a2 = sk.add_point(Vec2::new(-8.0, 6.0), None).unwrap();
+        let b2 = sk.add_point(Vec2::new(8.0, -6.0), None).unwrap();
+        let arc2 = sk.add_arc(Vec2::ZERO, Vec2::new(-8.0, 6.0), Vec2::new(8.0, -6.0), [Some(centre), Some(a2), Some(b2)], None).unwrap();
+        // Both arcs are sized, so both of them are lifted.
+        sk.add_constraint(ConstraintKind::Radius { c: arc1, value: 8.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc2, value: 10.0 }, None).unwrap();
+        let lay = layout(&sk, &Hold::default());
+        let x = initial_x(&sk, &lay);
+        let arcs = chord_arcs(&sk, &lay, &x);
+        assert_eq!(arcs.len(), 2, "both arcs lie on their chord");
+        let mut y = x.clone();
+        lift_arc_centres(&lay, &mut y, &arcs);
+        // The centre is off every chord it lies on.
+        for a in &arcs {
+            let v = lay.pvar.get(a.centre).copied().flatten().expect("the centre is a variable");
+            let moved = Vec2::new(y[v], y[v + 1]);
+            let distance = (moved - a.at).dot(a.off).abs();
+            let want = LEAVES * a.radius * ARC_LIFT;
+            assert!(distance >= want, "the centre is {distance} off the chord of the arc {}, not {want}", a.arc);
+        }
+    }
+
+    /// Two arcs of one circle: the same chord line, on both sides of it. Their lifts cancel, and
+    /// the first one is kept, so that the centre still leaves that line.
+    #[test]
+    fn the_lift_of_two_arcs_of_one_circle_keeps_the_first_one() {
+        let mut sk = Sketch::new();
+        let centre = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let a = sk.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let arc1 = sk.add_arc(Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(0.0, 0.0), [Some(centre), Some(a), Some(b)], None).unwrap();
+        // The other half of the same circle: the same two ends, the other way round.
+        let arc2 = sk.add_arc(Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), [Some(centre), Some(b), Some(a)], None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc1, value: 10.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c: arc2, value: 10.0 }, None).unwrap();
+        let lay = layout(&sk, &Hold::default());
+        let x = initial_x(&sk, &lay);
+        let arcs = chord_arcs(&sk, &lay, &x);
+        assert_eq!(arcs.len(), 2, "both arcs lie on their chord");
+        let mut y = x.clone();
+        lift_arc_centres(&lay, &mut y, &arcs);
+        let v = lay.pvar.get(centre).copied().flatten().expect("the centre is a variable");
+        let moved = Vec2::new(y[v], y[v + 1]);
+        // The centre moved the way the first arc's lift moves it: off the chord, to the side the
+        // first arc's material is not on.
+        let first = &arcs[0];
+        let want = first.at + first.off * (first.radius * ARC_LIFT);
+        assert!((moved - want).len() < 1e-12, "the centre is at {moved:?}, not at {want:?}");
     }
 }

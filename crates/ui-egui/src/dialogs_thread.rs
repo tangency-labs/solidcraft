@@ -15,7 +15,7 @@ use solidcraft_engine::{Sel, Session};
 use crate::dialogs::{Dialog, Kind, combo, edge_sel, face_sel, form_row, object_point, plane_sel, put, set_object_accepting};
 use crate::selection::{Accept, EDGES, FACES, PLANES, SelInput};
 use crate::ui_kit::{choice_row, expr_row, hint_row, text_row};
-use solidcraft_ui_text::tr;
+use solidcraft_ui_text::tr_by_id;
 
 /// Common metric pitch presets besides the coarse one, not an exhaustive catalogue of standard
 /// diameter/pitch pairs; the current pitch is included separately, custom pairs remain editable.
@@ -67,6 +67,23 @@ impl HoleThreadDraft {
     }
 }
 
+/// Resolve sizes with the document's literal precedence and text/number parameter evaluator.
+pub(crate) fn evaluated_designation(doc: &Document, source: &str) -> String {
+    doc.eval_thread_designation(source, &doc.param_values().0)
+}
+
+pub(crate) fn tapped_size(doc: &Document, source: &str) -> Result<TappedThread, String> {
+    let name = evaluated_designation(doc, source);
+    parse_tapped_thread(&name).ok_or_else(|| {
+        name.trim()
+            .strip_prefix(['M', 'm'])
+            .and_then(|d| d.trim().parse::<f64>().ok())
+            .and_then(solidcraft_engine::doc::thread_forms::no_coarse_pitch)
+            .or_else(|| solidcraft_engine::doc::untabulated_taper_tap(&name))
+            .unwrap_or_else(|| format!("unknown tapped thread `{name}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)"))
+    })
+}
+
 /// Tapped holes use a shared, finite catalogue; the engine derives the physical drill.
 /// Custom remains a dialog mode even when its current values match a catalogue size.
 pub(crate) fn hole_rows(
@@ -87,7 +104,7 @@ pub(crate) fn hole_rows(
         TappedThreadFamily::Rc,
         TappedThreadFamily::Npt,
     ];
-    let family = parse_tapped_thread(designation).map(|s| s.family).unwrap_or(TappedThreadFamily::Metric);
+    let family = parse_tapped_thread(&evaluated_designation(doc, designation)).map(|s| s.family).unwrap_or(TappedThreadFamily::Metric);
     let mut profile = families.iter().position(|f| *f == family).unwrap_or(0);
     let before_profile = profile;
     form_row(ui, "Profile", |ui| combo(ui, "hole_thread_profile", &["ISO metric", "UNC", "UNF", "G / BSPP", "Rp", "Rc", "NPT"], &mut profile));
@@ -102,9 +119,15 @@ pub(crate) fn hole_rows(
         *designation = size.designation.clone();
         *custom = None;
     }
-    let current = parse_tapped_thread(designation);
+    let current = parse_tapped_thread(&evaluated_designation(doc, designation));
     let catalogue = current.as_ref().and_then(|s| sizes.iter().position(|p| p.designation == s.designation));
-    if family == TappedThreadFamily::Metric
+    let evaluated = evaluated_designation(doc, designation);
+    let expression = evaluated != *designation;
+    if expression {
+        *custom = None;
+    }
+    if !expression
+        && family == TappedThreadFamily::Metric
         && (custom.as_ref().is_some_and(|draft| draft.source != *designation) || (custom.is_none() && catalogue.is_none()))
     {
         *custom = Some(HoleThreadDraft::new(designation));
@@ -138,12 +161,12 @@ pub(crate) fn hole_rows(
     });
     if matches!(family, TappedThreadFamily::G | TappedThreadFamily::Rp | TappedThreadFamily::Rc | TappedThreadFamily::Npt) {
         form_row(ui, "Thread diameter", |ui| {
-            if let Some(size) = parse_tapped_thread(designation) {
+            if let Some(size) = parse_tapped_thread(&evaluated_designation(doc, designation)) {
                 ui.label(format!("{:.3} mm, {}°", size.major_diameter, size.profile_degrees()));
             }
         });
         form_row(ui, "Pitch", |ui| {
-            if let Some(size) = parse_tapped_thread(designation) {
+            if let Some(size) = parse_tapped_thread(&evaluated_designation(doc, designation)) {
                 ui.label(format!("{:.4} mm ({} TPI)", size.pitch, (25.4 / size.pitch).round()));
             }
         });
@@ -158,8 +181,12 @@ pub(crate) fn hole_rows(
         enter |= diameter_enter || pitch_enter;
     }
     let response = form_row(ui, "Designation", |ui| crate::ui_kit::cell_editor(ui, designation_id, designation, "M5, M5x0.5, 1/4-20 UNC", false));
-    if response.changed() && custom.is_some() {
-        *custom = Some(HoleThreadDraft::new(designation));
+    if response.changed() {
+        if evaluated_designation(doc, designation) != *designation {
+            *custom = None;
+        } else if custom.is_some() {
+            *custom = Some(HoleThreadDraft::new(designation));
+        }
     }
     // The drill: the tap maker's for the size, or one the user types, from the thread's minor
     // diameter to 5% over the tap maker's. A new size goes back to its own drill.
@@ -168,7 +195,7 @@ pub(crate) fn hole_rows(
     }
     let mut drill_enter = false;
     form_row(ui, "Tap drill diameter", |ui| {
-        match parse_tapped_thread(designation).filter(|_| custom.as_ref().is_none_or(|draft| draft.error.is_none())) {
+        match parse_tapped_thread(&evaluated_designation(doc, designation)).filter(|_| custom.as_ref().is_none_or(|draft| draft.error.is_none())) {
             Some(size) => {
                 let default = tap_drill_label(&size);
                 let (lo, hi) = size.drill_range();
@@ -189,7 +216,7 @@ pub(crate) fn hole_rows(
                 drill_enter = submitted;
             }
             None => {
-                ui.label(tr("thread.select_size"));
+                ui.label(tr!("thread.select_size"));
             }
         }
     });
@@ -224,6 +251,7 @@ const FORMS: &[(&str, ThreadForm)] = &[
     ("thread.form_rp", ThreadForm::Rp),
     ("thread.form_bspt", ThreadForm::Bspt),
     ("thread.form_npt", ThreadForm::Npt),
+    ("thread.form_custom", ThreadForm::Custom),
 ];
 const HANDS: &[(&str, ThreadHand)] = &[("Right", ThreadHand::Right), ("Left", ThreadHand::Left), ("Both", ThreadHand::Both)];
 /// A tapped hole's and a pipe thread's hands: one groove, so never both.
@@ -293,6 +321,8 @@ pub struct Options {
     pub starts: u32,
     /// An index into the extents (full, length, up to).
     pub extent: usize,
+    /// How far in from the end it starts at the thread starts, as typed (empty: at that end).
+    pub offset: String,
     pub ease_out: Ease,
     /// A modelled internal thread runs down to a blind hole's bottom (#22616).
     pub to_bottom: bool,
@@ -309,6 +339,7 @@ impl Default for Options {
             hand: ThreadHand::default(),
             starts: 1,
             extent: FULL,
+            offset: String::new(),
             ease_out: Ease::default(),
             to_bottom: false,
             tip: ThreadTip::default(),
@@ -320,10 +351,18 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Does the thread start at one end of the face (a length or an Up To extent, a runout or a
-    /// tip)? Then the end to start from can be picked.
-    pub fn starts_at_an_end(&self) -> bool {
-        self.extent != FULL || self.ease_out.fade || self.tip != ThreadTip::None
+    /// Does the thread start at one end of the face (a length or an Up To extent, an offset, a
+    /// runout or a tip)? Then the end to start from can be picked.
+    pub fn starts_at_an_end(&self, doc: &Document) -> bool {
+        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None
+    }
+
+    /// Is an offset given? Then the thread starts inside the face, not at its end. A blank one, or
+    /// one that comes to 0, is none, as the command takes it; one that can't be worked out (or is
+    /// negative) counts as given, so the command says what is wrong with it.
+    pub fn has_offset(&self, doc: &Document) -> bool {
+        let typed = self.offset.trim();
+        !typed.is_empty() && !doc.eval(typed, solidcraft_engine::doc::expr::Kind::Length).is_ok_and(|v| v == 0.0)
     }
 }
 
@@ -371,6 +410,10 @@ fn pitches(form: ThreadForm, d: f64, current: f64) -> Vec<f64> {
 
 /// A typical designation of the form, for the field's hint.
 fn example(form: ThreadForm) -> String {
+    if form == ThreadForm::Custom {
+        // Its angle is in the designation alone: a 90° flank-to-flank thread.
+        return "C10x1.5x90".into();
+    }
     let sizes = form.sizes();
     match sizes.iter().min_by(|a, b| (a.0 - 20.0).abs().total_cmp(&(b.0 - 20.0).abs())) {
         Some((d, p)) => designation_of(form, *d, *p),
@@ -421,6 +464,7 @@ fn pick<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, id: &str, value: &m
 /// caller's: [`sync_inputs`] adds or removes them by the options.
 pub(crate) fn rows(
     ui: &mut egui::Ui,
+    doc: &Document,
     designation: &mut String,
     suggested: &mut Option<String>,
     length: &mut String,
@@ -432,7 +476,9 @@ pub(crate) fn rows(
     let mut form = o.form;
     pick(ui, "Form", "thread_form", &mut form, FORMS);
     if form != o.form {
-        reset |= change_form(designation, suggested, o.form, form);
+        let mut evaluated = evaluated_designation(doc, designation);
+        reset |= change_form(&mut evaluated, suggested, o.form, form);
+        *designation = evaluated;
         o.form = form;
     }
     let f = o.form;
@@ -452,9 +498,14 @@ pub(crate) fn rows(
     }
 
     if !f.sizes().is_empty() {
-        size_rows(ui, f, designation, suggested);
+        let mut evaluated = evaluated_designation(doc, designation);
+        let before = evaluated.clone();
+        size_rows(ui, f, &mut evaluated, suggested);
+        if evaluated != before {
+            *designation = evaluated;
+        }
     }
-    let hint = solidcraft_ui_text::format("thread.fits_the_face", &[("example", &example(f))]);
+    let hint = tr!("thread.fits_the_face", example = &example(f));
     let (submitted, changed) = text_row(ui, "Designation", designation, &hint);
     enter |= submitted;
     if let Some(at) = crate::scenario::handle_at("dialog:Designation") {
@@ -488,25 +539,42 @@ pub(crate) fn rows(
         }
         enter |= expr_row(ui, "Length", length);
     }
+    // How far in from the end it starts at the thread starts: a plain stretch at that end.
+    enter |= crate::ui_kit::expr_row_positive(ui, "Offset", &mut o.offset);
 
+    // A custom thread takes no chamfered tip (ISO 4753's is for ISO metric threads). Cleared
+    // here, outside the Ends section, so a tip chosen before Custom is cleared even while that
+    // section is collapsed (its chamfer rows are hidden for Custom, so it could not be undone).
+    if f == ThreadForm::Custom {
+        o.tip = ThreadTip::None;
+    }
     crate::ui_kit::section(ui, "thread_ends", "Ends", true, |ui| {
         // The start, a free end: plain or chamfered; and with it chamfered, every other free end
         // the thread reaches too (a stud's two ends, ISO 4753), the command's `tip: both`.
         let mut chamfered = usize::from(o.tip != ThreadTip::None);
-        choice_row(ui, "Start", "thread_start", &mut chamfered, STARTS_AT);
+        if f != ThreadForm::Custom {
+            choice_row(ui, "Start", "thread_start", &mut chamfered, STARTS_AT);
+        }
+        // An offset start lies inside the face, which no chamfer reaches: with an offset a
+        // chamfer is sent as the command's `tip: both` (`sent_tip`), which chamfers the free far
+        // end the thread reaches, and "Chamfer both ends" shows fixed on. The choice kept here is
+        // the user's own, so clearing the offset brings back what they chose.
+        let offset = o.has_offset(doc);
         o.tip = match (chamfered, o.tip) {
             (0, _) => ThreadTip::None,
             (_, ThreadTip::None) => ThreadTip::Start,
             (_, kept) => kept,
         };
         if o.tip != ThreadTip::None {
-            let mut both = o.tip == ThreadTip::Both;
-            crate::ui_kit::checkbox_grid(ui, &mut [("Chamfer both ends", &mut both)], 2);
-            o.tip = if both { ThreadTip::Both } else { ThreadTip::Start };
-            enter |= hint_row(ui, "Chamfer Angle", &mut o.chamfer_angle, tr("ui.iso_4753"));
+            let mut both = o.tip == ThreadTip::Both || offset;
+            ui.add_enabled_ui(!offset, |ui| crate::ui_kit::checkbox_grid(ui, &mut [("Chamfer both ends", &mut both)], 2));
+            if !offset {
+                o.tip = if both { ThreadTip::Both } else { ThreadTip::Start };
+            }
+            enter |= hint_row(ui, "Chamfer Angle", &mut o.chamfer_angle, tr!("ui.iso_4753"));
             // ISO 4753's depth is for ISO metric threads; the other forms give theirs.
             let depth = if f == ThreadForm::Metric { "ui.iso_4753" } else { "thread.chamfer_depth_needed" };
-            enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, tr(depth));
+            enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, tr_by_id(depth));
         }
         enter |= end_rows(ui, &mut o.ease_out);
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
@@ -526,7 +594,7 @@ pub(crate) fn end_rows(ui: &mut egui::Ui, ease: &mut Ease) -> bool {
     if !ease.fade {
         return false;
     }
-    let hint = if ease.short { tr("thread.fade_short") } else { tr("thread.fade_standard") };
+    let hint = if ease.short { tr!("thread.fade_short") } else { tr!("thread.fade_standard") };
     hint_row(ui, "Fade Length", &mut ease.length, hint)
 }
 
@@ -560,9 +628,15 @@ fn size_rows(ui: &mut egui::Ui, f: ThreadForm, designation: &mut String, suggest
     // ISO 7-1 writes the internal taper thread Rc: a size picked for a hole the dialog sized Rc
     // stays Rc.
     let internal = f == ThreadForm::Bspt && ThreadForm::pipe_internal(designation);
+    // An authored ISO metric tolerance class (`M8-6g`) stays when the size or pitch changes.
+    let class = f.tolerance_class(designation).map(str::to_owned);
     let designation_of = |f: ThreadForm, d: f64, p: f64| {
         let name = designation_of(f, d, p);
-        if internal { name.replacen("R ", "Rc ", 1) } else { name }
+        let name = if internal { name.replacen("R ", "Rc ", 1) } else { name };
+        match &class {
+            Some(class) => format!("{name}-{class}"),
+            None => name,
+        }
     };
     let mut diameters: Vec<f64> = table.iter().map(|(d, _)| *d).collect();
     if let Some((d, _)) = current
@@ -622,15 +696,21 @@ fn size_rows(ui: &mut egui::Ui, f: ThreadForm, designation: &mut String, suggest
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
-pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options) {
+pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options, doc: &Document) {
     let was = *active;
-    set_object_accepting(inputs, active, START_END, EDGES, o.starts_at_an_end());
+    set_object_accepting(inputs, active, START_END, EDGES, o.starts_at_an_end(doc));
     *active = was.min(inputs.len().saturating_sub(1));
     set_object_accepting(inputs, active, UP_TO, UP_TO_ACCEPT, o.extent == UP_TO_EXTENT);
 }
 
 /// Put the options into the command's parameters. Defaults are left out, so a thread without
 /// them means what it always did.
+/// The tip the command is sent: with an offset the start lies inside the face, so a chamfered
+/// start is the command's `tip: both`, the free far end (the refusal of `tip: start` advises it).
+pub(crate) fn sent_tip(o: &Options, doc: &Document) -> ThreadTip {
+    if o.tip == ThreadTip::Start && o.has_offset(doc) { ThreadTip::Both } else { o.tip }
+}
+
 pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[SelInput]) {
     if o.form != ThreadForm::Metric {
         p["form"] = json!(o.form.name());
@@ -654,6 +734,7 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
         }
         _ => {}
     }
+    put(p, &[("offset", o.offset.as_str())]);
     if let Some(from) = object_point(inputs, START_END) {
         p["from"] = from;
     }
@@ -719,6 +800,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         face,
         designation,
         length,
+        offset,
         modeled,
         continuous_flanks,
         from,
@@ -756,6 +838,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         } else {
             FULL
         },
+        offset: offset.as_ref().map(expr).unwrap_or_default(),
         ease_out: Ease::of(ease_out),
         to_bottom: *to_bottom,
         tip: *tip,
@@ -794,7 +877,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             .filter_map(|(slot, pick)| refill(slot, pick.0))
             .collect();
     }
-    sync_inputs(&mut d.inputs, &mut d.active, &options);
+    sync_inputs(&mut d.inputs, &mut d.active, &options, &s.doc);
     // A place no pick finds again (the model changed) is still the place saved.
     let place = |sel: Option<Sel>, p| sel.unwrap_or(Sel::Vertex { body: String::new(), point: p });
     let set = |d: &mut Dialog, label: &str, sel: Sel| {

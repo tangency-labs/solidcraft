@@ -328,6 +328,79 @@ fn moving_one_hole_leaves_the_other_vertices_clean() {
     assert!(vertices > 0, "no vertex was clean");
 }
 
+/// A plate checked clean, then the same plate with one hole moved: the edges whose tests read
+/// nothing the move changed (the other holes' rims and seams and the outer edges) stay clean,
+/// though the top and bottom faces they run along have a moved loop. An edge's tests read of
+/// each of its faces only the surface, tolerance and domain, and the edge use's own trim.
+#[test]
+fn moving_one_hole_leaves_the_other_edges_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    assert!(on(&mut k, &moved).is_empty());
+    let [_, edges, _] = k.check_memo.borrow().last_clean();
+    // the moved hole's edges: its two rims and its seam, every vertex 3 from its new centre
+    let b = moved();
+    let at_moved_hole = |e: solidcore::topology::EdgeId| {
+        b.edge(e).unwrap().vertices.iter().all(|&v| {
+            let p = b.vertex(v).unwrap().point;
+            let (dx, dy) = (p.x - 11.0, p.y - 10.0);
+            (dx * dx + dy * dy - 9.0).abs() < 1e-6
+        })
+    };
+    let others = b.edge_list().iter().filter(|&&e| !at_moved_hole(e)).count();
+    assert_eq!(b.edge_list().len() - others, 3, "the moved hole's edges");
+    assert_eq!(edges, others, "edges clean after the move");
+}
+
+/// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
+/// kernels do when an operation runs on one kernel and the check of its result on another: a
+/// plate checked clean on the first leaves its neighbourhoods clean for the second, whose
+/// check of the same plate skips what the first kernel's own second check skips, and gives
+/// the full check's lines. A kernel that shares
+/// nothing finds nothing clean. The plate with a corner moved and a body tolerance of 1e-7
+/// ([`another_body_tolerance_is_tested_again`]) is then tested again on the second kernel and
+/// refused there as in full, though the first found the plate it looks like clean.
+#[test]
+fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() {
+    let make = || plate(2);
+    let want = full(&make);
+    assert!(want.is_empty(), "the plate is valid: {want:?}");
+    let mut first = Kernel::default();
+    let mut second = Kernel::default();
+    second.share_memos(&first.shared_memos());
+    assert_eq!(on(&mut first, &make), want, "the first kernel");
+    assert_eq!(on(&mut second, &make), want, "the second kernel");
+    let shared = second.check_memo.borrow().last_clean();
+    assert_eq!(on(&mut first, &make), want, "the first kernel again");
+    let again = first.check_memo.borrow().last_clean();
+    assert_eq!(
+        shared, again,
+        "the second kernel skips what the first skips checking the plate again"
+    );
+    assert!(
+        shared.iter().all(|&n| n > 0),
+        "nothing was clean: {shared:?}"
+    );
+    let mut alone = Kernel::default();
+    assert_eq!(on(&mut alone, &make), want, "a kernel of its own");
+    assert_eq!(alone.check_memo.borrow().last_clean(), [0, 0, 0]);
+    let tight = || {
+        let mut b = plate(2);
+        let v = b.vertex_list()[0];
+        move_vertex(&mut b, v, 3e-4);
+        b.set_tolerance(1e-7);
+        b
+    };
+    let refused = full(&tight);
+    assert!(!refused.is_empty(), "the tight plate fails the full check");
+    assert_eq!(
+        on(&mut second, &tight),
+        refused,
+        "the tight plate on the second kernel"
+    );
+}
+
 #[test]
 fn every_vendored_body_checks_the_same_incrementally() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

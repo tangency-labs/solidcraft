@@ -254,6 +254,54 @@ fn a_pcurve_support_may_extend_past_its_edge_interval() {
     );
 }
 
+/// A pcurve whose last span is shorter than the kernel's zero for its knots
+/// (`EFF_ZERO (1 + |t|)`, the scaled zero of its end knots) goes round: the kernel takes knots
+/// that close as one, so the span is empty and its control point bears on no parameter of the
+/// curve's domain. It is dropped, so no knot of the record repeats more than degree + 1 times.
+/// The span is the one a STEP import cut onto the parameter it computed for a vertex at a knot
+/// of a circle's form (NIST `nist_ftc_09_asme1_rd.stp` #5384: edge end `2 + 1.2785e-12` on the
+/// form's knot 2; solidcore#3387).
+#[test]
+fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
+    let d = 2.000_000_000_001_278_5 - 2.0;
+    let mut record = square(1.0);
+    record.edges[0].interval = [0.0, 1.0 + d];
+    record.faces[0].loops = match &record.faces[0].loops[..] {
+        [Loop::Edges { edges }] => {
+            let mut edges = edges.clone();
+            edges[0].pcurve = Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+                points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+            };
+            vec![Loop::Edges { edges }]
+        }
+        _ => panic!("square loop"),
+    };
+    record.validate().unwrap();
+    let mut k = kernel();
+    let (mut body, _) = to_kernel(&mut k, &record, true).unwrap();
+    let (saved, _) = to_record(&mut k, &mut body).unwrap();
+    assert_eq!(
+        [saved.faces.len(), saved.edges.len(), saved.vertices.len()],
+        [1, 4, 4]
+    );
+    let [Loop::Edges { edges }] = &saved.faces[0].loops[..] else {
+        panic!("saved loop")
+    };
+    let pcurve = &edges.iter().find(|u| u.edge == 0).unwrap().pcurve;
+    assert_eq!(
+        *pcurve,
+        Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+    let (mut back, _) = to_kernel(&mut k, &saved, true).unwrap();
+    valid(&mut k, &mut back);
+    let (again, _) = to_record(&mut k, &mut back).unwrap();
+    assert_eq!(again, saved);
+}
+
 #[test]
 fn records_the_conversion_cannot_carry_are_refused() {
     let mut k = kernel();

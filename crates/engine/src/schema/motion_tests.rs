@@ -266,6 +266,25 @@ fn motion_studies_reply_with_their_schemas() {
     s.param_check = ParamCheck::Strict;
     let error = s.execute("motion.study", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`step`"), "{error}");
+
+    // Parametric expressions and evaluation errors in `motion.list` also conform to `MotionStudies`.
+    s.param_check = ParamCheck::Warn;
+    let schema = output_schema_for::<MotionStudies>();
+    let schema = schema.as_value();
+    s.execute("parameters.add", &json!({"name": "stroke", "expression": "10 mm"})).unwrap();
+    s.execute("motion.study", &json!({"name": "Param", "keys": [{"joint": "Rail", "points": [[0, 0], [50, "stroke"]]}]})).unwrap();
+    let list_expr = s.execute("motion.list", &json!({})).unwrap();
+    assert!(conforms(schema, schema, &list_expr), "{list_expr} doesn't match {schema}");
+    assert!(list_expr.get("param_warnings").is_none(), "{list_expr}");
+    let param_study = list_expr["studies"].as_array().and_then(|a| a.iter().find(|m| m["name"] == "Param")).unwrap();
+    assert_eq!(param_study["keys"][0]["expressions"], json!([null, "stroke"]), "{list_expr}");
+    assert!(param_study.get("errors").is_none(), "{list_expr}");
+    s.execute("parameters.change", &json!({"name": "stroke", "expression": "10 deg", "unit": "deg"})).unwrap();
+    let list_err = s.execute("motion.list", &json!({})).unwrap();
+    assert!(conforms(schema, schema, &list_err), "{list_err} doesn't match {schema}");
+    assert!(list_err.get("param_warnings").is_none(), "{list_err}");
+    let param_study_err = list_err["studies"].as_array().and_then(|a| a.iter().find(|m| m["name"] == "Param")).unwrap();
+    assert!(param_study_err["errors"].as_array().is_some_and(|e| !e.is_empty()), "{list_err}");
 }
 
 /// The exploded view commands in a design with three occurrences, in Off and in Strict: each call

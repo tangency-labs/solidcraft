@@ -206,7 +206,13 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         })
         .collect();
     let study = match &t.motion {
-        TraceMotion::Study { study } => s.doc.assembly.studies.iter().find(|m| m.id == *study).map(|m| json!([m.steps, m.keys])),
+        TraceMotion::Study { study } => match s.doc.assembly.studies.iter().find(|m| m.id == *study) {
+            Some(m) => {
+                let resolved = super::resolve_study(s, m, CMD)?;
+                Some(json!([resolved.steps, resolved.keys]))
+            }
+            None => None,
+        },
         _ => None,
     };
     let contact = if s.doc.assembly.contact_enabled {

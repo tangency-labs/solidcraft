@@ -1014,6 +1014,8 @@ fn railed_box() -> SolveApp {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     app
 }
@@ -1274,6 +1276,8 @@ fn from_above(app: &mut SolveApp) {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
 }
 
@@ -3307,7 +3311,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
     h.frames(3);
     let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
     for id in ["ui.gusset.negative", "ui.gusset.center", "ui.gusset.positive"] {
-        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr(id))), "{id}");
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr_by_id(id))), "{id}");
     }
 }
 

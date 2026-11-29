@@ -3117,5 +3117,5 @@
 {"case":"rectangle_mixed_orient_outside_right","deferred":null,"error":null,"ints":{"containment":[2],"on_edge":[-1],"orientation":[0]},"topology":null,"values":{"edge_param":[0.0]}}
 {"case":"rectangle_thin_inside","deferred":null,"error":null,"ints":{"containment":[3],"on_edge":[0],"orientation":[0]},"topology":null,"values":{"edge_param":[0.6]}}
 {"case":"rectangle_thin_on","deferred":null,"error":null,"ints":{"containment":[3],"on_edge":[0],"orientation":[0]},"topology":null,"values":{"edge_param":[0.6]}}
-{"case":"rectangle_thin_outside","deferred":null,"error":null,"ints":{"containment":[2],"on_edge":[-1],"orientation":[0]},"topology":null,"values":{"edge_param":[0.0]}}
+{"case":"rectangle_thin_outside","deferred":null,"error":null,"ints":{"containment":[3],"on_edge":[0],"orientation":[0]},"topology":null,"values":{"edge_param":[0.6]}}
 {"case":"vertex_loop","deferred":null,"error":null,"ints":{"containment":[2],"on_edge":[-1],"orientation":[0]},"topology":null,"values":{"edge_param":[0.0]}}

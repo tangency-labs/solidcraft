@@ -941,6 +941,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
     let faces = welded.as_deref().unwrap_or(faces);
     let (mut lo, mut hi) =
         (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    let mut shortest = f64::INFINITY;
     for f in faces {
         for l in &f.loops {
             if l.is_empty() {
@@ -954,12 +955,23 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
                 }
                 lo = lo.min(a).min(b);
                 hi = hi.max(a).max(b);
+                let length = match e {
+                    EdgeSpec::Line { .. } => a.dist(b),
+                    EdgeSpec::Arc { mid, .. } => a.dist(*mid) + mid.dist(b),
+                    EdgeSpec::Chain { .. } => f64::INFINITY,
+                };
+                shortest = shortest.min(length);
             }
         }
     }
     // The record's working tolerance: 10⁻⁶ of the solid's size, at least 10⁻⁵ mm (the tolerance
-    // of a fitted face, `fill::face_tolerance`).
+    // of a fitted face, `fill::face_tolerance`). SMLib's check holds an edge to its zone, half
+    // the record's tolerance, so an edge whose ends lie nearer than that fails it (a cut's outline
+    // that runs a hair inside a sheet's edge leaves one, #23744). Where a line or an arc is that
+    // short (an arc no longer than its two chords through its middle), the record is as fine as
+    // that edge, though never finer than 10⁻⁵ mm.
     let tol = (lo.dist(hi) * 1e-6).max(1e-5);
+    let tol = if shortest * 2.0 < tol { shortest.max(1e-5) } else { tol };
     guard("sew", || {
         // Separate fans at a point only where contact is expected (as for edge sheets); a plain
         // sew refuses bodies touching at a vertex.
@@ -1656,6 +1668,17 @@ mod tests {
         let mut hostile = outer.clone();
         hostile[0].loops = vec![Vec::new(); 500_001];
         assert!(sew(&hostile).unwrap_err().to_string().contains("budget"));
+    }
+
+    /// Two boxes sharing a face touch face to face: at each edge of that face two faces leave
+    /// the same way and lie on each other, so which faces bound which box there is ambiguous. The
+    /// touching sew refuses that rather than guess (a sheet's fold must never hand it such faces).
+    #[test]
+    fn faces_lying_on_each_other_at_an_edge_are_refused_as_ambiguous() {
+        let mut faces = box_faces(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0));
+        faces.extend(box_faces(Vec3::X * 2.0, Vec3::new(2.0, 3.0, 4.0)));
+        let e = sew_touching_traced(&faces).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("ambiguous edge contact"), "{e}");
     }
 
     #[test]

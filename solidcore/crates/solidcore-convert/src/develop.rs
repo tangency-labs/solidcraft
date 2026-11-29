@@ -219,6 +219,15 @@ pub fn record_joint(j: &k::Joint) -> r::Joint {
 pub fn lap(l: r::Lap) -> k::Lap {
     match l {
         r::Lap::Miter { gap } => k::Lap::Miter { gap },
+        r::Lap::Overlap {
+            covering_a,
+            amount,
+            gap,
+        } => k::Lap::Overlap {
+            covering_a,
+            amount,
+            gap,
+        },
         r::Lap::Cut(a, b) => k::Lap::Cut(a, b),
     }
 }
@@ -228,6 +237,15 @@ pub fn lap(l: r::Lap) -> k::Lap {
 pub fn record_lap(l: k::Lap) -> r::Lap {
     match l {
         k::Lap::Miter { gap } => r::Lap::Miter { gap },
+        k::Lap::Overlap {
+            covering_a,
+            amount,
+            gap,
+        } => r::Lap::Overlap {
+            covering_a,
+            amount,
+            gap,
+        },
         k::Lap::Cut(a, b) => r::Lap::Cut(a, b),
     }
 }
@@ -618,5 +636,25 @@ pub fn record_bead_outline(o: &k::BeadOutline) -> r::BeadOutline {
         crown_length: o.crown_length,
         note_angle: o.note_angle,
         note_side: record_vec2(o.note_side),
+    }
+}
+
+/// The record's panel a perforation hole may lie on, as the kernel's.
+#[must_use]
+pub fn hole_panel(p: &r::HolePanel) -> k::HolePanel {
+    k::HolePanel {
+        planar: p.planar,
+        place: p.place.map(|(frame, flat)| (rigid3(&frame), rigid2(&flat))),
+    }
+}
+
+/// The kernel's mass of a perforation hole, as the record's.
+#[must_use]
+pub fn record_hole_mass(m: &k::HoleMass) -> r::HoleMass {
+    r::HoleMass {
+        volume: m.volume,
+        area: m.area,
+        centroid: record_vec3(m.centroid),
+        inertia: m.inertia,
     }
 }

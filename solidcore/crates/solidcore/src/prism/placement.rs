@@ -19,6 +19,7 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
+use crate::math::det;
 use std::f64::consts::TAU;
 
 use super::profile::{cross2, Loop2, Seg2, MAX_SEGMENTS};
@@ -45,6 +46,30 @@ impl Loop2 {
     /// positive and finite, or a hold [`Loop2::holds`] cannot decide.
     #[must_use]
     pub fn placement(&self, other: &Loop2, tol: f64) -> Option<LoopPlacement> {
+        let nearest = self.nearest(other, tol)?;
+        if nearest <= tol {
+            let along = self.segs.iter().all(|a| covered(a, &other.segs, tol));
+            return Some(if along {
+                LoopPlacement::Coincident
+            } else {
+                LoopPlacement::Crossing
+            });
+        }
+        let probe = self.segs.first()?.start();
+        Some(if other.holds(probe)? {
+            LoopPlacement::Inside
+        } else {
+            LoopPlacement::Outside
+        })
+    }
+}
+
+impl Loop2 {
+    /// How close this loop comes to `other` (both in one frame): zero where they cross within
+    /// `tol`, else the least distance between their segments, exact on lines and arcs (the rule
+    /// of [`Loop2::placement`]). `None` where [`Loop2::placement`] refuses before placing.
+    #[must_use]
+    pub fn nearest(&self, other: &Loop2, tol: f64) -> Option<f64> {
         if !(tol.is_finite() && tol > 0.0)
             || self.segs.is_empty()
             || other.segs.is_empty()
@@ -67,20 +92,7 @@ impl Loop2 {
                 nearest = nearest.min(d);
             }
         }
-        if nearest <= tol {
-            let along = self.segs.iter().all(|a| covered(a, &other.segs, tol));
-            return Some(if along {
-                LoopPlacement::Coincident
-            } else {
-                LoopPlacement::Crossing
-            });
-        }
-        let probe = self.segs.first()?.start();
-        Some(if other.holds(probe)? {
-            LoopPlacement::Inside
-        } else {
-            LoopPlacement::Outside
-        })
+        Some(nearest)
     }
 }
 
@@ -90,7 +102,7 @@ fn turned(ang: f64, sweep: f64) -> f64 {
 }
 
 fn angle_of(v: Vec2) -> f64 {
-    v.y.atan2(v.x)
+    det::atan2(v.y, v.x)
 }
 
 fn unit(v: Vec2) -> Option<Vec2> {
@@ -161,7 +173,7 @@ fn line_circle(p: Point2, q: Point2, c: Point2, r: f64) -> Vec<Point2> {
 }
 
 /// The points where the lines or circles carrying `a` and `b` cross.
-fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
+pub(crate) fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
     match (*a, *b) {
         (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: q0, b: q1 }) => {
             let (d1, d2) = (p1 - p0, q1 - q0);

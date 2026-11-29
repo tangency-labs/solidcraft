@@ -330,9 +330,10 @@ fn home_panel(app: &SolveApp, tab: &str, id: &str) -> Option<&'static str> {
 }
 
 /// FINISH EDITING, shown only while a linked design is edited in place, keeps its one button:
-/// nothing moves into it, and Finish Edit moves nowhere else.
+/// nothing moves into it, and Finish Edit moves nowhere else. So does ACTIVE COMPONENT, shown
+/// only while a component is active, with Activate Parent.
 fn fixed(tab: &str, panel: &str, id: &str) -> bool {
-    (tab == "MODEL" && panel == "FINISH EDITING") || id == "component.finish_edit"
+    (tab == "MODEL" && matches!(panel, "ACTIVE COMPONENT" | "FINISH EDITING")) || matches!(id, "component.activate.parent" | "component.finish_edit")
 }
 
 /// Pin a command to the toolbar of a tab (as a button of its panel, at the end).
@@ -344,6 +345,13 @@ pub fn pin(app: &mut SolveApp, tab: &str, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let panel = home_panel(app, tab, id).ok_or_else(|| format!("the {tab} tab has no panels"))?;
+    // A fresh pin uses the compact constraint grid, even if an earlier drag made it full-size.
+    if tab == "SKETCH"
+        && crate::workspace::constraint_cell(id)
+        && let Some(ids) = app.toolbar_custom.gallery_buttons.get_mut(&format!("{WORKSPACE}/{tab}"))
+    {
+        ids.retain(|c| c != id);
+    }
     let mut ids = own(app, tab, panel);
     ids.push(id.to_string());
     app.toolbar_custom.panels.insert(key(tab, panel), ids);
@@ -410,7 +418,7 @@ pub fn quick_add(app: &mut SolveApp, id: &str) -> Result<(), String> {
         return Ok(());
     }
     if list.len() >= MAX_QUICK_ACCESS {
-        return Err(solidcraft_ui_text::format("ui.quick_access_full", &[("count", &MAX_QUICK_ACCESS.to_string())]));
+        return Err(tr!("ui.quick_access_full", count = &MAX_QUICK_ACCESS.to_string()));
     }
     list.push(spec.id.to_string());
     let layout = app.toolbar_custom.app_bar.clone();
@@ -547,7 +555,7 @@ pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
 pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     if !crate::render_workspace::active(app) {
-        v.push(Item::heading(app.tr("prefs.toolbar_tabs")));
+        v.push(Item::heading(tr!(app, "prefs.toolbar_tabs")));
         for tab in crate::workspace::choosable_tabs() {
             let on = crate::workspace::tab_turned_on(app, tab);
             // The row reads as the tab does, in every language.
@@ -601,7 +609,8 @@ pub fn run(app: &mut SolveApp, action: &str, p: &Value) {
 /// Shortcut keys, S box favourites, toolbar and navigation bar as one file (Keyboard Shortcuts › Export).
 pub fn export(app: &SolveApp) -> Value {
     json!({ "format": "solidcraft-shortcuts/1", "shortcuts": app.keymap.prefs(), "favourites": app.sbox.pinned, "toolbar": app.toolbar_custom.prefs(),
-        "navigation_bar": app.preferences.navigation_bar, "preview_reselect_modifier": app.preferences.preview_reselect_modifier })
+        "navigation_bar": app.preferences.navigation_bar, "preview_reselect_modifier": app.preferences.preview_reselect_modifier,
+        "keyboard_profile": app.preferences.keyboard_profile })
 }
 
 /// The largest shortcuts file Import… reads (hostile input; an export is a few tens of KiB).
@@ -623,8 +632,17 @@ pub fn import(app: &mut SolveApp, v: &Value) -> Result<(), String> {
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()
         .map_err(|error| format!("preview modifier: {error}"))?;
+    // The keys a file changes are changes from its keyboard profile (#15302); older files have none.
+    let keyboard_profile = match v.get("keyboard_profile") {
+        None => None,
+        Some(Value::String(id)) if id.len() <= 64 => Some(id.clone()),
+        Some(_) => return Err("keyboard profile: not a profile name".into()),
+    };
     if let Some(bar) = navigation_bar {
         app.preferences.navigation_bar = bar;
+    }
+    if let Some(id) = keyboard_profile {
+        app.preferences.keyboard_profile = id;
     }
     if let Some(binding) = preview_modifier {
         app.preferences.preview_reselect_modifier = binding;
@@ -670,11 +688,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx,
                 true,
                 |ui| {
-                    ui_kit::text(
-                        ui,
-                        &solidcraft_ui_text::format("toolbar.customize_note", &[("tab", app.tr_label(&tab))]),
-                        ui_kit::Text::Note("customize"),
-                    );
+                    ui_kit::text(ui, &tr!("toolbar.customize_note", tab = app.tr_label(&tab)), ui_kit::Text::Note("customize"));
                     egui::ScrollArea::vertical()
                         .max_height(
                             (ctx.content_rect().height() - solidcraft_theme::Tokens::get().control_height * 8.0)
@@ -703,7 +717,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                     let reset = ui_kit::button(ui, solidcraft_ui_text::tr_label("Reset Toolbar"), ui_kit::Button::Normal);
                     crate::scenario::publish_target("customize:reset", reset.rect);
                     reset_tab |= reset.clicked();
-                    let reset_all = ui_kit::button(ui, app.tr("toolbar.reset_all_tabs"), ui_kit::Button::Normal);
+                    let reset_all = ui_kit::button(ui, tr!(app, "toolbar.reset_all_tabs"), ui_kit::Button::Normal);
                     crate::scenario::publish_target("customize:reset_all", reset_all.rect);
                     ask_all |= reset_all.clicked();
                 },
@@ -736,9 +750,9 @@ fn confirm_reset_all(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) =
         ui_kit::Confirm::new(egui::Id::unique("sc_toolbar_reset_confirm"), "restore", solidcraft_ui_text::tr_label("Reset Toolbar"))
             .tone(ui_kit::Tone::Warning)
-            .actions(app.tr("toolbar.reset"), "Cancel", None)
+            .actions(tr!(app, "toolbar.reset"), "Cancel", None)
             .show(ctx, true, |ui| {
-                ui_kit::text(ui, app.tr("toolbar.reset_all_tabs_confirm"), ui_kit::Text::Report("reset", false));
+                ui_kit::text(ui, tr!(app, "toolbar.reset_all_tabs_confirm"), ui_kit::Text::Report("reset", false));
             });
     match action {
         ui_kit::Action::Ok => {

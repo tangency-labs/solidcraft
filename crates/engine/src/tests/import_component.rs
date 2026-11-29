@@ -157,6 +157,57 @@ fn a_step_part_comes_in_as_one_component_named_after_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Body folders go out as STEP layers and come back as folders: a body in a nested folder is on
+/// the layer its path names (`Frame/Rails`), and inserting the file puts each body into that
+/// folder of the import's component, nested as it was; a body in no folder is on no layer and
+/// stays loose.
+#[test]
+fn body_folders_go_out_as_step_layers_and_come_back_as_folders() {
+    let dir = temp_dir("layers");
+    let mut s = Session::default();
+    for corner in [[0, 0, 0], [20, 0, 0], [40, 0, 0]] {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": corner}));
+    }
+    let names = body_names(&s);
+    let [a, b, c] = [names[0].clone(), names[1].clone(), names[2].clone()];
+    let frame = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Frame", "items": [a]}))["group"].clone();
+    run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Rails", "parent": frame, "items": [b]}));
+    let path = dir.join("layers.step").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Frame',").count(), 1, "{text}");
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Frame/Rails',").count(), 1, "{text}");
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT(").count(), 2, "{c} is on no layer: {text}");
+
+    let mut n = Session::default();
+    let r = run(&mut n, "file.insert_step", json!({"path": path}));
+    let component = r["component"].as_u64().unwrap();
+    let groups: Vec<_> = n.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == "bodies").collect();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let top = groups.iter().find(|g| g.name == "Frame").unwrap();
+    let rails = groups.iter().find(|g| g.name == "Rails").unwrap();
+    assert_eq!((top.parent, rails.parent), (None, Some(top.id)), "{groups:?}");
+    // Imported bodies are named after the file: each group holds the body at the place of the one
+    // that was in its folder.
+    let state = n.model.state();
+    let left_x = |g: &solidcraft_doc::BrowserGroup| -> Vec<i64> {
+        g.item_keys()
+            .map(|k| state.bodies.iter().find(|b| b.name == k).unwrap())
+            .map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64)
+            .collect()
+    };
+    assert_eq!((left_x(top), left_x(rails)), (vec![0], vec![20]), "{groups:?}");
+    let foldered: Vec<&str> = groups.iter().flat_map(|g| g.item_keys()).collect();
+    assert_eq!(state.bodies.iter().filter(|b| !foldered.contains(&b.name.as_str())).count(), 1, "the third body stays loose");
+    // Exported again, the folders are the same layers.
+    let again = dir.join("again.step").to_string_lossy().to_string();
+    run(&mut n, "file.export", json!({"path": again}));
+    let text = std::fs::read_to_string(&again).unwrap();
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT(").count(), 2, "{text}");
+    assert!(text.contains("PRESENTATION_LAYER_ASSIGNMENT('Frame/Rails',"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let dir = temp_dir("assembly");
@@ -1263,4 +1314,448 @@ fn a_link_names_its_importer_and_older_designs_load_without_one() {
     let unaware = solidcraft_io::read_design(written.to_string().as_bytes()).unwrap();
     assert!(unaware.links.values().all(|l| l.importer.is_none()) && unaware.links.len() == 2);
     assert_eq!(unaware.features.len(), s.doc.features.len(), "the bodies' features are kept");
+}
+
+/// `split_to_files` writes each leaf once and each assembly as a linked `.sc`, then inserts the top.
+#[test]
+fn split_to_files_writes_leaves_once_and_nested_assemblies() {
+    let dir = temp_dir("split-assembly");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert_eq!(r["path"], json!(path), "{r}");
+    assert!(r["system"].is_string(), "system: {r}");
+    assert_eq!(r["content_sha256"].as_str().map(str::len), Some(64), "content_sha256: {r}");
+    assert!(r.get("param_warnings").is_none(), "{r}");
+    let files = r["split_files"].as_array().expect("split_files");
+    let names: Vec<String> =
+        files.iter().filter_map(|f| f.as_str()).map(|p| std::path::Path::new(p).file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    for n in ["Base", "Beam", "Pin", "Arm", "rig"] {
+        assert!(names.iter().any(|x| x == n), "{n} in {names:?}; {r}");
+    }
+    assert_eq!(names.iter().filter(|n| *n == "Pin").count(), 1, "Pin once: {names:?}");
+    // The design holds a link to the top assembly, not a live STEP Import of the whole tree.
+    assert!(s.doc.links.values().any(|l| l.path.contains("rig")), "{:?}", s.doc.links);
+    let arm = out.join("Arm.sc");
+    let mut arm_s = Session::default();
+    run(&mut arm_s, "doc.open", json!({"path": arm.to_string_lossy()}));
+    assert_eq!(arm_s.doc.links.len(), 2, "Arm links Beam and Pin: {:?}", arm_s.doc.links);
+    let pin_links: Vec<_> = arm_s.doc.links.values().filter(|l| l.path.contains("Pin")).collect();
+    assert_eq!(pin_links.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_refuses_flatten_and_existing_files_without_overwrite() {
+    let dir = temp_dir("split-refuse");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path, "split_to_files": true, "flatten": true, "split_folder": dir.to_string_lossy()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("flatten") && err.contains("split_to_files"), "{err}");
+
+    let out = dir.join("once");
+    std::fs::create_dir_all(&out).unwrap();
+    run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    let err =
+        s.execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()})).unwrap_err().to_string();
+    assert!(err.contains("already exists") || err.contains("overwrite"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_keeps_a_multi_body_part_as_one_file() {
+    let dir = temp_dir("split-multibody");
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: "A".into(), body: &a, color: None }, ExportBody { name: "B".into(), body: &b, color: None }],
+        children: Vec::new(),
+    }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("block.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let files = r["split_files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": files[0]}));
+    assert_eq!(part.model.state().bodies.len(), 2, "both solids in one part file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly product that also owns solids: the split keeps those bodies in the assembly `.sc`
+/// and still links its child parts (no geometry dropped).
+#[test]
+fn split_to_files_keeps_bodies_owned_by_an_assembly_with_children() {
+    let dir = temp_dir("split-asm-bodies");
+    let deck = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 3.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let bracket = box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0)).unwrap();
+    let products = vec![
+        ExportProduct {
+            name: "Frame".into(),
+            bodies: vec![ExportBody { name: "Deck".into(), body: &deck, color: None }],
+            // Indices into `products`: 1 = Arm, 2 = Pin.
+            children: vec![(1, at(5.0, 5.0, 3.0), "Arm-1".into()), (2, at(30.0, 5.0, 3.0), "Pin-2".into())],
+        },
+        ExportProduct {
+            name: "Arm".into(),
+            bodies: vec![ExportBody { name: "Bracket".into(), body: &bracket, color: None }],
+            children: vec![(2, at(0.0, 0.0, 0.0), "Pin-1".into())],
+        },
+        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("frame.step");
+    std::fs::write(&path, &text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let files = r["split_files"].as_array().expect("split_files");
+    let names: Vec<String> =
+        files.iter().filter_map(|f| f.as_str()).map(|p| std::path::Path::new(p).file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    // Top assembly file is named after the STEP stem (`frame`), not the product label `Frame`.
+    for n in ["Arm", "Pin"] {
+        assert!(names.iter().any(|x| x == n), "{n} in {names:?}; {r}");
+    }
+    assert!(names.iter().any(|x| x.eq_ignore_ascii_case("frame")), "top assembly in {names:?}; {r}");
+    assert_eq!(names.iter().filter(|n| *n == "Pin").count(), 1, "Pin once: {names:?}");
+
+    let mut arm = Session::default();
+    run(&mut arm, "doc.open", json!({"path": out.join("Arm.sc").to_string_lossy()}));
+    assert_eq!(arm.doc.links.len(), 1, "Arm links Pin: {:?}", arm.doc.links);
+    assert!(arm.doc.links.values().any(|l| l.path.contains("Pin")), "{:?}", arm.doc.links);
+    assert!(!arm.model.state().bodies.is_empty(), "Arm keeps its own Bracket body: {:?}", body_names(&arm));
+
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut frame = Session::default();
+    run(&mut frame, "doc.open", json!({"path": root.to_string_lossy()}));
+    assert!(frame.doc.links.len() >= 2, "Frame links Arm and Pin: {:?}", frame.doc.links);
+    assert!(!frame.model.state().bodies.is_empty(), "Frame keeps its own Deck body: {:?}", body_names(&frame));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mid-write failure removes only files this run created; a pre-existing neighbour is untouched.
+#[test]
+fn split_to_files_rolls_back_created_files_on_mid_write_failure() {
+    let dir = temp_dir("split-rollback");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let other = out.join("Other.sc");
+    std::fs::write(&other, b"keep-me").unwrap();
+    let before = std::fs::read(&other).unwrap();
+
+    crate::cmd::test_fail_after_saves(2);
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}))
+        .unwrap_err()
+        .to_string();
+    crate::cmd::test_fail_clear();
+
+    assert!(err.contains("save refused") || err.contains("Removed"), "{err}");
+    assert!(err.contains("Removed") && err.contains("created by this run"), "{err}");
+    assert_eq!(std::fs::read(&other).unwrap(), before, "pre-existing file must stay");
+    let leftover: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "Other.sc")
+        .collect();
+    assert!(leftover.is_empty(), "created files must be removed, leftover {leftover:?}; {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preflight refuses when only a later target already exists — nothing new is written.
+#[test]
+fn split_to_files_refuses_when_one_planned_file_already_exists() {
+    let dir = temp_dir("split-one-exists");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Arm.sc"), b"stale").unwrap();
+    let mut s = Session::default();
+    let err =
+        s.execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()})).unwrap_err().to_string();
+    assert!(err.contains("already exists") || err.contains("overwrite"), "{err}");
+    let names: Vec<_> = std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, vec!["Arm.sc".to_string()], "only the pre-existing file: {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Pin` and `PIN` stay two distinct files (case-folded unique), each with its own body size.
+#[test]
+fn split_to_files_keeps_pin_and_pin_distinct() {
+    let dir = temp_dir("split-case-batch");
+    let a = box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let b = box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+    let products = vec![
+        ExportProduct {
+            name: "Asm".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into())],
+        },
+        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }], children: Vec::new() },
+        ExportProduct { name: "PIN".into(), bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("case.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let leaf_paths: Vec<std::path::PathBuf> = r["split_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            stem.eq_ignore_ascii_case("pin") || stem.to_ascii_lowercase().starts_with("pin_")
+        })
+        .collect();
+    assert_eq!(leaf_paths.len(), 2, "two Pin/PIN files: {leaf_paths:?}; {r}");
+    let keys: std::collections::HashSet<_> = leaf_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase()).collect();
+    assert_eq!(keys.len(), 2, "case-folded names must differ: {keys:?}");
+    let on_disk: std::collections::HashSet<_> =
+        std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect();
+    for k in &keys {
+        assert!(on_disk.contains(k), "{k} missing from {on_disk:?}");
+    }
+    let mut sizes = Vec::new();
+    for p in &leaf_paths {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": p.to_string_lossy()}));
+        let boxes = shown_boxes(&part);
+        assert_eq!(boxes.len(), 1, "{}: {:?}", p.display(), boxes);
+        sizes.push(boxes[0]);
+    }
+    assert_ne!(sizes[0], sizes[1], "each Pin/PIN file keeps its own body size: {sizes:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pre-existing other-case file is not overwritten: with `overwrite` the new part takes `_1`.
+#[test]
+fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
+    let dir = temp_dir("split-case-disk");
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pin.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let stale = out.join("PIN.sc");
+    std::fs::write(&stale, b"do-not-touch").unwrap();
+    let before = std::fs::read(&stale).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    assert_eq!(std::fs::read(&stale).unwrap(), before, "other-case file must stay");
+    let files = r["split_files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let written = std::path::Path::new(files[0].as_str().unwrap());
+    // Single-part stem comes from the STEP file name (`pin.step` → `pin`), not the product label.
+    assert_eq!(written.file_name().and_then(|s| s.to_str()), Some("pin_1.sc"), "{r}");
+    assert!(written.is_file(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without overwrite, a case-only clash with a file already in the folder is refused.
+#[test]
+fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
+    let dir = temp_dir("split-case-refuse");
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pin.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("PIN.sc"), b"stale").unwrap();
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("letter case") || err.contains("collides") || err.contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(out.join("PIN.sc")).unwrap(), b"stale");
+    assert!(!out.join("Pin.sc").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hostile product names stay inside `split_folder`: no path escape, no device stem, unique case-folded.
+#[test]
+fn split_to_files_hostile_names_stay_in_the_folder() {
+    let dir = temp_dir("split-hostile");
+    let out = dir.join("out");
+    let canary = dir.join("canary");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&canary).unwrap();
+
+    let long = "n".repeat(300);
+    // Control chars and trailing spaces are stripped by STEP before split sees them
+    // (covered by `sanitize_tests`); use forms that survive the round-trip.
+    let hostile = ["../../x", "a/b", "a\\b", "C:\\x", "\\\\host\\share\\x", "CON", "nul", "bellx", long.as_str(), "name.", "...", "Pin", "PIN"];
+    let bodies: Vec<_> = hostile.iter().enumerate().map(|(i, _)| box_solid(Vec3::ZERO, Vec3::new(1.0 + i as f64, 1.0, 1.0)).unwrap()).collect();
+    let mut products = vec![ExportProduct {
+        name: "Hostile".into(),
+        bodies: Vec::new(),
+        children: hostile.iter().enumerate().map(|(i, _)| (i + 1, at(i as f64 * 2.0, 0.0, 0.0), format!("c{i}"))).collect(),
+    }];
+    for (i, name) in hostile.iter().enumerate() {
+        products.push(ExportProduct {
+            name: (*name).into(),
+            bodies: vec![ExportBody { name: (*name).into(), body: &bodies[i], color: None }],
+            children: Vec::new(),
+        });
+    }
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // Names must survive STEP round-trip or the splitter never sees them.
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    fn collect_names(nodes: &[solidcraft_kernel::StepNode], out: &mut std::collections::HashSet<String>) {
+        for n in nodes {
+            out.insert(n.name.clone());
+            collect_names(&n.children, out);
+        }
+    }
+    let mut tree_names = std::collections::HashSet::new();
+    collect_names(&imported.tree, &mut tree_names);
+    for name in &hostile {
+        assert!(tree_names.contains(*name), "STEP dropped hostile name {name:?}; tree={tree_names:?}");
+    }
+    let path = dir.join("hostile.step");
+    std::fs::write(&path, &text).unwrap();
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let files: Vec<&str> = r["split_files"].as_array().unwrap().iter().filter_map(|f| f.as_str()).collect();
+    assert!(!files.is_empty(), "{r}");
+
+    let out_canon = out.canonicalize().unwrap();
+    let mut names = Vec::new();
+    for f in &files {
+        let p = std::path::Path::new(f);
+        assert!(p.is_file(), "missing {f}");
+        assert_eq!(p.parent().unwrap().canonicalize().unwrap(), out_canon, "escaped folder: {f}");
+        let name = p.file_name().and_then(|s| s.to_str()).expect("utf-8 name");
+        assert!(name.len() <= 255, "{name}");
+        assert!(!name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()), "{name}");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(!stem.ends_with(['.', ' ']), "trailing junk: {stem}");
+        assert!(!solidcraft_io::vfs::is_windows_device_name(stem), "device stem: {stem}");
+        names.push(name.to_string());
+    }
+    // Loose: a device-like product left a clue in some stem (not collapsed to a bare `Part`).
+    assert!(names.iter().any(|n| n.to_ascii_uppercase().contains("CON")), "expected a CON-derived name in {names:?}");
+    assert!(names.iter().any(|n| n.to_ascii_lowercase().contains("nul")), "expected a nul-derived name in {names:?}");
+
+    let keys: std::collections::HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert_eq!(keys.len(), names.len(), "case-folded collision in {names:?}");
+
+    let on_disk: std::collections::HashSet<_> =
+        std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let reported: std::collections::HashSet<_> = names.iter().cloned().collect();
+    assert_eq!(on_disk, reported, "disk vs split_files");
+
+    let top: std::collections::HashSet<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(top, std::collections::HashSet::from(["hostile.step".into(), "out".into(), "canary".into()]), "leak outside out/: {top:?}");
+    assert!(std::fs::read_dir(&canary).unwrap().next().is_none(), "canary must stay empty");
+
+    // Written files open; the assembly links resolve to the sanitized names.
+    let root = std::path::Path::new(r["split_root"].as_str().unwrap());
+    let mut root_s = Session::default();
+    run(&mut root_s, "doc.open", json!({"path": root.to_string_lossy()}));
+    assert!(!root_s.doc.links.is_empty(), "root assembly links children: {:?}", root_s.doc.links);
+    let leaf = files.iter().copied().find(|f| std::path::Path::new(f) != root).expect("a leaf file");
+    let mut leaf_s = Session::default();
+    run(&mut leaf_s, "doc.open", json!({"path": leaf}));
+    assert!(!leaf_s.model.state().bodies.is_empty(), "leaf has a body: {leaf}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dangling symlink at the planned target is refused (with and without overwrite); nothing leaks.
+#[cfg(unix)]
+#[test]
+fn split_to_files_refuses_a_dangling_symlink_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("split-symlink");
+    let out = dir.join("out");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = out.join("Gear.sc");
+    symlink(outside.join("leak.sc"), &link).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+    let gear = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Gear".into(), bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // File stem `Gear` so the planned path is exactly the dangling link.
+    let path = dir.join("Gear.step");
+    std::fs::write(&path, text).unwrap();
+
+    let mut s = Session::default();
+    for overwrite in [false, true] {
+        let err = s
+            .execute(
+                "file.insert_step",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "split_to_files": true,
+                    "split_folder": out.to_string_lossy(),
+                    "overwrite": overwrite,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symlink") || err.contains("not a regular file") || err.contains("link") || err.contains("directory or device"),
+            "overwrite={overwrite}: {err}"
+        );
+        assert!(!outside.join("leak.sc").exists(), "overwrite={overwrite}: wrote through the link");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "overwrite={overwrite}: link replaced");
+        let extras: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "Gear.sc")
+            .collect();
+        assert!(extras.is_empty(), "overwrite={overwrite}: unexpected files {extras:?}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "overwrite={overwrite}: outside not empty");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

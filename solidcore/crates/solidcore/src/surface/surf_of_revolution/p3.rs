@@ -69,6 +69,12 @@
 //!   (`revolved_contact_tol`), the generators of `intersect_revolved_into` are intersected
 //!   at the contact tolerance, so generators a hair less than tangent touch at one point
 //!   and the surfaces along one circle; bare surfaces keep upstream's crossings.
+//! - **One circle at a closed generator's seam** (not upstream). The generator intersection
+//!   reports a meeting at the seam of a closed generator at both of its ends;
+//!   `intersect_revolved_into` makes one circle for each point of this surface's generator
+//!   (its closed interval's two ends being one point), so a torus touching a coaxial
+//!   cylinder along its outer equator gives one tangent circle there in either order, not
+//!   two on top of each other.
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::CurvePropertyType;
@@ -94,6 +100,7 @@ use crate::geom::tol::{are_same, contact_tol_3d};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{min2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -1558,8 +1565,28 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
         contact_tol,
     )?;
 
+    // (not upstream) a meeting at the seam of a closed generator comes back at both of its
+    // ends (a torus touching a cylinder along its outer equator): on this generator at
+    // its interval's two ends, which are one point, or on the other's at one point of this
+    // one. The circle is that point's on this generator, so it is made once.
+    let this_closed = this_gen.is_closed(k, &this_ivl, 0.0)?;
+    let mut met: Vec<f64> = Vec::new();
+
     // for every genCurve/genCurve solution
     for solution in solutions.as_slice() {
+        if solution.solution_type == SolutionType::SingleValue {
+            let param = solution.start.param(0)?;
+            let at = if this_closed && param == this_ivl.max() {
+                this_ivl.min()
+            } else {
+                param
+            };
+            if met.contains(&at) {
+                continue;
+            }
+            met.push(at);
+        }
+
         // get Solution Start Points (statuses ignored upstream; the points are read)
         let start_point = this_gen.evaluate(k, solution.start.param(0)?, 1, true, true)?;
         let other_point = other_gen.evaluate(k, solution.start.param(1)?, 1, true, true)?;
@@ -1588,8 +1615,8 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
                 let (crv, curve_type) = if degenerate_ivl {
                     // get point position
                     let sweep_point = circle_center
-                        + circle_radius * (ivl.min() * PI / 180.0).cos() * x_axis
-                        + circle_radius * (ivl.min() * PI / 180.0).sin() * y_axis;
+                        + circle_radius * det::cos(ivl.min() * PI / 180.0) * x_axis
+                        + circle_radius * det::sin(ivl.min() * PI / 180.0) * y_axis;
 
                     // A Single value solution + degenerate interval means this
                     // srf-srf XSect is a point [B661]

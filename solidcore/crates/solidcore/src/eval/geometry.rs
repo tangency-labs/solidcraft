@@ -211,6 +211,9 @@ pub enum Curve2 {
 #[derive(Clone, Debug)]
 pub struct Curve2Eval {
     curve: crate::nurbs::crv_basic::Curve,
+    /// A coordinate every polynomial control point shares: the curve is exactly that constant
+    /// there, by partition of unity.
+    fixed: [Option<f64>; 2],
 }
 
 impl Curve2Eval {
@@ -221,7 +224,16 @@ impl Curve2Eval {
             return None;
         }
         let p = self.curve.eval(t, Side::Left).ok()?;
-        (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
+        let mut uv = (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])?;
+        // Partition of unity makes an isoparametric polynomial trim exactly
+        // straight. Rounding a constant afresh at each sample can create false
+        // triangles between consecutive stations on the same cylinder rim.
+        for (value, fixed) in uv.iter_mut().zip(self.fixed) {
+            if let Some(c) = fixed {
+                *value = c;
+            }
+        }
+        Some(uv)
     }
 }
 
@@ -242,7 +254,17 @@ impl Curve2 {
     pub fn evaluator(&self) -> Option<Curve2Eval> {
         let curve = nl_curve2(self)?;
         let count = curve.knots().len().checked_sub(curve.degree() + 1)?;
-        basis_check(curve.degree(), count, curve.knots()).then_some(Curve2Eval { curve })
+        let mut fixed = [None; 2];
+        if let Self::Spline { points, .. } = self {
+            let first = points.first()?;
+            for (d, (slot, start)) in fixed.iter_mut().zip(first).enumerate() {
+                *slot = points
+                    .iter()
+                    .all(|q| q.get(d) == Some(start))
+                    .then_some(*start);
+            }
+        }
+        basis_check(curve.degree(), count, curve.knots()).then_some(Curve2Eval { curve, fixed })
     }
 
     /// The point at `t` (`None` outside the knot range or for malformed data).

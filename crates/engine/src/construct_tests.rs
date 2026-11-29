@@ -372,6 +372,15 @@ fn axis_perpendicular_to_a_face_at_a_point() {
     run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [65, 0, 5]}, "point": {"point": [70, 0, 5]}, "name": "R"}));
     let (o, d) = axis(&s, "R");
     assert!(near(o, Vec3::new(65.0, 0.0, 5.0)) && parallel(d, Vec3::X), "{o:?} {d:?}");
+    // An origin plane or a construction plane in place of a face (#23006): square to it,
+    // from the point's foot on it.
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "XZ"}, "point": {"point": [10, 10, 25]}, "name": "P"}));
+    let (o, d) = axis(&s, "P");
+    assert!(near(o, Vec3::new(10.0, 0.0, 25.0)) && parallel(d, Vec3::Y), "{o:?} {d:?}");
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 7, "name": "Shelf"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "Shelf"}, "point": {"point": [3, 4, 50]}, "name": "S"}));
+    let (o, d) = axis(&s, "S");
+    assert!(near(o, Vec3::new(3.0, 4.0, 7.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
 }
 
 #[test]
@@ -399,6 +408,25 @@ fn axis_through_an_edge() {
     assert!(parallel(d, Vec3::X) && on_line(o, d, Vec3::ZERO), "{o:?} {d:?}");
     // A circular edge is not straight.
     assert!(s.execute("construct.axis.edge", &json!({"edge": {"edge": [65, 0, 10]}})).is_err());
+}
+
+#[test]
+fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
+    // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
+    // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the
+    // same-named edge of the bar, which runs along X.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[222.5, -200, 0], [222.5, 200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Frame"}));
+    let wall = s.model.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap()).find(|b| b.min.x > 150.0).unwrap();
+    let at = Vec3::new(wall.min.x, 0.0, wall.max.z);
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [at.x, at.y, at.z]}, "name": "E"}));
+    let (o, d) = axis(&s, "E");
+    assert!(parallel(d, Vec3::Y) && on_line(o, d, at), "{o:?} {d:?}");
 }
 
 #[test]

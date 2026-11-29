@@ -27,7 +27,7 @@ fn breaking_offset_preserves_downstream_material_history_and_source_independence
         assert_eq!(session.undo.len(), history + 1);
         assert!(session.model.results.iter().all(|result| result.error.is_none()));
         assert!(
-            matches!(&session.doc.features.last().unwrap().kind, FeatureKind::Extrude { profiles: ProfileSel::Curves { loops }, .. } if loops == &vec![curves.clone()])
+            matches!(&session.doc.features.last().unwrap().kind, FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, .. }, .. } if loops == &vec![curves.clone()])
         );
         let frozen = session.doc.to_json();
         assert!((session.world_state().unwrap().bodies.last().unwrap().mesh().measure().volume.abs() - before_volume).abs() < 1e-6);
@@ -148,4 +148,58 @@ fn an_outline_outside_a_dog_bone_meets_outside_both_notches() {
     let outside = 20.0 + 44f64.sqrt();
     assert_eq!(notches.len(), 4, "{notches:?}");
     assert!(notches.iter().zip([-outside, -outside, outside, outside]).all(|(x, want)| (x - want).abs() < 1e-6), "{notches:?}");
+}
+
+/// #8107: the same dog bone drawn 2 mm inside. The ends' copies shrink away from each other at
+/// each notch and no longer meet; the outline closes round the notch with an arc of the offset
+/// distance about the point where the ends touch, inside the bone.
+#[test]
+fn an_outline_inside_a_dog_bone_rounds_each_notch() {
+    use solidcraft_geom::prelude::*;
+    let mut session = Session::default();
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Bone"}));
+    let sketch = session.active_sketch.unwrap();
+    run(&mut session, "sketch.line", json!({"points":[[-10,-10],[10,-10]]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[20,-10],"start":[10,-10],"end":[20,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"end":[10,10]}));
+    run(&mut session, "sketch.line", json!({"points":[[10,10],[-10,10]]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[-20,10],"start":[-10,10],"end":[-20,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[-20,-10],"start":[-20,0],"end":[-10,-10]}));
+    run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":2,"side":[0,0]}));
+    let check = |session: &Session| {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let record = sk.offsets.last().unwrap();
+        assert_eq!(record.outputs.len(), 8, "six copies and a round at each notch");
+        let mut ends: Vec<solidcore_record::Vec2> = Vec::new();
+        let mut rounds = Vec::new();
+        for id in &record.outputs {
+            match sk.curves[sk.curve_index(id).unwrap()].kind {
+                solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([sk.points[a].pos, sk.points[b].pos]),
+                solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+                    let (c, a, b) = (sk.points[c].pos, sk.points[a].pos, sk.points[b].pos);
+                    ends.extend([a, b]);
+                    if c.y.abs() < 1e-9 {
+                        let start = (a - c).angle();
+                        let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
+                        let middle = c + solidcore_record::Vec2::from_angle(start + sweep * 0.5) * c.dist(a);
+                        rounds.push((c.x, c.dist(a), c.dist(b), middle));
+                    }
+                }
+                _ => panic!("{id} is no line or arc"),
+            }
+        }
+        // A closed outline: every end is shared by exactly two curves.
+        assert!(ends.iter().all(|p| ends.iter().filter(|q| q.dist(*p) < 1e-9).count() == 2), "{ends:?}");
+        rounds.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        for ((x, ra, rb, middle), notch) in rounds.into_iter().zip([-20.0, 20.0]) {
+            assert!((x - notch).abs() < 1e-9 && (ra - 2.0).abs() < 1e-9 && (rb - 2.0).abs() < 1e-9, "{x} {ra} {rb}");
+            // Half a circle into the bone, not out into the notch.
+            assert!(middle.dist(solidcore_record::Vec2::new(notch - 2.0f64.copysign(notch), 0.0)) < 1e-9, "{middle:?}");
+        }
+    };
+    check(&session);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    check(&reopened);
 }

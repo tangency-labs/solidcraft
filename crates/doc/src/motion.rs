@@ -46,9 +46,28 @@ pub struct StudyKey {
     #[serde(default)]
     pub index: usize,
     pub points: Vec<(f64, f64)>,
+    /// Expressions each point's value follows (over the design's parameters), parallel to `points`
+    /// (`None` for a plain number, omitted when no point follows an expression).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exprs: Vec<Option<String>>,
 }
 
 impl StudyKey {
+    pub fn expr(&self, i: usize) -> Option<&str> {
+        self.exprs.get(i).and_then(Option::as_deref)
+    }
+
+    pub fn has_exprs(&self) -> bool {
+        self.exprs.iter().any(Option::is_some)
+    }
+
+    pub fn normalize_exprs(&mut self) {
+        self.exprs.truncate(self.points.len());
+        while self.exprs.last().is_some_and(Option::is_none) {
+            self.exprs.pop();
+        }
+    }
+
     pub fn value_at(&self, step: f64) -> Option<f64> {
         let first = self.points.first()?;
         let last = self.points.last()?;
@@ -63,6 +82,79 @@ impl StudyKey {
             (step >= a.0 && step <= b.0).then(|| if b.0 - a.0 < 1e-12 { b.1 } else { a.1 + (b.1 - a.1) * (step - a.0) / (b.0 - a.0) })
         })
     }
+}
+
+fn eval_point(params: &crate::joints::Params, study_name: &str, joint_name: &str, kind: crate::expr::Kind, step: f64, e: &str) -> crate::Result<f64> {
+    let v = params
+        .eval(e, kind)
+        .map_err(|err| crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}`: {err}")))?;
+    if v.is_finite() && v.abs() < crate::joints::MAX_EXPR_VALUE {
+        Ok(v)
+    } else {
+        Err(crate::DocError::Invalid(format!("motion study {study_name}: joint {joint_name} step {step} `{e}` gives {v}")))
+    }
+}
+
+/// Evaluates `key`'s expressions against `params`, failing on the first invalid expression.
+pub fn expressed_key_points(
+    params: &crate::joints::Params,
+    study_name: &str,
+    key: &StudyKey,
+    joint: Option<&crate::joints::Joint>,
+) -> crate::Result<Vec<(f64, f64)>> {
+    let Some(j) = joint.filter(|j| key.has_exprs() && key.index < j.kind.dofs().len()) else {
+        return Ok(key.points.clone());
+    };
+    let kind = if j.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    key.points
+        .iter()
+        .enumerate()
+        .map(|(i, &(step, val))| match key.expr(i) {
+            Some(e) => Ok((step, eval_point(params, study_name, &j.name, kind, step, e)?)),
+            None => Ok((step, val)),
+        })
+        .collect()
+}
+
+/// Evaluates `key`'s expressions against `params`, keeping the stored fallback value and recording
+/// an error message for each expression that fails.
+pub fn expressed_key_points_lenient(
+    params: &crate::joints::Params,
+    study_name: &str,
+    key: &StudyKey,
+    joint: Option<&crate::joints::Joint>,
+) -> (Vec<(f64, f64)>, Vec<String>) {
+    let Some(j) = joint.filter(|j| key.has_exprs() && key.index < j.kind.dofs().len()) else {
+        return (key.points.clone(), Vec::new());
+    };
+    let kind = if j.kind.is_angle(key.index) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    let mut errors = Vec::new();
+    let points = key
+        .points
+        .iter()
+        .enumerate()
+        .map(|(i, &(step, val))| match key.expr(i) {
+            Some(e) => match eval_point(params, study_name, &j.name, kind, step, e) {
+                Ok(v) => (step, v),
+                Err(err) => {
+                    errors.push(err.to_string());
+                    (step, val)
+                }
+            },
+            None => (step, val),
+        })
+        .collect();
+    (points, errors)
+}
+
+/// Returns a copy of `study` with every key's point values evaluated against `params`.
+pub fn expressed_study(params: &crate::joints::Params, doc: &crate::Document, study: &MotionStudy) -> crate::Result<MotionStudy> {
+    let mut out = study.clone();
+    for key in &mut out.keys {
+        let joint = doc.assembly.joints.iter().find(|j| j.id == key.joint);
+        key.points = expressed_key_points(params, &study.name, key, joint)?;
+    }
+    Ok(out)
 }
 
 /// A motion study: a timeline of `steps` steps along which joints follow their keys.
@@ -89,11 +181,38 @@ mod tests {
 
     #[test]
     fn keys_interpolate_and_hold() {
-        let k = StudyKey { joint: 1, index: 0, points: vec![(0.0, 0.0), (10.0, 1.0), (20.0, -1.0)] };
+        let k = StudyKey { joint: 1, index: 0, points: vec![(0.0, 0.0), (10.0, 1.0), (20.0, -1.0)], exprs: Vec::new() };
         assert_eq!(k.value_at(-5.0), Some(0.0));
         assert_eq!(k.value_at(5.0), Some(0.5));
         assert_eq!(k.value_at(15.0), Some(0.0));
         assert_eq!(k.value_at(99.0), Some(-1.0));
-        assert_eq!(StudyKey { joint: 1, index: 0, points: vec![] }.value_at(1.0), None);
+        assert_eq!(StudyKey { joint: 1, index: 0, points: vec![], exprs: Vec::new() }.value_at(1.0), None);
+    }
+
+    #[test]
+    fn study_key_exprs_round_trip_and_normalize() {
+        let mut plain = StudyKey { joint: 1, index: 0, points: vec![(0.0, 0.0), (10.0, 5.0)], exprs: vec![None, None, Some("extra".into())] };
+        plain.normalize_exprs();
+        assert!(!plain.has_exprs());
+        assert!(plain.exprs.is_empty());
+        let saved_plain = serde_json::to_value(&plain).unwrap_or_default();
+        assert!(saved_plain.get("exprs").is_none(), "{saved_plain}");
+
+        let legacy = serde_json::json!({"joint": 1, "index": 0, "points": [[0.0, 0.0], [10.0, 5.0]]});
+        let back_legacy: StudyKey = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back_legacy, plain);
+
+        let mut expr_key =
+            StudyKey { joint: 1, index: 0, points: vec![(0.0, 0.0), (10.0, 5.0), (20.0, 10.0)], exprs: vec![None, Some("stroke".into()), None] };
+        expr_key.normalize_exprs();
+        assert_eq!(expr_key.exprs, vec![None, Some("stroke".into())]);
+        assert!(expr_key.has_exprs());
+        assert_eq!(expr_key.expr(0), None);
+        assert_eq!(expr_key.expr(1), Some("stroke"));
+        assert_eq!(expr_key.expr(2), None);
+        let saved_expr = serde_json::to_value(&expr_key).unwrap_or_default();
+        assert_eq!(saved_expr["exprs"], serde_json::json!([null, "stroke"]));
+        let back_expr: StudyKey = serde_json::from_value(saved_expr).unwrap();
+        assert_eq!(back_expr, expr_key);
     }
 }

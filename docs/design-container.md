@@ -135,8 +135,8 @@ the final state fits.
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
 (bodies, solved sketches, construction geometry, sheet metal bodies, threads,
-the blend records later features read, and the bodies each body pattern left out,
-whose copies keep their stored names), and the body check mode it was evaluated
+the blend records later features read, the bodies each body pattern left out,
+whose copies keep their stored names, and how each Frame Member finished its members' ends), and the body check mode it was evaluated
 under (`each_step`, `each_feature` or `off`): a design opened under another mode is
 evaluated again. A body made by constant-radius rounds is recorded with the edges they
 rounded and their radii, and the body they were made on (stored like any other body,
@@ -253,6 +253,29 @@ Any failure (a key or fingerprint mismatch, a malformed record, a body that does
 not decode) is a miss: the design is evaluated from its timeline as before, and
 only that.
 
+### Showing another build's model while opening
+
+A cache whose format, producer, kernel and document digest match but whose
+evaluation source or platform does not (a design saved by an earlier or later
+version, or by the same version on another operating system) is *stale*
+(`CacheStanding::Stale`). It is never the design's model: Open evaluates the
+timeline exactly as for a miss. A person's own Open (in the desktop and web app;
+not a program's `doc.open`, nor with "Wait for files to open") first shows the
+design as that cache has it, in a tab of its own, read with every bound and
+check a current cache has and taken without evaluating anything
+(`Session::provisional_from`): every feature's saved result when this build
+fingerprints the features the same way, otherwise only the model's final state
+(`Model::showing`, a model that is never evaluated, never current and never
+saved). The status line says it is rebuilding and shows the saved model. That
+design is `provisional`: view only. Only the view's commands, what the document
+says of itself and the commands that open another design run; everything else
+(edits, saves, exports, picks, measurements, plugins) is refused
+(`PROVISIONAL_REFUSAL`), so nothing acts on, saves or exports a body another
+build computed. The moment the evaluation is done the evaluated design takes the
+same tab, keeping the view, also while another tab is shown; a cancelled or
+failed open closes it and says why. A signed file shows nothing, as it adopts no
+cache.
+
 This replaces the earlier rule that a cache never supplies evaluated session
 state. It is safe because the cache is the result of evaluating exactly this
 document with exactly this evaluation source: the hashes tie it to the document (and
@@ -306,27 +329,43 @@ run standalone wasm validation on each published code revision.
 
 ## Portable thumbnail
 
-A warm save (with `cache`, the default) may add `cache/thumbnail.png` and its small
-`cache/thumbnail.json` key. The picture is a 240 x 150 PNG, bounded to 256 KiB,
-keyed by `solidcraft-thumbnail/1`, application version, exact document SHA-256 and
-PNG SHA-256. It contains an isometric view of visible solid bodies with their
-appearances. It is display-only and independent of the producing geometry kernel.
+A save (with `cache`, the default) may add `cache/thumbnail.png` and its small
+`cache/thumbnail.json` key. The picture is a 512 x 384 PNG, bounded to 512 KiB,
+keyed by `solidcraft-thumbnail/2`, exact document SHA-256 and PNG SHA-256. The key
+also records the application version, but a reader does not require it: an update
+must not hide every saved picture. Pictures of the earlier
+`solidcraft-thumbnail/1` are misses and are drawn again.
 
-Saving uses only already placed bodies and cached meshes, at most 1,024 bodies,
-100,000 triangles and 100,000 vertices. A preflight also caps projected pixel-box
-work at four million supersampled pixels and face-color lookups at one million,
-so overlapping triangles cannot make a small picture arbitrarily expensive.
-It never evaluates or tessellates a cold
-model for a picture. Active edits, pending moves, model errors, absent warm
-geometry or exceeded limits omit the picture, as does `cache: false`. Browser
-downloads omit the PNG. Plain JSON never contains the PNG. The same writer is used by desktop and browser saves.
+The picture is the model cut out over transparent pixels: the visible bodies with
+their appearances and edges, or the shown sketches of a design without bodies. The
+camera is always the isometric home view, orthographic, fitted to the model's
+outline with a margin of 6% of the shorter side. It has no backdrop, grid or axes.
+Because every picture is isometric, the app draws one ground grid in the theme's
+3D view colours under all of them (`ui_kit::file_preview`).
+
+A private, ancillary PNG chunk, `scSh`, holds the model's footprint: the model
+dropped onto its lowest level, as a 160 x 128 grey PNG covering picture pixels
+x -64 to 576 and y 0 to 512, at most 32 KiB. The app blurs it into the shadow on
+its grid. It travels inside the picture, so the container has no extra part, and
+other PNG readers skip it. A picture without it casts no shadow.
+
+A save draws the placed model with the renderer the host installed, or with the
+CPU rasterizer in a process with none, so command-line and headless saves have
+pictures too. It does not evaluate features. It does mesh bodies that nothing has
+drawn yet, giving up before the next body once meshing has taken five seconds,
+and it omits the picture of more than 1,024 bodies or 1,000,000 triangles. A
+design of more than 256 occurrences is not placed for its picture alone. An open
+sketch or a feature error does not drop the picture; pending moves and a joint
+drag do, as does `cache: false`. Plain JSON never contains the PNG. The same
+writer is used by desktop and browser saves.
 
 The seekable thumbnail reader checks the small key, retained document metadata,
 PNG size/header and hashes without resolving source blobs. The Home/Recent Files
-reader tries its local picture cache, then this portable picture, then its existing
-background reconstruction. PNG decoding also has dimension and allocation limits.
-Missing, mismatched, truncated or malformed pictures are misses and never prevent
-authoritative document opening.
+and parts library reader tries its local picture cache, then this portable
+picture, then its existing background reconstruction. PNG decoding, of the picture
+and of its footprint, has dimension and allocation limits. Missing, mismatched,
+truncated or malformed pictures are misses and never prevent authoritative
+document opening.
 
 On macOS, SolidCraft.app carries two Quick Look extensions (`apps/solidcraft-quicklook`): Finder
 shows this picture as the design's icon, and Space shows the design's saved display meshes

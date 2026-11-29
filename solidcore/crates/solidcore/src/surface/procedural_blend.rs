@@ -63,6 +63,7 @@ pub mod exact;
 pub mod offset;
 pub mod record;
 
+use crate::math::det;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -242,8 +243,54 @@ impl Drop for NetScope<'_> {
 /// definition made, copied or moved takes a new one, and two are the same only when they
 /// are one allocation ([`Arc::ptr_eq`]). The memo holds one while it keeps a station, so
 /// an identity is never reused while a station is kept for it.
-#[derive(Debug, Default)]
-pub struct DefinitionIdentity;
+///
+/// Not upstream: it also keeps what a station reads of the definition's leader and law that
+/// is the same at every station, their distinct knots, multiplicities and degree
+/// ([`DefinitionIdentity::knots`]): a definition whose leader or law changes is made anew or
+/// renewed, which gives it a new identity, as the memo's stations need.
+#[derive(Default)]
+pub struct DefinitionIdentity {
+    /// The leader's knots, multiplicities and degree, once read.
+    leader_knots: std::sync::OnceLock<CurveKnots>,
+    /// The law's, once read.
+    law_knots: std::sync::OnceLock<CurveKnots>,
+}
+
+/// A curve's distinct knots, their multiplicities and its degree
+/// ([`BSplineCurve::knots`], [`BSplineCurve::degree`]).
+pub(crate) type CurveKnots = (Vec<f64>, Vec<usize>, usize);
+
+/// Written as the identity alone, as before it kept the knots: what it keeps is read from the
+/// definition, not part of it, and a definition's debug text (which tests compare) stays the
+/// same whether a station has read the knots yet or not.
+impl std::fmt::Debug for DefinitionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DefinitionIdentity")
+    }
+}
+
+impl DefinitionIdentity {
+    /// The knots, multiplicities and degree of the definition's leader (`law` false) or its
+    /// law, read from `curve` (that curve) the first time and kept. A read that fails is not
+    /// kept: the next asks again.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
+    pub(crate) fn knots(&self, curve: &BSplineCurve, law: bool) -> Result<&CurveKnots> {
+        let cell = if law {
+            &self.law_knots
+        } else {
+            &self.leader_knots
+        };
+        if let Some(kept) = cell.get() {
+            return Ok(kept);
+        }
+        let (knots, mult) = curve.knots(None)?;
+        let deg = curve.degree()?;
+        Ok(cell.get_or_init(|| (knots, mult, deg)))
+    }
+}
 
 /// A blend's definition (the members of `SmProceduralBlend` past its net). A clone
 /// keeps the identity: it is the same definition (the fork's copy constructor renews it,
@@ -316,6 +363,64 @@ pub struct ProceduralBlend {
     pub(crate) net: BSplineSurface,
     /// The definition.
     pub(crate) def: BlendDefinition,
+}
+
+impl ProceduralBlend {
+    /// Not upstream (#20158): writes this blend's net and non-support definition fields into
+    /// `d` (its two support surfaces are pushed onto the caller's iterative stack so digesting
+    /// nested blends uses no recursion). `identity` is a station-memo key only and is omitted.
+    pub(crate) fn eval_content_head(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        use crate::geom::content::Content;
+        let Self { net, def } = self;
+        let BlendDefinition {
+            supports: _,
+            sides,
+            offsets,
+            law,
+            order,
+            thumbweight,
+            leader,
+            seeds,
+            bound,
+            chamfer,
+            map_a,
+            map_b,
+            swapped,
+            identity: _,
+        } = def;
+        d.tag(0xB1E4);
+        net.content(d)?;
+        d.f64(sides[0]);
+        d.f64(sides[1]);
+        d.f64(offsets[0]);
+        d.f64(offsets[1]);
+        match law {
+            Some(c) => {
+                d.bool(true);
+                c.content(d)?;
+            }
+            None => d.bool(false),
+        }
+        d.u64(u64::from(*order));
+        d.f64(*thumbweight);
+        leader.content(d)?;
+        seeds[0].content(d)?;
+        seeds[1].content(d)?;
+        d.f64(*bound);
+        match chamfer {
+            Some(ch) => {
+                d.bool(true);
+                ch.content(d);
+            }
+            None => d.bool(false),
+        }
+        d.f64(map_a[0]);
+        d.f64(map_a[1]);
+        d.f64(map_b[0]);
+        d.f64(map_b[1]);
+        d.bool(*swapped);
+        Some(())
+    }
 }
 
 /// `sm_ReadCurve`: a curve of a definition (its type header with its dimension, then its
@@ -515,7 +620,7 @@ pub(crate) fn count_area_root(k: &Kernel) {
 
 /// `++s_lLastSerial`: a new identity.
 fn new_identity() -> Arc<DefinitionIdentity> {
-    Arc::new(DefinitionIdentity)
+    Arc::new(DefinitionIdentity::default())
 }
 
 impl ProceduralBlend {
@@ -1689,6 +1794,14 @@ pub enum BlendRef<'a> {
         /// The surface, its net.
         net: &'a Surface,
     },
+    /// A foot blend's section face ([`crate::blend::foot_blend`], a weld bead's, #15129) and
+    /// its definition.
+    FootBlend {
+        /// The definition.
+        blend: &'a crate::blend::foot_blend::FootBlendDefinition,
+        /// The surface, its net.
+        net: &'a Surface,
+    },
 }
 
 /// The definition a surface keeps beside its kind ([`Surface::procedural_blend`],
@@ -1706,6 +1819,8 @@ pub enum KeptDefinition {
     Draft(crate::offset::draft::DraftDefinition),
     /// A multi-section blend's ([`crate::sweep::section_blend`], #3140).
     SectionBlend(crate::sweep::section_blend::SectionBlendDefinition),
+    /// A foot blend's section face's ([`crate::blend::foot_blend`], a weld bead's, #15129).
+    FootBlend(Box<crate::blend::foot_blend::FootBlendDefinition>),
 }
 
 impl KeptDefinition {
@@ -1713,11 +1828,15 @@ impl KeptDefinition {
     /// under a uniform one ([`crate::surface::procedural_sweep::ProceduralSweep::follows`]);
     /// a round's, a corner's and a drafted face's always (their own transforms refuse what
     /// they cannot follow: a draft, a scale that is not uniform); a section blend's always (it
-    /// keeps the motion).
+    /// keeps the motion); a foot blend's only under a rigid one (no scale, or 1 on every
+    /// axis within rounding, [`crate::blend::foot_blend::FootBlendDefinition::follows`]): its
+    /// legs, sagitta and bound are lengths it does not scale, and a mirror turns
+    /// its sides, so a mirrored or scaled bead face is left behind as a sweep's is.
     #[must_use]
     pub fn follows(&self, scale: Option<Vec3>) -> bool {
         match self {
             Self::Sweep(_) => crate::surface::procedural_sweep::ProceduralSweep::follows(scale),
+            Self::FootBlend(_) => crate::blend::foot_blend::FootBlendDefinition::follows(scale),
             Self::Round(_) | Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => true,
         }
     }
@@ -1747,6 +1866,7 @@ impl KeptDefinition {
                 b.transform(rotate_n_move, scale);
                 Ok(())
             }
+            Self::FootBlend(b) => b.transform(rotate_n_move, scale),
         }
     }
 
@@ -1766,7 +1886,7 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.reparametrize_map(u, alpha, beta),
             Self::Sweep(s) => s.reparametrize_map(u, alpha, beta),
-            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => {}
+            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }
 
@@ -1775,7 +1895,7 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.swap_map(),
             Self::Sweep(s) => s.swap_map(),
-            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => {}
+            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }
 }
@@ -1793,6 +1913,10 @@ impl<'a> BlendRef<'a> {
                 (false, SurfaceKind::BSpline(b)) => BlendNet::Approx(b),
                 _ => BlendNet::Exact(net),
             },
+            Self::FootBlend { net, .. } => match net.kind() {
+                SurfaceKind::BSpline(b) => BlendNet::Approx(b),
+                _ => BlendNet::Exact(net),
+            },
         }
     }
 
@@ -1805,6 +1929,7 @@ impl<'a> BlendRef<'a> {
             Self::Corner { corner, .. } => corner.bound(),
             Self::Draft { draft, .. } => draft.bound(),
             Self::SectionBlend { blend, .. } => blend.bound(),
+            Self::FootBlend { blend, .. } => blend.bound(),
         }
     }
 
@@ -1815,8 +1940,9 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(p) => p.def.order,
             Self::Exact { round, .. } => round.order(),
             Self::Corner { corner, .. } => corner.order(),
-            // (a drafted face meets its neighbours where they are cut to it)
-            Self::Draft { .. } => 0,
+            // (a drafted face meets its neighbours where they are cut to it; a foot blend's
+            // section is the chord or its arc at a sagitta, order 0)
+            Self::Draft { .. } | Self::FootBlend { .. } => 0,
             // the least of the orders its two ends hold their frames to
             Self::SectionBlend { blend, .. } => {
                 let [a, b] = blend.orders();
@@ -1834,8 +1960,10 @@ impl<'a> BlendRef<'a> {
             Self::Exact { round, .. } => round.support(i),
             Self::Corner { corner, .. } => corner.support(i),
             Self::Draft { draft, .. } => (i == 0).then(|| draft.source()),
-            // (a section blend runs through its sections; it rolls on no surface)
-            Self::SectionBlend { .. } => None,
+            // (a section blend runs through its sections; it rolls on no surface. A foot
+            // blend's supports stay where the bead was made, before its motions: not the moved
+            // face's)
+            Self::SectionBlend { .. } | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1847,7 +1975,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Corner { .. }
             | Self::Draft { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1859,7 +1988,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Exact { .. }
             | Self::Draft { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1871,7 +2001,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Exact { .. }
             | Self::Corner { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1882,9 +2013,24 @@ impl<'a> BlendRef<'a> {
     ) -> Option<&'a crate::sweep::section_blend::SectionBlendDefinition> {
         match *self {
             Self::SectionBlend { blend, .. } => Some(blend),
-            Self::Procedural(_) | Self::Exact { .. } | Self::Corner { .. } | Self::Draft { .. } => {
-                None
-            }
+            Self::Procedural(_)
+            | Self::Exact { .. }
+            | Self::Corner { .. }
+            | Self::Draft { .. }
+            | Self::FootBlend { .. } => None,
+        }
+    }
+
+    /// The foot blend's definition, for a foot blend's section face (a weld bead's, #15129).
+    #[must_use]
+    pub const fn foot_blend(&self) -> Option<&'a crate::blend::foot_blend::FootBlendDefinition> {
+        match *self {
+            Self::FootBlend { blend, .. } => Some(blend),
+            Self::Procedural(_)
+            | Self::Exact { .. }
+            | Self::Corner { .. }
+            | Self::Draft { .. }
+            | Self::SectionBlend { .. } => None,
         }
     }
 
@@ -1901,6 +2047,7 @@ impl<'a> BlendRef<'a> {
             Self::Corner { corner, net } => corner.recertify(k, net),
             Self::Draft { draft, net } => draft.recertify(k, net),
             Self::SectionBlend { blend, net } => blend.recertify(net),
+            Self::FootBlend { blend, net } => blend.recertify(k, net),
         }
     }
 }
@@ -1947,7 +2094,7 @@ fn set_entry(d: &mut [Vec<Vec3>], i: usize, j: usize, v: Vec3) {
 fn pow_index(x: f64, n: usize) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let e = n as f64;
-    x.powf(e)
+    det::powf(x, e)
 }
 
 // Rounding in the chord's crease test (PROVEN). `u` is `UNIT` (2^-53), `γ_n` is
@@ -2475,7 +2622,7 @@ mod tests {
 
     #[test]
     fn the_crease_threshold_is_a_lower_bound_on_the_g1_sine() {
-        let library = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).sin();
+        let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         let lower = sin_turn_lower();
         assert!(lower < library, "{lower} {library}");
         assert!(lower > library * (1.0 - 1e-10), "{lower} {library}");
@@ -2492,9 +2639,9 @@ mod tests {
         // normals (0, 0, 1) before and (x, 0, 1) after: the largest x whose uncounted
         // bound was at most the library sine of the G1 angle skipped the split; the counted
         // bound must list it
-        let library = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).sin();
+        let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         let a = Vec3::new(0.0, 0.0, 1.0);
-        let mut x = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).tan();
+        let mut x = det::tan(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         for _ in 0..200 {
             x = down(x);
         }
