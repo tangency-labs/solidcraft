@@ -1,10 +1,13 @@
 //! The Boundary Surface dialog (#763): a loop of sketch curves becomes the loop patch, edges and
 //! curves across become a network with its continuity and operation, curves that meet end to end
-//! are one chain, and Edit Feature brings a network back as it was.
+//! are one chain, and Edit Feature brings a network back as it was. The list of a network's
+//! curves (#24168) names each curve as the command does, with a curve on a body's edges' own
+//! continuity and tangent strength, and tags the curves in the view.
+use crate::boundary_curves::{CurveSetting, chosen, sent, set};
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, Operation, kernel::Continuity};
@@ -124,4 +127,207 @@ fn curves_that_meet_are_one_chain() {
     // And it builds: the chain a1–a2 is one boundary of the patch.
     h.app.run("surface.boundary", p.clone()).unwrap();
     assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
+}
+
+/// Whether the last frame painted a text that reads `text`.
+fn painted(h: &Harness, text: &str) -> bool {
+    let mut found = false;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape {
+                found |= t.galley.text() == text;
+            }
+        });
+    }
+    found
+}
+
+fn click(h: &mut Harness, handle: &str) {
+    h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+    h.frames(2);
+}
+
+fn shown(handle: &str) -> bool {
+    crate::scenario::handle_at(handle).is_some()
+}
+
+/// Two flat sheets side by side in the plane y = 0, each a line of the sketch "Pair" extruded 10
+/// up: the right edge of the first (x = 10) faces the left edge of the second (x = 20), and the
+/// surface between them is flat whatever the continuity at either edge.
+fn two_sheets(h: &mut Harness) -> (Sel, Sel) {
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Pair"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 0], [10, 0]],"ids":["a"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20, 0], [30, 0]],"ids":["b"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    for id in ["a", "b"] {
+        h.app.run("surface.extrude", json!({"sketch":"Pair","curves":[id],"distance":10})).unwrap();
+    }
+    let edge = |h: &Harness, x: f64| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, 0.0, 5.0)).unwrap();
+    (edge(h, 10.0), edge(h, 20.0))
+}
+
+fn body_of(x: &Sel) -> String {
+    match x {
+        Sel::Edge { body, .. } => body.clone(),
+        x => panic!("{x:?}"),
+    }
+}
+
+/// The open list shows a row per curve, named as the command's messages name it: a chain of two
+/// edges is one row (U1) with its own continuity and strength, a sketch curve a row without
+/// controls, and each curve's name is a tag in the view while a list is open. A row's remove
+/// button takes its whole curve out.
+#[test]
+fn the_list_shows_a_named_row_per_curve_and_tags_the_curves() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Ell"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 0], [10, 0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10, 0], [10, 10]],"ids":["l2"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch":"Ell","curves":["l1", "l2"],"distance":10})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Top"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 20], [10, 20]],"ids":["t"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 30], [0, 40]],"ids":["c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let top = |x: f64, y: f64| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, 10.0)).unwrap();
+    let (e1, e2) = (top(5.0, 0.0), top(10.0, 5.0));
+    let body = body_of(&e1);
+    assert_eq!(body_of(&e2), body);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.boundary"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.preview_enabled = false;
+    let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
+    d.inputs[0].items = vec![e1.clone(), line("t"), e2.clone()];
+    d.inputs[1].items = vec![line("c")];
+    h.frames(2);
+    assert!(!shown("dialog:list:Curves:U1:remove") && crate::scenario::rect_of("viewport:curve_tag:U1").is_none(), "the list starts folded");
+
+    click(&mut h, "dialog:list_toggle:Curves");
+    assert!(shown("dialog:list:Curves:U1:remove") && shown("dialog:list:Curves:U2:remove"));
+    assert!(!shown("dialog:list:Curves:U3:remove"), "two edges that meet are one curve");
+    assert!(painted(&h, &format!("U1  {body}, 2 edges")), "the chain's row");
+    assert!(painted(&h, "U2  Top t"), "the sketch curve's row");
+    // The edge curve has its continuity and (Tangent, the row's) its strength; the sketch curve none.
+    assert!(shown("dialog:U1 continuity") && shown("dialog:U1 tangent strength"));
+    assert!(!shown("dialog:U2 continuity") && !shown("dialog:U2 tangent strength"));
+    // Every curve of the network is tagged, the other input's too.
+    for name in ["U1", "U2", "V1"] {
+        assert!(crate::scenario::rect_of(&format!("viewport:curve_tag:{name}")).is_some(), "{name}'s tag");
+        assert!(painted(&h, name), "{name}'s tag text");
+    }
+    assert!(crate::scenario::rect_of("viewport:curve_tag:V2").is_none());
+
+    // Its remove button takes both edges of U1 out; the sketch curve is U1 now.
+    click(&mut h, "dialog:list:Curves:U1:remove");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![line("t")]);
+    assert!(painted(&h, "U1  Top t") && !shown("dialog:list:Curves:U2:remove"));
+
+    // Folded, the list and the tags are gone.
+    click(&mut h, "dialog:list_toggle:Curves");
+    assert!(!shown("dialog:list:Curves:U1:remove") && crate::scenario::rect_of("viewport:curve_tag:U1").is_none());
+}
+
+/// One edge curve set to Position in its row while the other keeps the Continuity row's Tangent,
+/// with a tangent strength typed for it: the command and the feature have both, and Edit Feature
+/// brings each curve's own back. Position shows no strength.
+#[test]
+fn each_edge_curve_keeps_its_own_continuity_and_strength_through_an_edit() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.boundary"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![a.clone(), b.clone()];
+    h.frames(2);
+    click(&mut h, "dialog:list_toggle:Curves");
+    assert!(shown("dialog:U1 tangent strength") && shown("dialog:U2 tangent strength"), "Tangent from the Continuity row");
+    click(&mut h, "dialog:U1 continuity");
+    click(&mut h, "dialog:U1 continuity:ui.continuity_position");
+    assert!(!shown("dialog:U1 tangent strength"), "no strength at Position");
+    click(&mut h, "dialog:U2 tangent strength");
+    h.step(&json!({"text": "0.5"})).unwrap();
+    h.frames(2);
+    let u = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::Surface(k) = &d.kind else { panic!("{:?}", d.kind) };
+        crate::dialogs_surface::commands(&h.app, k, &d.inputs, &d.extra).unwrap()[0].1["u"].clone()
+    };
+    let want = json!([
+        {"body": body_of(&a), "edges": [[10.0, 0.0, 5.0]]},
+        {"body": body_of(&b), "edges": [[20.0, 0.0, 5.0]], "continuity": "g1", "strength": "0.5"},
+    ]);
+    assert_eq!(u(&h), want);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let saved = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceNetwork { u, .. } => {
+            u.iter().map(|c| (c.continuity, c.strength.as_ref().map(|e| e.as_str().to_string()))).collect::<Vec<_>>()
+        }
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(saved(&h), vec![(Continuity::G0, None), (Continuity::G1, Some("0.5".to_string()))]);
+
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    // The Continuity row shows the first edge curve's (U1's Position); U2 keeps its own Tangent.
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G0, .. })));
+    assert_eq!(u(&h), want, "each curve's own is back");
+    click(&mut h, "dialog:list_toggle:Curves");
+    assert!(!shown("dialog:U1 tangent strength") && shown("dialog:U2 tangent strength"));
+    ok(&mut h);
+    assert_eq!(saved(&h), vec![(Continuity::G0, None), (Continuity::G1, Some("0.5".to_string()))]);
+}
+
+/// The Continuity row sets every edge curve but one whose own was chosen in the list: that one
+/// keeps it when the row changes, until the row's value is chosen for it. A strength of 1 and a
+/// strength at Position are not sent.
+#[test]
+fn the_continuity_row_leaves_a_curve_its_own() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    let (_, mut inputs) = crate::dialogs_surface::start(&h.app, "surface.boundary").unwrap();
+    inputs[0].items = vec![a.clone(), b.clone()];
+    let u = |global: Continuity, curves: &[CurveSetting]| -> Vec<Value> {
+        let k = Surf::Boundary { continuity: global, join: false, curves: curves.to_vec() };
+        let p = &crate::dialogs_surface::commands(&h.app, &k, &inputs, &Map::new()).unwrap()[0].1;
+        p["u"].as_array().unwrap().iter().map(|c| json!([c.get("continuity"), c.get("strength")])).collect()
+    };
+    let mut curves = Vec::new();
+    set(&mut curves, 0, &[&a], chosen(Continuity::G0, Continuity::G1), String::new());
+    assert_eq!(u(Continuity::G1, &curves), [json!([null, null]), json!(["g1", null])]);
+    assert_eq!(u(Continuity::G2, &curves), [json!([null, null]), json!(["g2", null])], "U1 keeps its Position");
+    set(&mut curves, 0, &[&a], chosen(Continuity::G2, Continuity::G2), String::new());
+    assert!(curves.is_empty(), "the row's value for U1: it follows the row again");
+    assert_eq!(u(Continuity::G1, &curves), [json!(["g1", null]), json!(["g1", null])]);
+    set(&mut curves, 0, &[&b], None, "1".into());
+    assert_eq!(u(Continuity::G1, &curves), [json!(["g1", null]), json!(["g1", null])], "1 is not sent");
+    set(&mut curves, 0, &[&b], None, "k/2".into());
+    assert_eq!(u(Continuity::G1, &curves)[1], json!(["g1", "k/2"]), "an expression is sent as typed");
+    assert_eq!(u(Continuity::G0, &curves)[1], json!([null, null]), "no strength at Position");
+}
+
+/// What a curve's row set is kept on each of its picks, so it stays with the curve when an edge
+/// joins it or one is taken out; curves joined by a new edge take the first one's.
+#[test]
+fn a_curve_keeps_its_setting_as_its_picks_change() {
+    let edge = |x: f64| Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(x, 0.0, 0.0) };
+    let (e1, e2, e3) = (edge(1.0), edge(2.0), edge(3.0));
+    let mut curves = Vec::new();
+    set(&mut curves, 0, &[&e1, &e2], Some(Continuity::G2), "0.5".into());
+    let strength = |curves: &[CurveSetting], picks: &[&Sel]| sent(curves, Continuity::G1, 0, picks);
+    assert_eq!(strength(&curves, &[&e2]), (Continuity::G2, Some("0.5".into())), "e1 taken out");
+    assert_eq!(strength(&curves, &[&e2, &e3]), (Continuity::G2, Some("0.5".into())), "e3 joins");
+    assert_eq!(strength(&curves, &[&e3]), (Continuity::G1, None), "another curve");
+    assert_eq!(sent(&curves, Continuity::G1, 1, &[&e1]), (Continuity::G1, None), "the same edge across");
+    set(&mut curves, 0, &[&e3], None, "2".into());
+    assert_eq!(strength(&curves, &[&e1, &e3]), (Continuity::G2, Some("0.5".into())), "joined: the first curve's");
+}
+
+/// The pieces of a curve, in any order and either way round, run end to end for its tag.
+#[test]
+fn a_curves_pieces_join_end_to_end_for_its_tag() {
+    let p = |x: f64| Vec3::new(x, 0.0, 0.0);
+    let line = crate::boundary_curves::joined(vec![vec![p(1.0), p(2.0)], vec![p(3.0), p(2.0)], vec![p(1.0), p(0.0)]]);
+    assert_eq!((line.first().copied(), line.last().copied()), (Some(p(0.0)), Some(p(3.0))), "{line:?}");
+    assert_eq!(crate::selection::polyline_mid(&line), p(1.5));
 }
