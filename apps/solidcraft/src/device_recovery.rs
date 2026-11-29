@@ -15,7 +15,6 @@ use solidcraft_window_gpu::recovery::{AfterLoss, DeviceReset, after_loss};
 /// What a new device's setup needs, as the start had it (`gpu_setup`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs {
-    pub saved_samples: Option<u16>,
     pub safe: bool,
     pub cpu_renderer: bool,
 }
