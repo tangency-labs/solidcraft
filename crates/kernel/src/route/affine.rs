@@ -205,9 +205,11 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-/// The least turn taking direction `from` onto `to`: the axis it turns about, `from` × `to` (of no
-/// length when they are parallel or either has none), and its angle, 0 to pi.
-pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite the axis is one square to
+/// `from`, so a half turn about it reverses `from`. `None` when either has no length or a number
+/// not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.turn_between(from, to),
     }

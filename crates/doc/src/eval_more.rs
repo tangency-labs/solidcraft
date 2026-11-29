@@ -219,10 +219,10 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
         // bodies turn the least way onto the axis, and `flip` turns them over from there.
         let meet = coaxial.and_then(|_| affine::same_sense(b.into(), a.into())).map_or(b * -1.0, Vec3::from);
         let want = if *flip { meet * -1.0 } else { meet };
-        let (axis, ang) = affine::turn_between(a.into(), want.into());
-        let axis = unit(axis.into()).unwrap_or_else(|| a.any_perp());
-        if ang.abs() > 1e-12 {
-            m = rotation(from, axis, ang);
+        if let Some((axis, ang)) = affine::turn_between(a.into(), want.into())
+            && ang.abs() > 1e-12
+        {
+            m = rotation(from, axis.into(), ang);
         }
     }
     // Onto a plane the point goes straight along the plane's normal (nothing slides

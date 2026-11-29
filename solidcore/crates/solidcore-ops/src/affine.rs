@@ -660,12 +660,33 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     Some([d.x, d.y, d.z])
 }
 
-/// The least turn taking direction `from` onto `to`: the axis it turns about, `from` × `to` (of no
-/// length when they are parallel or either has none), and its angle, 0 to pi.
-pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite (the cross product no longer
+/// than 1e-9) the axis is one square to `from`, so a half turn about it reverses `from`. `None`
+/// when either has no length or a number not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+    if !finite(&from) || !finite(&to) {
+        return None;
+    }
     let (a, b) = (vec3(from), vec3(to));
-    let axis = a.cross(b);
-    ([axis.x, axis.y, axis.z], axis.length().atan2(a.dot(b)))
+    if a.length() == 0.0 || b.length() == 0.0 {
+        return None;
+    }
+    let unit = |v: Vec3| {
+        let l = v.length();
+        (l > 1e-9 && l.is_finite()).then(|| [v.x / l, v.y / l, v.z / l])
+    };
+    let cross = a.cross(b);
+    let angle = cross.length().atan2(a.dot(b));
+    let square = || {
+        let k = if a.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        unit(a.cross(k)).unwrap_or([0.0, 0.0, 1.0])
+    };
+    Some((unit(cross).unwrap_or_else(square), angle))
 }
 
 /// Express a planar point in units of an axis-aligned chord, with its nose at x = 0, through the
@@ -813,15 +834,28 @@ mod tests {
 
     #[test]
     fn the_least_turn_between_two_directions_is_about_their_cross_product() {
-        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
-        assert_eq!(axis, [0.0, 0.0, 2.0]);
+        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        assert_eq!(axis, [0.0, 0.0, 1.0]);
         assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
-        let (axis, angle) = turn_between([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
-        assert_eq!((axis, angle), ([0.0; 3], std::f64::consts::PI));
         assert_eq!(
             turn_between([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
-            ([0.0; 3], 0.0)
+            Some(([0.0, 0.0, -1.0], 0.0))
         );
+        // Opposite, also with rounding noise off the axes: a half turn about an axis square to
+        // `from`, which takes `from` onto `to`.
+        let n = 14f64.sqrt();
+        let from = [1.0 / n, 2.0 / n, 3.0 / n];
+        let to = [-(1.0 / 14f64) * n, -2.0 / n, -(3.0 * n) / 14.0];
+        let (axis, angle) = turn_between(from, to).unwrap();
+        assert!((angle - std::f64::consts::PI).abs() < 1e-7, "{angle}");
+        let along = axis[0] * from[0] + axis[1] * from[1] + axis[2] * from[2];
+        let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        assert!(
+            along.abs() < 1e-12 && (length - 1.0).abs() < 1e-12,
+            "{axis:?}"
+        );
+        assert_eq!(turn_between([0.0; 3], [0.0, 1.0, 0.0]), None);
+        assert_eq!(turn_between([0.0, 1.0, 0.0], [f64::NAN, 0.0, 0.0]), None);
     }
 
     #[test]

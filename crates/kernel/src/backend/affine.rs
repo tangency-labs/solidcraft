@@ -129,7 +129,7 @@ impl Affine for Solidcore {
         ops::same_sense(direction, like)
     }
 
-    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
         ops::turn_between(from, to)
     }
 

@@ -116,9 +116,11 @@ pub trait Affine: Backend {
     /// `direction`, reversed when it points more than a right angle away from `like`. `None`
     /// when either has no length or a number not finite.
     fn same_sense(&self, direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]>;
-    /// The least turn taking direction `from` onto `to`: the axis it turns about, `from` × `to`
-    /// (of no length when they are parallel or either has none), and its angle, 0 to pi.
-    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64);
+    /// The least turn taking direction `from` onto `to`: the unit axis it turns about, along
+    /// `from` × `to`, and its angle, 0 to pi. Where they are parallel or opposite the axis is one
+    /// square to `from`, so a half turn about it reverses `from`. `None` when either has no length
+    /// or a number not finite.
+    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)>;
     /// The corners (bottom-left, bottom-right, top-right, top-left) of a parallelogram on a plane:
     /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
     /// `aspect` (height over width) times as high as wide. `None` for no area.
