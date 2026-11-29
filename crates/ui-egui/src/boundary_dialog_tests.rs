@@ -326,6 +326,33 @@ fn a_curve_keeps_its_setting_as_its_picks_change() {
     assert_eq!(strength(&curves, &[&e4, &e3]), (Continuity::G1, Some("2".into())), "joined to a plain curve picked first: the other's");
 }
 
+/// An edge that joins a curve takes the curve's setting, so the curve keeps it when the edge it
+/// was set on is taken out (#24168 review): U1 is the L's first top edge with a strength of 2,
+/// its second edge joins it, and with the first taken out the curve still has 2.
+#[test]
+fn a_curve_keeps_its_setting_when_the_edge_it_was_set_on_goes() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Ell"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 0], [10, 0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10, 0], [10, 10]],"ids":["l2"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch":"Ell","curves":["l1", "l2"],"distance":10})).unwrap();
+    let top = |x: f64, y: f64| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, 10.0)).unwrap();
+    let (e1, e2) = (top(5.0, 0.0), top(10.0, 5.0));
+    started(&mut h, vec![e1.clone()], vec![]);
+    click(&mut h, "dialog:list_toggle:Curves");
+    click(&mut h, "dialog:U1 tangent strength");
+    h.step(&json!({"text": "2"})).unwrap();
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(e2.clone());
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items.retain(|x| *x != e1);
+    h.frames(2);
+    let u = sent_list(&h, "u");
+    assert_eq!(u.as_array().map(Vec::len), Some(1), "{u}");
+    assert_eq!((&u[0]["continuity"], &u[0]["strength"]), (&json!("g1"), &json!("2")), "{u}");
+}
+
 /// Whether the last frame painted a text that starts with `text`.
 fn painted_starting(h: &Harness, text: &str) -> bool {
     let mut found = false;

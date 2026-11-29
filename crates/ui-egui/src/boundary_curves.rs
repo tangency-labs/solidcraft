@@ -6,8 +6,9 @@
 //!
 //! What a curve's row sets is kept for each of its picks (its input, its body and the pick's
 //! point), and a curve reads the setting of its earliest pick (in the order picked) that has
-//! one. So a curve keeps its values when another edge joins it or one of its edges is taken
-//! out, and both halves of a curve split by a removed edge keep them. Two curves joined by a new
+//! one. A pick that joins a curve is given the setting the curve reads ([`spread`]). So a curve
+//! keeps its values when another edge joins it or one of its edges is taken out, the edge it
+//! read them from too, and both halves of a curve split by a removed edge keep them. Two curves joined by a new
 //! edge take the setting of the one picked first; when that one has none, the other's. Curves
 //! are numbered in the order first picked too, so the merged curve takes the setting of the
 //! lower-numbered curve that had one.
@@ -161,12 +162,49 @@ pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> b
         crate::dialogs::input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, i..i + 1);
         enter |= rows(app, d, ui, i);
     }
-    // A pick that is gone takes what was set on it along.
+    // A pick that joins a curve takes the setting the curve reads, so the curve keeps it when
+    // the pick it was read from is taken out. Then a pick that is gone takes what was set on it
+    // along.
+    let ctx = ui.ctx().clone();
+    let s = &app.session;
+    let has_settings = matches!(&d.kind, Kind::Surface(Surf::Boundary { curves, .. }) if !curves.is_empty());
+    let joined: Vec<(usize, Vec<Sel>)> = if has_settings {
+        (0..d.inputs.len().min(2))
+            .filter(|&i| lists_curves(&ctx, s, &d.kind, &d.inputs, i))
+            .flat_map(|i| {
+                let picks = items(&d.inputs, i);
+                curves(&ctx, s, &d.inputs, i)
+                    .into_iter()
+                    .map(|c| (i, c.picks.iter().filter_map(|k| picks.get(*k).cloned()).collect()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let inputs = &d.inputs;
     if let Kind::Surface(Surf::Boundary { curves, .. }) = &mut d.kind {
+        for (i, picks) in &joined {
+            spread(curves, *i, &picks.iter().collect::<Vec<_>>());
+        }
         curves.retain(|s| items(inputs, s.input).iter().any(|x| s.holds(s.input, x)));
     }
     enter
+}
+
+/// The setting a curve made of `picks` (of input `input`) reads, put on each of its edge picks
+/// that has none: a pick that joined it keeps it when the others are taken out. A curve with no
+/// setting, and every pick that has one, is left as it is, so what the curve reads does not
+/// change.
+pub(crate) fn spread(settings: &mut Vec<CurveSetting>, input: usize, picks: &[&Sel]) {
+    let Some(own) = setting(settings, input, picks).cloned() else { return };
+    for x in picks {
+        if let Sel::Edge { body, point, .. } = x
+            && !settings.iter().any(|s| s.holds(input, x))
+        {
+            settings.push(CurveSetting { body: body.clone(), point: *point, ..own.clone() });
+        }
+    }
 }
 
 /// Input `i`'s open list: a row per curve with its remove button and, under a curve on a body's
