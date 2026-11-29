@@ -5112,3 +5112,200 @@ fn a_hole_by_its_faces_edge_shells_to_its_closed_form() {
     let want = 60000.0 - PI * 2.4 * 2.4 * 10.0 - cavity;
     shells_to(&b, &[], 1.0, want, "hole 0.00001 from the edge");
 }
+
+/// The ball of radius 5 about the origin less the cylinder of radius 3 along z (a napkin ring),
+/// grown by `distance` with rounded convex edges and merged, as SolidCraft #23493 calls it.
+fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
+    use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let counts = ring.counts().unwrap();
+    let grown = session::with_body("SmApiOffsetBrepFull", &ring, |k, b| {
+        let expect = crate::body::Expect::of(k, b)?;
+        let options = OffsetOptions {
+            distance,
+            extend_convex_edges: false,
+            merge_results: true,
+        };
+        match offset_brep_simple(k, b, options) {
+            Ok(made) => super::replace(k, b, made, expect),
+            Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+        }
+    })
+    .and_then(|r| r);
+    (ring, counts, grown)
+}
+
+/// The largest tolerance of `b`'s faces, edges and vertices: how far each of its faces and
+/// edges may lie from where its geometry puts it.
+fn largest_tolerance(b: &Body) -> f64 {
+    use solidcore::topology::{edge, face, vertex};
+    let all = session::read_body("tolerances", b, |_, b| {
+        let mut out = Vec::new();
+        for &f in b.face_list() {
+            out.push(face::p2::tolerance(b, f)?);
+        }
+        for &e in b.edge_list() {
+            out.push(edge::tolerance(b, e)?);
+        }
+        for &v in b.vertex_list() {
+            out.push(vertex::tolerance(b, v)?);
+        }
+        Ok(out)
+    })
+    .unwrap();
+    all.into_iter().fold(b.tolerance().unwrap(), f64::max)
+}
+
+/// SolidCraft #23493 (B1): the napkin ring grown by 1. Its rims are the circles of radius 3 at
+/// z = +-4, and the tube of radius 1 about each is part of a ring torus (1 < 3), which cannot
+/// fold, so the offset builds. The ring is revolved about z, and a point's nearest point of it
+/// lies in its own meridian half-plane, so the grown ring is the solid revolved from the
+/// meridian section S = {r >= 3, r^2 + z^2 <= 25} grown by the disc of radius 1: S, the band
+/// 2 <= r <= 3 along the hole, the band 5 <= rho <= 6 along the ball (rho^2 = r^2 + z^2,
+/// |z| <= rho 4/5), and at each rim (3, +-4) the sector of the unit disc between the two
+/// outward normals (-1, 0) and (3, +-4) / 5, the angle pi - t0 with t0 = atan(4 / 3). By Pappus
+/// the volume is 2 pi M, M the section's first moment about the axis: 128/3 (S) + 20 (hole
+/// band, 8 (3^2 - 2^2) / 2) + 728/15 (ball band, (6^3 - 5^3) / 3 2 sin t0) + 2 (3/2 (pi - t0) -
+/// 4/15) (sectors) = 332/3 + 3 (pi - t0). Each face's area is 2 pi times its meridian arc's
+/// first moment:
+/// - the ball's, the sphere of radius 6 for |z| <= 4.8: 2 pi 6 9.6;
+/// - the hole's, the cylinder of radius 2 for |z| <= 4: 2 pi 2 8;
+/// - each rim's tube, the arc of radius 1 about (3, +-4) from (2, +-4) to (3.6, +-4.8):
+///   2 pi (3 (pi - t0) - 4/5).
+///
+/// Each area is measured within its relative accuracy, and each face lies within `e`, the
+/// body's largest tolerance, of its exact surface, so to first order in `e` its area is within
+/// `e (L + |2H| A)`: `L` the length of its boundary between two faces (a seam moves both sides
+/// alike), `|2H|` a bound of twice its mean curvature (1/3 on the sphere of radius 6, 1/2 on
+/// the cylinder of radius 2, 1 + 1/2 on a tube, whose principal curvatures are 1 and
+/// cos(phi) / (3 + cos(phi)), at most 1/2 in size). The volume is within `e` times the area.
+///
+/// Topology: each face of the ring (the sphere's and the cylinder's, each with its seam) is
+/// moved onto its offset, and each rim gets a tube between them, also with its seam: 4 faces,
+/// 8 edges (the 4 circles between the faces and the 4 seams) and 4 vertices (one on each
+/// circle, where the seams meet it); V - E + F = 0, as for any closed surface of genus 1.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_napkin_ring_grows_by_its_rims_ring_tori() {
+    all_fixes();
+    let (grown, ring_counts, made) = grown_napkin_ring(1.0);
+    made.unwrap();
+    assert_eq!(ring_counts, [2, 4, 2]);
+    assert_eq!(grown.counts().unwrap(), [4, 8, 4]);
+    assert!(grown.is_manifold_solid().unwrap());
+    assert_eq!(grown.solid_count().unwrap(), 1);
+    grown.check_solid().unwrap();
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let e = largest_tolerance(&grown);
+    let turn = PI - det::atan2(4.0, 3.0);
+    let tube = 2.0 * PI * (3.0 * turn - 0.8);
+    let (wide, narrow) = (2.0 * PI * 3.6, 2.0 * PI * 2.0);
+    let o = order(&grown);
+    // each face by its box: the sphere reaches r = 6, the cylinder stays within r = 2 and
+    // |z| = 4, each tube between z = 4 and 5 on its side
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let faces: [(&str, usize, f64, f64, f64); 4] = [
+        (
+            "sphere",
+            face(&grown, &o, |bx| near(bx.max().x, 6.0)),
+            2.0 * PI * 6.0 * 9.6,
+            2.0 * wide,
+            1.0 / 3.0,
+        ),
+        (
+            "cylinder",
+            face(&grown, &o, |bx| {
+                near(bx.max().x, 2.0) && near(bx.max().z, 4.0)
+            }),
+            2.0 * PI * 2.0 * 8.0,
+            2.0 * narrow,
+            0.5,
+        ),
+        (
+            "upper tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, 4.0) && near(bx.max().z, 5.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+        (
+            "lower tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, -5.0) && near(bx.max().z, -4.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+    ];
+    let mut seen: Vec<usize> = faces.iter().map(|f| f.1).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 4, "four different faces");
+    let mut want_area = 0.0;
+    for (name, at, want, boundary, curved) in faces {
+        let measured = grown.face_area(&o, at, 1e-8).unwrap();
+        let bound = 1e-8 * want + e * (boundary + curved * want);
+        assert!(
+            (measured - want).abs() <= bound,
+            "{name}: {measured} vs {want} within {bound} (e {e})"
+        );
+        want_area += want;
+    }
+    let want_volume = 2.0 * PI * (332.0 / 3.0 + 3.0 * turn);
+    let measured = volume(&grown);
+    let bound = 1e-8 * want_volume + e * want_area;
+    assert!(
+        (measured - want_volume).abs() <= bound,
+        "volume {measured} vs {want_volume} within {bound} (e {e})"
+    );
+}
+
+/// The certificate itself on the napkin ring's rims (#23493): the tube of radius `d` faces the
+/// arc of normals from the hole's, toward the axis, to the ball's, and the rim's curvature
+/// vector points at the axis with length 1/3, so `max u . k` over the arc is 1/3: the tube is
+/// regular below `d = 3` and folds past it. At 2.9 it is proved regular from `d |k| < 1` alone;
+/// at 3.5 it folds, so it is never proved regular (whether the loose normals let the fold be
+/// proved or leave it not certified).
+#[test]
+fn the_napkin_rings_rim_tubes_are_regular_short_of_its_radius_only() {
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (d, regular) in [(2.9, true), (3.5, false)] {
+        let verdicts = session::with_body("tube_regularity", &ring, |k, b| {
+            let mut out = Vec::new();
+            for e in b.edge_list().to_vec() {
+                let Some(eu) = eu1::primary_edgeuse(b, e)? else {
+                    continue;
+                };
+                let Some(other) = eu1::radial(b, eu)? else {
+                    continue;
+                };
+                // a rim is between the two faces; a seam has one face on both sides
+                if eu1::face(b, eu)? != eu1::face(b, other)? {
+                    out.push(tube_regularity(k, b, eu, d, true)?);
+                }
+            }
+            Ok(Some(out))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(verdicts.len(), 2, "the two rims");
+        for v in verdicts {
+            assert_eq!(v == TubeRegularity::Regular, regular, "d {d}: {v:?}");
+        }
+    }
+}
