@@ -1724,6 +1724,7 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
@@ -1759,13 +1760,15 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
     /// [`Surface::global_line_intersect_in`] (no `context`) or
     /// [`Surface::global_line_intersect_with_context`], the solve running in `modes`
     /// (`None`: the surface cache's own, [`SolveModes::of`]). The caller's cache keeps
-    /// its flags.
+    /// its flags. `operand_interval` carries the original segment ends through any
+    /// clipping of `line_interval` by the plane's dispatch.
     ///
     /// # Errors
     ///
@@ -1784,6 +1787,7 @@ impl Surface {
         line_interval: Option<&Extent1d>,
         fire_ray: bool,
         distance_tolerance: f64,
+        operand_interval: Option<Extent1d>,
     ) -> Result<SolutionArray<O>> {
         let source = match cache {
             Some(cache) => LineCacheSource::Caller(cache),
@@ -1812,6 +1816,7 @@ impl Surface {
                         Some(sub_interval),
                         fire_ray,
                         distance_tolerance,
+                        operand_interval,
                     )
                 },
             ),
@@ -1837,6 +1842,7 @@ impl Surface {
                         Some(sub_interval),
                         fire_ray,
                         distance_tolerance,
+                        operand_interval,
                     )
                 },
             ),
@@ -1852,6 +1858,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                operand_interval,
             ),
         }
     }
@@ -1930,6 +1937,7 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
@@ -2042,6 +2050,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                None,
             ),
         }
     }
@@ -2094,6 +2103,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                None,
             ),
         }
     }
@@ -2114,6 +2124,7 @@ impl Surface {
         line_interval: Option<&Extent1d>,
         fire_ray: bool,
         distance_tolerance: f64,
+        operand_interval: Option<Extent1d>,
     ) -> Result<SolutionArray<O>> {
         // check input - LineVector must be NonZero
         // (`SER(SM_ERR_INVALID_INPUT)`: the exact status, which callers may ignore)
@@ -2278,7 +2289,9 @@ impl Surface {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => None,
         };
-        let mut gs = super::p10::CertifiedLsi::new(gs, net, line_passes);
+        let scaled_operand =
+            operand_interval.map(|i| Extent1d::from_min_max(i.min() * scale, i.max() * scale));
+        let mut gs = super::p10::CertifiedLsi::new(gs, net, line_passes, scaled_operand);
 
         // traverse curve and surface sub-division trees
         // for each sub-division leaf pair that has intersecting boundaries
@@ -2892,6 +2905,10 @@ impl Surface {
                     ));
                 };
                 let line_point = p0 - interval.min() * d1;
+                let operand_interval = context
+                    .as_deref()
+                    .zip(curve_handle)
+                    .and_then(|(context, curve)| context.line_operand_interval(curve));
 
                 // pass call to global surface/line intersect
                 let mut sols = self.global_line_intersect_under(
@@ -2906,6 +2923,7 @@ impl Surface {
                     Some(interval),
                     false,
                     distance_tolerance,
+                    operand_interval,
                 )?;
 
                 // for every solution set the object values

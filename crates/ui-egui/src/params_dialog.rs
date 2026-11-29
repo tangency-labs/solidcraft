@@ -477,7 +477,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
     let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    let shown = panel.window(ctx).show(ctx, |ui| {
+    panel.window(ctx).show(ctx, |ui| {
         outcome = panel.feature_with_left(
             ui,
             ui_kit::FeatureOptions {
@@ -520,7 +520,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             apply_held(app, &mut d, &all);
         }
     }
-    SIZE.apply(ctx, resize, shown.as_ref().map(|r| r.response.rect), panel.last_body_height(ctx), viewport);
+    SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
     // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
     // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
@@ -2113,6 +2113,21 @@ mod tests {
         assert_eq!(order, [STAR, NAME, EXPRESSION, VALUE, ACTIONS]);
         let out = redesign::project_output(ui_kit::GridOutput { editing: Some(("width".into(), 2, "30".into())), ..Default::default() }, order);
         assert_eq!(out.editing.unwrap().1, EXPRESSION);
+    }
+
+    #[test]
+    fn active_form_refuses_parameters_without_queuing_a_hidden_dialog() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
+        h.app.start("parameters.change");
+        assert!(h.app.params.is_none());
+        let (message, _, error) = h.app.status.as_ref().unwrap();
+        assert!(*error);
+        assert_eq!(message, h.app.tr("forms.context.finish_before_parameters"));
+        h.app.run("form.prototype.close", json!({})).unwrap();
+        assert!(h.app.params.is_none());
+        h.app.start("parameters.change");
+        assert!(h.app.params.is_some());
     }
 
     #[test]

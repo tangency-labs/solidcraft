@@ -44,6 +44,13 @@
 //!   the vertex and edge passes have taken, or passed over where an edge's loose box lay
 //!   inside. Upstream solves it, and with it each of the face's edges again. A failure
 //!   only that second solve of an edge would meet is not met.
+//! - **Cone and cylinder faces.** Nor does it solve the tight box of a cone or cylinder
+//!   face whose edges all have curves: such a face's box is its vertices, its edges' boxes
+//!   and the cone's candidate points that classify inside it (#22664), and only those
+//!   points are tested, against the box so far (`query::face::p3::cone_face_into_brep_box`).
+//!   The face's levels along the axis are read from its edges' loose boxes, which give the
+//!   same level for a rim square to the axis. Upstream solves the face's surface, and with
+//!   it each of the face's edges again.
 //! - **Passed-on statuses.** Upstream [`calculate_tight_bounding_box`] ignores the
 //!   statuses of the edge and face boxes and keeps what a failed call leaves. As the
 //!   fork does (60a8a51), the four statuses are passed on instead.
@@ -260,8 +267,9 @@ pub fn calculate_bounding_box<'a>(
 /// `SmBrep::CalculateTightBoundingBox`: the union of the vertex points, then of the
 /// tight box of every edge and face whose loose box is not already inside the box so
 /// far (the locked box is not used, nothing is expanded). A planar face with an edge
-/// curve is not solved: the vertex and edge passes have taken its box (see the module's
-/// deviations). The statuses of the edge and face boxes are ignored (also there).
+/// curve is not solved: the vertex and edge passes have taken its box; nor is a cone or
+/// cylinder face whose edges all have curves, beyond its cone's candidate points (see the
+/// module's deviations). The statuses of the edge and face boxes are ignored (also there).
 ///
 /// # Errors
 ///
@@ -309,6 +317,12 @@ pub fn calculate_tight_bounding_box<'a>(
         // Not upstream: a planar face's box is its vertices' and edges', which the box has
         // already, and solving it would solve each of its curved edges again.
         if qf3::adds_nothing_to_brep_box(k, lb.get(), f)? {
+            continue;
+        }
+        // Not upstream: a cone or cylinder face adds to the box only its cone's candidate
+        // points that classify inside it; its edges' boxes are in the box already, and
+        // solving the face would solve each of its edges again (#23166's hole walls).
+        if qf3::cone_face_into_brep_box(k, &mut lb, f, &mut brep_bbox)? {
             continue;
         }
         qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
@@ -2413,6 +2427,70 @@ mod tests {
         }
     }
 
+    /// At each latitude and longitude, the ray passes the centre at distance `offset`
+    /// and at ray parameter 20. Its squared distance to the centre is therefore
+    /// `offset² + (t - 20)²`, including when the ray lies in the seam plane.
+    fn check_sphere_silhouette_hits(inset: f64, expected: &[f64]) {
+        let mut k = Kernel::default();
+        for latitude in [0.0_f64, 45.0] {
+            let (sin_lat, cos_lat) = det::sin_cos(latitude.to_radians());
+            for longitude in [0.0_f64, 30.0, 90.0, 200.0] {
+                let mut ball =
+                    crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 2.0)
+                        .unwrap();
+                let (sin_lon, cos_lon) = det::sin_cos(longitude.to_radians());
+                let radial = Vec3::new(cos_lon, sin_lon, 0.0);
+                let axis = Vec3::new(0.0, 0.0, 1.0);
+                let foot = (cos_lat * radial + sin_lat * axis) * (2.0 - inset);
+                let direction = -sin_lat * radial + cos_lat * axis;
+                let ray = Ray::new(foot - 20.0 * direction, direction).unwrap();
+                let hits = face_hits(&k, &mut ball, ray).unwrap();
+                let case = (inset, latitude, longitude);
+                assert_eq!(hits.len(), expected.len(), "{case:?}: {hits:?}");
+                for (hit, distance) in hits.iter().zip(expected) {
+                    assert!((hit.distance - distance).abs() < 1e-9, "{case:?}: {hits:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ray_just_inside_a_sphere_silhouette_crosses_twice_on_and_off_the_seam() {
+        for inset in [1e-7, 1e-6] {
+            let half = (inset * (4.0_f64 - inset)).sqrt();
+            check_sphere_silhouette_hits(inset, &[20.0 - half, 20.0 + half]);
+        }
+    }
+
+    #[test]
+    fn a_tangent_ray_touches_a_sphere_once_on_and_off_the_seam() {
+        check_sphere_silhouette_hits(0.0, &[20.0]);
+    }
+
+    #[test]
+    fn a_sphere_ray_keeps_a_graze_or_origin_contact_within_the_zone_tolerance() {
+        let mut k = Kernel::default();
+        let cases: [(Point3, Vec3, &[f64]); 3] = [
+            // The ray points away from the sphere. Its closest point is its real start.
+            (Point3::new(2.000_005, 0.0, 0.0), Vec3::X, &[0.0]),
+            // The minimum gap is at the equator, inside and outside the zone tolerance.
+            (Point3::new(2.000_005, 0.0, -20.0), Vec3::Z, &[20.0]),
+            (Point3::new(2.000_02, 0.0, -20.0), Vec3::Z, &[]),
+        ];
+        for (origin, direction, expected) in cases {
+            let mut ball =
+                crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 2.0).unwrap();
+            let hits = face_hits(&k, &mut ball, Ray::new(origin, direction).unwrap()).unwrap();
+            assert_eq!(hits.len(), expected.len(), "{origin:?}: {hits:?}");
+            for (hit, distance) in hits.iter().zip(expected) {
+                assert!(
+                    (hit.distance - distance).abs() < 1e-9,
+                    "{origin:?}: {hits:?}"
+                );
+            }
+        }
+    }
+
     /// #21621 and the #22030 reviews: shallow rays through a cylinder's side. On the
     /// cylinder of radius r and height 4r about z, the ray through p = r(cos t, sin t, 0) +
     /// (0, 0, 2r) on its side along d = c r̂ + s t̂ + ẑ (r̂ and t̂ the radial and tangent
@@ -2506,7 +2584,7 @@ mod tests {
                 continue;
             };
             let (side, top, within) = (*side, *top, *within);
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
             let radial = Vec3::new(cos, sin, 0.0);
             let tangent = Vec3::new(-sin, cos, 0.0);
             let p = Point3::new(r * cos, r * sin, 2.0 * r);
@@ -2521,8 +2599,8 @@ mod tests {
                     .into_iter()
                     .filter(|&k1| k1 > -r)
                     .fold(f64::INFINITY, f64::min);
-                let (p1, p2) = roots(a, b, (r + within).powi(2) - r * r).unwrap();
-                let (lo, hi) = match roots(a, b, (r - within).powi(2) - r * r) {
+                let (p1, p2) = roots(a, b, det::powi(r + within, 2) - r * r).unwrap();
+                let (lo, hi) = match roots(a, b, det::powi(r - within, 2) - r * r) {
                     Some((q1, _)) if first <= q1 => (p1, q1),
                     Some((_, q2)) if first >= q2 => (q2, p2),
                     Some(_) => (first, first),

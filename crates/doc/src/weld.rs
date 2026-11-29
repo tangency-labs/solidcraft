@@ -1,4 +1,5 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
+use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::weld::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +115,10 @@ pub struct WeldSettings {
     pub field_weld: bool,
     pub all_around: bool,
     pub passes_shown: bool,
+    /// The pass layout shown when `passes_shown` is on: passes per layer, root first (none: one
+    /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<u32>,
     pub penetration_shown: bool,
     pub side: String,
     pub ends: String,
@@ -122,6 +127,11 @@ pub struct WeldSettings {
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
+    /// The user's own silent bands by deviation key (`weld_tolerance::Deviation::key`), mm or
+    /// degrees; empty = the standards' values. Left out of the file when empty, so files without
+    /// it read as before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tolerances: BTreeMap<String, f64>,
     /// ISO 6947 position, one of [`POSITIONS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
@@ -167,6 +177,7 @@ impl Default for WeldSettings {
             field_weld: false,
             all_around: false,
             passes_shown: false,
+            passes: Vec::new(),
             penetration_shown: false,
             side: "arrow".into(),
             ends: "square".into(),
@@ -175,6 +186,7 @@ impl Default for WeldSettings {
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
+            tolerances: BTreeMap::new(),
             position: None,
             quality: None,
             wps: None,
@@ -189,6 +201,14 @@ impl WeldSettings {
     /// The caller retains unsupported choices in this settings record; no symbol is invented.
     pub fn symbol(&self) -> solidcraft_geom::weld::Result<Weld> {
         use solidcraft_geom::weld::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+        if self.weld_type == "tack" {
+            // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
+            // "tack" goes in the tail after the process
+            let tail = Some(self.process.as_ref().map_or_else(|| "tack".to_owned(), |p| format!("{p}/tack")));
+            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail };
+            symbol.validate()?;
+            return Ok(symbol);
+        }
         let kind = match self.weld_type.as_str() {
             "fillet" => Kind::Fillet,
             "butt" if self.groove == "square" => Kind::SquareButt,
@@ -299,6 +319,12 @@ impl WeldSettings {
                 return Err("tack sizes must match its mode; n must be a positive integer".into());
             }
         }
+        if !self.passes.is_empty() {
+            if !["fillet", "butt", "edge", "plug", "surfacing"].contains(&self.weld_type.as_str()) {
+                return Err("pass layouts are for fillet, butt, edge, plug and surfacing welds".into());
+            }
+            crate::weld_passes::check_layout(&self.passes).map_err(|e| e.to_string())?;
+        }
         if self.root_gap.is_some_and(|v| !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(&v)) {
             return Err("root gap must be finite and between 0 and 100000 mm".into());
         }
@@ -332,7 +358,21 @@ impl WeldSettings {
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
+        if self
+            .tolerances
+            .iter()
+            .any(|(k, v)| !Deviation::ALL.iter().any(|d| d.key() == k) || !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(v))
+        {
+            return Err("tolerances need known deviation keys and finite values between 0 and 100000".into());
+        }
         Ok(())
+    }
+
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
+    /// with the user's own silent band where set (Q135, Q190).
+    pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
+        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+            .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }
 /// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.
