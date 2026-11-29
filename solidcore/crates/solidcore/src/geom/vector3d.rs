@@ -476,10 +476,11 @@ impl Vec3 {
         Some(if anti { -self } else { self })
     }
 
-    /// The least turn taking this direction onto `to`: the unit axis it turns about, along
-    /// `self` × `to`, and its angle, 0 to pi. Where they are parallel or opposite (the cross
-    /// product no longer than 1e-9) the axis is one square to `self`, so a half turn about it
-    /// reverses `self`. `None` when either has zero length or a coordinate that is not finite.
+    /// Not upstream: the least turn taking this direction onto `to`: the unit axis it turns
+    /// about, along `self` × `to`, and its angle, 0 to pi. Where they are parallel or opposite
+    /// (the cross product no longer than 1e-9) the axis is one square to `self`, so a half turn
+    /// about it reverses `self`. `None` when either has zero length or a coordinate that is not
+    /// finite.
     #[must_use]
     pub fn least_turn_to(self, to: Self) -> Option<(Self, f64)> {
         let finite = |v: Self| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
@@ -488,10 +489,10 @@ impl Vec3 {
         }
         let unit = |v: Self| {
             let l = v.length();
-            (l > 1e-9 && l.is_finite()).then(|| v * (1.0 / l))
+            (l > 1e-9 && l.is_finite()).then(|| v / l)
         };
         let cross = self.cross(to);
-        let angle = cross.length().atan2(self.dot(to));
+        let angle = det::atan2(cross.length(), self.dot(to));
         let square = || {
             let k = if self.x.abs() < 0.9 {
                 Self::new(1.0, 0.0, 0.0)
