@@ -2487,6 +2487,52 @@ fn extrude_auto_operation() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 15.0 - 100.0 * 8.0) < 1e-6);
 }
 
+/// Owner report 2026-11-28: dragging an extrude's distance in a design of thousands of bodies took
+/// about a second an update, as `auto` classified its probes against every body. Only bodies
+/// whose exact box holds a probe are asked now: a handful of point tests an update, whatever
+/// the number of bodies, and the same operation as before.
+#[test]
+fn extrude_auto_operation_asks_only_the_bodies_at_its_probes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Target"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "body_name": "Cell"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Cell"], "dir1": [1, 0, 0], "count1": 50, "spacing1": 4, "dir2": [0, 1, 0], "count2": 50, "spacing2": 4}),
+    );
+    let bodies = s.model.state().bodies.len();
+    assert!(bodies > 2000, "{bodies} bodies");
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    // The answers of a design holding the target alone, where nothing was ever culled.
+    let mut alone = Session::default();
+    run(&mut alone, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Target"}));
+    let mut asked = Vec::new();
+    for d in [-40.0, -19.0, -5.0, -0.05, 0.05, 1.0, 5.0, 30.0, 80.0] {
+        for direction in ["positive", "negative", "symmetric"] {
+            let p = json!({"face": [20, 15, 20], "distance": d, "direction": direction});
+            // The Extrude window names every shown body as a participant.
+            let mut named = p.clone();
+            named["participants"] = json!(names);
+            for p in [&p, &named] {
+                let before = crate::cmd::auto_operation_point_tests();
+                let op = auto_operation(&s, p).unwrap();
+                asked.push(crate::cmd::auto_operation_point_tests() - before);
+                assert_eq!(
+                    op,
+                    auto_operation(&alone, &json!({"face": [20, 15, 20], "distance": d, "direction": direction})).unwrap(),
+                    "{d} {direction}"
+                );
+            }
+        }
+    }
+    // Two probes a side, each in the target alone.
+    assert!(asked.iter().all(|&n| n <= 4), "point tests an update: {asked:?}");
+    // A cell of the grid is still found: pushed into one, the extrude cuts it.
+    assert_eq!(auto_operation(&s, &json!({"face": [141, 41, 2], "distance": -1})).unwrap(), Some("cut"));
+    assert_eq!(auto_operation(&s, &json!({"face": [141, 41, 2], "distance": 1})).unwrap(), Some("join"));
+}
+
 /// #467: the automatic operation is decided where the extrude starts. A profile on a plate's top
 /// going down cuts; started From Object at the plate's bottom (or 15 mm lower by a start offset)
 /// the same distance goes out of it, and joins.

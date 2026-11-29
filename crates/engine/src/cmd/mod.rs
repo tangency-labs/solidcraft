@@ -100,6 +100,8 @@ pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
 pub use features::auto_operation;
+#[cfg(test)]
+pub(crate) use features::auto_operation_point_tests;
 pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
