@@ -1326,7 +1326,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
     let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
     crate::dialogs_align::flip_row(ui, &mut on, blocked);
     // A turn about the target's direction after the move (#6257).
-    let enter = !components && hint_row(ui, "Angle", &mut turn, tr("none"));
+    let enter = !components && hint_row(ui, "Angle", &mut turn, tr!("none"));
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
