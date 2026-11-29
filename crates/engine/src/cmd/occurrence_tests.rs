@@ -3729,8 +3729,13 @@ fn disabling_a_placement_keeps_it_in_the_assembly_and_undoes() {
     assert_eq!(s.selection.len(), 2);
     // The design saves it, and asking again changes nothing.
     assert_eq!(crate::as_saved(&s.doc, &s.visibility, &Default::default()).visibility.disabled_occurrences, vec![vec![parent]]);
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":false}));
+    let steps = s.undo.len();
     let again = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
     assert_eq!(again["changed"], 0);
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent], vec![other]], "kept in its place");
+    assert_eq!(s.undo.len(), steps, "no undo step");
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":true}));
     assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent]]);
 
     // A bad path is refused before anything changes.

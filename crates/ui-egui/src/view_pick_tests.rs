@@ -605,9 +605,20 @@ fn a_disabled_part_lets_clicks_through_its_faces_but_not_its_edges() {
         Some(Hit::Vertex { body, point }) => assert!(body == &plate_body && (point.z - 12.0).abs() < 1e-6, "{point:?}"),
         other => panic!("the plate's corner: {other:?}"),
     }
+    // The box's own edge at x = 10, just past it under the overhang: the disabled plate in front
+    // hides no enabled edge.
+    let box_body = face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0;
+    assert_eq!(near_edge(&mouse_pick(&h.app, &proj, at(10.2, 5.0, 12.0))).as_deref(), Some(box_body.as_str()));
     // `view.pick` takes the same face along a ray.
     let r = pick(&mut h, json!({"rays": [{"origin": [8.0, 5.0, 50.0], "dir": [0.0, 0.0, -1.0]}]}));
     assert!(r["hits"][0]["body"] != json!(plate_body) && (r["hits"][0]["point"][2].as_f64().unwrap() - 10.0).abs() < 1e-9, "{}", r["hits"][0]);
+    // And by pixel over the plate's edge above the box: just inside it, the plate's face carrying
+    // that edge; right on its outline, the edge on its own.
+    let px = |p: egui::Pos2| json!({"pixels": [[p.x, p.y]], "width": 600, "height": 600});
+    for x in [6.1, 6.0] {
+        let r = pick(&mut h, px(at(x, 5.0, 12.0)));
+        assert!(r["hits"][0]["body"] == json!(plate_body) && r["hits"][0]["edge"].get("index").is_some(), "{x}: {}", r["hits"][0]);
+    }
 
     // Enabled again: the plate is on top once more.
     h.call("engine.execute", json!({"command": "occurrence.enable", "params": {"paths": [[plate]], "enabled": true}}));

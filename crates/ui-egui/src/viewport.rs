@@ -2107,7 +2107,8 @@ fn plan_class(app: &SolveApp, faces: &[crate::gpu::TriClass]) -> Option<crate::g
 /// The classes [`build_scene`] gives `b`'s faces: faded outside the active component, else
 /// see-through below full opacity (the body's, or a face's own look).
 fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> Vec<crate::gpu::TriClass> {
-    if body_faded(app, b, active_bodies) {
+    // A disabled placement's bodies are drawn faded too ([`build_scene`]).
+    if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
     if frame_ghosted(app, b) {
@@ -5901,6 +5902,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // Only an enabled face hides edges and vertices behind it: a disabled placement is see-through.
+    let enabled_t = bestf.as_ref().map(|(t, _)| *t);
     // A disabled placement's face is picked only when no enabled face lies along the ray.
     if bestf.is_none() {
         bestf = bestd;
@@ -5922,7 +5925,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         faces.v.retain(|(t, _)| *t <= t_cap);
     }
-    let hidden_from = bestf.as_ref().map(|(t, _)| *t).or(cap);
+    let hidden_from = enabled_t.filter(|t| cap.is_none_or(|c| *t <= c)).or(cap);
     let slack = scene_pick_slack(app);
     // Wireframe draws no faces, so nothing hides an edge or a vertex. `slack` is the body's own:
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
@@ -7888,7 +7891,10 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let doc = &app.session.doc;
     let faces_opaque = app.ui.visual_style == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
-    !body_faded(app, b, active_bodies) && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999 && faces_opaque
+    !body_faded(app, b, active_bodies)
+        && !app.session.body_disabled(&b.name)
+        && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
+        && faces_opaque
 }
 
 /// Whole highlighted bodies the model draws as placements of shared triangles, collected as one

@@ -790,12 +790,14 @@ fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
         .collect::<Result<_>>()?;
     let mut changed = 0;
     for path in &paths {
-        let off = s.occurrence_disabled(path);
-        if off == enabled {
-            changed += 1;
+        // A placement already as asked keeps its place in the list: no reorder, so no undo step.
+        if s.occurrence_disabled(path) != enabled {
+            continue;
         }
-        s.visibility.disabled_occurrences.retain(|p| p != path);
-        if !enabled {
+        changed += 1;
+        if enabled {
+            s.visibility.disabled_occurrences.retain(|p| p != path);
+        } else {
             s.visibility.disabled_occurrences.push(path.clone());
         }
     }
