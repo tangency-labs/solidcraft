@@ -865,6 +865,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
             wrap(result)
         }
         "ui.status_fixture" => wrap(crate::viewport_status_fixture::control(app, p)),
+        "ui.gpu_fixture" => ui_gpu_fixture(app, p),
         "ui.workspace" => with(p, |q| ui_workspace(app, q)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
@@ -1165,6 +1166,28 @@ fn ui_icon_audit(_app: &mut SolveApp, p: &Value) -> Outcome {
         crate::icon_svg::audit::stop();
     }
     ok(json!({"requested": requested}))
+}
+
+/// `ui.gpu_fixture {action}`, for tests of a lost graphics device: `lose_device` reports the
+/// window's device lost on the next frame, as its lost callback reports a driver reset; `state` says how many lost
+/// devices this session replaced, whether it now draws on the software renderer, and whether the
+/// 3D view's pipelines took the model scene.
+fn ui_gpu_fixture(app: &mut SolveApp, p: &Value) -> Outcome {
+    match p.get("action").and_then(Value::as_str) {
+        Some("lose_device") => {
+            app.graphics.lose_device = true;
+            ok(json!({"asked": true}))
+        }
+        Some("state") => ok(json!({
+            "replaced": app.graphics.replaced,
+            "software": app.graphics.software,
+            "losing": app.graphics.lose_device,
+            "preparing": app.viewport.gpu_preparing,
+            // The view built its model scene and the 3D view's pipelines took it to draw.
+            "drawing": app.viewport.key != 0 && app.viewport.slot.lock().is_ok_and(|slot| slot.is_none()),
+        })),
+        _ => err("ui.gpu_fixture: `action` is `lose_device` or `state`"),
+    }
 }
 
 /// `ui.triad`: screen points of a clicked drawn point's arrows (sketch_move_classic only).

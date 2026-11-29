@@ -90,6 +90,7 @@ fn kind_label(kind: &str) -> &'static str {
         "kernel_panic_recovered" => "crash.kind_kernel",
         "unclean_exit" => "crash.kind_unclean",
         "device_lost" => "crash.kind_device_lost",
+        "device_lost_recovered" => "crash.kind_device_lost_recovered",
         _ => "crash.kind_internal",
     })
 }
@@ -140,7 +141,7 @@ fn card_subtitle(report: &Summary) -> String {
     if report.count > 1 {
         parts.push(tr!("ui.crash_card.times", count = &report.count.to_string()));
     }
-    if report.kind == "kernel_panic_recovered" {
+    if report.kind == "kernel_panic_recovered" || report.kind == "device_lost_recovered" {
         parts.push(tr!("ui.crash_card.nothing_lost").to_owned());
     } else if report.kind == "unclean_exit" {
         if let Some(command) = command_name(report) {
@@ -155,7 +156,7 @@ fn card_subtitle(report: &Summary) -> String {
 /// The host found these new reports at startup: tell the user about real crashes (recovered
 /// kernel errors stay quiet; they are listed in the window).
 pub fn announce(app: &mut SolveApp, fresh: &[Summary]) {
-    let crashes = fresh.iter().filter(|r| r.kind != "kernel_panic_recovered").count();
+    let crashes = fresh.iter().filter(|r| r.kind != "kernel_panic_recovered" && r.kind != "device_lost_recovered").count();
     if crashes == 0 {
         return;
     }

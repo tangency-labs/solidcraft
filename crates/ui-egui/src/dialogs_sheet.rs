@@ -416,6 +416,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 height_from: usize,
                 /// Edge flanges: how far the bends move out past their position; empty for none.
                 offset: String,
+                /// Edge flanges: the start and end set-backs, then the start and end extensions
+                /// (`FLANGE_ENDS`); empty for none.
+                ends: Box<[String; 4]>,
                 /// Contour flange: which side of the sheet thickness the contour follows.
                 orientation: usize,
                 /// Contour flange: split its width equally across the sketch plane.
@@ -556,6 +559,15 @@ impl Sm {
     }
 }
 
+/// An edge flange's end inputs, in the order of `Sm::Flange::ends`: the command's key and the row's
+/// label.
+pub const FLANGE_ENDS: [(&str, &str); 4] = [
+    ("start_setback", "Start Set-back"),
+    ("end_setback", "End Set-back"),
+    ("start_extension", "Start Extension"),
+    ("end_extension", "End Extension"),
+];
+
 fn new_flange(app: &SolveApp, ty: usize) -> Sm {
     Sm::Flange {
         ty,
@@ -565,6 +577,7 @@ fn new_flange(app: &SolveApp, ty: usize) -> Sm {
         position: 0,
         height_from: 0,
         offset: String::new(),
+        ends: Box::default(),
         orientation: 1,
         symmetric: false,
         flip: false,
@@ -974,6 +987,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             position,
             height_from,
             offset,
+            ends,
             orientation,
             symmetric,
             flip,
@@ -1119,6 +1133,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                                     });
                                 });
                             }
+                        }
+                        for ((_, label), value) in FLANGE_ENDS.iter().zip(ends.iter_mut()) {
+                            enter |= hint_row(ui, label, value, solidcraft_ui_text::tr_label("none"));
                         }
                     });
                     enter |= flange_corner_rows(app, ui, corners, corner_pairs, thickness);
@@ -1922,6 +1939,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             position,
             height_from,
             offset,
+            ends,
             orientation,
             symmetric,
             flip,
@@ -1942,6 +1960,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     let mut p = json!({"type": "edge", "edges": flange_edges_segmented(inputs, own, segments)?, "height": height, "angle": angle,
                         "position": POSITIONS.get(*position).copied().unwrap_or("inside")});
                     put(&mut p, &[("radius", radius), ("offset", offset)]);
+                    for ((key, _), value) in FLANGE_ENDS.iter().zip(ends.iter()) {
+                        put(&mut p, &[(key, value)]);
+                    }
                     if let Some(from) = HEIGHT_FROM.get(*height_from).filter(|_| *height_from > 0) {
                         p["height_from"] = json!(from);
                     }
@@ -2262,6 +2283,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             bend_relief_shape,
             corners,
             offset,
+            start_setback,
+            end_setback,
+            start_extension,
+            end_extension,
             ..
         } => {
             if let Some(b) = body {
@@ -2312,6 +2337,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                     .and_then(|name| HEIGHT_FROM.iter().position(|h| h.eq_ignore_ascii_case(name.trim())))
                     .unwrap_or(0),
                 offset: offset.as_deref().map(str::to_string).unwrap_or_default(),
+                ends: Box::new(
+                    [start_setback, end_setback, start_extension, end_extension].map(|e| e.as_deref().map(str::to_string).unwrap_or_default()),
+                ),
                 orientation: 1,
                 symmetric: false,
                 flip: *flip,

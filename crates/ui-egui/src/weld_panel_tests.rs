@@ -692,7 +692,10 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     assert_eq!(side.contour, Some(Contour::Flush));
     assert_eq!(record.tail.as_deref(), Some("135"));
     state.pick_type(WeldType::Tack);
-    assert!(symbol::record(&state).is_err());
+    // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.
+    let tack = symbol::record(&state).unwrap();
+    assert!(tack.arrow_side.is_none() && tack.other_side.is_none());
+    assert!(tack.tail.as_deref().is_some_and(|tail| tail == "tack" || tail.ends_with("/tack")), "{:?}", tack.tail);
 }
 
 #[test]

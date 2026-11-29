@@ -1440,6 +1440,7 @@ mod tests {
             solve,
             setup: Default::default(),
             gpu_job: None,
+            recovery: Default::default(),
             window_frames: 0,
             starting: Some(d.clone()),
             backend_attempt: Some((path.clone(), attempt)),
