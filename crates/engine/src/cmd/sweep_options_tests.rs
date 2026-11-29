@@ -349,6 +349,48 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+/// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
+/// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
+/// rim (r60 at z30) is four quarter turns from (60, 0); a 12 x 24 rectangle on its rim at 90°,
+/// 180° and 270°, square to it, swept round once. Before, the split left a piece of 2e-7 mm at
+/// the joint and SMLib's check refused the ring (9 failed tests). Pappus: the rectangle's area
+/// 288 times the path of its centre, r54, V = 2π·54·288, integrated on the exact faces to
+/// `solidcraft_smlib::MEASURE_ACCURACY` (1e-8); the ring is two cylinders and two flat rings.
+#[test]
+fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 30, "operation": "new", "body_name": "Can"}));
+    let want = 2.0 * PI * 54.0 * 288.0;
+    // The issue's profile on YZ (at 90°), then the same rectangle at 180° and 270°.
+    let planes = [
+        json!("YZ"),
+        json!({"origin": [0, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}),
+    ];
+    for (i, plane) in planes.into_iter().enumerate() {
+        let (sketch, ring) = (format!("Prof{i}"), format!("Ring{i}"));
+        let (p0, p1) = if i == 0 { ([-60, 30], [-48, 54]) } else { ([48, 30], [60, 54]) };
+        let mut params = json!({"plane": plane, "name": sketch});
+        if i == 0 {
+            params["flip"] = json!("y");
+        }
+        run(&mut s, "sketch.create", params);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": sketch, "path_body": "Can", "path_edges": [[-60, 0, 30]], "operation": "new", "body_name": ring}),
+        );
+        let m = measure(&s, &ring);
+        assert!((m.volume - want).abs() <= want * 1e-8, "{ring}: {} vs {want}", m.volume);
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells), (4, 8, 4, 1), "{ring}");
+    }
+}
+
 /// #3604: a path whose first curve is a spline of several exact pieces, the next curve meeting
 /// it at its start, follows the spline back from its end: a curve is turned round whole, not
 /// piece by piece. A 2 x 2 profile at the spline's end (20, 0), swept along the spline through
