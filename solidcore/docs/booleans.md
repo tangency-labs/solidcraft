@@ -265,7 +265,7 @@ pair shares (`engine` `a_box_filling_a_trough_that_touches_the_bottom_cuts_and_i
 
 ![A section through a block whose circular trough touches the bottom plane at one point P, with a box drawn dashed over the block's outline, filling the trough. Beside it, the neighbourhood of P enlarged: two wedges of material meet at P; above P the edge e1 between the trough's two faces, below P the edge e2 between the bottom's two faces, both at P. A note says the box's bottom is split at P, its split edge was related to e1 while the coincident bottom faces share e2, and the relation now moves to e2.](booleans/coincident-edge-pair.svg)
 
-*Figure 3. Look at P: two edges of the primary lie there, and the coincident bottom faces share
+*Figure 3. Look at P: two edges of the cradle lie there, and the coincident bottom faces share
 e2, not e1.*
 
 **Vertex placed by its best certified edge crossing.** An intersection curve that ends on an edge
