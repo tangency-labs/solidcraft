@@ -32,7 +32,8 @@ use solidcore_ops::sweep::{
     Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_with_ends, screw_sweep_with, LoftEnd, ScrewSweepOptions, ScrewWalls,
+    loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
+    ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -589,6 +590,28 @@ fn screw_sweep_joined_walls_are_the_pieces_solid() {
     assert_eq!(joined.counts().unwrap()[0], 12);
     let (vp, vj) = (pieces.volume(1e-8).unwrap(), joined.volume(1e-8).unwrap());
     assert!(rel(vp, vj) < 1e-9, "pieces {vp}, joined {vj}");
+}
+
+/// A screw sweep's faces come with their profile curves: the trapezoid's four segments each
+/// have walls among the body's faces (the trimmed ones included, the turns overlap), and only
+/// the two caps have no index.
+#[test]
+fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
+    let section = polygon(&[[8.0, 0.0, -0.3], [8.0, 0.0, 0.3], [6.0, 0.0, 0.85], [6.0, 0.0, -0.85]]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Pieces,
+    };
+    let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(curves.len(), body.counts().unwrap()[0], "one entry per face");
+    assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "the caps");
+    assert!(curves.iter().flatten().all(|&k| k < 4), "{curves:?}");
+    for k in 0..4 {
+        assert!(curves.contains(&Some(k)), "curve {k} has no wall: {curves:?}");
+    }
+    let plain = screw_sweep_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(plain.counts().unwrap(), body.counts().unwrap(), "the same body");
 }
 
 /// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)

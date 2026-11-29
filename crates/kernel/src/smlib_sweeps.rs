@@ -745,6 +745,42 @@ mod imp {
             .collect())
     }
 
+    /// The pieces each profile curve of [`curves`] is made of: a piece that joins the one before
+    /// it continues that curve.
+    fn curve_pieces(pieces: &[Piece]) -> Vec<BTreeSet<usize>> {
+        let mut out: Vec<BTreeSet<usize>> = Vec::new();
+        for (i, x) in pieces.iter().enumerate() {
+            match out.last_mut() {
+                Some(run) if x.joins_previous => {
+                    run.insert(i);
+                }
+                _ => out.push(BTreeSet::from([i])),
+            }
+        }
+        out
+    }
+
+    /// The roles with each wall named by the pieces of the profile curve it comes from: `faces[i]`
+    /// is that curve's index for face `i` of the body, `None` for a cap (its role stays).
+    fn named_by_curve(roles: Vec<Role>, faces: &[Option<usize>], pieces: &[Piece]) -> Result<Vec<Role>> {
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("sweep history: {} faces, {} profile curves", roles.len(), faces.len())));
+        }
+        let curves = curve_pieces(pieces);
+        roles
+            .into_iter()
+            .zip(faces)
+            .map(|(role, face)| match face {
+                None => Ok(role),
+                Some(k) => curves
+                    .get(*k)
+                    .cloned()
+                    .map(Role::Wall)
+                    .ok_or_else(|| KernelError::Failed(format!("sweep history: profile curve {k} is no piece"))),
+            })
+            .collect()
+    }
+
     /// The history the roles give: caps, and walls from their pieces' profile segments.
     fn history(roles: &[Role], pieces: &[Piece]) -> Vec<FaceProv> {
         roles
@@ -2846,10 +2882,10 @@ mod imp {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let brep = Brep::screw_sweep(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
-        with_history(body, &roles, pieces)
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
     }
 
     /// [`screw`] with the profile moved `offset(t)` mm off the axis at turn t (negative: towards

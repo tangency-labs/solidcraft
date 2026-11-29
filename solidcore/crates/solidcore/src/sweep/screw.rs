@@ -838,9 +838,29 @@ pub fn screw_sweep_with_body(
     tolerance: f64,
     walls: Walls,
 ) -> Result<Brep> {
+    screw_sweep_with_walls(k, profile, origin, axis, pitch, turns, law, tolerance, walls).map(|swept| swept.brep)
+}
+
+/// [`screw_sweep_with_body`] with the wall faces it made, each with the index of its profile
+/// curve (see [`ScrewSweep`]).
+///
+/// # Errors
+///
+/// Those of [`screw_sweep_with_body`].
+pub fn screw_sweep_with_walls(
+    k: &mut Kernel,
+    profile: &[Curve],
+    origin: Point3,
+    axis: Vec3,
+    pitch: f64,
+    turns: f64,
+    law: Option<&[(f64, f64)]>,
+    tolerance: f64,
+    walls: Walls,
+) -> Result<ScrewSweep> {
     let mut m = screw_of(origin, axis, pitch, turns, tolerance)?;
     let Some(law) = law else {
-        return sweep(k, profile, &mut m, tolerance, walls).map(|swept| swept.brep);
+        return sweep(k, profile, &mut m, tolerance, walls);
     };
     if law.is_empty() || law.len() > MAX_LAW {
         return Err(bad("radial law size out of range"));
@@ -862,7 +882,7 @@ pub fn screw_sweep_with_body(
         m.angles.push(TAU * turn);
         m.offsets.push(offset);
     }
-    sweep(k, profile, &mut m, tolerance, walls).map(|swept| swept.brep)
+    sweep(k, profile, &mut m, tolerance, walls)
 }
 
 /// The first `i`-th item of a section's list; a position outside it is an error.
