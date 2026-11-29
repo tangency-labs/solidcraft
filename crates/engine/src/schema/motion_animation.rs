@@ -101,22 +101,107 @@ pub enum AnimatedMotion {
     Joint { joint: Value, index: Option<Value>, from: Value, to: Value },
 }
 
+/// Output container selected from `path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Gif,
+    Apng,
+    PngDir,
+}
+
+/// Backdrop appearance for exported animation frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnimationBackground {
+    Light,
+    Dark,
+    Transparent,
+    Solid([u8; 3]),
+    Gradient { top: [u8; 3], bottom: [u8; 3], middle: Option<[u8; 3]> },
+}
+
+/// Validate `path` and pick its [`OutputFormat`].
+pub(crate) fn parse_output_path(path: &str) -> Result<OutputFormat, String> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        return Err("`path` is a .gif or .apng file, or a folder for the PNG frames (frame-0001.png, …), not one .png".into());
+    }
+    let fmt = if lower.ends_with(".gif") {
+        OutputFormat::Gif
+    } else if lower.ends_with(".apng") {
+        OutputFormat::Apng
+    } else {
+        OutputFormat::PngDir
+    };
+    if fmt == OutputFormat::PngDir && cfg!(target_arch = "wasm32") {
+        return Err("a folder of PNG frames is not available in the browser: give a .gif or .apng path".into());
+    }
+    Ok(fmt)
+}
+
+fn parse_rgb(v: &Value, what: &str) -> Result<[u8; 3], String> {
+    let items = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| format!("{what} must be `[r, g, b]` with 0…255 integers"))?;
+    let ch = |i: usize| {
+        items
+            .get(i)
+            .and_then(|x| {
+                x.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .or_else(|| x.as_f64().filter(|&f| f.is_finite() && (0.0..=255.0).contains(&f) && f.fract() == 0.0).map(|f| f as u8))
+            })
+            .ok_or_else(|| format!("{what} channels must be 0…255 integers"))
+    };
+    Ok([ch(0)?, ch(1)?, ch(2)?])
+}
+
+/// Validate `background` (`"light"`, `"dark"`, `"transparent"`, `[r, g, b]`, or `{top, bottom, middle?}`).
+pub(crate) fn parse_background(v: &Value) -> Result<AnimationBackground, String> {
+    match v {
+        Value::String(s) => match s.as_str() {
+            "light" => Ok(AnimationBackground::Light),
+            "dark" => Ok(AnimationBackground::Dark),
+            "transparent" => Ok(AnimationBackground::Transparent),
+            _ => Err("`background` string must be `light`, `dark`, or `transparent`".into()),
+        },
+        Value::Array(_) => Ok(AnimationBackground::Solid(parse_rgb(v, "`background`")?)),
+        Value::Object(o) => {
+            for k in o.keys() {
+                if k != "top" && k != "bottom" && k != "middle" {
+                    return Err(format!("unknown background field `{k}` (it takes top, bottom, middle)"));
+                }
+            }
+            let top = o
+                .get("top")
+                .ok_or_else(|| "`background.top` is required for a gradient".to_string())
+                .and_then(|x| parse_rgb(x, "`background.top`"))?;
+            let bottom = o
+                .get("bottom")
+                .ok_or_else(|| "`background.bottom` is required for a gradient".to_string())
+                .and_then(|x| parse_rgb(x, "`background.bottom`"))?;
+            let middle = o.get("middle").map(|x| parse_rgb(x, "`background.middle`")).transpose()?;
+            Ok(AnimationBackground::Gradient { top, bottom, middle })
+        }
+        _ => Err("`background` must be `light`, `dark`, `transparent`, `[r, g, b]`, or `{top, bottom, middle?}`".into()),
+    }
+}
+
 /// Draw a motion as an animation, frame by frame with the headless renderer: a motion study
 /// played, one joint driven from `from` to `to`, an exploded view coming apart (and back
-/// together with `back`), or a camera orbit/path via `camera_keys`. Written as an animated GIF, or
-/// as a folder of PNG frames. The design is not changed, nor its placements.
+/// together with `back`), or a camera orbit/path via `camera_keys`. Written as an animated GIF,
+/// an APNG, or a folder of PNG frames. The design is not changed, nor its placements.
 #[derive(Debug)]
 pub struct ExportAnimationParams {
-    /// The `.gif` file, or the folder for the PNG frames.
+    /// The `.gif` file, `.apng` file, or the folder for the PNG frames.
     pub path: String,
     /// The frame size, in pixels.
     pub width: u32,
     pub height: u32,
-    /// A GIF's frames per second.
+    /// An animated GIF/APNG's frames per second.
     pub fps: f64,
     /// Whether the ground grid and the origin's axes are drawn.
     pub grid: bool,
     pub axes: bool,
+    /// Frame backdrop (`"light"`, `"dark"`, `"transparent"`, `[r, g, b]`, or gradient).
+    pub background: Option<AnimationBackground>,
     /// What moves.
     pub motion: AnimatedMotion,
     /// The camera fields given, if any.
@@ -134,25 +219,22 @@ impl ExportAnimationParams {
             .get("path")
             .and_then(Value::as_str)
             .filter(|x| !x.trim().is_empty() && x.len() <= 4096 && !x.chars().any(char::is_control))
-            .ok_or("`path` must name a .gif file, or a folder for PNG frames")?;
-        let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".png") {
-            return Err("`path` is a .gif file or a folder for the PNG frames (frame-0001.png, …), not one .png".into());
-        }
-        let gif = lower.ends_with(".gif");
-        if !gif && cfg!(target_arch = "wasm32") {
-            return Err("a folder of PNG frames is not available in the browser: give a .gif path".into());
-        }
+            .ok_or("`path` must name a .gif or .apng file, or a folder for PNG frames")?;
+        let format = parse_output_path(path)?;
         let (width, height) = (side(o, "width", 800)?, side(o, "height", 500)?);
         let fps = match o.get("fps") {
             None => 20.0,
             Some(v) => v.as_f64().filter(|n| n.is_finite() && (1.0..=50.0).contains(n)).ok_or("`fps` must be 1…50")?,
         };
         let (grid, axes) = (flag(o, "grid", true)?, flag(o, "axes", true)?);
+        let background = o.get("background").map(parse_background).transpose()?;
+        if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
+            return Err("transparent background requires a PNG directory or .apng file".into());
+        }
         let motion = motion(o)?;
         let camera = o.get("camera").map(camera_fields).transpose()?;
         let camera_keys = o.get("camera_keys").map(parse_camera_keys).transpose()?;
-        let max = MAX_FRAMES.min(if gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / (width as usize * height as usize));
+        let max = MAX_FRAMES.min(if format == OutputFormat::Gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / (width as usize * height as usize));
         let samples = match o.get("samples") {
             None => None,
             Some(v) => Some(
@@ -162,7 +244,7 @@ impl ExportAnimationParams {
                     .ok_or_else(|| format!("`samples` must be 2…{max} for {width} × {height} frames"))?,
             ),
         };
-        Ok(ExportAnimationParams { path: path.to_string(), width, height, fps, grid, axes, motion, camera, camera_keys, samples })
+        Ok(ExportAnimationParams { path: path.to_string(), width, height, fps, grid, axes, background, motion, camera, camera_keys, samples })
     }
 }
 
@@ -388,15 +470,21 @@ impl JsonSchema for ExportAnimationParams {
                 "default": "linear"
             }),
         );
+        let rgb_schema = json_schema!({
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0, "maximum": 255},
+            "minItems": 3,
+            "maxItems": 3
+        });
         json_schema!({
             "description": "Draw a motion as an animation, frame by frame with the headless renderer: a motion study played (`study`), \
                 one joint driven from `from` to `to` (`joint`), an exploded view coming apart (`view`, and back together with \
-                `back`), or a camera path (`camera_keys`). Written as an animated GIF, or as a folder of PNG frames. The design is \
-                not changed, nor its placements.",
+                `back`), or a camera path (`camera_keys`). Written as an animated GIF, an APNG, or a folder of PNG frames. The \
+                design is not changed, nor its placements.",
             "type": "object",
             "properties": {
                 "path": {
-                    "description": "A .gif file, or a folder for the PNG frames (frame-0001.png, frame-0002.png, …), made where \
+                    "description": "A .gif or .apng file, or a folder for the PNG frames (frame-0001.png, frame-0002.png, …), made where \
                         missing; frames of an earlier export there are removed first. Not one .png file. At most 4096 bytes (the \
                         schema counts characters), with no control characters.",
                     "type": "string",
@@ -407,7 +495,7 @@ impl JsonSchema for ExportAnimationParams {
                 "width": side_schema("width", 800),
                 "height": side_schema("height", 500),
                 "fps": {
-                    "description": "A GIF's frames per second, 1…50. A GIF counts in hundredths of a second, so the reply's `fps` \
+                    "description": "A GIF or APNG's frames per second, 1…50. Both count in hundredths of a second, so the reply's `fps` \
                         is the rate it plays at. Default: 20.",
                     "type": "number",
                     "minimum": 1,
@@ -416,6 +504,24 @@ impl JsonSchema for ExportAnimationParams {
                 },
                 "grid": {"description": "Draw the ground grid. Default: true.", "type": "boolean", "default": true},
                 "axes": {"description": "Draw the origin's axes. Default: true.", "type": "boolean", "default": true},
+                "background": {
+                    "description": "Frame backdrop: `\"light\"` (default), `\"dark\"`, `\"transparent\"` (PNG folder or `.apng` only), \
+                        `[r, g, b]` solid colour (0…255), or `{top, bottom, middle?}` gradient.",
+                    "anyOf": [
+                        {"enum": ["light", "dark", "transparent"]},
+                        rgb_schema,
+                        {
+                            "type": "object",
+                            "properties": {
+                                "top": rgb_schema,
+                                "bottom": rgb_schema,
+                                "middle": rgb_schema
+                            },
+                            "required": ["top", "bottom"],
+                            "additionalProperties": false
+                        }
+                    ]
+                },
                 "view": {
                     "description": "An exploded view, by id (a number) or name: the parts coming apart from where they are \
                         assembled. Instead of `study` or `joint`.",
@@ -510,18 +616,18 @@ impl JsonSchema for ExportAnimationParams {
 pub struct AnimationExported {
     /// The file or the folder written, as given.
     pub path: String,
-    /// `gif` for an animated GIF, `png` for a folder of PNG frames.
+    /// `gif` for an animated GIF, `apng` for an animated PNG, `png` for a folder of PNG frames.
     pub format: &'static str,
     /// How many frames were drawn.
     pub frames: usize,
     /// The frame size, in pixels.
     pub width: u32,
     pub height: u32,
-    /// A GIF's frames per second: the rate it plays at, which a GIF counts in hundredths of a
-    /// second. Absent for PNG frames.
+    /// A GIF or APNG's frames per second: the rate it plays at, in hundredths of a second. Absent
+    /// for a folder of PNG frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
-    /// The bytes written: the GIF's, or all the PNG frames'.
+    /// The bytes written: the GIF or APNG's, or all the PNG frames'.
     pub bytes: usize,
     /// What drew the frames: `cpu` for the CPU rasterizer.
     pub renderer: &'static str,

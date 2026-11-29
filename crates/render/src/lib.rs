@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anisotropic_surface;
+mod apng;
 mod backend;
 mod curve_display;
 pub mod film;
@@ -30,6 +31,8 @@ pub mod texture_sampling;
 pub mod transmission;
 mod visual_style;
 
+pub use apng::ApngEncoder;
+pub use apng::apng;
 pub use backend::Availability;
 pub use backend::BackendDescriptor;
 pub use backend::BackendId;

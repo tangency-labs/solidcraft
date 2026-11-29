@@ -429,16 +429,27 @@ fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Ma
     Ok((moved(base, &app.session, &sc), poses))
 }
 
-/// Save the study being edited as an animated GIF, seen from the viewport's camera. Drawn on a
-/// scratch copy, so the dialog's keys need not be saved first and the design is not changed.
+/// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
+/// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
+/// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
-    // The view as the viewport shows it: its camera, and its grid and axes on or off.
+    // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
+    let bg = match app.preferences.viewport_background_colours() {
+        Some(b) if b.middle.is_none() && b.top == b.bottom => json!(b.top),
+        Some(b) => match b.middle {
+            Some(m) => json!({"top": b.top, "bottom": b.bottom, "middle": m}),
+            None => json!({"top": b.top, "bottom": b.bottom}),
+        },
+        None if app.viewport_dark() => json!("dark"),
+        None => json!("light"),
+    };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
-    app.pick_save(&file, &["gif"], move |app, path| {
+    app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
-        // A name typed without the extension is still a GIF (not a folder of frames).
-        if !path.to_ascii_lowercase().ends_with(".gif") {
+        // A name typed without an animation extension is still a GIF (not a folder of frames).
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
             path.push_str(".gif");
         }
         let mut sc = app.session.scratch();
@@ -447,8 +458,8 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         let made = sc.execute("motion.study", &params).and_then(|r| {
             sc.execute(
                 "motion.export_animation",
-                // At the rate the dialog plays it, so the GIF lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S}),
+                // At the rate the dialog plays it, so the animation lasts as long as playing does.
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
@@ -1511,7 +1522,7 @@ mod tests {
         *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())] }];
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
-            assert_eq!((name, extensions), ("Swing.gif", &["gif"][..]));
+            assert_eq!((name, extensions), ("Swing.gif", &["gif", "apng"][..]));
             Box::pin(std::future::ready(Some(dir.join("swing").to_string_lossy().into_owned())))
         }));
         h.frames(2);
