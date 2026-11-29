@@ -32,9 +32,9 @@
 //! | `cov-point-two-edges-refuses-parallel-edges` | [`lines_closest`] | `ParallelLines` |
 //! | `cov-point-vertex-of-a-construction-point` | [`three_planes`] | (a point) |
 //! | `cov-point-vertex-refuses-with-no-body` | [`nearest_vertex`] | `NoVertex` |
-//! | `cov-point-center-of-a-sketch-arc` | [`surface_centre`] | (a point) |
+//! | `cov-point-center-of-a-sketch-arc` | [`curve_circle`] | (a point) |
 //! | `cov-point-center-refuses-a-flat-face` | [`face_centre`] | `NoCentre { face }` |
-//! | `cov-point-along-path-quarter-of-a-line` | [`point_along_edge`] | (a point) |
+//! | `cov-point-along-path-quarter-of-a-line` | [`point_along_curve`] | (a point) |
 //! | `cov-point-along-path-a-third-of-an-arc` | [`point_along_curve`] | (a point) |
 //! | `cov-point-along-path-middle-of-a-symmetric-spline` | [`point_along_curve`] | (a point; the arc-length solve, a known red) |
 //! | `cov-point-along-path-past-the-end` | [`point_along_curve`] | `PastEnd { fraction }` |
@@ -444,6 +444,29 @@ fn a_cylinder_has_its_axis_and_a_plane_none() {
     assert_eq!(
         surface_axis(&top),
         Err(Error::Datum(DatumRefusal::NoAxis { face: None }))
+    );
+}
+
+#[test]
+fn a_sketch_arc_is_its_circle() {
+    let arc = Curve::Circle {
+        frame: Frame {
+            origin: ORIGIN,
+            x_axis: X,
+            y_axis: Y,
+        },
+        radius: 10.0,
+    };
+    let c = curve_circle(&arc).unwrap();
+    assert_close(c.centre, ORIGIN, 1e-9);
+    assert_along(c.axis, Z, 1e-12);
+    assert!((c.radius - 10.0).abs() <= 1e-9);
+    assert_eq!(
+        curve_circle(&Curve::Line {
+            start: ORIGIN,
+            end: [40.0, 0.0, 0.0]
+        }),
+        Err(Error::Datum(DatumRefusal::NotCircular { edge: None }))
     );
 }
 

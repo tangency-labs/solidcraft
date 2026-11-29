@@ -828,6 +828,18 @@ pub fn point_along_curve(curve: &Curve, interval: [f64; 2], fraction: f64) -> Re
     })
 }
 
+/// The circle a curve is: exact for a circle label ([`kd::curve::circle_of`]).
+///
+/// # Errors
+/// [`DatumRefusal::NotCircular`] (no edge index) for any other curve; [`Error::Argument`] for
+/// a curve the record refuses.
+pub fn curve_circle(curve: &Curve) -> Result<Circle> {
+    let c = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+    run("datum::curve_circle", |_| {
+        Ok(ocircle(kd::curve::circle_of(&c)?))
+    })
+}
+
 // ---- a body's edges and faces (D6) ----
 
 /// The kernel curve of record edge `edge`'s label.
@@ -855,11 +867,7 @@ pub fn edge_line(record: &Brep, edge: usize) -> Result<Line> {
 /// [`DatumRefusal::NotCircular`] with the edge's index: only a circle label is certified.
 pub fn edge_circle(record: &Brep, edge: usize) -> Result<Circle> {
     let e = record.edges.get(edge).ok_or(Error::Argument)?;
-    let c = solidcore_convert::curve(&e.curve).map_err(|_| Error::Argument)?;
-    run("datum::edge_circle", |_| {
-        Ok(ocircle(kd::curve::circle_of(&c)?))
-    })
-    .map_err(|err| at_edge(err, edge))
+    curve_circle(&e.curve).map_err(|err| at_edge(err, edge))
 }
 
 /// A face's analytic surface, or `None` when its surface is of another kind. A blend is analytic
