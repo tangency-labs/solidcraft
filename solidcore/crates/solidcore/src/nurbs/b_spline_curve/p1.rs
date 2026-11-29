@@ -65,11 +65,6 @@
 //! | [`KnotType`], [`BSplineCurveForm`], [`NurbCircleParam`], [`ProjectionType`] | `SmKnotType`, `SmBSplineCurveForm`, `SmNurbCircleParam`, `SmProjectionType` |
 //!
 //! Deviations:
-//! - **Knot fix-up.** Every fix-up of a curve's knots (`from_nurb`, `from_data`,
-//!   `from_gw_nurb`, `copy`, `fixup_knot_vector`) also drops the control points of a span
-//!   the fix-up emptied ([`fixup_curve_knots`]): upstream keeps them, and its knot vector
-//!   then repeats a knot more than degree + 1 times (WR-23969). The curve can then have
-//!   fewer control points than its source.
 //! - [`BSplineCurve::create_circle_segment_min_arcs`] (not upstream, WR-711) is
 //!   `CreateCircleSegment` with a floor on the quadratic form's arc count.
 //! - **Curve base.** `SmBSplineCurve` derives from `SmCurve` (units `curve.curve_*`).
@@ -150,7 +145,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{
     allocate_nurb_curve, copy_nurb_curve, crv_derivs, crv_derivs_into, crv_eval, crv_remove_knots,
-    drop_empty_basis, extract_frame, fixup_curve_knots, get_knots, to_euclid, MAX_DERIV,
+    extract_frame, fixup_knot_vector, get_knots, to_euclid, MAX_DERIV,
 };
 
 const OP_DATA: &str = "nurbs::b_spline_curve::p1::BSplineCurve::from_data";
@@ -662,13 +657,12 @@ impl BSplineCurve {
 
     /// The curve over an existing NURB (`SmBSplineCurve(gw_CURVE*, lDim,
     /// bNurbIsBorrowed)`). An owned (not borrowed) NURB gets its knots fixed up
-    /// (`sm_FixupKnotVector` with `SM_EFF_ZERO`, [`fixup_curve_knots`]: it can lose the
-    /// control points of a span the fix-up empties).
+    /// (`sm_FixupKnotVector` with `SM_EFF_ZERO`).
     #[must_use]
     pub fn from_nurb(mut nurb: Curve, dim: u64, borrowed: bool) -> Self {
         // when m_pNurb is locally owned - tune it
         if !borrowed {
-            fixup_curve_knots(&mut nurb, EFF_ZERO);
+            fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
         }
         Self {
             nurb: Some(nurb),
@@ -678,8 +672,7 @@ impl BSplineCurve {
     }
 
     /// The curve over a copy of the control points `pw[0..=n]` and knots `u[0..=m]` of
-    /// degree `p` (`SmBSplineCurve(lDim, n, m, p, Pw, U)`); the knots are fixed up
-    /// ([`fixup_curve_knots`]: `n` can shrink).
+    /// degree `p` (`SmBSplineCurve(lDim, n, m, p, Pw, U)`); the knots are fixed up.
     /// `m != n + p + 1` only draws a warning upstream and is accepted.
     ///
     /// # Errors
@@ -705,7 +698,7 @@ impl BSplineCurve {
         new_cur.cpts_mut().copy_from_slice(src_pw);
 
         // Edit knot values: close knots become same and near knots are separated.
-        fixup_curve_knots(&mut new_cur, EFF_ZERO);
+        fixup_knot_vector(new_cur.knots_mut(), EFF_ZERO);
         Ok(Self {
             nurb: Some(new_cur),
             ..Self::new(dim)
@@ -713,11 +706,11 @@ impl BSplineCurve {
     }
 
     /// The curve over a compact copy of `gw_nurb`, knots fixed up
-    /// (`SmBSplineCurve(lDim, const gw_CURVE*)`; [`fixup_curve_knots`]: `n` can shrink).
+    /// (`SmBSplineCurve(lDim, const gw_CURVE*)`).
     #[must_use]
     pub fn from_gw_nurb(dim: u64, gw_nurb: &Curve) -> Self {
         let mut nurb = copy_nurb_curve(gw_nurb);
-        fixup_curve_knots(&mut nurb, EFF_ZERO);
+        fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
         Self {
             nurb: Some(nurb),
             ..Self::new(dim)
@@ -741,7 +734,7 @@ impl BSplineCurve {
 
     /// A copy (copy constructor, `Copy`): dimension, out-of-bounds flag, knot type and
     /// form are copied; the NURB (if any) is copied compactly and its knots are fixed
-    /// up ([`fixup_curve_knots`]: `n` can shrink); the copy owns its NURB.
+    /// up; the copy owns its NURB.
     #[must_use]
     pub fn copy(&self) -> Self {
         self.copy_impl(false).0
@@ -764,9 +757,8 @@ impl BSplineCurve {
             if collect_source {
                 unchanged =
                     crate::nurbs::nurbs_crv::fixup_knot_vector_observed(nurb.knots_mut(), EFF_ZERO);
-                unchanged &= !drop_empty_basis(&mut nurb);
             } else {
-                fixup_curve_knots(&mut nurb, EFF_ZERO);
+                fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
             }
             nurb
         });
@@ -1606,15 +1598,14 @@ impl BSplineCurve {
     }
 
     /// Fixes up the knots with tolerance `tol` (`FixupKnotVector`; upstream default
-    /// `SM_EFF_ZERO`): close knots become equal, near knots are spread apart, and the
-    /// control points of a span that emptied are dropped ([`fixup_curve_knots`]).
+    /// `SM_EFF_ZERO`): close knots become equal, near knots are spread apart.
     ///
     /// # Errors
     ///
     /// `SM_ERR` without a NURB.
     pub fn fixup_knot_vector(&mut self, tol: f64) -> Result<()> {
         let cur = self.get_or_create_gw_nurb()?;
-        fixup_curve_knots(cur, tol);
+        fixup_knot_vector(cur.knots_mut(), tol);
         Ok(())
     }
 
@@ -2340,32 +2331,6 @@ mod tests {
         ];
         let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
         BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false)
-    }
-
-    /// A NURB set without a fix-up whose last control point bears on no span (knot 1
-    /// four times at degree 2: `u_3 = u_6`): a copy drops that point, so the copy is
-    /// not its source's NURB and says so (`Uncertified`, never `Preserved`).
-    #[test]
-    fn a_copy_that_drops_a_point_is_not_preserved() {
-        let pw = vec![
-            CPoint::new(0.0, 0.0, 0.0, NOW),
-            CPoint::new(1.0, 1.0, 0.0, NOW),
-            CPoint::new(2.0, 0.0, 0.0, NOW),
-            CPoint::new(5.0, 5.0, 5.0, NOW),
-        ];
-        let nurb = Curve::new(pw.clone(), 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
-        let mut c = BSplineCurve::new(3);
-        c.set_from_gw_nurb(Some(&nurb)).unwrap();
-        assert_eq!(c.gw_nurb().unwrap().cpts().len(), 4);
-        let (copy, outcome) = c.copy_with_source();
-        assert_eq!(
-            outcome,
-            crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome::Uncertified
-        );
-        let made = copy.gw_nurb().unwrap();
-        assert_eq!(made.knots(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-        assert_eq!(made.cpts(), &pw[..3]);
-        assert_eq!(c.copy().gw_nurb().unwrap().cpts(), &pw[..3]);
     }
 
     #[test]

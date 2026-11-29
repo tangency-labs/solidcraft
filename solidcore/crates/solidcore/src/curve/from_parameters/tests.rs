@@ -489,6 +489,60 @@ fn a_trim_goes_back_onto_its_edges_record_interval() {
     );
 }
 
+/// A spline whose last span is shorter than the scaled zero of its end knots: the kernel's
+/// knot fix-up makes its knots one (knot 1 three times at degree 1, `u_2 = u_4`), and the
+/// record of it, as an edge curve and as a trim, leaves out the control point that bears on
+/// no parameter, so no knot repeats more than degree + 1 times (WR-23969).
+#[test]
+fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
+    let k = k();
+    let d = 1.278_532_835_158_330_3e-12;
+    let pw = vec![
+        CPoint::new(0.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0 + d, 0.0, 0.0, NOW),
+    ];
+    let nurb = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d]).unwrap();
+    let c = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+    assert_eq!(
+        b_spline_part(&k, &c)
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap()
+            .knots(),
+        [0.0, 0.0, 1.0, 1.0, 1.0]
+    );
+    let made = record_of(&k, &c, &Extent1d::from_raw(0.0, 1.0)).unwrap();
+    assert_eq!(
+        made.curve,
+        Record::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }
+    );
+    let trim = Record2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+        points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+    };
+    let edge = Extent1d::from_raw(0.0, 1.0 + d);
+    let kernel_trim = Curve::from(BSplineCurve::from_gw_nurb(
+        2,
+        b_spline_part(&k, &uv_trim(&trim, &edge, [1.0, 1.0]).unwrap())
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap(),
+    ));
+    assert_eq!(
+        record_trim(&k, &kernel_trim, &edge, [0.0, 1.0 + d], [1.0, 1.0]).unwrap(),
+        Record2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+}
+
 /// The unit circle about the origin of `frame([0, 0, 0])`, as the rational form of
 /// `((1 - s²), 2 s, 0) / (1 + s²)` with `s(t) = (t - a)²` over [0, 1]: degree 4 in t, its
 /// Bernstein coefficients from the power ones. `s` runs back from `a²` to 0 on [0, a]

@@ -34,7 +34,7 @@
 //! | [`MAX_DEGREE`], [`MAX_DERIV`]      | `GW_MAX_DEGREE`, `GW_MAX_DERIV`             |
 //! | [`crv_hull_points`]                | none (not upstream)                         |
 //! | [`crv_point_by_insertion`]         | none (not upstream)                         |
-//! | [`fixup_curve_knots`], [`drop_empty_basis`] | none (not upstream)               |
+//! | [`drop_empty_basis`]               | none (not upstream)                         |
 //!
 //! Deviations:
 //! - [`crv_split`] and [`crv_trim`] insert knots with [`CPoint::affine2`]: a coordinate
@@ -48,9 +48,9 @@
 //!   create_iso_parametric_curve`).
 //! - [`crv_hull_points`] and its helpers are not upstream: the control points whose
 //!   convex hull holds the curve over an interval.
-//! - [`fixup_curve_knots`] and [`drop_empty_basis`] are not upstream: [`fixup_knot_vector`]
-//!   on a curve, with the control points of the spans it empties dropped, so no knot repeats more than
-//!   `degree + 1` times (upstream keeps them; a record refuses such a knot vector).
+//! - [`drop_empty_basis`] is not upstream: a curve without the control points whose basis
+//!   function has no support, as the B-rep record writes a curve (WR-23969: knots
+//!   [`fixup_knot_vector`] makes one can leave a knot more than `degree + 1` times).
 //! - Out-params become return values. Routines that fill caller-allocated curves
 //!   (`sm_CreateBezSegments`, `sm_CrvSplit`, `sm_CrvTrim` with `pExisting*`) allocate
 //!   their outputs with exactly the sizes upstream checks for, so the size-mismatch
@@ -340,14 +340,6 @@ pub fn copy_nurb_curve(from: &Curve) -> Curve {
 /// `tol2d = SM_EFF_ZERO_PARAM`).
 pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
     fixup_knot_vector_impl(knots, tol2d, false);
-}
-
-/// [`fixup_knot_vector`] on a curve's knots, then [`drop_empty_basis`] (not upstream), so
-/// that no knot of a curve with a domain and `m = n + p + 1` repeats more than
-/// `degree + 1` times. The curve can lose control points (`n` shrinks).
-pub fn fixup_curve_knots(c: &mut Curve, tol2d: f64) {
-    fixup_knot_vector(c.knots_mut(), tol2d);
-    drop_empty_basis(c);
 }
 
 /// Drops the control points whose basis function has no support, and says whether it
@@ -2921,11 +2913,11 @@ mod tests {
         let mut knots_only = source.knots().to_vec();
         fixup_knot_vector(&mut knots_only, EFF_ZERO);
         assert_eq!(knots_only, [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
-        let mut c = source.clone();
-        fixup_curve_knots(&mut c, EFF_ZERO);
+        let fixed_up = Curve::new(pw.clone(), 2, knots_only).unwrap();
+        let mut c = fixed_up.clone();
+        assert!(drop_empty_basis(&mut c));
         assert_eq!(c.knots(), [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0]);
         assert_eq!(c.cpts(), &pw[..5]);
-        let fixed_up = Curve::new(pw, 2, knots_only).unwrap();
         for t in [0.25, 0.5, 1.0, 1.5, 1.999] {
             assert_eq!(
                 crv_eval(&c, t, Side::Left).unwrap(),

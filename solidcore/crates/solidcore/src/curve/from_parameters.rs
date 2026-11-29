@@ -43,6 +43,7 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::nurbs_crv::drop_empty_basis;
 #[cfg(test)]
 use crate::surface::implicit::curve_on_quadrics;
 use crate::surface::implicit::{conic_turn, curve_on_quadrics_with_constants, QuadricEquation};
@@ -512,11 +513,16 @@ pub(crate) fn b_spline_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<Cow<'
 }
 
 /// A B-spline curve's NURBS as the record's spline (every weight 1) or rational spline
-/// (homogeneous points copied as NLib holds them).
+/// (homogeneous points copied as NLib holds them), without the control points whose basis
+/// function has no support ([`drop_empty_basis`]): the kernel's knot fix-up can leave a knot
+/// more than degree + 1 times, which no B-spline has and the record refuses; the curve is
+/// the same on its domain.
 fn spline_record(c: &BSplineCurve) -> Result<Record> {
-    let nurb = c
+    let mut nurb = c
         .gw_nurb()
-        .ok_or_else(|| SolidError::invalid_input(OP_BACK, "a B-spline without its NURB"))?;
+        .ok_or_else(|| SolidError::invalid_input(OP_BACK, "a B-spline without its NURB"))?
+        .clone();
+    drop_empty_basis(&mut nurb);
     let knots = nurb.knots().to_vec();
     let polynomial = nurb.cpts().iter().all(|p| p.w == NOW || p.w == 1.0);
     Ok(if polynomial {
@@ -543,7 +549,8 @@ fn spline_record(c: &BSplineCurve) -> Result<Record> {
 /// runs along its edge over `from` (the edge's kernel interval), the pcurve over `to` (the
 /// edge's record interval), so the knots are mapped affinely from one onto the other (copied
 /// as they are where the two are the same, the knots at the trim's ends set to `to`'s where
-/// they are `from`'s); the points are scaled by `scale` in u and v (the record's parameters
+/// they are `from`'s), without the control points whose basis function has no support (as
+/// [`spline_record`]); the points are scaled by `scale` in u and v (the record's parameters
 /// of a plane face, distances along its unit axes, are its kernel parameters times its
 /// scales; `[1, 1]` elsewhere, copied).
 ///
@@ -560,9 +567,11 @@ pub fn record_trim(
 ) -> Result<Record2> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP_BACK, reason);
     let b = b_spline_part(k, trim)?.ok_or_else(|| bad("a UV trim with no B-spline form"))?;
-    let nurb = b
+    let mut nurb = b
         .gw_nurb()
-        .ok_or_else(|| bad("a UV trim without its NURB"))?;
+        .ok_or_else(|| bad("a UV trim without its NURB"))?
+        .clone();
+    drop_empty_basis(&mut nurb);
     let (f0, f1) = (from.min(), from.max());
     let [t0, t1] = to;
     if !(f1 > f0 && t1 > t0) {
