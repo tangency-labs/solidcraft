@@ -444,13 +444,20 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
 - **Outside corner:** two beads only, of the same legs on each face, the shared face (the floor)
   a plane, whose normal is the turning axis, positive about `u1 × u2` (the directions to the floor
   feet). The first bead's end section is turned onto the second's by the angle between them (180
-  degrees less the walls' angle). Each wall must be square to the floor where its bead meets it:
-  the bead's foot on the wall has to stand over the root along the floor's normal. A foot `d` off
-  that line (`leg · sin δ` for a wall `δ` off square) leaves the turned section's wall foot `d`
-  off the axis, and the corner is built where the two walls' `d1 + d2` stays within the weld's
-  fit tolerance (0.01 mm), as every rung of a bead. It is read from the foot's place, not from
-  the wall's normal there, so a wall curved in its section that is upright only at the foot is
-  refused; a wall curved along the joint may be built (a boss's arc). The piece
+  degrees less the walls' angle). The first bead's end profile (its root, its two rungs and its
+  section) turned onto the second's has to meet the second's end profile within the weld's fit
+  tolerance (0.01 mm), as every rung of a bead, the gap bounded over the whole profile
+  (`turned_gap`): the roots apart, the rungs by their ends, and the two sections, rational curves
+  on the same basis, by their control points' distance plus the spread of their weights' ratios
+  times the section's reach from the root (a foot off the axis also stands lower, so the feet's
+  offsets alone do not bound it). And each wall must be square to the floor where its bead meets
+  it: the bead's foot on the wall stands over the root along the floor's normal, the two feet's
+  offsets together within the same tolerance, read from the foot's place, not from the wall's
+  normal there. The wall's rung sweeps a cone about the axis, which follows the walls' corner only
+  where the walls are square there: two walls leaning alike turn one section onto the other
+  exactly, yet their rungs' cone cuts into their corner. So a wall off square, or curved in its
+  section and upright only at the foot, is refused; a wall curved along the joint may be built (a
+  boss's arc). The piece
   is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
 
 The section faces keep their foot blend definitions through the joins and cuts (their records

@@ -1331,6 +1331,68 @@ impl WallCut {
     }
 }
 
+/// A bead's end profile at a corner: the root, and the section's control points from the
+/// floor's foot to the wall's with their weights (none: a chord). The rungs are the lines from
+/// the root to the first and the last point.
+struct Profile {
+    root: Point3,
+    points: Vec<Point3>,
+    weights: Vec<f64>,
+}
+
+impl Profile {
+    /// The profile turned by `angle` (radians, positive about `axis`, a unit vector) about the
+    /// line through `at` along `axis`: the end of the solid that sweeps it.
+    fn turned(&self, at: Point3, axis: Vec3, angle: f64) -> Self {
+        let (sin, cos) = det::sin_cos(angle);
+        let turn = |p: Point3| {
+            let v = p - at;
+            at + v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1.0 - cos))
+        };
+        Self {
+            root: turn(self.root),
+            points: self.points.iter().map(|&p| turn(p)).collect(),
+            weights: self.weights.clone(),
+        }
+    }
+
+    /// Point `i`'s weight: 1 for a chord (no weights) and for a weight not stored.
+    fn weight(&self, i: usize) -> f64 {
+        self.weights
+            .get(i)
+            .copied()
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1.0)
+    }
+}
+
+/// A bound on the distance between the profiles `a` and `b` (`a` turned onto `b`), over the
+/// whole of each: the roots apart, the rungs (lines from the root to the end points, apart by
+/// no more than their ends), and the sections. Two rational curves on the same basis,
+/// `P = sum l_i C_i` with `l_i` each one's basis times its weights over their sum, differ by
+/// at most `max |C_i - C'_i| + sum |l_i - l'_i| max |C'_i - O|` for any point `O` (the `l`
+/// each sum to 1), and `sum |l_i - l'_i| <= (M - m) / m` where the ratios of the weights,
+/// `w'_i / w_i`, lie in `[m, M]`; `O` is `b`'s root. Rounding is added (`1e-12` of the
+/// profile's size). `None` where the two are not on the same basis (another number of
+/// points).
+fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
+    if a.points.len() != b.points.len() || a.points.is_empty() {
+        return None;
+    }
+    let (mut low, mut high) = (f64::INFINITY, 0.0_f64);
+    let (mut apart, mut reach) = (0.0_f64, 0.0_f64);
+    for (i, (&p, &q)) in a.points.iter().zip(&b.points).enumerate() {
+        let ratio = b.weight(i) / a.weight(i);
+        low = low.min(ratio);
+        high = high.max(ratio);
+        apart = apart.max(p.distance(q));
+        reach = reach.max(q.distance(b.root));
+    }
+    let section = apart + (high - low) / low * reach;
+    let rounding = 1e-12 * (1.0 + b.root.max_dimension() + reach);
+    Some(a.root.distance(b.root).max(section) + rounding)
+}
+
 /// The beads along `edges` where some meet at the vertices of `corners` (each with the
 /// indices of its edges, two or more): the beads that meet no other in one body
 /// ([`beads_together`]), and each bead at a corner alone, an inside corner's beads joined as
@@ -1341,9 +1403,10 @@ impl WallCut {
 /// - every corner: square ends there, no spans, each edge with one end at the vertex, and the
 ///   beads on one face (the floor), each with its other face (its wall);
 /// - an outside corner: two beads of the same legs on each face, the floor a plane (its
-///   normal the turning axis), each wall's foot over the root along that normal, to the
-///   weld's fit tolerance (a wall square to the floor where the bead meets it; the turned
-///   section's gap to the second's);
+///   normal the turning axis), each wall's foot over the root along that normal (a wall
+///   square to the floor where the bead meets it; the two feet's offsets together within the
+///   weld's fit tolerance), and the first bead's end profile turned onto the second's within
+///   that tolerance, the gap bounded over the whole profile ([`turned_gap`]);
 /// - an inside corner below 90°: both walls planes (each bead is cut in the other's plane),
 ///   each square to the floor in the same way (the cut's block is sized for a square wall),
 ///   and each bead longer than its part behind the other's wall.
@@ -1566,17 +1629,43 @@ fn corner_beads(
                 } else {
                     -axis
                 };
-                // each wall's foot over the root along the floor's normal: a foot `d` off it
-                // (`leg sin(delta)` for a wall `delta` off square) leaves the turned
-                // section's wall foot `d` off the axis, and the second's its own; built where
-                // the two together stay within the weld's fit tolerance, as every other rung
-                // of a bead. The floor feet and the root meet by construction (a planar
-                // floor, the same legs, the angle between the feet's directions)
+                // each wall's foot over the root along the floor's normal, the two feet's
+                // offsets from it together within the weld's fit tolerance: the wall's rung
+                // sweeps a cone about the axis, which stays within that of the walls' corner
+                // only where the walls are square to the floor there (two walls leaning alike
+                // turn one section onto the other exactly, and their rungs' cone still cuts
+                // into their corner)
                 let off = off_square(k, ea, ja, wa)? + off_square(k, eb, jb, wb)?;
                 if off > WELD_FIT_TOLERANCE {
                     return Err(refuse(v));
                 }
+                // and the first bead's end profile (its root, its rungs, its section) turned to
+                // the second's has to meet the second's end profile within the weld's fit
+                // tolerance, as every other rung of a bead: the gap is bounded over the whole
+                // profile (`turned_gap`), not read from the feet's offsets alone (a foot off
+                // the axis also stands lower)
                 let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
+                let profile = |e: &CornerEnd, legs: [f64; 2], floor: usize| -> Result<Profile> {
+                    let (mut points, mut weights) = e
+                        .blend
+                        .end_section(k, e.t, legs, sagitta)?
+                        .control_polygon()?;
+                    // from the floor's foot to the wall's
+                    if floor != 0 {
+                        points.reverse();
+                        weights.reverse();
+                    }
+                    Ok(Profile {
+                        root: e.station.root,
+                        points,
+                        weights,
+                    })
+                };
+                let turned = profile(ea, *legs_a, ja)?.turned(ea.station.root, ax, angle);
+                let receiving = profile(eb, *legs_b, jb)?;
+                if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
+                    return Err(refuse(v));
+                }
                 wraps.push((a, ax, angle));
             }
         }
@@ -1686,4 +1775,75 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
     }
     let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
     create_linear_sweep(k, &refs, cut.n, cut.reach, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{turned_gap, Profile};
+    use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use crate::geom::vector3d::{Point3, Vec3};
+
+    fn profile(points: &[Point3], weights: &[f64]) -> Profile {
+        Profile {
+            root: Point3::new(0.0, 0.0, 0.0),
+            points: points.to_vec(),
+            weights: weights.to_vec(),
+        }
+    }
+
+    /// A square wrap: the floor `z = 0`, the first bead's floor foot along `x` turned a quarter
+    /// about `z` lands on the second's along `y`, the wall foot over the root stays, and an
+    /// arc's middle point turns with them: the gap is rounding only.
+    #[test]
+    fn a_profile_turned_onto_its_twin_meets_it() {
+        let w = [1.0, 0.8, 1.0];
+        let first = profile(
+            &[
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 3.0),
+                Point3::new(0.0, 0.0, 5.0),
+            ],
+            &w,
+        );
+        let second = profile(
+            &[
+                Point3::new(0.0, 5.0, 0.0),
+                Point3::new(0.0, 3.0, 3.0),
+                Point3::new(0.0, 0.0, 5.0),
+            ],
+            &w,
+        );
+        let turned = first.turned(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            core::f64::consts::FRAC_PI_2,
+        );
+        let gap = turned_gap(&turned, &second);
+        assert!(gap.is_some_and(|g| g < 1e-9), "{gap:?}");
+        // the same points with other weights: the weights' spread over the reach
+        let heavier = profile(&second.points, &[1.0, 0.9, 1.0]);
+        let gap = turned_gap(&turned, &heavier).unwrap_or(f64::INFINITY);
+        let want = (0.9 / 0.8 - 1.0) * 5.0;
+        assert!(gap >= want && gap < want + 1e-9, "{gap} {want}");
+    }
+
+    /// The reviewer's case on #18495: wall legs 0.01, the turned wall foot 0.0099 off the axis
+    /// and so only 0.00141 above the root, the receiving one on the axis at 0.01. The feet's
+    /// offsets from the axis add to 0.0099, under the fit tolerance (0.01), but the feet are
+    /// 0.0131 apart: refused by the gap.
+    #[test]
+    fn a_wall_foot_off_the_axis_and_low_is_caught_by_the_gap() {
+        let low = (0.01_f64 * 0.01 - 0.0099 * 0.0099).sqrt();
+        let turned = profile(
+            &[Point3::new(0.01, 0.0, 0.0), Point3::new(-0.0099, 0.0, low)],
+            &[],
+        );
+        let receiving = profile(
+            &[Point3::new(0.01, 0.0, 0.0), Point3::new(0.0, 0.0, 0.01)],
+            &[],
+        );
+        let gap = turned_gap(&turned, &receiving).unwrap_or(0.0);
+        assert!(gap > WELD_FIT_TOLERANCE, "{gap}");
+        assert!((gap - 0.0131).abs() < 1e-4, "{gap}");
+    }
 }
