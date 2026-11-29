@@ -61,6 +61,8 @@ commands:
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
+                  and reference page) from the UI kit's plugin controls
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -236,6 +238,7 @@ fn main() -> ExitCode {
         Some("ci") => ci::run(&root(), &rest),
         Some("fast") => fast::run(&root(), &rest),
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
+        Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),
         Some("web-offline-test") => {
@@ -305,6 +308,15 @@ fn root_from(runtime: Option<OsString>, compiled: &Path) -> PathBuf {
         None => compiled.to_path_buf(),
     };
     here.parent().map(Path::to_path_buf).unwrap_or(here)
+}
+
+/// The plugin UI files come from the kit's `plugin_ui::CONTROLS`; its staleness test writes them
+/// when `SOLIDCRAFT_WRITE_PLUGIN_UI` is set, so the generator and the check are one piece of code.
+fn cmd_plugin_ui() -> Result<(), String> {
+    let mut c = cargo();
+    c.args(["test", "-p", "solidcraft-ui-kit", "--lib", "plugin_ui::tests::generated_plugin_ui_files_are_current", "--", "--exact"])
+        .env("SOLIDCRAFT_WRITE_PLUGIN_UI", "1");
+    run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
 pub fn cargo() -> Command {
