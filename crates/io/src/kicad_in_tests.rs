@@ -1542,6 +1542,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
 #[test]
 fn track_legs_that_continue_each_other_are_one_trace() {
     let track = |a: [f64; 2], b: [f64; 2], width: f64, layer: &str| KicadStroke {
+        circular: None,
         layer: layer.to_string(),
         points: vec![a, b],
         closed: false,

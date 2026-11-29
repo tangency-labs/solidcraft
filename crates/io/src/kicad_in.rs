@@ -217,6 +217,8 @@ pub struct KicadBoard {
     pub thickness: f64,
     /// Closed Edge.Cuts contours in the board frame (X right, Y up; KiCad's Y is negated).
     pub outlines: Vec<Vec<[f64; 2]>>,
+    /// Exact Edge.Cuts profiles used to build the substrate.
+    pub outline_profiles: Vec<Loop2>,
     pub footprints: Vec<KicadFootprint>,
     /// Copper tracks and arcs on any copper layer. Their points are in the board frame.
     pub tracks: Vec<KicadStroke>,
@@ -336,6 +338,8 @@ pub struct KicadPad {
 /// A polyline of a schematic or copper object in its containing frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KicadStroke {
+    /// Circular geometry before display tessellation: center/end or start/mid/end.
+    pub circular: Option<Vec<[f64; 2]>>,
     pub layer: String,
     pub points: Vec<[f64; 2]>,
     pub closed: bool,
@@ -516,6 +520,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         name: Path::new(file).file_stem().and_then(|n| n.to_str()).filter(|n| !n.trim().is_empty()).unwrap_or("PCB").to_string(),
         thickness,
         outlines: Vec::new(),
+        outline_profiles: Vec::new(),
         footprints: Vec::new(),
         tracks: Vec::new(),
         vias: Vec::new(),
@@ -621,7 +626,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     if segments.len() > MAX_OUTLINE_SEGMENTS {
         return Err(IoError::Invalid(format!("KiCad board has more than {MAX_OUTLINE_SEGMENTS} Edge.Cuts segments")));
     }
-    board.outlines = join_outline_segments(segments, &mut board.warnings);
+    board.outline_profiles = join_outline_segments(segments, &mut board.warnings);
+    board.outlines = board.outline_profiles.iter().map(|l| l.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect()).collect();
     // Drilled holes are cut from the substrate.
     board.drills = board_drills(&board);
     if extra_text_seen {
@@ -1060,20 +1066,31 @@ fn copper_layer(name: &str) -> Option<CopperLayer> {
 }
 
 /// Turn a stroke into line segments in its containing frame, applying `transform`.
-fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<([f64; 2], [f64; 2])>) {
-    let points: Vec<[f64; 2]> = stroke.points.iter().map(|p| apply2(transform, p[0], p[1])).collect();
-    if points.len() < 2 {
-        return;
+fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) {
+    if let Some(circular) = &stroke.circular {
+        let points: Vec<_> = circular.iter().map(|p| apply2(transform, p[0], p[1])).collect();
+        match points.as_slice() {
+            [c, e] => {
+                out.extend(Loop2::circle(Vec2::new(c[0], c[1]), distance2(*c, *e)).segs);
+                return;
+            }
+            [a, m, b] => {
+                out.push(arc_segment(*a, *m, *b));
+                return;
+            }
+            _ => {}
+        }
     }
+    let points: Vec<_> = stroke.points.iter().map(|p| apply2(transform, p[0], p[1])).collect();
     for pair in points.windows(2) {
         if let [a, b] = pair {
-            out.push((*a, *b));
+            out.push(Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) });
         }
     }
     if stroke.closed
         && let (Some(a), Some(b)) = (points.last(), points.first())
     {
-        out.push((*a, *b));
+        out.push(Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) });
     }
 }
 
@@ -1112,7 +1129,12 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
         return None;
     }
     let closed = matches!(kind, "gr_circle" | "gr_poly" | "gr_rect" | "bezier") || filled;
-    Some(KicadStroke { layer, points, closed, filled, width })
+    let circular = match kind {
+        "gr_circle" => Some(vec![point_of(expr, "center")?, point_of(expr, "end")?]),
+        "gr_arc" => Some(vec![point_of(expr, "start")?, point_of(expr, "mid")?, point_of(expr, "end")?]),
+        _ => None,
+    };
+    Some(KicadStroke { circular, layer, points, closed, filled, width })
 }
 
 fn point_of(expr: &Expr<'_>, name: &str) -> Option<[f64; 2]> {
@@ -1148,11 +1170,11 @@ fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
 }
 
 /// A circular arc through `start`, `mid` and `end`.
-fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+fn arc_segment(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Seg2 {
     let (a, b, c) = (start, mid, end);
     let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
     if d.abs() < 1e-12 {
-        return vec![a, c];
+        return Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(c[0], c[1]) };
     }
     let ux =
         ((a[0] * a[0] + a[1] * a[1]) * (b[1] - c[1]) + (b[0] * b[0] + b[1] * b[1]) * (c[1] - a[1]) + (c[0] * c[0] + c[1] * c[1]) * (a[1] - b[1])) / d;
@@ -1161,20 +1183,29 @@ fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
     let center = [ux, uy];
     let radius = distance2(center, a);
     if !(radius.is_finite() && radius > 1e-9) {
-        return vec![a, c];
+        return Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(c[0], c[1]) };
     }
     let angle = |p: [f64; 2]| (p[1] - center[1]).atan2(p[0] - center[0]);
     let (a0, am, a1) = (angle(a), angle(b), angle(c));
     let norm = |x: f64| x.rem_euclid(std::f64::consts::TAU);
     let ccw = norm(am - a0) <= norm(a1 - a0);
     let sweep = if ccw { norm(a1 - a0) } else { -norm(a0 - a1) };
-    let n = ((sweep.abs() * radius / CURVE_TOLERANCE).ceil() as usize).clamp(2, MAX_CURVE_SEGMENTS);
-    (0..=n)
-        .map(|i| {
-            let t = a0 + sweep * i as f64 / n as f64;
-            [center[0] + radius * t.cos(), center[1] + radius * t.sin()]
-        })
-        .collect()
+    Seg2::Arc { center: Vec2::new(ux, uy), radius, start: a0, sweep }
+}
+
+fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+    match arc_segment(start, mid, end) {
+        Seg2::Arc { center, radius, start, sweep } => {
+            let n = ((sweep.abs() * radius / CURVE_TOLERANCE).ceil() as usize).clamp(2, MAX_CURVE_SEGMENTS);
+            (0..=n)
+                .map(|i| {
+                    let t = start + sweep * i as f64 / n as f64;
+                    [center.x + radius * t.cos(), center.y + radius * t.sin()]
+                })
+                .collect()
+        }
+        _ => vec![start, end],
+    }
 }
 
 fn bezier_points(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Vec<[f64; 2]> {
@@ -1204,7 +1235,7 @@ fn parse_track(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStrok
         warnings.push("skipped a track with an invalid width".into());
         return None;
     }
-    Some(KicadStroke { layer, points: vec![a, b], closed: false, filled: true, width })
+    Some(KicadStroke { circular: None, layer, points: vec![a, b], closed: false, filled: true, width })
 }
 
 fn parse_track_arc(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStroke> {
@@ -1220,7 +1251,7 @@ fn parse_track_arc(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadS
         warnings.push("skipped a track arc with an invalid width".into());
         return None;
     }
-    Some(KicadStroke { layer, points: arc_points(a, m, b), closed: false, filled: true, width })
+    Some(KicadStroke { circular: None, layer, points: arc_points(a, m, b), closed: false, filled: true, width })
 }
 
 /// Which sides of a via the solder mask covers: `(tenting (front yes) (back no))`, where `none`
@@ -1419,12 +1450,20 @@ fn forget_outline_segment(cells: &mut std::collections::HashMap<(i64, i64), Vec<
 
 /// What the outline join gives when it passes its work limit: no outline at all (not the
 /// contours closed before it), and the warning that says why.
-fn outline_join_given_up(warnings: &mut Vec<String>) -> Vec<Vec<[f64; 2]>> {
+fn outline_join_given_up(warnings: &mut Vec<String>) -> Vec<Loop2> {
     warnings.push("the Edge.Cuts outline has too many ends in one place to join".into());
     Vec::new()
 }
 
-fn join_outline_segments(segments: Vec<([f64; 2], [f64; 2])>, warnings: &mut Vec<String>) -> Vec<Vec<[f64; 2]>> {
+fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<Loop2> {
+    let segments: Vec<_> = curves
+        .iter()
+        .map(|s| {
+            let a = s.start();
+            let b = s.end();
+            ([a.x, a.y], [b.x, b.y])
+        })
+        .collect();
     // Every segment end, in the cells of a grid as wide as the joining distance: the ends within
     // that distance of a point are in its cell or one of the eight around it.
     let mut cells = std::collections::HashMap::<(i64, i64), Vec<usize>>::new();
@@ -1446,6 +1485,7 @@ fn join_outline_segments(segments: Vec<([f64; 2], [f64; 2])>, warnings: &mut Vec
         work = work.saturating_add(forget_outline_segment(&mut cells, segments[index], index));
         let (start, end) = segments[index];
         let mut contour = vec![start, end];
+        let mut profile = vec![curves[index]];
         let mut closed = near2(start, end);
         while !closed {
             let last = contour.last().copied().unwrap_or(start);
@@ -1471,7 +1511,10 @@ fn join_outline_segments(segments: Vec<([f64; 2], [f64; 2])>, warnings: &mut Vec
             // nearer than that: a piece shorter than the joining distance beside the start is
             // still walked, not cut off. A contour has at least three corners.
             let home = distance2(last, start);
-            if contour.len() >= 4 && home <= OUTLINE_JOIN_DISTANCE && best.is_none_or(|(gap, _, _)| home <= gap) {
+            if (contour.len() >= 4 || profile.iter().any(|s| matches!(s, Seg2::Arc { .. })))
+                && home <= OUTLINE_JOIN_DISTANCE
+                && best.is_none_or(|(gap, _, _)| home <= gap)
+            {
                 closed = true;
                 break;
             }
@@ -1483,14 +1526,32 @@ fn join_outline_segments(segments: Vec<([f64; 2], [f64; 2])>, warnings: &mut Vec
             *taken = true;
             work = work.saturating_add(forget_outline_segment(&mut cells, segment, next_index));
             contour.push(if forward { segment.1 } else { segment.0 });
+            profile.push(if forward { curves[next_index] } else { curves[next_index].reversed() });
             if contour.len() > MAX_OUTLINE_POINTS {
                 contour.clear();
                 break;
             }
         }
-        if closed && contour.len() >= 4 {
-            contour.pop();
-            contours.push(contour);
+        if closed {
+            // Two semicircles describe one complete circular boundary, without a wall seam.
+            if let [Seg2::Arc { center: c, radius: r, start, sweep: a }, Seg2::Arc { center: d, radius: t, sweep: b, .. }] = profile.as_slice()
+                && (*c - *d).len() < 1e-9
+                && (r - t).abs() < 1e-9
+                && (a + b).abs() >= std::f64::consts::TAU - 1e-9
+            {
+                profile = vec![Seg2::Arc { center: *c, radius: *r, start: *start, sweep: a + b }];
+            }
+            // Preserve the established joining tolerance by moving line ends to their
+            // neighbor's exact endpoint. Circular geometry itself is never distorted.
+            for i in 0..profile.len() {
+                let previous = if i == 0 { profile.len() - 1 } else { i - 1 };
+                let next = (i + 1) % profile.len();
+                if let Seg2::Line { a, .. } = profile[i] {
+                    let a = if matches!(profile[previous], Seg2::Arc { .. }) { profile[previous].end() } else { a };
+                    profile[i] = Seg2::Line { a, b: profile[next].start() };
+                }
+            }
+            contours.push(Loop2 { segs: profile });
         } else if !contour.is_empty() {
             warnings.push("skipped an open Edge.Cuts contour".into());
         }
@@ -2301,8 +2362,8 @@ fn model_transform_key(model: &KicadModel, back: bool) -> [u64; 10] {
 
 /// The closed contours of the board's Edge.Cuts, in the world frame.
 fn outline_loops(board: &KicadBoard) -> Result<Vec<Loop2>> {
-    let mut loops = Vec::new();
-    for outline in &board.outlines {
+    let mut loops = board.outline_profiles.clone();
+    for outline in board.outlines.iter().filter(|_| board.outline_profiles.is_empty()) {
         if let Some(l) = clean_loop(outline) {
             loops.push(l);
         }
@@ -2368,7 +2429,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
             continue;
         }
         let holes: Vec<Loop2> = (0..loops.len()).filter(|j| parents[*j] == Some(i)).filter_map(|j| loops.get(j).cloned()).collect();
-        let region = Region2 { outer: loops[i].ccw(), holes: holes.into_iter().map(|h| h.reversed()).collect() };
+        let region = Region2 { outer: loops[i].ccw(), holes: holes.into_iter().map(|h| h.ccw().reversed()).collect() };
         region_of.insert(i, regions.len());
         regions.push((samples[i], region));
     }
