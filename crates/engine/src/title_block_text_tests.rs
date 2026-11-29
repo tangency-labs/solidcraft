@@ -390,7 +390,10 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     find(&after, "Title");
     find(&after, "Part drawing");
     assert!(!after.iter().any(|r| r.text == "Titre" || r.text == "Plan de pièce" || r.text.starts_with("Sauf")));
-    assert_eq!(after, before, "the same runs in French as in English");
+    // The Language cell shows the drawing's language by design (EN, then FR): every other run is as it was.
+    let language = placed(&s, "language").rect;
+    let others = |runs: Vec<TextRun>| runs.into_iter().filter(|r| !language.contains(r.origin)).collect::<Vec<_>>();
+    assert_eq!(others(after), others(before), "the same runs in French as in English");
     let record = s.drawing("test").unwrap().sheets[0].clone();
     assert_eq!(serde_json::to_string(record.title_block.as_ref().unwrap()).unwrap(), old);
     assert_eq!(serde_json::to_value(&record.title_block_overrides).unwrap(), old_cells, "saved as the strings 0.49.0 wrote");

@@ -807,6 +807,60 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate));
 }
 
+/// The text a reader takes from a PDF, one string for each text object, in page order: each `Tj`
+/// read through its font's `ToUnicode` map, and a span's `ActualText` in place of the glyphs it covers.
+fn pdf_text(bytes: &[u8]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let object = |n: &str| {
+        let at = text.find(&format!("\n{n} 0 obj")).unwrap_or_else(|| panic!("object {n}"));
+        &text[at..at + text[at..].find("endobj").unwrap()]
+    };
+    let after = |dict: &str, key: &str| dict[dict.find(key).unwrap() + key.len()..].split_whitespace().next().unwrap().to_string();
+    let hex = |hex: &str| {
+        let digits = hex.trim_matches(|c| c == '<' || c == '>').trim_start_matches("FEFF");
+        let units: Vec<u16> = (0..digits.len()).step_by(4).map(|i| u16::from_str_radix(&digits[i..i + 4], 16).unwrap()).collect();
+        String::from_utf16(&units).unwrap()
+    };
+    // Each font a page names, `/TF0 12 0 R`, to its codes' text.
+    let mut maps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (i, word) in words.iter().enumerate() {
+        if !word.starts_with("/TF") || words.get(i + 2) != Some(&"0") || words.get(i + 3) != Some(&"R") || maps.contains_key(*word) {
+            continue;
+        }
+        let cmap = object(&after(object(words[i + 1]), "/ToUnicode "));
+        let cmap = &cmap[cmap.find("stream\n").unwrap() + 7..cmap.find("endstream").unwrap()];
+        let mut map = BTreeMap::new();
+        for line in cmap.lines().filter(|line| line.starts_with('<') && line.matches('<').count() == 2) {
+            let (code, to) = line.split_once(' ').unwrap();
+            if to.len() % 4 == 2 {
+                map.insert(code.to_string(), hex(to)); // not the code space range
+            }
+        }
+        maps.insert(word.trim_start_matches('/').to_string(), map);
+    }
+    let mut runs = Vec::new();
+    for (_, content) in pdf_pages(bytes) {
+        let (mut run, mut font, mut spans) = (String::new(), String::new(), 0usize);
+        let tokens: Vec<&str> = content.split_whitespace().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            match *token {
+                "Tf" => font = tokens[i - 2].trim_start_matches('/').to_string(),
+                "BDC" if tokens[i - 3] == "/ActualText" => {
+                    run.push_str(&hex(tokens[i - 2]));
+                    spans += 1;
+                }
+                "EMC" => spans = spans.saturating_sub(1),
+                "Tj" if spans == 0 => run.push_str(&maps[&font][tokens[i - 1]]),
+                "ET" => runs.push(std::mem::take(&mut run)),
+                _ => {}
+            }
+        }
+    }
+    runs
+}
+
 /// A PDF read back: each page's MediaBox in points and its content stream, inflated, in page order.
 fn pdf_pages(bytes: &[u8]) -> Vec<([f64; 4], String)> {
     use std::io::Read;
@@ -1301,8 +1355,19 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let options = PdfOptions { title: Some(d.name.clone()), ..PdfOptions::default() };
     let pictures = PdfPictures { pages: &none, dpi: DEFAULT_DPI };
     assert!(pdf == paper_pdf_pages_with(std::slice::from_ref(&prepared), &options, Some(pictures)).unwrap().0, "the PDF is the scene walked");
-    let text_objects = |content: &str| content.split_whitespace().any(|op| matches!(op, "BT" | "Tj" | "TJ"));
-    assert!(!pdf_pages(&pdf).iter().any(|(_, content)| text_objects(content)), "a PDF's words are its runs' outlines");
+    // The PDF sets each run's words as real text (#20124): what a reader takes from it is the runs'
+    // own words, walked above, and none of the file's own.
+    let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let runs: BTreeSet<String> = prepared
+        .groups()
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter_map(|item| if let Item::Text(run) = item { Some(one(&run.text)) } else { None })
+        .collect();
+    let read = pdf_text(&pdf);
+    assert!(!read.is_empty(), "the PDF sets its runs as text");
+    let own: Vec<&String> = read.iter().filter(|text| !runs.contains(&one(text))).collect();
+    assert!(own.is_empty(), "a PDF's words are its runs' words: {own:?}");
     let png = exported(&mut s, json!({"sheet": sheet, "format": "png", "dpi": 25}));
     let mut drawn = Vec::new();
     paper_png(&prepared, PngOptions { dpi: 25.0, colour: PngColour::Grey }, &NoPictures, &mut drawn).unwrap();
