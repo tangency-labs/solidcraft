@@ -55,7 +55,7 @@ const PASTE_NEW_CONTRACT: TypedContract<PasteNewParams> = TypedContract::new();
 const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContract::new();
 
 #[path = "component_align.rs"]
-mod align;
+pub(crate) mod align;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -576,7 +576,7 @@ fn replay_pending_move_records(s: &mut Session) -> bool {
     changed
 }
 
-pub(super) fn valid_position(m: &Mat) -> bool {
+pub(crate) fn valid_position(m: &Mat) -> bool {
     solidcraft_doc::is_placement(m)
 }
 
@@ -854,16 +854,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     for (body, feat, _) in &body_owners {
         if removed.features.contains(feat) {
             d.materials.remove(body);
+            d.appearances.bodies.remove(body);
+            d.appearances.faces.retain(|face| face.body != *body);
         }
     }
     for (feature, made, skipped) in imported {
-        // A body an outside Import keeps building only drops its material when it is one of the
-        // skipped (deleted) parts; a surviving feature's body keeps what it was assigned.
+        // A body an outside Import keeps building only drops its material and appearances when it
+        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
+        // assigned.
         if let Some(f) = d.feature(feature) {
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
+                    d.appearances.bodies.remove(name);
+                    d.appearances.faces.retain(|face| face.body != *name);
                 }
             }
         }
@@ -953,6 +958,7 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         group.joints.retain(|id| !gone.contains(id));
     }
     doc.assembly.links.retain(|l| !gone.contains(&l.a) && !gone.contains(&l.b));
+    doc.remove_configuration_joints(&gone);
     s.visibility.hidden_joints.retain(|h| !gone.contains(h));
     reply(UnlockResult { component: id, joints: gone, rigid_group: group, param_warnings: Vec::new() })
 }
@@ -1500,7 +1506,7 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     // Even a repeated grounded:false request must report existing joint issues. Use the normal
     // refresh loop so features that read a changed placement are evaluated before the reply.
     s.joints_settled = None;
-    let solved = s.refresh_with_joint_report().unwrap_or_default();
+    let solved = s.refresh_with_joint_report(true).unwrap_or_default();
     let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
     let transform = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?.transform;
     reply(GroundResult {

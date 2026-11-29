@@ -3,6 +3,7 @@
 //!
 //! Deviations: no upstream counterpart. Shoulder decomposition descends at most eight levels.
 
+use crate::math::det;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::kernel::Kernel;
@@ -15,7 +16,7 @@ use super::{extrusion, invalid, native, TriMesh, MAX_BOUNDARY, MAX_TRIANGLES};
 const MAX_ATTEMPTS: usize = 24;
 const MAX_DEPTH: usize = 8;
 const MAX_COMPONENTS: usize = 32;
-const MAX_FACES: usize = 256;
+pub(super) const MAX_FACES: usize = 256;
 
 /// Start bounded shoulder decomposition with one shared cut budget and original-mesh circle hints.
 pub(super) fn reconstruct(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Brep>> {
@@ -32,7 +33,7 @@ pub(super) fn reconstruct(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Res
 }
 
 /// Rank at most sixteen canonical face-normal directions by triangle area to bound the reconstruction search.
-fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
+pub(super) fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
     let mut out = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
         let (Some(a), Some(b), Some(c)) = (
@@ -234,7 +235,7 @@ fn recover(
         }
         let original = mesh.volume();
         let split_volume: f64 = pieces.iter().map(TriMesh::volume).sum();
-        if (split_volume - original).abs() > epsilon * size.powi(2) * 10. {
+        if (split_volume - original).abs() > epsilon * det::powi(size, 2) * 10. {
             continue;
         }
         let mut bodies = Vec::new();
@@ -280,7 +281,7 @@ fn recover(
             let Some(volume) = native::volume(k, &mut body)? else {
                 return Ok(None);
             };
-            let bound = size.powi(2) * tolerance * 4.;
+            let bound = det::powi(size, 2) * tolerance * 4.;
             if !volume.is_finite() || volume <= 0. || (volume - original).abs() > bound {
                 return Ok(None);
             }
@@ -333,7 +334,7 @@ impl CutMesh {
     }
     /// Weld a clipped triangle, discard degenerate corners and enforce the clipping triangle budget.
     fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3) -> Result<bool> {
-        if (b - a).cross(c - a).length() <= self.epsilon.powi(2) {
+        if (b - a).cross(c - a).length() <= det::powi(self.epsilon, 2) {
             return Ok(true);
         }
         let (a, b, c) = (self.point(a)?, self.point(b)?, self.point(c)?);

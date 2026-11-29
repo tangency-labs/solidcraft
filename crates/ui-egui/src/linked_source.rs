@@ -26,7 +26,7 @@ pub(crate) fn start_selected(app: &mut SolveApp) {
     {
         start(app, *component, None);
     } else {
-        app.set_status(app.tr("ui.relink_select_one").to_string(), true);
+        app.set_status(tr!(app, "ui.relink_select_one").to_string(), true);
     }
 }
 
@@ -416,7 +416,7 @@ pub fn show_copies(app: &mut SolveApp, ctx: &egui::Context) {
         crate::ui_kit::Confirm::new(egui::Id::unique("sc_link_copies"), "help", solidcraft_ui_text::tr_label("Link Identical Copies"))
             .actions("Link", "Keep", None)
             .show(ctx, true, |ui| {
-                let text = solidcraft_ui_text::format("ui.link_copies_text", &[("name", &name)]);
+                let text = tr!("ui.link_copies_text", name = &name);
                 crate::ui_kit::text(ui, &text, crate::ui_kit::Text::Report("copies", false));
                 for (id, copy) in &c.copies {
                     crate::ui_kit::text(ui, &format!("  • {copy}"), crate::ui_kit::Text::Report(&format!("copy:{id}"), false));
@@ -1434,7 +1434,10 @@ mod tests {
         export(30);
         crate::documents::switch(&mut app, 0);
         let prompt = app.link_folders_prompt.first().cloned().expect("asked about the folder on tab return");
-        assert_eq!(prompt.folders, std::slice::from_ref(&folder));
+        // The prompt names the folder as the link spells it. On macOS the temporary folder is
+        // reached through a link (`/var` is `/private/var`), so the same folder is compared.
+        let asked: Vec<String> = prompt.folders.iter().map(|f| engine_folder(std::path::Path::new(f))).collect();
+        assert_eq!(asked, std::slice::from_ref(&folder));
         assert!(app.file_load.idle(), "the file is not read while the question is open");
         assert!((volume(&app) - 1000.0).abs() < 1e-6, "nothing is read before the answer: {}", volume(&app));
         assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);

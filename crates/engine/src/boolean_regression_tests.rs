@@ -2,6 +2,7 @@
 //! `examples/regressions/` (each script's description says what went wrong).
 
 use serde_json::{Value, json};
+use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
 
@@ -113,6 +114,81 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
     // The body's volume with the cut: what the 360° cut leaves of the part.
     let volume = volume(&s, "Body1");
     assert!((volume - 8854.30886576782).abs() < 1e-6, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704: a 360° revolve joined to a body revolved a whole turn in the same plane about another
+/// axis (two sectors of one disc, each turned about a different diameter) failed SMLib's check
+/// ("an edge tolerance over 1 mm"): the tool's seam was turned away from the plane as for #18039,
+/// but the body's seam is on surfaces about another axis, so the turn put the tool's seam across
+/// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
+/// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
+/// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
+/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+#[test]
+fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the body the whole turn joins is placed by an offset, turned in the sketch
+/// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
+/// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
+/// with its seams there, as the join meets it, and the join builds. In the body's frame the two
+/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
+/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the same placed body, the tool revolved about `l3`, the axis the body was
+/// revolved about in its own frame, though it is shown on `l2`. The tool's axis is the body's in
+/// the numbers of the sketch but not in the body's frame, where the join meets it: there the two
+/// solids lie as in the unplaced test above, about two axes 48.67° apart, and the tool's seam
+/// stays where it is. Compared as drawn, the body would hold a seam in the plane on a surface
+/// about the tool's axis, the tool's seam would be turned across the body's sphere, and SMLib's
+/// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
+/// angle as there: 6298.80 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -604,7 +680,8 @@ fn ls_extruded_up_and_down_from_one_grid_join() {
 }
 
 /// This process's CPU time (all threads) and peak resident memory, where the system says
-/// (Linux: /proc/self); `None` elsewhere.
+/// (Linux: /proc/self); `None` elsewhere. Both are the whole process's: a test that bounds its
+/// own work by them runs alone in a child process ([`in_own_process`]).
 fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64)> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // utime and stime, in clock ticks (100 a second on Linux), after the command's name.
@@ -615,24 +692,94 @@ fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64)> {
     Some((std::time::Duration::from_millis(ticks * 10), kb * 1024))
 }
 
+/// Set in the child process that [`in_own_process`] runs a test in.
+const OWN_PROCESS: &str = "SOLIDCRAFT_TEST_OWN_PROCESS";
+/// The child's line on stdout when its measurement has started ([`OwnProcess::measuring`]).
+const MEASURING: &str = "own process: measuring";
+
+/// A test running alone in a child process of this test binary.
+struct OwnProcess;
+
+impl OwnProcess {
+    /// Says the measurement has started and waits until the parent has run its neighbour, so the
+    /// neighbour's memory goes up inside every measurement.
+    fn measuring(&self) {
+        println!("{MEASURING}");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
+
+/// `Some` in a child process of this test binary that runs `test` alone. Otherwise runs that
+/// child, fails unless it passed, and returns `None`. A test that bounds its own work by the
+/// whole process's peak memory or CPU time measures only that work there: under `cargo test`
+/// every other test in the binary runs in the same process, and one raised the peak by over a
+/// gigabyte. Once the child says it is measuring, this process (where the other tests
+/// run) writes more memory than any such bound before the child goes on: a measurement that is
+/// not the child's own fails every time.
+fn in_own_process(test: &str) -> Option<OwnProcess> {
+    use std::io::{BufRead, Read, Write};
+    if std::env::var_os(OWN_PROCESS).is_some() {
+        return Some(OwnProcess);
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(OWN_PROCESS, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut stdin = child.stdin.take();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
+    while stdout.read_line(&mut line).unwrap_or(0) > 0 {
+        // libtest's "test <name> ... " can open the line.
+        if line.trim_end().ends_with(MEASURING) {
+            // The other tests in this process: 1.1 GiB written page by page, held until the child exits.
+            neighbour = Some(std::hint::black_box(vec![1u8; (1 << 30) + (100 << 20)]));
+            if let Some(mut stdin) = stdin.take() {
+                let _ = stdin.write_all(b"go\n");
+            }
+        }
+        text.push_str(&line);
+        line.clear();
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    drop(neighbour);
+    text.push_str(&errors.join().unwrap());
+    // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
+    assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
+    None
+}
+
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
 /// contact (#825), and boxing the lid's faces by dividing their curved edges down to the
 /// contact tolerance ran away (over 24 GB and many minutes). It takes about 9 s of CPU here and
 /// no memory beyond the design's. The budgets are work, not wall time, which a loaded runner
-/// stretches (61-87 s for the same work on CI).
+/// stretches (61-87 s for the same work on CI). The test runs in its own process, so the
+/// budgets are its own work's, not other tests'.
 #[test]
 fn press_pull_on_the_enclosure_lid_is_prompt() {
+    let Some(own) = in_own_process("boolean_regression_tests::press_pull_on_the_enclosure_lid_is_prompt") else { return };
     let mut s = Session::default();
     let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
     s.run_script(&script).unwrap();
     let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
     let before = total(&s);
     let start = cpu_and_peak_memory();
+    own.measuring();
     s.execute("solid.press_pull", &json!({"face": [-12.0, 27.4, 23.0], "distance": 5.0})).unwrap();
     if let (Some((cpu0, peak0)), Some((cpu1, peak1))) = (start, cpu_and_peak_memory()) {
         let grew = peak1.saturating_sub(peak0);
         assert!(grew < 1 << 30, "the press/pull grew the peak memory by {} MB", grew >> 20);
-        // Other tests in this process (cargo test) count too, so the bound is generous.
         assert!(cpu1 - cpu0 < std::time::Duration::from_secs(300), "the press/pull took {:?} of CPU", cpu1 - cpu0);
     }
     assert!(total(&s) > before, "{before} -> {}", total(&s));
@@ -1308,6 +1455,47 @@ fn combine_of_a_piece_a_cut_used_to_split_off_takes_the_body_it_is_part_of() {
     }
 }
 
+/// A circular pattern of cylinder `T` (radius 0.5, beside cylinder `M`) of six makes copies `T (2)`
+/// … `T (6)`. Combine joins copies that are there. A copy the pattern no longer makes (its count was
+/// lowered) is skipped with a warning that says so, when the seed `T` is listed beside it, so the
+/// design still rebuilds; listed without its seed it is an unknown body.
+#[test]
+fn combine_skips_a_missing_numbered_copy_with_a_truthful_warning() {
+    let setup = || {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0, 0, 0], "body_name": "M"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0.4, 0, 0], "operation": "new", "body_name": "T"})).unwrap();
+        s.execute("solid.pattern.circular", &json!({"bodies": ["T"], "axis": "Z", "count": 6})).unwrap();
+        s
+    };
+    let join = |s: &mut Session, tools: Value| s.execute("solid.combine", &json!({"target": "M", "tools": tools, "operation": "join"}));
+    let last_warning = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+
+    let mut s = setup();
+    join(&mut s, json!(["T (2)", "T (6)"])).unwrap();
+    assert!(!last_warning(&s).contains("not there any more"), "{}", last_warning(&s));
+
+    // Seed listed, copies gone: builds, and the warning does not claim they are part of `T`.
+    let mut s = setup();
+    join(&mut s, json!(["T", "T (7)", "T (9)"])).unwrap();
+    let w = last_warning(&s);
+    assert!(w.contains("`T (7)` is not there any more; skipped"), "{w}");
+    assert!(w.contains("`T (9)` is not there any more; skipped"), "{w}");
+    assert!(!w.contains("is part of"), "{w}");
+
+    // Copies that exist are joined while the missing ones are skipped.
+    let mut s = setup();
+    join(&mut s, json!(["T", "T (2)", "T (9)"])).unwrap();
+    let w = last_warning(&s);
+    assert!(w.contains("`T (9)` is not there any more; skipped"), "{w}");
+
+    // No seed in the list: an unknown body, as before.
+    for tools in [json!(["T (9)"]), json!(["T (2)", "T (7)"])] {
+        let r = join(&mut setup(), tools);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("unknown body")), "{r:?}");
+    }
+}
+
 /// A triangular prism and a thin slab sharing their bottom plane, the prism's edge in that plane
 /// lying in the slab's end face, the slab's corners rounded nearly to half its width (so its flat
 /// end is narrower than the prism).
@@ -1689,7 +1877,7 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
             &json!({"sketch": "Sketch1", "profiles": [{"point": [50, 10]}], "distance": 10, "operation": "join", "name": "Extrude2"}),
         )
         .unwrap();
-    assert!(join["warning"].as_str().is_some_and(|w| w.contains(apart)), "{join}");
+    assert!(join["warning"].as_str().is_some_and(|w| w.contains(apart) && w.contains("(New Body makes it a body of its own)")), "{join}");
     assert_eq!(s.model.results.last().and_then(|r| r.warning.as_deref()), join["warning"].as_str());
     assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
     assert!((volume(&s, "Body1") - 8000.0).abs() < 1e-6, "{}", volume(&s, "Body1"));
@@ -2165,6 +2353,26 @@ fn fins_meeting_at_the_axis_join_into_their_hub() {
     assert!((v - 4624.24).abs() < 0.05, "{v}");
 }
 
+/// #22146, second case: Pipe1, a 5 mm pipe along lines and arcs, and Pipe2 joined to it. Each pipe
+/// builds alone with its volume (Pappus), and the join must give one valid body of both volumes:
+/// the pipes touch without overlapping. The join failed SMLib's check on a torus face of Pipe1 read
+/// back through the flat arrays ("SmSurfOfRevolution::Test #3 Midpoint").
+#[test]
+fn a_pipe_joined_to_a_pipe_of_lines_and_arcs_builds_one_body_of_both_volumes() {
+    let s = replay(include_str!("../../../examples/regressions/pipe_join_second_case.json"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Body1"], "Pipe2 joins Pipe1's body");
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // Pipe1 10170.259935237927 and Pipe2 1002.8772940460799 mm^3, touching
+    let want = 11173.137229284;
+    let v = volume(&s, "Body1");
+    assert!((v - want).abs() <= 1e-9 * want, "volume {v}, the two pipes' {want}");
+}
+
 /// #17004: a body whose 2 mm round has two pieces swept 0.45 degrees (plane-to-cone rounds kept as
 /// surfaces of revolution) could not be read back into the kernel, so every later operation on it
 /// failed with "an exact net's NURBS form is not a surface of revolution's parametrisation". The
@@ -2228,17 +2436,59 @@ fn a_fillet_of_a_tangent_chain_ends_at_a_slight_bend() {
     assert!((removed - want).abs() < 1e-4, "removed {removed}, expected {want}");
 }
 
+/// #17356: the 2 mm fillet of the outer top edges, after the inner top edges were rounded, was
+/// refused as cutting the part in pieces. The ray classifying a point beside the new round crosses
+/// the inner round's face twice within one leaf of its search tree, and only the far crossing was found.
+#[test]
+fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
+    let s = replay(include_str!("../../../examples/regressions/fillet_outer_top_after_inner_round.json"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // a recorded volume: the rim is seven tapered lobes, and its round has no closed form
+    let (got, want) = (volume(&s, "Body1"), 323_074.223_6);
+    assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
+}
+
 /// A section of #15701: an arch (a seven-point fit spline) on the plane x = `x`, offset 1 mm to
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
 /// offset's last point.
-fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(&'static str, Value); 6] {
+/// An arch closed by its 1 mm offset toward `inside`, as #15701's scripts drew it. The offset is
+/// given as the spline through the nodes that script's Offset made, `divisions` uniform spans of
+/// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
+/// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
+fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
+    use solidcore_record::Vec2;
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    let points: Vec<usize> =
+        arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let source = sketch.add_curve(spline, None).unwrap();
+    let pieces = sketch.exact_segs(source).unwrap();
+    let inside = Vec2::new(inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
+    let normal_point = |seg: &solidcore_record::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
+    // The side `inside` lies on, as Offset's `side` picks it: nearer the offset crown.
+    let crown = &pieces[pieces.len() / 2];
+    let d = if normal_point(crown, 0.0, 1.0).dist(inside) < normal_point(crown, 0.0, -1.0).dist(inside) { 1.0 } else { -1.0 };
+    let mut nodes = vec![normal_point(&pieces[0], 0.0, d)];
+    for piece in &pieces {
+        for i in 1..=divisions {
+            nodes.push(normal_point(piece, i as f64 / divisions as f64, d));
+        }
+    }
+    let nodes: Vec<[f64; 2]> = nodes.iter().map(|p| [p.x, p.y]).collect();
+    let count = arch.as_array().unwrap().len();
+    let (first, last) = (format!("p{}", count + 1), format!("p{}", count + nodes.len()));
     [
         ("sketch.create", json!({"plane": "YZ", "offset": x, "name": name})),
         ("sketch.spline.fit_point", json!({"points": arch})),
-        ("sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": inside, "chain": false})),
-        ("sketch.line", json!({"points": ["p1", "p8"]})),
-        ("sketch.line", json!({"points": ["p7", last]})),
+        ("sketch.spline.fit_point", json!({"points": nodes})),
+        ("sketch.line", json!({"points": ["p1", first]})),
+        ("sketch.line", json!({"points": [format!("p{count}"), last]})),
         ("sketch.finish", json!({})),
     ]
 }
@@ -2256,9 +2506,9 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
-    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), "p104");
-    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), "p200");
-    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), "p200");
+    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), 16);
+    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), 32);
+    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), 32);
     let trim = [
         ("sketch.create", json!({"plane": "XZ", "name": "RimTrim"})),
         ("sketch.spline.fit_point", json!({"points": [[-5, 15.5], [45, 8], [90, 3], [140, 8], [200, 15.5]]})),
@@ -2571,4 +2821,94 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let want = half_torus - cross - holes - notch;
     let got = volume(&s, "Part");
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
+}
+
+/// A through-all cut whose joints are rounded to 9 decimals, the straight edge lying on
+/// the tube's end face. Those literals are the rounded input, not a stand-in for `SQRT_2`.
+/// The same notch with √2 at full precision builds the same solid. Tube R 10, r 9, height 12
+/// (z from −6 to 6). The volume is the issue's integral of the notch through the wall; the
+/// uncut tube, 228π, is not that volume.
+#[test]
+#[allow(clippy::approx_constant)]
+fn rounded_profile_joints_cut_through_coincident_end_face() {
+    let notch = |which: &str, inner: f64, outer: f64| {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 9})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 12, "direction": "symmetric"})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}})),
+            ("sketch.arc.center_point", json!({"center": [5.5, 0], "start": [5.0, inner], "end": [5.0, -inner], "clockwise": false})),
+            ("sketch.arc.center_point", json!({"center": [4.5, outer], "start": [5.0, inner], "end": [6, outer], "clockwise": false})),
+            ("sketch.arc.center_point", json!({"center": [4.5, -outer], "start": [5.0, -inner], "end": [6, -outer], "clockwise": true})),
+            ("sketch.line", json!({"points": [[6, outer], [6, -outer]], "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"through_all": true, "operation": "cut", "direction": "negative"})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{which} {command}: {e}"));
+        }
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{which}: {:?}", body.validity());
+        volume(&s, "Body1")
+    };
+    let u = notch("unrounded", 2.0_f64.sqrt(), 2.0 * 2.0_f64.sqrt());
+    println!("unrounded coincident-end-face notch: {u:.12} mm³");
+    assert!((u - 710.5969315245).abs() < 1e-3, "unrounded volume {u:.12}");
+    let rounded = notch("rounded", 1.414213562, 2.828427125);
+    assert!((rounded - u).abs() < 1e-6, "rounded {rounded:.12} vs unrounded {u:.12}");
+}
+
+/// #23062: the upper half of a torus (centre circle Ø1000, tube Ø1) with both edges of its flat
+/// face rounded with 0.05, and a Ø0.1 notch 0.25 deep centred on the flat face's outer rim at +Y.
+/// The cut was refused by the check's test 11 ("Bad SpeedPt") on a UV trim of the outer round:
+/// the round's two parameters have very different lengths on the surface, and the trim, read in
+/// raw (u, v), slowed to 3.5e-4 against a tolerance of 4.4e-4; on the surface its slowest speed
+/// is 0.97. The notch is cut into one valid body. Its volume against the analytic one is
+/// solidcore's kernel case `booleans/23062-notch-through-thin-round-on-large-half-torus`.
+#[test]
+fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
+    let s = replay(
+        &json!({"commands": [
+            {"command": "solid.torus", "params": {"center": [0.0, 0.0, 0.0], "major": 500.0, "minor": 0.5, "operation": "new", "body_name": "Part"}},
+            {"command": "solid.box", "params": {"length": 1003.0, "width": 1003.0, "height": 1.5, "corner": [-501.5, -501.5, -1.5], "operation": "cut", "targets": ["Part"]}},
+            {"command": "solid.fillet", "params": {"edges": [[0.0, -499.5, 0.0], [0.0, -500.5, 0.0]], "radius": 0.05}},
+            {"command": "solid.cylinder", "params": {"radius": 0.05, "height": 0.25, "base": [0.0, 500.5, 0.0], "axis": "Z", "operation": "cut", "targets": ["Part"]}}
+        ]})
+        .to_string(),
+    );
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0].body;
+    assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}, {} shells", body.validity(), body.shell_count());
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
+    assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
+}
+
+/// #6472: a cradle whose trough, a cylinder of radius 100 along y with its axis at x = 109,
+/// z = 100, touches the bottom plane along x = 109 (where the cradle's bottom is split), is
+/// joined with a box [20, 198] x [20, 70] x [0, 25] that fills the trough. The bottom face of the
+/// cradle inside the box lies on the box's bottom, and every point the union classifies on its
+/// edges is on the box's boundary; a ray fired from the one on the split line runs along the
+/// box's edge there, missed its start and found the box's inside, so the union deleted the face
+/// and refused the join ("the union deleted face 8 and the solid it bounded merged into the
+/// outside"). Points on the other body's boundary are not classified to a region now, and the
+/// join builds. It adds the trough's 50 mm between y = 20 and 70: its cross-section is the
+/// circle's segment below z = 25, 75 from the axis, S = 100² acos(0.75) - 75 sqrt(100² - 75²).
+/// The design is the reporter's `YooPai_FilBox_4L_Cradle` up to that join.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = volume(&s, "Body1");
+    s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+    let cradle = volume(&s, "Body1");
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let want = cradle + 50.0 * segment;
+    assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
 }
