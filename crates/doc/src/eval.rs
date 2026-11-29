@@ -17091,11 +17091,12 @@ fn pattern_transforms(
             // (#22097). One saved before still measures from the path's start.
             let anchored = from.is_some();
             let mut measured = false;
-            if from.is_none() && *from_seed {
-                if let Some(seed) = seed.filter(|p| p.is_finite()) {
-                    from = Some(nearest_along(&segs, seed));
-                    measured = true;
-                }
+            if from.is_none()
+                && *from_seed
+                && let Some(seed) = seed.filter(|p| p.is_finite())
+            {
+                from = Some(nearest_along(&segs, seed));
+                measured = true;
             }
             let from = from.unwrap_or(0.0);
             let last = from + step * n.saturating_sub(1) as f64;
