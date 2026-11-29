@@ -545,7 +545,19 @@ fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     // OK without an edit keeps 3.004 mm.
     h.step(&json!({"widget": "OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.004 mm".into()), "{references:?}");
+
+    // Typed to 3.01 mm and back to 3.00 mm, the field is the user's: the hole is at 3 mm.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    type_into(&mut h, "dialog:Offset X", "3.01 mm");
+    type_into(&mut h, "dialog:Offset X", "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
     let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
     let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
-    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.004 mm".into()), "{references:?}");
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
 }

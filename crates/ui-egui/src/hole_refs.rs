@@ -515,8 +515,14 @@ pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: 
         };
         if on_circle {
             if let Some(refs) = refs_mut(d) {
-                for (label, value) in OFFSETS.iter().zip(refs.offset.iter_mut()) {
-                    enter |= crate::ui_kit::expr_row(ui, label, value);
+                for (k, label) in OFFSETS.iter().enumerate() {
+                    enter |= crate::ui_kit::expr_row(ui, label, &mut refs.offset[k]);
+                    // The field no longer shows the saved or measured value: the user now owns
+                    // what drives it, also when it is typed back to the rounded form.
+                    if refs.offset_shown[k].as_deref().is_some_and(|shown| shown != refs.offset[k].as_str()) {
+                        refs.offset_exact[k] = None;
+                        refs.offset_shown[k] = None;
+                    }
                 }
             }
             continue;
