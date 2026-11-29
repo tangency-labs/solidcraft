@@ -1229,7 +1229,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     let overflow_button =
         placed.overflow_button.map(|(x, w)| Rect::from_center_size(pos2(r.left() + x + w / 2.0, r.center().y), vec2(w, ITEM_HEIGHT)));
     if let Some(button) = overflow_button {
-        let more = solidcraft_ui_text::tr("ui.app_bar_more");
+        let more = solidcraft_ui_text::tr_by_id("ui.app_bar_more");
         let b = BarButton { id: "overflow", icon: "chevron", tip: more, enabled: true, narrow: false, wide_only: false };
         // Stable names independent of a host's handle prefixes.
         for handle in ["titlebar:overflow", "appbar:overflow"] {
@@ -1996,7 +1996,7 @@ fn collapse_stage(widths: [f32; 4], available: f32) -> CollapseStage {
 }
 
 fn window_badge(view: &ViewTab<'_>) -> String {
-    view.window_number.map_or_else(|| solidcraft_ui_text::tr("multi_window.window_mark").to_owned(), |number| number.to_string())
+    view.window_number.map_or_else(|| solidcraft_ui_text::tr_by_id("multi_window.window_mark").to_owned(), |number| number.to_string())
 }
 
 fn remote_name_hidden(view: &ViewTab<'_>, stage: CollapseStage) -> bool {
@@ -2385,7 +2385,7 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     solidcraft_ui_registry::publish_target(&format!("{}{k}", h.view), vr);
     resp.widget_info(|| {
         let name = if detached {
-            format!("{} — {}", view.name, solidcraft_ui_text::tr("multi_window.window_mark")).into()
+            format!("{} — {}", view.name, solidcraft_ui_text::tr_by_id("multi_window.window_mark")).into()
         } else {
             std::borrow::Cow::Borrowed(view.name)
         };
@@ -2519,10 +2519,10 @@ fn view_look(view: &ViewTab<'_>) -> ViewLook {
 
 fn view_status<'a>(view: &ViewTab<'a>) -> &'a str {
     match view_look(view) {
-        ViewLook::Ground => solidcraft_ui_text::tr("view_tab.showing"),
-        ViewLook::Card => solidcraft_ui_text::tr("view_tab.on_screen"),
-        ViewLook::Hidden => solidcraft_ui_text::tr("view_tab.hidden"),
-        ViewLook::Elsewhere => view.window_name.unwrap_or(solidcraft_ui_text::tr("multi_window.window_mark")),
+        ViewLook::Ground => solidcraft_ui_text::tr_by_id("view_tab.showing"),
+        ViewLook::Card => solidcraft_ui_text::tr_by_id("view_tab.on_screen"),
+        ViewLook::Hidden => solidcraft_ui_text::tr_by_id("view_tab.hidden"),
+        ViewLook::Elsewhere => view.window_name.unwrap_or(solidcraft_ui_text::tr_by_id("multi_window.window_mark")),
     }
 }
 
@@ -3113,7 +3113,7 @@ fn view_popups(ui: &mut egui::Ui, strip: &TabStrip, pen: &mut Pen) {
             if strip.clear_view_tabs
                 && let Some(tab) = strip.tabs.get(strip.selected)
             {
-                items.push(crate::Item::heading(&solidcraft_ui_text::tr("view_tab.views_in").replace("{design}", tab.name)));
+                items.push(crate::Item::heading(&solidcraft_ui_text::tr_by_id("view_tab.views_in").replace("{design}", tab.name)));
             }
             items.extend(view_items(strip, views, &format!("{}:row:", h.view_more), strip.clear_view_tabs));
             items
@@ -3723,7 +3723,7 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
                 }
                 "settings" => {
                     button = Some(data.settings);
-                    row.label = solidcraft_ui_text::tr("ui.preferences").to_string();
+                    row.label = solidcraft_ui_text::tr_by_id("ui.preferences").to_string();
                     row.action = BarAction::Button { id: data.settings.id.to_string() };
                 }
                 "help" => {
@@ -3750,7 +3750,7 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
                             "redo" => "ui.redo",
                             _ => "",
                         };
-                        row.label = if key.is_empty() { i.tip.to_string() } else { solidcraft_ui_text::tr(key).to_string() };
+                        row.label = if key.is_empty() { i.tip.to_string() } else { solidcraft_ui_text::tr_by_id(key).to_string() };
                         row.action = BarAction::Button { id: i.id.to_string() };
                     }
                     if let Some(p) = id.strip_prefix("pill:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| data.pills.get(i)) {

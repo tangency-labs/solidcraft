@@ -276,11 +276,7 @@ impl Product {
         if self == Self::Assistant {
             let waiting = app.agent_chat.waiting();
             let state = app.agent_chat.state();
-            presentation.status = Some(if waiting > 0 {
-                solidcraft_ui_text::format("ui.assistant_waiting", &[("count", &waiting.to_string())])
-            } else {
-                state.label().into()
-            });
+            presentation.status = Some(if waiting > 0 { tr!("ui.assistant_waiting", count = &waiting.to_string()) } else { state.label().into() });
             presentation.attention = waiting > 0
                 || matches!(state, crate::agent_chat::State::NeedsAuth | crate::agent_chat::State::Exited | crate::agent_chat::State::Failed);
         }
@@ -288,7 +284,7 @@ impl Product {
             presentation.title = crate::drawing_workspace::inspector_title(app).into();
         }
         if self == Self::Browser && crate::drawing_workspace::active(app) && app.session.drawing("drawing.inspect").is_ok() {
-            presentation.status = Some(app.tr("ui.drawing_browser_one_drawing").into());
+            presentation.status = Some(tr!(app, "ui.drawing_browser_one_drawing").into());
         }
         presentation.actions = match self {
             Self::History | Self::Timeline2d => crate::ui_kit::HistoryTransport::shown(app.preferences.history_play_button)
@@ -309,7 +305,7 @@ impl Product {
                         .filter(|spec| [TIMELINE_SETTINGS, TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&spec.id.0.as_str()))
                         .map(|spec| RuntimeAction {
                             id: spec.id,
-                            label: solidcraft_ui_text::tr(&spec.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&spec.label_key).into(),
                             enabled: true,
                             disabled_reason: None,
                             pressed: None,
@@ -326,9 +322,9 @@ impl Product {
                     let enabled = true;
                     RuntimeAction {
                         id: action.id,
-                        label: solidcraft_ui_text::tr(&action.label_key).into(),
+                        label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                         enabled,
-                        disabled_reason: (!enabled).then(|| solidcraft_ui_text::tr("ui.agent_chat_export_empty").into()),
+                        disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
                         pressed: None,
                     }
                 })
@@ -341,7 +337,7 @@ impl Product {
             .into_iter()
             .map(|(id, key, pressed)| RuntimeAction {
                 id: ControlId(id.into()),
-                label: solidcraft_ui_text::tr(key).into(),
+                label: solidcraft_ui_text::tr_by_id(key).into(),
                 enabled: true,
                 disabled_reason: None,
                 pressed: Some(pressed),
@@ -355,7 +351,7 @@ impl Product {
                         .enumerate()
                         .map(|(index, action)| RuntimeAction {
                             id: action.id,
-                            label: solidcraft_ui_text::tr(&action.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                             enabled: true,
                             disabled_reason: None,
                             pressed: Some(mode == index),
@@ -372,7 +368,7 @@ impl Product {
                 inspector::shared_remove_available(app)
                     .then(|| RuntimeAction {
                         id: ControlId("remove".into()),
-                        label: solidcraft_ui_text::tr("render.inspector_remove").into(),
+                        label: tr!("render.inspector_remove").into(),
                         enabled: true,
                         disabled_reason: None,
                         pressed: None,
@@ -386,7 +382,7 @@ impl Product {
                     .into_iter()
                     .map(|action| RuntimeAction {
                         id: action.id,
-                        label: solidcraft_ui_text::tr(&action.label_key).into(),
+                        label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                         enabled: true,
                         disabled_reason: None,
                         pressed: None,
@@ -397,18 +393,18 @@ impl Product {
                 presentation.status = Some(crate::browser_search::body_count(app));
                 let search = RuntimeAction {
                     id: ControlId("magnifier".into()),
-                    label: solidcraft_ui_text::tr("ui.browser_search_hint").into(),
+                    label: tr!("ui.browser_search_hint").into(),
                     enabled: true,
                     disabled_reason: None,
                     pressed: Some(crate::browser_search::bar_shown(app)),
                 };
                 // The view options have no header button, so they are rows of the panel's ⋯ menu,
                 // under a View heading.
-                presentation.menu_heading = Some(solidcraft_ui_text::tr("ui.tab_view").into());
+                presentation.menu_heading = Some(tr!("ui.tab_view").into());
                 std::iter::once(search)
                     .chain(crate::browser::menu_toggles(app).into_iter().map(|(id, label, on)| RuntimeAction {
                         id: ControlId(id.into()),
-                        label: solidcraft_ui_text::tr(label).into(),
+                        label: solidcraft_ui_text::tr_by_id(label).into(),
                         enabled: true,
                         disabled_reason: None,
                         pressed: Some(on),
@@ -423,9 +419,9 @@ impl Product {
                         let enabled = action.id.0 != "design-folder" || app.session.path.is_some();
                         RuntimeAction {
                             id: action.id,
-                            label: solidcraft_ui_text::tr(&action.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                             enabled,
-                            disabled_reason: (!enabled).then(|| solidcraft_ui_text::tr("parts_library.design_folder").into()),
+                            disabled_reason: (!enabled).then(|| tr!("parts_library.design_folder").into()),
                             pressed: None,
                         }
                     })
@@ -437,7 +433,7 @@ impl Product {
     }
     fn empty_presentation(self) -> PanelPresentation {
         PanelPresentation {
-            title: solidcraft_ui_text::tr(self.title_key()).into(),
+            title: solidcraft_ui_text::tr_by_id(self.title_key()).into(),
             icon: self.icon().into(),
             status: None,
             attention: false,
@@ -1487,7 +1483,7 @@ impl PanelController for ProductionController {
         }) {
             Availability::Available
         } else {
-            Availability::Unavailable { reason: solidcraft_ui_text::tr("ui.panel_host.rule.availability").into() }
+            Availability::Unavailable { reason: tr!("ui.panel_host.rule.availability").into() }
         }
     }
     fn update(&mut self, _owner: &ContentOwner, _services: &mut ContentServices<'_>) -> PanelResult<()> {
