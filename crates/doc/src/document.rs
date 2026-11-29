@@ -4475,7 +4475,8 @@ pub enum PatternKind {
         /// With no start point, measure the copies from where the patterned bodies sit on the
         /// path, so they follow it instead of keeping the offset from its start (#22097). Every
         /// Pattern on Path made now sets it. One saved before measures from the path's start.
-        /// On a closed path the copies continue past the end onto the start, either way.
+        /// On a closed path the copies continue past the end onto the start, either way. On an
+        /// open path, copies measured from the bodies carry on straight past its ends.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_seed: bool,
     },

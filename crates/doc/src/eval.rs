@@ -17090,37 +17090,42 @@ fn pattern_transforms(
             // No start point: a pattern made now measures from where the bodies sit on the path
             // (#22097). One saved before still measures from the path's start.
             let anchored = from.is_some();
+            let mut measured = false;
             if from.is_none() && *from_seed {
                 if let Some(seed) = seed.filter(|p| p.is_finite()) {
                     from = Some(nearest_along(&segs, seed));
+                    measured = true;
                 }
             }
             let from = from.unwrap_or(0.0);
             let last = from + step * n.saturating_sub(1) as f64;
             // A closed path continues past either end onto the other, so the copies can go
-            // round the whole loop. An open path still refuses a station off its ends.
+            // round the whole loop. On an open path, copies measured from where the bodies sit
+            // carry on straight past its ends; a start point still refuses a station off them.
             let closed = chain_closed(&segs, total);
-            if !closed {
-                let past_end = if anchored || *from_seed && seed.is_some() {
-                    !last.is_finite() || last > total * (1.0 + 1e-5) + 1e-6
+            if !last.is_finite() {
+                return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
+            }
+            if !closed && !measured {
+                let past_end = if anchored {
+                    last > total * (1.0 + 1e-5) + 1e-6
                 } else {
                     (step * n.saturating_sub(1) as f64).abs() > total * (1.0 + 1e-5) + 1e-6
                 };
                 if past_end {
                     return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
                 }
-                if (anchored || *from_seed && seed.is_some()) && last < -1e-6 {
+                if anchored && last < -1e-6 {
                     return Err(DocError::Invalid(format!("the instances run past the start of the path ({total:.3} mm long)")));
                 }
-            } else if !last.is_finite() {
-                return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
             }
             let station = |d: f64| if closed { wrap_along(d, total) } else { d };
+            let place = |d: f64| if measured && !closed { path_station_beyond(&segs, d, total, normal) } else { path_station(&segs, d, normal) };
             let from = station(from);
-            let (p0, r0) = path_station(&segs, from, normal);
+            let (p0, r0) = place(from);
             for i in 1..n {
                 let at = station(from + step * i as f64);
-                let (pk, rk) = path_station(&segs, at, normal);
+                let (pk, rk) = place(at);
                 out.push(match (*orient, *follow_frame) {
                     (false, _) => translation(pk - p0),
                     (true, true) => frame_to_frame(p0, &r0, pk, &rk),
@@ -17263,7 +17268,14 @@ fn path_station(segs: &[kernel::PathSeg], d: f64, normal: Vec3) -> (Vec3, crate:
     (Vec3::ZERO, r)
 }
 
-/// The tangent `d` mm along a chain (clamped to its ends).
+/// Where an open chain is `d` mm along, as [`path_station`], but carried on straight along the
+/// tangent at an end past it, keeping the frame there (#22097).
+fn path_station_beyond(segs: &[kernel::PathSeg], d: f64, total: f64, normal: Vec3) -> (Vec3, crate::Mat) {
+    let end = if d > total { total } else { d.max(0.0) };
+    let (p, r) = path_station(segs, end, normal);
+    if d > total || d < 0.0 { (p + path_tangent(segs, end) * (d - end), r) } else { (p, r) }
+}
+
 /// The ends of a chain meet, and it has some length: copies may continue round it (#22097).
 fn chain_closed(segs: &[kernel::PathSeg], total: f64) -> bool {
     let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return false };
@@ -17384,6 +17396,7 @@ fn nearest_sampled(s: &kernel::PathSeg, len: f64, q: Vec3, before: f64) -> (Vec3
     (seg_at(s, f * len).0, before + f * len)
 }
 
+/// The tangent `d` mm along a chain (clamped to its ends).
 fn path_tangent(segs: &[kernel::PathSeg], d: f64) -> Vec3 {
     let mut left = d.max(0.0);
     for (i, s) in segs.iter().enumerate() {

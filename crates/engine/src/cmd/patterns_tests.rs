@@ -1648,7 +1648,8 @@ fn path_pattern_start_point_measures_the_copies_from_the_original() {
 /// #22097: copies follow a closed path from where the body sits, and continue round past the
 /// end. A 6 × 2 × 2 bar centred at (40, 0, 1) on a 90 mm square (360 mm round) is copied four
 /// times 100 mm apart, with Path direction. The stations are 140, 240, 340 and 440 mm: 440 is
-/// 80 mm along, past the end and back onto the first side. Each copy lies along that side.
+/// 80 mm along, past the end and back onto the first side. Each copy lies along that side. On
+/// an open path the copies carry on straight past the end instead.
 #[test]
 fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
     let mut s = Session::default();
@@ -1681,20 +1682,28 @@ fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
         assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
     }
 
-    // An open path still refuses a station past its end.
+    // On an open path the copies carry on straight past its end. The bar sits 40 mm along an L
+    // of 100 mm along x then 50 mm up y (150 mm). Stations 40, 90, 140 and 190: 140 is 40 mm up
+    // the second side, and 190 is 40 mm past its end at (100, 50), straight on to (100, 90).
     let mut open = Session::default();
     run(&mut open, "solid.box", json!({"length": 6, "width": 2, "height": 2, "corner": [37, -1, 0], "body_name": "Bar"}));
-    run(&mut open, "sketch.create", json!({"plane": "XY", "name": "Line"}));
-    run(&mut open, "sketch.line", json!({"points": [[0, 0], [100, 0]], "ids": ["l1"]}));
+    run(&mut open, "sketch.create", json!({"plane": "XY", "name": "Ell"}));
+    for (id, a, b) in [("l1", [0, 0], [100, 0]), ("l2", [100, 0], [100, 50])] {
+        run(&mut open, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
+    }
     run(&mut open, "sketch.finish", json!({}));
-    let err = open
-        .execute("solid.pattern.path", &json!({"bodies": ["Bar"], "path_sketch": "Line", "path": ["l1"], "count": 3, "spacing": 50, "orientation": "path"}))
-        .map(|_| open.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default());
-    let message = match err {
-        Ok(error) => error,
-        Err(e) => e.to_string(),
-    };
-    assert!(message.contains("past the end of the path"), "{message}");
+    run(
+        &mut open,
+        "solid.pattern.path",
+        json!({"bodies": ["Bar"], "path_sketch": "Ell", "path": ["l1", "l2"], "count": 4, "spacing": 50, "orientation": "path"}),
+    );
+    let boxes = body_boxes(&mut open);
+    assert_eq!(boxes.len(), 4, "{boxes:?}");
+    for (at, axis) in [([40.0, 0.0, 1.0], 0), ([90.0, 0.0, 1.0], 0), ([100.0, 40.0, 1.0], 1), ([100.0, 90.0, 1.0], 1)] {
+        let found = boxes.iter().find(|b| (0..3).all(|i| (centre(b)[i] - at[i]).abs() < 1e-4));
+        let Some(b) = found else { panic!("no bar at {at:?} in {boxes:?}") };
+        assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
+    }
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.
