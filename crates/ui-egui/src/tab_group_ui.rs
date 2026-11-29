@@ -5,9 +5,10 @@
 use serde_json::{Value, json};
 
 use crate::SolveApp;
-use crate::app_bar::{GroupLabel, TabAction, TabMenuRow};
+use crate::app_bar::{GroupLabel, TabAction};
 use crate::documents;
 use crate::tab_groups::{GroupColour, TabGroups, group_after_drop, place_with_group};
+use crate::ui_kit::Item;
 
 /// The menu rows of a tab group and of a grouped tab.
 const RENAME: &str = "group.rename";
@@ -312,22 +313,26 @@ impl StripGroups {
     }
 
     /// Each group's menu: rename, its colours (the current one checked), ungroup.
-    pub(crate) fn group_menus(&self) -> Vec<Vec<TabMenuRow<'_>>> {
+    pub(crate) fn group_menus(&self) -> Vec<Vec<Item>> {
         self.groups
             .iter()
             .map(|(_, _, _, _, current)| {
-                let mut rows = vec![TabMenuRow::new(RENAME, &self.rename, ""), TabMenuRow::heading(&self.colour).separated()];
+                let mut rows = vec![Item::action(RENAME, &self.rename, ""), Item::sep(), Item::heading(&self.colour)];
                 for (colour, name) in GroupColour::ALL.iter().zip(&self.colour_names) {
-                    rows.push(TabMenuRow::new(colour_row(*colour), name, "").with_swatch(fill(*colour), colour == current));
+                    let mut row = Item::action(colour_row(*colour), name, "");
+                    let [r, g, b, _] = fill(*colour).to_array();
+                    row.swatch = Some([r, g, b]);
+                    rows.push(if colour == current { row.checked(true) } else { row });
                 }
-                rows.push(TabMenuRow::new(UNGROUP, &self.ungroup, "").separated());
+                rows.push(Item::sep());
+                rows.push(Item::action(UNGROUP, &self.ungroup, ""));
                 rows
             })
             .collect()
     }
 
     /// The labels, with `menus` from [`Self::group_menus`].
-    pub(crate) fn labels<'a>(&'a self, menus: &'a [Vec<TabMenuRow<'a>>]) -> Vec<GroupLabel<'a>> {
+    pub(crate) fn labels<'a>(&'a self, menus: &'a [Vec<Item>]) -> Vec<GroupLabel<'a>> {
         self.groups
             .iter()
             .zip(menus)
@@ -337,8 +342,8 @@ impl StripGroups {
     }
 
     /// Each tab's own rows: new group, the other groups, out of its group.
-    pub(crate) fn tab_menus(&self) -> Vec<Vec<TabMenuRow<'_>>> {
-        self.tab_rows.iter().map(|rows| rows.iter().map(|(id, label)| TabMenuRow::new(id, label, "")).collect()).collect()
+    pub(crate) fn tab_menus(&self) -> Vec<Vec<Item>> {
+        self.tab_rows.iter().map(|rows| rows.iter().map(|(id, label)| Item::action(id, label, "")).collect()).collect()
     }
 
     /// The place among the strip's groups of the group being renamed.
