@@ -116,6 +116,8 @@ pub struct Tool {
     pub dim_history: Vec<crate::sketch_dims::DimBox>,
     pub dims_stage: usize,
     pub dims_focus: bool,
+    /// Values from the sketch palette while placing a polygon.
+    pub(crate) polygon_settings: crate::sketch_polygon_ui::Settings,
     /// How far (radians, signed) the cursor has gone round a centre-point arc's centre since its
     /// start was placed: its sign is the way the arc runs (#6645).
     pub arc_turn: f64,
@@ -205,6 +207,7 @@ impl Tool {
             dim_history: Vec::new(),
             dims_stage: usize::MAX,
             dims_focus: false,
+            polygon_settings: Default::default(),
             arc_turn: 0.0,
             lined: Vec::new(),
             chain: Default::default(),
@@ -956,7 +959,6 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
     let pts: Vec<_> = t.pts.iter().map(|p| standing(app, p)).collect();
     let p = &pts;
     let d = |a: usize, b: usize| p[a].0.dist(p[b].0);
-    let sides = crate::sketch_dims::locked_value(app, t, "Sides").map_or(6, |v| v as usize);
     let params = match t.cmd {
         // A corner or centre clicked on a curve, a midpoint or a crossing stays there, as a
         // line's end does (#18756).
@@ -1021,11 +1023,17 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
                 None => json!({"center": center, "start": arg(&p[1]), "end": xy(&p[2])}),
             }
         }
-        "sketch.polygon.inscribed" | "sketch.polygon.circumscribed" => {
-            let a = (p[1].0 - p[0].0).angle().to_degrees();
-            json!({"center": xy(&p[0]), "radius": d(0, 1), "sides": sides, "angle": a})
+        "sketch.polygon.inscribed" | "sketch.polygon.circumscribed" | "sketch.polygon.edge" => {
+            let [(first, _), (second, _)] = p.as_slice() else { return Err(solidcraft_ui_text::tr("sketch.polygon.need_two_points").into()) };
+            let sides = polygon_sides(app, t)?;
+            let end = polygon_pointer(app, t, *first, *second, sides)?;
+            if t.cmd == "sketch.polygon.edge" {
+                json!({"p0": [first.x, first.y], "p1": [end.x, end.y], "sides": sides})
+            } else {
+                let angle = (end - *first).angle().to_degrees();
+                json!({"center": [first.x, first.y], "radius": first.dist(*second), "sides": sides, "angle": angle})
+            }
         }
-        "sketch.polygon.edge" => json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "sides": sides}),
         "sketch.slot.center_to_center" | "sketch.slot.overall" => {
             let dir = (p[1].0 - p[0].0).normalized().unwrap_or(Vec2::X);
             // Seed the creator with the typed width too: an Overall slot places its cap
@@ -1691,6 +1699,31 @@ pub(crate) fn preview_circumcentre(a: Vec2, b: Vec2, c: Vec2) -> Option<Vec2> {
     solidcraft_kernel::planar::circumcentre(a.into(), b.into(), c.into()).map(Vec2::from)
 }
 
+pub(crate) fn polygon_sides(app: &SolveApp, t: &Tool) -> Result<usize, String> {
+    match crate::sketch_dims::locked_value(app, t, "Sides") {
+        Some(sides) => crate::sketch_polygon_ui::side_count(sides).ok_or_else(|| solidcraft_ui_text::tr("sketch.polygon.invalid_sides").to_owned()),
+        None => t.polygon_settings.sides(&app.session.doc),
+    }
+}
+
+// A typed angle replaces the pointer direction while keeping the picked size. When drawing
+// by a side, the stored rotation is the first vertex's radial angle. Its CCW chord turns
+// by a right angle plus half the vertex-to-vertex angle.
+fn polygon_pointer(app: &SolveApp, t: &Tool, first: Vec2, pointer: Vec2, sides: usize) -> Result<Vec2, String> {
+    let Some(mut angle) = t.polygon_settings.rotation(&app.session.doc)? else { return Ok(pointer) };
+    if t.cmd == "sketch.polygon.edge" {
+        angle += std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / sides as f64;
+    }
+    Ok(first + Vec2::from_angle(angle) * first.dist(pointer))
+}
+
+pub(crate) fn polygon_placement_outline(app: &SolveApp, t: &Tool, hover: Vec2) -> Option<Vec<Vec2>> {
+    let first = t.pts.first()?.0;
+    let sides = polygon_sides(app, t).ok()?;
+    let pointer = polygon_pointer(app, t, first, hover, sides).ok()?;
+    polygon_outline(t, pointer, sides as f64)
+}
+
 /// The polygon's actual straight edges, in the same orientation as the eventual command.
 /// Keep preview work bounded even while a side-count expression is being edited.
 pub(crate) fn polygon_outline(t: &Tool, hover: Vec2, sides: f64) -> Option<Vec<Vec2>> {
@@ -1879,7 +1912,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     let Some(hover) = t.hover.as_ref() else { return };
     let h = crate::sketch_dims::shown(app, t, hover);
-    if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
+    if let Some(corners) = polygon_placement_outline(app, t, h) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
         paint_sketch_path(&outline, crate::sketch_palette::mode(app), painter, proj, stroke);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);

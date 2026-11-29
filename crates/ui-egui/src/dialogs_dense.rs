@@ -31,6 +31,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
+        Kind::SketchPolygon(_) => Some(crate::sketch_polygon_ui::EDIT),
         Kind::Text(_) => Some("sketch.edit_text"),
         Kind::TextMove(_) => Some("sketch.move"),
         Kind::EditParam { .. } => Some("parameters.change"),
@@ -677,6 +678,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
             enter |= crate::sketch_modify_ui::rows(ui, k, &app.session.doc, two_parallel_lines);
         }
+        Kind::SketchPolygon(editor) => enter |= editor.rows(ui, &app.session.doc),
         Kind::Text(k) => enter |= crate::sketch_text::rows(ui, k, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(ui, k),
         Kind::EditParam { name, expr } => {

@@ -4017,6 +4017,7 @@ fn solve_inner(
         };
     }
     sk.prune_patterns();
+    sk.prune_polygons();
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();

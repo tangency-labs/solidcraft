@@ -836,6 +836,180 @@ fn a_circumscribed_polygon_follows_a_radius_parameter() {
     assert!(bad.is_err(), "a count that is not a whole number is refused");
 }
 
+/// Compare the complete set of segments, regardless of their order or direction.
+fn assert_polygon_geometry(s: &Session, support: &str, sides: usize, rotation: f64, circumscribed: bool) {
+    use solidcraft_sketch::CurveKind;
+    use std::f64::consts::TAU;
+
+    let sk = sketch(s);
+    let support = sk.curve_index(support).expect("the original support circle survives");
+    let center = sk.center(support).unwrap();
+    assert!(center.dist(v(0.0, 0.0)) < 1e-9, "centre: {center:?}");
+    assert!((sk.radius(support).unwrap() - 10.0).abs() < 1e-9);
+    let step = TAU / sides as f64;
+    let radius = if circumscribed { 10.0 / (step / 2.0).cos() } else { 10.0 };
+    let first = if circumscribed { rotation + step / 2.0 } else { rotation };
+    let corners: Vec<_> = (0..sides)
+        .map(|i| {
+            let angle = first + i as f64 * step;
+            center + v(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    let mut lines: Vec<_> = sk
+        .curves
+        .iter()
+        .filter_map(|curve| {
+            let CurveKind::Line { a, b } = curve.kind else { return None };
+            Some((sk.point(a).unwrap(), sk.point(b).unwrap()))
+        })
+        .collect();
+    assert_eq!(lines.len(), sides);
+    let near = |a: solidcore_record::Vec2, b| a.dist(b) < 1e-9;
+    for i in 0..sides {
+        let a = corners[i];
+        let b = corners[(i + 1) % sides];
+        let j = lines
+            .iter()
+            .position(|&(p, q)| (near(a, p) && near(b, q)) || (near(a, q) && near(b, p)))
+            .unwrap_or_else(|| panic!("missing side {a:?} to {b:?}; remaining {lines:?}"));
+        lines.swap_remove(j);
+    }
+}
+
+#[test]
+fn editable_polygon_rebuilds_in_place_and_restores_exactly_with_undo() {
+    use solidcraft_sketch::{ConstraintKind, CurveKind};
+
+    let mut s = new_sketch();
+    let out = run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":6,"angle":0,"connect":false}));
+    let support = out["support_circle"].as_str().unwrap();
+    run(&mut s, "sketch.constraint.coincident", json!({"a":format!("{support}.center"),"b":"origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities":[support],"type":"diameter","value":"20 mm"}));
+    let before_sketch = sketch(&s);
+    let retained: Vec<_> =
+        before_sketch.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Coincident { .. })).collect();
+    assert_eq!(retained.len(), 2);
+    let center_id = |sk: &Sketch| {
+        let CurveKind::Circle { c, .. } = sk.curves[sk.curve_index(support).unwrap()].kind else { panic!("support circle") };
+        sk.points[c].id.clone()
+    };
+    assert_polygon_geometry(&s, support, 6, 0.0, false);
+    let before = s.doc.to_json();
+    let polygon = &out["created"]["polygons"][0];
+    run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":8}));
+    assert_polygon_geometry(&s, support, 8, 0.0, false);
+    let rebuilt = sketch(&s);
+    assert_eq!(center_id(&before_sketch), center_id(&rebuilt));
+    for original in retained {
+        let current = rebuilt.constraints.iter().find(|c| c.id == original.id).expect("the original dimension or centre relation survives");
+        assert_eq!(current.param, original.param);
+        match current.kind {
+            ConstraintKind::Diameter { c, value } => {
+                assert!(matches!(original.kind, ConstraintKind::Diameter { .. }));
+                assert_eq!(rebuilt.curves[c].id, support);
+                assert_eq!(value, 20.0);
+            }
+            ConstraintKind::Coincident { p, q } => {
+                let ConstraintKind::Coincident { p: old_p, q: old_q } = original.kind else { panic!("centre relation changed kind") };
+                assert_eq!(&rebuilt.points[p].id, &before_sketch.points[old_p].id);
+                assert_eq!(&rebuilt.points[q].id, &before_sketch.points[old_q].id);
+            }
+            _ => panic!("unexpected retained constraint: {current:?}"),
+        }
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_polygon_geometry(&s, support, 8, 0.0, false);
+
+    run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"mode":"circumscribed","rotation":0.23}));
+    assert_polygon_geometry(&s, support, 8, 0.23, true);
+    let mut reopened =
+        Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
+    reopened.refresh();
+    assert_polygon_geometry(&reopened, support, 8, 0.23, true);
+    run(&mut reopened, "sketch.polygon.edit", json!({"polygon":polygon,"sides":5}));
+    assert_polygon_geometry(&reopened, support, 5, 0.23, true);
+    run(&mut reopened, "sketch.polygon.edit", json!({"polygon":polygon,"mode":"edge","rotation":-0.2}));
+    assert_polygon_geometry(&reopened, support, 5, -0.2, false);
+}
+
+#[test]
+fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_unlinks_the_rest() {
+    let mut s = new_sketch();
+    let out = run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":6,"angle":0,"connect":false}));
+    let polygon = out["created"]["polygons"][0].as_str().expect("the creation command returns an editable polygon id");
+    let support = out["support_circle"].as_str().unwrap();
+    let before = s.doc.to_json();
+    for mut params in
+        [json!({"sides":2}), json!({"sides":201}), json!({"sides":3.5}), json!({"mode":"other"}), json!({"sides":8,"rotation":f64::NAN})]
+    {
+        params["polygon"] = json!(polygon);
+        let error = s.execute("sketch.polygon.edit", &params).expect_err("invalid polygon edit was accepted");
+        assert!(matches!(error, crate::EngineError::BadParams { msg, .. } if !msg.is_empty()));
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(sketch(&s).curves.is_empty(), "rejected edits should consume no undo steps");
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":200}));
+    assert_polygon_geometry(&s, support, 200, 0.0, false);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.delete", json!({"entities":[out["curves"][0]]}));
+    let detached = sketch(&s);
+    assert!(detached.constraints.is_empty(), "the polygon's generated relations should be removed");
+    assert!(detached.curve_index(support).is_some());
+    assert!(detached.curve_index(out["curves"][0].as_str().unwrap()).is_none());
+    for side in out["curves"].as_array().unwrap().iter().skip(1) {
+        assert!(detached.curve_index(side.as_str().unwrap()).is_some());
+    }
+    assert!(s.execute("sketch.polygon.edit", &json!({"polygon":polygon,"sides":8})).is_err());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn legacy_sketch_polygon_remains_individual_lines() {
+    // A pre-polygon design: three equal lines with their corners on a construction circle.
+    let source = r#"{
+        "format":"solidcraft/56","name":"Legacy polygon","params":[],"next_id":2,
+        "features":[{
+            "id":1,"name":"Sketch1","type":"sketch","plane":{"type":"origin","name":"XY"},
+            "sketch":{
+                "points":[
+                    {"id":"origin","pos":[0,0],"fixed":true},
+                    {"id":"p1","pos":[10,0]},
+                    {"id":"p2","pos":[-5,8.660254037844386]},
+                    {"id":"p3","pos":[-5,-8.660254037844386]}
+                ],
+                "curves":[
+                    {"id":"l1","type":"line","a":1,"b":2},
+                    {"id":"l2","type":"line","a":2,"b":3},
+                    {"id":"l3","type":"line","a":3,"b":1},
+                    {"id":"c1","type":"circle","c":0,"r":10,"construction":true}
+                ],
+                "constraints":[
+                    {"id":"k1","type":"equal","a":0,"b":1},
+                    {"id":"k2","type":"equal","a":1,"b":2},
+                    {"id":"k3","type":"point_on_curve","p":1,"c":3},
+                    {"id":"k4","type":"point_on_curve","p":2,"c":3},
+                    {"id":"k5","type":"point_on_curve","p":3,"c":3}
+                ]
+            }
+        }]
+    }"#;
+    let mut s = Session { doc: solidcraft_doc::format::read(source).unwrap().into(), active_sketch: Some(1), ..Default::default() };
+    s.refresh();
+    assert_polygon_geometry(&s, "c1", 3, 0.0, false);
+    let saved = serde_json::to_value(sketch(&s)).unwrap();
+    assert!(saved.get("polygons").is_none_or(|polygons| polygons.as_array().is_some_and(Vec::is_empty)));
+    run(&mut s, "sketch.delete", json!({"entities":["l1"]}));
+    let sk = sketch(&s);
+    assert!(sk.curve_index("l1").is_none());
+    assert!(sk.curve_index("l2").is_some() && sk.curve_index("l3").is_some());
+}
+
 #[test]
 fn dragging_a_line_slides_it_and_an_end_keeps_the_other_end() {
     let mut s = new_sketch();

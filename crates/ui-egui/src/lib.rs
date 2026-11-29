@@ -390,6 +390,7 @@ mod sketch_moving_click_tests;
 mod sketch_notice;
 pub mod sketch_palette;
 mod sketch_pattern_tree;
+mod sketch_polygon_ui;
 pub mod sketch_report;
 #[cfg(test)]
 mod sketch_side_ui_tests;

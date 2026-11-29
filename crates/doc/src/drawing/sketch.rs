@@ -108,7 +108,7 @@ pub(super) fn check_raw_records<'a>(records: impl IntoIterator<Item = &'a Value>
     for record in records {
         raw_tree(record, 0, &mut nodes, &mut bytes)?;
         let Some(sketch) = record.get("sketch") else { continue };
-        for (key, limit) in [("points", MAX_POINTS), ("curves", MAX_CURVES), ("constraints", MAX_CONSTRAINTS)] {
+        for (key, limit) in [("points", MAX_POINTS), ("curves", MAX_CURVES), ("constraints", MAX_CONSTRAINTS), ("polygons", MAX_CURVES / 4)] {
             if let Some(array) = sketch.get(key) {
                 let array = array.as_array().ok_or_else(|| invalid(format!("{key} must be an array")))?;
                 require(array.len() <= limit, || format!("sheet sketch {key} limit exceeded"))?;
@@ -185,7 +185,12 @@ fn check_budget<'a>(records: impl Iterator<Item = &'a SheetSketch>) -> Result<()
     let mut work = 0;
     for record in records {
         let sk = &record.sketch;
-        for (count, cap) in [(sk.points.len(), MAX_POINTS), (sk.curves.len(), MAX_CURVES), (sk.constraints.len(), MAX_CONSTRAINTS)] {
+        for (count, cap) in [
+            (sk.points.len(), MAX_POINTS),
+            (sk.curves.len(), MAX_CURVES),
+            (sk.constraints.len(), MAX_CONSTRAINTS),
+            (sk.polygons.len(), MAX_CURVES / 4),
+        ] {
             require(count <= cap, || "sheet sketch array limit exceeded".into())?;
             charge(&mut entities, count, MAX_ENTITIES, "drawing sketch entity")?;
         }
@@ -286,7 +291,11 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
             position(at)?;
         }
     }
+    for polygon in &sk.polygons {
+        identity(&mut seen, &polygon.id)?;
+    }
     sk.validate_periodic_splines().map_err(|e| invalid(e.to_string()))?;
+    sk.validate_polygons().map_err(|e| invalid(e.to_string()))?;
     Ok(())
 }
 

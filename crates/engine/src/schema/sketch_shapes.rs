@@ -8,6 +8,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
+use solidcraft_sketch::PolygonMode;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
@@ -629,6 +630,9 @@ pub struct Created {
     /// The ids of 3D curves, when the command made any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wires: Vec<String>,
+    /// Editable polygon ids, when the command drew any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polygons: Vec<String>,
 }
 
 /// What a drawing command returns for a line, a circle, an arc or a slot.
@@ -930,7 +934,7 @@ pub struct PolygonInscribedParams {
     /// Twice the distance from the centre to each corner, in mm. Used when `radius` is not.
     #[serde(default)]
     pub diameter: Option<PlainNumber>,
-    /// The number of sides: a whole number from 3 to 200. Default: 6.
+    /// The number of sides: a whole number from 3 to 64. Default: 6.
     #[serde(default)]
     pub sides: Option<PlainNumber>,
     /// The direction of the first corner from the centre, in degrees counter-clockwise from the
@@ -989,13 +993,61 @@ pub struct PolygonEdgeParams {
     pub p0: PlainPoint,
     /// The other end of the side. Not the same point as `p0`.
     pub p1: PlainPoint,
-    /// The number of sides: a whole number from 3 to 200. Default: 6.
+    /// The number of sides: a whole number from 3 to 64. Default: 6.
     #[serde(default)]
     pub sides: Option<PlainNumber>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
     /// it. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,
+}
+
+/// How the support circle relates to the polygon's outline.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PolygonEditMode {
+    Inscribed,
+    Circumscribed,
+    Edge,
+}
+
+impl From<PolygonEditMode> for PolygonMode {
+    fn from(mode: PolygonEditMode) -> Self {
+        match mode {
+            PolygonEditMode::Inscribed => Self::Inscribed,
+            PolygonEditMode::Circumscribed => Self::Circumscribed,
+            PolygonEditMode::Edge => Self::Edge,
+        }
+    }
+}
+
+fn omit_null_default(schema: &mut Schema) {
+    schema.remove("default");
+}
+
+/// Edit a regular polygon, retaining its support circle and centre. Omit any setting to keep it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolygonEditParams {
+    /// The sketch by feature id or name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The editable polygon's sketch-local id, listed in `created.polygons` when it was drawn.
+    pub polygon: String,
+    /// Number of sides, a whole number between 3 and 200.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64", range(min = 3, max = 200), transform = omit_null_default)]
+    pub sides: Option<f64>,
+    /// Inscribed or edge polygons have vertices on the support circle. A circumscribed polygon
+    /// has the midpoint of each side on the support circle.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "PolygonEditMode", transform = omit_null_default)]
+    pub mode: Option<PolygonEditMode>,
+    /// Rotation in radians counter-clockwise from the sketch x axis to a vertex ray (inscribed
+    /// and edge modes) or side midpoint ray (circumscribed mode).
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64", transform = omit_null_default)]
+    pub rotation: Option<f64>,
 }
 
 /// An axis-aligned rectangle's sides by place, as line ids.
@@ -1141,7 +1193,7 @@ pub struct PolygonResult {
     /// The id of the construction circle that holds the polygon to its centre: through the
     /// corners of an inscribed or edge polygon, touching the sides of a circumscribed one.
     pub support_circle: String,
-    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    /// Geometry and constraints added to the sketch. A new polygon id is listed in `created.polygons`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

@@ -25,8 +25,8 @@ use crate::schema::sketch_session::{
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
     EdgeCenterRectCorners, EdgeCenterRectResult, EdgeCenterRectSides, LineParams, PointParams, PointResult, PolygonCircumscribedParams,
-    PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams, RectResult, RectRoundedParams,
-    RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
+    PolygonEdgeParams, PolygonEditParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams, RectResult,
+    RectRoundedParams, RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
@@ -37,6 +37,8 @@ mod dimensioned;
 mod drag;
 #[path = "sketch_face.rs"]
 pub(super) mod face;
+#[path = "sketch_polygon.rs"]
+mod polygon;
 use super::sketch_store;
 pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
@@ -101,6 +103,7 @@ const RECT_EDGE_CENTER_CONTRACT: TypedContract<RectEdgeCenterParams> = TypedCont
 const POLYGON_INSCRIBED_CONTRACT: TypedContract<PolygonInscribedParams> = TypedContract::new();
 const POLYGON_CIRCUMSCRIBED_CONTRACT: TypedContract<PolygonCircumscribedParams> = TypedContract::new();
 const POLYGON_EDGE_CONTRACT: TypedContract<PolygonEdgeParams> = TypedContract::new();
+const POLYGON_EDIT_CONTRACT: TypedContract<PolygonEditParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.create", "Create Sketch", crate::checked!("sketch.create", create_sketch)).begins_edit()
@@ -218,7 +221,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ARC_CENTER_POINT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!("center, start, end (counter-clockwise from start; clockwise?: bool for clockwise) | center, start, sweep: signed degrees; construction?: bool", connect_doc!(), created_doc!())),
-    CommandSpec::new("sketch.polygon.inscribed", "Inscribed Polygon", crate::checked!("sketch.polygon.inscribed", polygon_inscribed))
+    CommandSpec::new("sketch.polygon.inscribed", "Inscribed Polygon", crate::checked!("sketch.polygon.inscribed", polygon::inscribed))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
         .icon("polygon")
@@ -226,7 +229,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POLYGON_INSCRIBED_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
         .params(concat!("center, radius (to vertices), sides, angle?: deg", connect_doc!(), created_doc!())),
-    CommandSpec::new("sketch.polygon.circumscribed", "Circumscribed Polygon", crate::checked!("sketch.polygon.circumscribed", polygon_circumscribed))
+    CommandSpec::new("sketch.polygon.circumscribed", "Circumscribed Polygon", crate::checked!("sketch.polygon.circumscribed", polygon::circumscribed))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
         .icon("polygon_circumscribed")
@@ -234,7 +237,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POLYGON_CIRCUMSCRIBED_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
         .params(concat!("center, radius | diameter (to edge midpoints): number or expression (an expression naming a parameter is a dimension driven by it, so the polygon follows the parameter; on a sheet sketch the dimension keeps the expression and reads source parameters without defining any), sides: number or expression (read when drawn, it does not follow a later change), angle?: deg", connect_doc!(), created_doc!())),
-    CommandSpec::new("sketch.polygon.edge", "Edge Polygon", crate::checked!("sketch.polygon.edge", polygon_edge))
+    CommandSpec::new("sketch.polygon.edge", "Edge Polygon", crate::checked!("sketch.polygon.edge", polygon::edge))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
         .icon("polygon_edge")
@@ -242,6 +245,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POLYGON_EDGE_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
         .params(concat!("p0, p1: one edge, sides", connect_doc!(), created_doc!())),
+    CommandSpec::new("sketch.polygon.edit", "Edit Polygon", crate::checked!("sketch.polygon.edit", polygon::run_edit))
+        .in_sketch_part()
+        .icon("polygon")
+        .enabled(in_sketch)
+        .contract(&POLYGON_EDIT_CONTRACT)
+        .output(output_schema_for::<PolygonResult>)
+        .params(concat!("polygon: sketch-local polygon id; sides?: 3…200, mode?: inscribed|circumscribed|edge, rotation?: radians; retains the support circle and centre", created_doc!())),
     CommandSpec::new("sketch.slot.center_to_center", "Center to Center Slot", crate::checked!("sketch.slot.center_to_center", slot_c2c))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -595,6 +605,7 @@ pub(super) fn edit_solved<T>(
         )
     });
     let (out, left) = f(&mut sk, &mut doc)?;
+    sk.prune_polygons();
     let strictness = match before {
         Some((points, curves, constraints, wires, wire_constraints, held, was_big)) => Strict {
             planar: sk.points != points || sk.curves != curves || sk.constraints != constraints,
@@ -1236,7 +1247,7 @@ pub(super) fn mark_construction(sk: &mut Sketch, curves: &[usize], p: &Value) {
 
 /// What a command added to a sketch: the ids of the points, curves, constraints and dimensions
 /// in `after` that `before` does not have (`None`: a new sketch), in creation order, plus the
-/// 3D curves (`wires`) when there are any. Ids are stable and never reused in a sketch, so they
+/// 3D curves (`wires`) and editable polygons (`polygons`) when there are any. Ids are stable so they
 /// can be used in later commands (`sketch.dimension`, `sketch.constraint.*`, `sketch.delete`…).
 pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
     use std::collections::HashSet;
@@ -1250,6 +1261,7 @@ pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
         .chain(before.constraints.iter().map(|x| x.id.as_str()))
         .chain(before.wires.iter().map(|x| x.id.as_str()))
         .chain(before.wire_constraints.iter().map(|x| x.id.as_str()))
+        .chain(before.polygons.iter().map(|x| x.id.as_str()))
         .collect();
     let new = |id: &&str| !old.contains(*id);
     let points: Vec<&str> = after.points.iter().map(|x| x.id.as_str()).filter(new).collect();
@@ -1257,6 +1269,7 @@ pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
     let (dims, cons): (Vec<_>, Vec<_>) = after.constraints.iter().filter(|c| new(&c.id.as_str())).partition(|c| c.kind.is_dimension());
     let ids = |v: Vec<&solidcraft_sketch::Constraint>| v.into_iter().map(|c| c.id.clone()).collect::<Vec<_>>();
     let wires: Vec<String> = after.wires.iter().map(|x| x.id.as_str()).filter(new).map(str::to_string).collect();
+    let polygons = after.polygons.iter().map(|x| x.id.as_str()).filter(new).map(str::to_string).collect();
     let owned = |v: Vec<&str>| v.into_iter().map(str::to_string).collect::<Vec<_>>();
     // 3D constraints (#10608) are constraints too.
     // 3D constraints and dimensions (#10608) are listed as the planar ones are.
@@ -1264,7 +1277,7 @@ pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
     for c in after.wire_constraints.iter().filter(|c| new(&c.id.as_str())) {
         if c.kind.is_dimension() { &mut dimensions } else { &mut constraints }.push(c.id.clone());
     }
-    let out = Created { points: owned(points), curves: owned(curves), constraints, dimensions, wires };
+    let out = Created { points: owned(points), curves: owned(curves), constraints, dimensions, wires, polygons };
     serde_json::to_value(out).unwrap_or_default()
 }
 
@@ -2009,13 +2022,13 @@ fn infer_at_start(sk: &Sketch, c: usize, axis: bool) -> Option<ConstraintKind> {
 }
 
 /// Closed polygon of lines through new or referenced corner points.
-fn polygon_lines(sk: &mut Sketch, corners: &[Vec2]) -> Result<(Vec<usize>, Vec<usize>)> {
+fn polygon_lines(sk: &mut Sketch, corners: &[Vec2], side_ids: &[String]) -> Result<(Vec<usize>, Vec<usize>)> {
     let corners: Vec<(Vec2, Option<usize>)> = corners.iter().map(|c| (*c, None)).collect();
-    polygon_lines_on(sk, &corners)
+    polygon_lines_on(sk, &corners, side_ids)
 }
 
 /// [`polygon_lines`] where a corner may be a point the sketch already has, rather than a new one.
-fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)]) -> Result<(Vec<usize>, Vec<usize>)> {
+fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)], side_ids: &[String]) -> Result<(Vec<usize>, Vec<usize>)> {
     let mut pts = Vec::with_capacity(corners.len());
     for (at, own) in corners {
         pts.push(match own {
@@ -2027,7 +2040,7 @@ fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)]) -> Resul
     let mut lines = Vec::new();
     for i in 0..n {
         let (Some(a), Some(b)) = (pts.get(i), pts.get((i + 1) % n)) else { continue };
-        lines.push(sk.add_line_pts(*a, *b, None)?);
+        lines.push(sk.add_line_pts(*a, *b, side_ids.get(i).map(String::as_str))?);
     }
     Ok((lines, pts))
 }
@@ -2294,7 +2307,7 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
         }
         // The reply names the constraints holding a snapped corner too: they are the rectangle's.
         let mut cons: Vec<String> = [&c0, &c1].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
-        let (l, mut pts) = polygon_lines_on(sk, &corners)?;
+        let (l, mut pts) = polygon_lines_on(sk, &corners, &[])?;
         place_point(sk, pts.first(), PointExprs { x: lo_x.clone(), y: lo_y.clone() });
         place_point(sk, pts.get(2), PointExprs { x: hi_x.clone(), y: hi_y.clone() });
         cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
@@ -2425,7 +2438,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
             q.1 = snap_point(sk, &corner);
         }
         let mut cons: Vec<String> = [&centre, &corner].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
-        let (l, mut pts) = polygon_lines_on(sk, &corners)?;
+        let (l, mut pts) = polygon_lines_on(sk, &corners, &[])?;
         place_point(sk, pts.get(at), ek);
         cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
         let mut joined = Vec::new();
@@ -2507,7 +2520,7 @@ fn rect_edge_center(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "the corner must be off the anchored edge and off its perpendicular through the anchor"));
         }
         let (c0, c1) = (a - d * h, a + d * h);
-        let (l, mut pts) = polygon_lines(sk, &[c0, c1, c1 + n * w, c0 + n * w])?;
+        let (l, mut pts) = polygon_lines(sk, &[c0, c1, c1 + n * w, c0 + n * w], &[])?;
         let mut cons = Vec::new();
         if let [l0, l1, l2, l3] = l[..] {
             let kinds = if d.y.abs() < 1e-12 {
@@ -2567,7 +2580,7 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "p2 must not be on the first edge"));
     }
     let (out, info) = draw(s, p, cmd, |sk, _| {
-        let (l, _) = polygon_lines(sk, &[a, b, b + n * w, a + n * w])?;
+        let (l, _) = polygon_lines(sk, &[a, b, b + n * w, a + n * w], &[])?;
         let mut cons = Vec::new();
         if let [l0, l1, l2, l3] = l[..] {
             cons.push(add_c(sk, ConstraintKind::Perpendicular { a: l0, b: l1 })?);
@@ -2867,127 +2880,6 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((ids_of(sk, &[ci]), Vec::new()))
     })?;
     draw_reply(out, info)
-}
-
-/// A polygon's corners on a circle of `r_vertex` round `center`, `n` of them, the first at angle
-/// `start`. `size` is the expression the size was typed as when it names parameters (with whether
-/// it is a diameter): the construction circle that holds the polygon to its centre then gets a
-/// dimension driven by it, so the polygon follows the parameters (#20920).
-fn polygon(
-    s: &mut Session,
-    p: &Value,
-    cmd: &str,
-    center: Vec2,
-    r_vertex: f64,
-    start: f64,
-    n: usize,
-    inscribed: bool,
-    size: Option<(String, bool)>,
-) -> Result<Value> {
-    let mut support_circle = String::new();
-    let paper = s.sheet_sketching();
-    let (out, info) = draw(s, p, cmd, |sk, doc| {
-        let corners: Vec<Vec2> = (0..n).map(|i| center + Vec2::from_angle(start + std::f64::consts::TAU * i as f64 / n as f64) * r_vertex).collect();
-        let (l, pts) = polygon_lines(sk, &corners)?;
-        let mut cons = Vec::new();
-        for w in l.windows(2) {
-            if let [a, b] = w {
-                cons.push(add_c(sk, ConstraintKind::Equal { a: *a, b: *b })?);
-            }
-        }
-        // Construction circle tying the polygon to its centre.
-        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).cos() };
-        let circ = sk.add_circle(center, rc, None, None)?;
-        support_circle = sk.curves.get(circ).map(|c| c.id.clone()).unwrap_or_default();
-        if let Some(cu) = sk.curves.get_mut(circ) {
-            cu.construction = true;
-        }
-        if inscribed {
-            for pt in &pts {
-                cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *pt, c: circ })?);
-            }
-        } else {
-            // Equal sides tangent to one circle don't make a polygon regular: every other corner
-            // stays free (a rhombus round a circle), and a drag pulled it out of shape (#7395).
-            // The corners on a second circle, concentric, make it regular as the inscribed one
-            // is; one side tangent to the support circle then sets its size (the others follow).
-            let corner = sk.add_circle(center, r_vertex, None, None)?;
-            if let Some(cu) = sk.curves.get_mut(corner) {
-                cu.construction = true;
-            }
-            cons.push(add_c(sk, ConstraintKind::Concentric { a: circ, b: corner })?);
-            for pt in &pts {
-                cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *pt, c: corner })?);
-            }
-            if let Some(first) = l.first() {
-                cons.push(add_c(sk, ConstraintKind::Tangent { a: *first, b: circ })?);
-            }
-        }
-        if let Some((e, diameter)) = &size {
-            cons.push(size_dimension(sk, doc, paper, cmd, e, *diameter, circ, rc)?);
-        }
-        Ok((ids_of(sk, &l), cons))
-    })?;
-    let reply = PolygonResult { curves: out.0, constraints: out.1, sketch: info, support_circle, created: None, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
-}
-
-fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
-}
-
-/// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
-/// count is read when the polygon is drawn: the sketch has no way to add or remove sides when a
-/// parameter changes later (a circular sketch pattern's `count` is what follows one).
-fn sides_expr(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    if !p.get("sides").is_some_and(Value::is_string) {
-        return sides(p, cmd);
-    }
-    let e = req_expr(cmd, p, "sides")?;
-    let n = s.doc.eval(&e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
-    sides_count(n, cmd)
-}
-
-fn sides_count(n: f64, cmd: &str) -> Result<usize> {
-    if !(3.0..=200.0).contains(&n) || n.fract() != 0.0 {
-        return Err(bad(cmd, "sides must be an integer from 3 to 200"));
-    }
-    Ok(n as usize)
-}
-
-fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.polygon.inscribed";
-    let c = req_vec2(cmd, p, "center")?;
-    let r = radius_arg(p, cmd)?;
-    let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
-    polygon(s, p, cmd, c, r, a, n, true, None)
-}
-
-fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.polygon.circumscribed";
-    let c = req_vec2(cmd, p, "center")?;
-    let (r, size) = circle_size(s, p, cmd)?;
-    let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
-    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
-}
-
-fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.polygon.edge";
-    let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
-    let n = sides(p, cmd)?;
-    let e = a.dist(b);
-    if e < 1e-9 {
-        return Err(bad(cmd, "the points must differ"));
-    }
-    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).sin());
-    let apothem = rv * (std::f64::consts::PI / n as f64).cos();
-    let mid = (a + b) * 0.5;
-    let dir = (b - a).normalized().unwrap_or(Vec2::X);
-    let center = mid + dir.perp() * apothem;
-    let start = (a - center).angle();
-    polygon(s, p, cmd, center, rv, start, n, true, None)
 }
 
 /// The centre point of arc `a` (`None`: not an arc).

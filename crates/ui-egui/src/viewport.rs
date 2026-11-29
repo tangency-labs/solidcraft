@@ -10034,7 +10034,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::dim_view::editing()
             && app.tool.is_none()
             && app.dialog.is_none()
-            && (crate::sketch_modify_ui::double_click_pattern(app, p)
+            && (crate::sketch_polygon_ui::double_click(app, &proj, p)
+                || crate::sketch_modify_ui::double_click_pattern(app, p)
                 || crate::dim_view::double_click(app, p)
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.

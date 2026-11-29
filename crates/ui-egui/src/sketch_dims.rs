@@ -467,7 +467,8 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
         // so the arc waited for Enter (#12208).
         ("sketch.arc.center_point" | "sketch.slot.arc_center", 1) => vec![((e - a).len(), e + dir_or_x(e - a) * (2.5 * off))],
         ("sketch.polygon.inscribed" | "sketch.polygon.circumscribed" | "sketch.polygon.edge", 1) => {
-            vec![((e - a).len(), (a + e) * 0.5), (6.0, a + (e - a) * 0.5 + (e - a).perp() * 0.3)]
+            let sides = crate::tools::polygon_sides(app, t).map_or(6.0, |n| n as f64);
+            vec![((e - a).len(), (a + e) * 0.5), (sides, a + (e - a) * 0.5 + (e - a).perp() * 0.3)]
         }
         ("sketch.arc.center_point" | "sketch.slot.arc_center", 2) => {
             let a0 = (a - first).angle();
@@ -735,8 +736,8 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
             }
             "Sweep" if value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9 => {}
             "Sweep" => return Err("Sweep must lie strictly between -360 and 360 degrees, and cannot be zero".into()),
-            "Sides" if (3.0..=200.0).contains(&value) && value.fract() == 0.0 => {}
-            "Sides" => return Err("Sides must be an integer from 3 to 200".into()),
+            "Sides" if crate::sketch_polygon_ui::side_count(value).is_some() => {}
+            "Sides" => return Err(solidcraft_ui_text::tr("sketch.polygon.invalid_sides").into()),
             "Rho" if value > 1e-6 && value < 1.0 - 1e-6 => {}
             "Rho" => return Err("Rho must lie strictly between 0 and 1 (below 0.5 an ellipse, 0.5 a parabola, above 0.5 a hyperbola)".into()),
             _ if value > 1e-9 => {}
@@ -983,8 +984,8 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     // and each other. Place them together outside its projected outline, in screen space:
     // their separation must not shrink with the shape or a tilted sketch plane.
     let polygon_positions = if matches!(t.cmd, "sketch.polygon.inscribed" | "sketch.polygon.circumscribed" | "sketch.polygon.edge") {
-        let corners = crate::tools::polygon_outline(t, e, locked(app, t, "Sides").unwrap_or(6.0))
-            .unwrap_or_else(|| t.pts.iter().map(|p| p.0).chain(std::iter::once(e)).collect());
+        let corners =
+            crate::tools::polygon_placement_outline(app, t, e).unwrap_or_else(|| t.pts.iter().map(|p| p.0).chain(std::iter::once(e)).collect());
         let points: Vec<_> = corners.iter().filter_map(|p| proj.to_screen(plane.to_world(*p))).collect();
         let bounds = egui::Rect::from_points(&points);
         bounds.is_finite().then(|| polygon_input_positions(bounds, &sizes, view, tk.space_8, ui.ctx().pointer_latest_pos()))

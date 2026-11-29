@@ -37,6 +37,7 @@ mod paper_text;
 mod pattern;
 mod periodic;
 pub mod pierce;
+mod polygon;
 mod profiles;
 mod profiles3d;
 #[cfg(feature = "solver-profiling")]
@@ -180,6 +181,8 @@ pub use pattern::SketchPattern;
 pub use pattern::SketchPatternKind;
 pub use periodic::periodic_beziers;
 pub use periodic::validate_closed_control;
+pub use polygon::PolygonMode;
+pub use polygon::SketchPolygon;
 pub use profiles::CurvePick;
 pub use profiles::ENDPOINT_JOIN_TOL;
 pub use profiles::MAX_PROFILE_EDGES;

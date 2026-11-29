@@ -642,6 +642,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Sketch-space modify tools: scale and offset, and later fillet, chamfer, the patterns,
             /// mirror and move (`sketch_modify_ui`).
             SketchModify(crate::sketch_modify_ui::Mod),
+            SketchPolygon(crate::sketch_polygon_ui::Editor),
             SketchIntersect {
                 bodies: bool,
                 projection_link: bool,
@@ -3770,6 +3771,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::ScaleInk { .. } => "cmd.sketch.scale_ink",
         Kind::EditInk(_) => "cmd.sketch.edit_ink",
         Kind::SketchModify(k) => k.title(),
+        Kind::SketchPolygon(_) => crate::sketch_polygon_ui::LABEL,
         _ => k.simple_metadata().map_or("", |(_, title)| title),
     }
 }
@@ -8939,6 +8941,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
+        Kind::SketchPolygon(editor) => (crate::sketch_polygon_ui::EDIT, editor.params(app)?),
         Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
         Kind::UrdfExport(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) => return Ok(Vec::new()),
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),

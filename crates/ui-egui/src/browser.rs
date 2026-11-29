@@ -3190,8 +3190,10 @@ impl Entry {
             row_key: format!("s:{}", f.id),
             thing: Thing::Sketch(f.id),
             // A sketch's patterns and projections fold under it.
-            patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id) || crate::sketch_link_tree::has_links(app, f.id))
-                .then(|| format!("s:{}/patterns", f.id)),
+            patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id)
+                || crate::sketch_polygon_ui::has_polygons(app, f.id)
+                || crate::sketch_link_tree::has_links(app, f.id))
+            .then(|| format!("s:{}/patterns", f.id)),
             label: if lost {
                 solidcraft_ui_text::format("browser.sketch_attachment_lost", &[("name", &crate::i18n::tr_name(&f.name))])
             } else if active {
@@ -3967,7 +3969,9 @@ fn entry_row(
     }
     if patterns_open && let Some(Sel::Feature { id }) = &e.sel {
         let dim = !visible || parent_hidden;
-        crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
+        let placement = path.map(|path| (comp, path));
+        crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, placement, dim);
+        crate::sketch_polygon_ui::browser_rows(app, rows, *id, depth + 1, placement, dim);
         crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
     }
     if built_open && built_key.is_some() {
