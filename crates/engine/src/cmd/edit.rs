@@ -3703,7 +3703,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let now = s.model.state();
         let is_entry = [&model_before, &now].into_iter().any(|st| same(solidcraft_doc::hole_start(st, &old, was.0, dir), position.0));
         if is_entry {
-            *position = was.clone();
+            *position = *was;
             *at = was_at.clone();
             // The entry face's name the snapped point took would move the position back onto
             // the face at every rebuild: the position keeps the name it had (its slot is first).
