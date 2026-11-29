@@ -300,6 +300,23 @@ impl FaceSurface {
             })
         })
     }
+
+    /// The point of the face's surface nearest `p`, searched from the middle of the face's
+    /// parameter box (the kernel's seed): [`Self::closest_point`] without a guess.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::closest_point`].
+    pub fn closest_point_from_middle(&self, p: [f64; 3]) -> Result<Closest> {
+        let p = solidcore::Vec3::new(p[0], p[1], p[2]);
+        run("face_surface::closest_point_from_middle", |k| {
+            fe::nearest_from_middle(k, &self.face, p).map(|n| Closest {
+                uv: n.uv,
+                point: triple(n.point),
+                distance: n.distance,
+            })
+        })
+    }
 }
 
 /// An analytic surface by its parameters, for [`same_surface`] (the kernel's
