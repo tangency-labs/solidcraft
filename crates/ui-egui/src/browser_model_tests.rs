@@ -638,6 +638,55 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
+/// A plain click on a part's body or sketch row makes that part the active component, so the
+/// next feature is built in it; a body row of the design itself makes the design active again.
+/// Ctrl+click only adds to the selection, and with a dialog open a body click is a pick.
+#[test]
+fn browser_body_and_sketch_clicks_activate_the_part_they_are_listed_in() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"PartSketch"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[3,2]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[40,0,0],"body_name":"Base"})).unwrap();
+    h.app.ui.show_browser = true;
+    let scope = super::occurrence_key(&[occurrence]);
+    super::open_path(&mut h.app, &[occurrence]);
+    h.app.tree.open_row(&scope);
+    h.app.tree.expanded.extend([format!("{scope}/bodies"), format!("{scope}/sketches")]);
+    h.frames(2);
+    let active = |h: &Harness| h.app.session.active_component;
+
+    h.step(&json!({"click": {"browser": "Plate"}, "ctrl": true})).unwrap();
+    h.frames(2);
+    assert_eq!(active(&h), 0, "Ctrl+click only adds to the selection");
+
+    h.step(&json!({"click": {"browser": "Plate"}})).unwrap();
+    h.frames(2);
+    assert_eq!(active(&h), component, "a body row activates its part");
+    assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([occurrence].as_slice()));
+
+    h.step(&json!({"click": {"browser": "Base"}})).unwrap();
+    h.frames(2);
+    assert_eq!(active(&h), 0, "a body row of the design activates the design");
+
+    h.step(&json!({"click": {"browser": "PartSketch"}})).unwrap();
+    h.frames(2);
+    assert_eq!(active(&h), component, "a sketch row activates its part");
+
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.start("solid.combine");
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Plate"}})).unwrap();
+    h.frames(2);
+    assert_eq!(active(&h), 0, "with a dialog open the click is a pick and activates nothing");
+    crate::dialogs::cancel(&mut h.app);
+}
+
 #[test]
 fn feature_editor_browser_rows_follow_the_marker_and_return_after_cancel() {
     let mut h = crate::scenario::Harness::new();

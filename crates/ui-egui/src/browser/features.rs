@@ -401,9 +401,12 @@ fn pass_over(app: &mut SolveApp, rows: &mut Rows<'_>, here: &Here, index: usize,
 fn write_order_key(here: &Here, id: u64, key: &mut String) {
     use std::fmt::Write as _;
     key.clear();
+    // A component placed twice lists its features under each placement: each row needs a key of
+    // its own, or a click on the second placement's row is taken by the first's.
     let _ = match here.body_row {
         Some(row) => write!(key, "{row}/s:{id}"),
-        None => write!(key, "f:{id}"),
+        None if here.path.is_empty() => write!(key, "f:{id}"),
+        None => write!(key, "{}/f:{id}", here.scope),
     };
 }
 
@@ -729,6 +732,7 @@ fn feature_row(
         if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
             app.tree.picked_timeline_groups.clear();
         }
+        activate_listed_component(app, r.how.as_ref(), component, path);
         click_select(app, r.how.as_ref(), Some(Sel::Feature { id }));
     }
     inline_rename(app, rows.ui(), r.name_at(), &label);
@@ -1134,6 +1138,45 @@ mod tests {
         h.step(&json!({"click": row(ids[2]), "button": "right"})).unwrap();
         h.frames(2);
         assert_eq!(h.app.session.selection, [Sel::Feature { id: ids[2] }], "a picked face is not the feature");
+    }
+
+    /// A plain click on a feature row makes the placement it is listed in the active component,
+    /// so the next feature is built in that part and not in the one active before. Ctrl+click
+    /// only adds to the selection; a root feature's row makes the design active again.
+    #[test]
+    fn browser_feature_click_activates_the_placement_it_is_listed_in() {
+        let mut h = Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+        let component = part["component"].as_u64().unwrap();
+        let first = part["occurrence"].as_u64().unwrap();
+        let plate = h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[60,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let base = h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.tree.expanded.insert("c0/features".into());
+        for occurrence in [first, second] {
+            let scope = occurrence_key(&[occurrence]);
+            super::super::open_path(&mut h.app, &[occurrence]);
+            h.app.tree.open_row(&scope);
+            h.app.tree.expanded.insert(format!("{scope}/features"));
+        }
+        h.frames(2);
+        let row = |scope: String, id: u64| json!({"handle": format!("row:browser-feature:{scope}:{id}")});
+
+        h.step(&json!({"click": row(occurrence_key(&[second]), plate), "ctrl": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.active_component, 0, "Ctrl+click only adds to the selection");
+
+        h.step(&json!({"click": row(occurrence_key(&[second]), plate)})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.active_component, component);
+        assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([second].as_slice()), "the placement clicked, not the first");
+        assert_eq!(h.app.session.selection, [Sel::Feature { id: plate }]);
+
+        h.step(&json!({"click": row("c0".into(), base)})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.active_component, 0, "a root feature's row activates the design");
+        assert_eq!(h.app.session.selection, [Sel::Feature { id: base }]);
     }
 
     /// The same for sketch rows, whose menu is the sketch's own: outside the selection a
@@ -1964,12 +2007,12 @@ mod tests {
     }
 
     /// #12720: a feature inside a placed component, double-clicked in its Features folder, is
-    /// edited with its component active, in its placement; OK and Cancel make the component active
-    /// before the double-click active again, as Finish Sketch does for a sketch row (#8127). A
-    /// component activated while the editor is open stays active, and a feature of the design
-    /// itself activates nothing.
+    /// edited with its component active, in its placement. The click that starts the double-click
+    /// already made that component active, as any click on its rows does, so it stays active once
+    /// the editor ends (OK, Cancel or another command). A component activated while the editor is
+    /// open stays active, and a feature of the design itself makes the design active.
     #[test]
-    fn a_feature_edited_from_a_placed_components_folder_gives_the_active_component_back() {
+    fn a_feature_edited_from_a_placed_components_folder_keeps_its_component_active() {
         let mut h = Harness::new();
         let plate = h.app.run("solid.box", json!({"length":60,"width":40,"height":8,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
         let bracket = h.app.run("component.create", json!({"name":"Bracket","grounded":false})).unwrap();
@@ -1997,21 +2040,25 @@ mod tests {
         };
         let active = |h: &Harness| (h.app.session.active_component, h.app.session.active_occurrence_path.clone());
         for close in ["dialog:OK", "dialog:Cancel"] {
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.frames(2);
             h.step(&json!({"click": row, "double": true})).unwrap();
             h.frames(2);
             assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == pad)), "{close}: the editor opened");
             assert_eq!(active(&h), (comp, Some(path.clone())), "{close}: the bracket is active while its feature is edited");
             h.step(&json!({"click": {"handle": close}})).unwrap();
             closed(&mut h);
-            assert_eq!(active(&h), (0, None), "{close}: the design is active again");
+            assert_eq!(active(&h), (comp, Some(path.clone())), "{close}: the bracket stays active");
         }
-        // Another command taking over ends the editor the same way.
+        // Another command taking over leaves it active too.
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.frames(2);
         h.step(&json!({"click": row, "double": true})).unwrap();
         h.frames(2);
         assert_eq!(active(&h).0, comp);
         h.step(&json!({"start": "solid.box"})).unwrap();
         h.frames(2);
-        assert_eq!(active(&h), (0, None), "the design is active again once another command took over");
+        assert_eq!(active(&h), (comp, Some(path.clone())), "the bracket stays active once another command took over");
         crate::dialogs::cancel(&mut h.app);
         h.frames(40);
         // A component activated while the editor is open stays active.
@@ -2024,17 +2071,8 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
         closed(&mut h);
         assert_eq!(active(&h).0, other, "the component activated meanwhile stays active");
-        // The bracket already active: editing its feature leaves it active.
-        h.app.run("component.activate", json!({"component":comp,"occurrence":path[0],"path":path})).unwrap();
-        h.frames(2);
-        h.step(&json!({"click": row, "double": true})).unwrap();
-        h.frames(2);
-        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
-        closed(&mut h);
-        assert_eq!(active(&h), (comp, Some(path.clone())), "a component active already stays active");
-        // A feature of the design itself, edited from the root Features folder, activates nothing.
-        h.app.run("component.activate", json!({"component":0})).unwrap();
-        h.frames(2);
+        // A feature of the design itself, edited from the root Features folder, makes the design
+        // active.
         h.step(&json!({"click": {"handle": format!("row:browser-feature:c0:{plate}")}, "double": true})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == plate)));

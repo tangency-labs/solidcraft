@@ -1212,8 +1212,28 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
     }
 }
 
+/// A plain click on a feature, sketch or body row makes the component the row is listed under the
+/// active one, in the placement it is listed in, so the next feature is not built in another part
+/// by mistake. Not with a dialog or sketch open: the click is then a pick, and the part being
+/// edited stays active.
+fn activate_listed_component(app: &mut SolveApp, how: Option<&How>, component: u64, path: &[u64]) {
+    if !matches!(how, Some(How::Only)) || app.dialog.is_some() || app.session.active_sketch.is_some() {
+        return;
+    }
+    // A component listed on its own stands for all of its placements: any of them active is it.
+    let active = app.session.active_component == component && (path.is_empty() || app.session.active_occurrence_path.as_deref() == Some(path));
+    if active {
+        return;
+    }
+    let params = match path.last() {
+        Some(occurrence) => json!({"component": component, "occurrence": occurrence, "path": path}),
+        None => json!({"component": component}),
+    };
+    let _ = app.run("component.activate", params);
+}
+
 fn sel_of_key(k: &str) -> Option<Sel> {
-    if let Some((_, id)) = k.rsplit_once("/s:") {
+    if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
     if let Some(name) = k.strip_prefix("origin:") {
@@ -3923,6 +3943,7 @@ fn entry_row(
             // Extrude, Revolve or Emboss took all the sketch's profiles (#6106).
             dialog_pick = true;
         } else {
+            activate_listed_component(app, r.how.as_ref(), comp, path.unwrap_or_default());
             click_select(app, r.how.as_ref(), e.sel.clone());
         }
         // A double-click or a slower second click renames the row (sketch double-clicks edit
