@@ -139,19 +139,20 @@ pub(crate) fn frames() -> Option<Vec<String>> {
 fn symbolize_at(index: &Index, base: usize) -> Option<Vec<String>> {
     let captured = backtrace::Backtrace::new_unresolved();
     let mut out = Vec::new();
-    for frame in captured.frames() {
+    for (depth, frame) in captured.frames().iter().enumerate() {
         let ip = frame.ip() as usize;
         if ip < base {
             continue;
         }
         let offset = (ip - base) as u64;
-        if offset >= index.text_end {
+        // Every frame but the innermost holds a return address: the call's own instruction is the
+        // byte before it, so a call that ends a function still names that function instead of the
+        // one that starts where it returned.
+        let at = if depth == 0 { offset } else { offset.saturating_sub(1) };
+        if at >= index.text_end {
             continue;
         }
-        // A return address points after the call: the instruction is the byte before it, which
-        // still lands in the function when a call ends its last block.
-        let name = index.at(offset).or_else(|| index.at(offset.saturating_sub(1)));
-        if let Some(name) = name {
+        if let Some(name) = index.at(at).or_else(|| index.at(offset)) {
             out.push(shown(name));
         }
     }

@@ -194,7 +194,9 @@ The macOS app ships stripped: its symbol table was 104 MB of each architecture i
 Every package carries a symbol index instead, written at packaging time by `cargo xtask symbols`
 from the unstripped executable (about 6 MB per architecture). The crash reporter names the frames
 from it (`crates/engine/src/crash_symbols.rs`); a development build, or any build without the
-index, names them from the running binary's own symbol table.
+index, names them from the running binary's own symbol table. A stripped binary without its index
+may have none of those names left: such a report names no frame (macOS prints
+`__mh_execute_header`).
 
 | Package | The index |
 |---|---|

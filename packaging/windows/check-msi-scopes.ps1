@@ -49,6 +49,8 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 # Stand-ins: any PE file will do for the installer; the wizard's Launch box is left unticked.
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft.exe')
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft-cli.exe')
+# The crash symbol index the package carries (docs/crash-reports.md); any file stands in for it.
+Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'SolidCraft.sym.gz')
 foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
 $Icon = Join-Path $Root 'assets/icons/app/windows/exports/solidcraft.ico'
 
