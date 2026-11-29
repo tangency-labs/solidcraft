@@ -176,6 +176,21 @@ fn kept_cells_by_name() {
     );
 }
 
+/// The provenance and the cells kept as printed pick the sheet's column by one test: 0.25001 in, which `find` takes
+/// for 1/4-20, is worked out with that diameter, keeps no printed cell and is the construction's; 1/4-20 itself
+/// keeps the sheet's .2609 and is the sheet's table.
+#[test]
+fn a_diameter_near_a_size_is_the_constructions() {
+    assert_eq!(sti::find(0.25001, 20.0).unwrap(), thread(0.25, 20.0));
+    let near = sti::limits(0.25001, 20.0, Class::B3, Options::default()).unwrap();
+    assert!(near.kept_as_printed.is_empty());
+    assert_eq!(near.provenance, Provenance::SpecificationConstruction);
+    let exact = thread(0.25, 20.0).limits(Class::B3).unwrap();
+    assert_eq!(exact.provenance, Provenance::SpecificationTable);
+    assert_eq!(exact.limits.minor_min, Some(0.2609));
+    assert_eq!(exact.kept_as_printed.len(), 2);
+}
+
 /// The pitch diameter tolerance of the hole is the screw thread's unified class tolerance as the handbook prints
 /// it, less the amount by threads per inch; checked on columns of each amount and on the nine-pitch and 1-14 ones.
 #[test]

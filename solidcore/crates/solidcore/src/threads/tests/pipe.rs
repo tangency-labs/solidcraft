@@ -412,6 +412,41 @@ fn designations_round_trip() {
     }
 }
 
+/// The handbook writes a designation with no space before the symbol (section VII par. 3: `3/8--18NPT`; par. 4:
+/// `1/8--27NPSC`; the scan's `--` is the dash). Such a spelling names the thread of the spaced one, only with the
+/// size's own threads per inch, and the designation keeps its space.
+#[test]
+fn the_handbook_spelling_without_a_space_is_read() {
+    for (text, series, nominal) in [
+        ("1/8-27NPSC", Series::Npsc, "1/8"),
+        ("3/8-18NPT", Series::Npt, "3/8"),
+        ("1-11 1/2NPSM", Series::Npsm, "1"),
+        ("1-1/4-11.5NPSL", Series::Npsl, "1 1/4"),
+        ("2-1/2-8NPTF", Series::Nptf, "2 1/2"),
+        ("1/2-14NPSF", Series::Npsf, "1/2"),
+        ("1-11-1/2NPSI", Series::Npsi, "1"),
+    ] {
+        assert_eq!(
+            Thread::from_designation(text).unwrap(),
+            thread(series, nominal),
+            "{text}"
+        );
+    }
+    assert_eq!(thread(Series::Npsc, "1/8").designation(), "1/8-27 NPSC");
+    assert_eq!(thread(Series::Npt, "3/8").designation(), "3/8-18 NPT");
+    for t in pipe::all_threads() {
+        if t.series().is_iso() {
+            continue;
+        }
+        let symbol = t.series().name();
+        let glued = t.designation().replace(&format!(" {symbol}"), symbol);
+        assert_eq!(Thread::from_designation(&glued).unwrap(), t, "{glued}");
+    }
+    for text in ["1/8-18NPSC", "1/8-18 NPSC", "3-11.5NPT", "1-14NPSM"] {
+        assert!(Thread::from_designation(text).is_err(), "{text}");
+    }
+}
+
 #[test]
 fn classes_and_kinds() {
     assert!(matches!(
@@ -687,7 +722,7 @@ fn hostile_text_never_panics() {
     }
     for s in [
         "G 1/2 A",
-        "1/2-14NPT",
+        "1/2-18NPT",
         "NPT",
         "G",
         "R 0",

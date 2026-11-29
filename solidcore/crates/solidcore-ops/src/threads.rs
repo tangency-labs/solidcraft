@@ -105,8 +105,9 @@ pub fn largest_major(item: ThreadItem) -> Option<f64> {
 ///
 /// # Errors
 ///
-/// [`ThreadRefusal::NotFound`] for an item that has its listed sizes alone, and for inch numbers
-/// that make no inch size; the kernel's refusal of numbers that are no length above zero.
+/// [`ThreadRefusal::NotFound`] for an item that has its listed sizes alone, for millimetre numbers
+/// of more than six decimals and for inch numbers that make no inch size; the kernel's refusal of
+/// numbers that are no length above zero or that the family's rule makes no thread of.
 pub fn write_size(item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Result<String, ThreadRefusal> {
     convert::item(item)
         .write_size(major_mm, pitch_mm)
@@ -1201,8 +1202,8 @@ mod tests {
     }
 
     /// A groove's geometry through the record is the kernel's, number for number; its pitch comes
-    /// with it, and ISO 68-1's reach outside an external thread is (P/8) / (4 tan 30 degrees), 0.054
-    /// P.
+    /// with it, and an external thread's groove reaches 0.05 P past its crest, which ISO 68-1's
+    /// crest flat allows ((P/8) / (4 tan 30 degrees) is 0.054 P).
     #[test]
     fn a_grooves_geometry_is_the_kernels() {
         let kernel = catalogue::find("M10")
@@ -1223,7 +1224,7 @@ mod tests {
         let moved = convert::record_groove(&kernel.at_major(11.0));
         assert_eq!(groove_at_major(&g, 11.0), moved);
         assert!(
-            (groove_reach(&g) / 1.5 - 0.054).abs() < 5e-4,
+            (groove_reach(&g) - 0.05 * 1.5).abs() < 1e-12,
             "{}",
             groove_reach(&g)
         );

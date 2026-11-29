@@ -613,6 +613,31 @@ fn basic_dimensions() {
     );
 }
 
+/// The review's finding on the basic dimensions: `basic(1.8, P 1.5)`, where d3 = 1.8 - 1.5 - 2 x 0.15 is zero, gave
+/// a root of about 5.6e-17 mm, the remainder of the floating-point subtractions. Now `Invalid`, as on the boundary
+/// P + 2 ac of every pitch; a micrometre above it gives a root of a micrometre.
+#[test]
+fn a_diameter_on_the_root_boundary_gives_no_basic_dimensions() {
+    let p15 = Pitch::from_mm(1.5).unwrap();
+    assert!(matches!(
+        failure(&trapezoidal::basic(1.8, p15)),
+        Some(ThreadFailure::Invalid { .. })
+    ));
+    let b = trapezoidal::basic(1.801, p15).unwrap();
+    assert!((b.minor_external - 0.001).abs() < 1e-12, "{b:?}");
+    for p in Pitch::ALL {
+        let least_um = p.um() + 2 * trapezoidal::crest_clearance_um(p);
+        let r = trapezoidal::basic(f64::from(least_um) / 1000.0, p);
+        assert!(
+            matches!(failure(&r), Some(ThreadFailure::Invalid { .. })),
+            "{p}"
+        );
+        let above = f64::from(least_um + 1) / 1000.0;
+        let b = trapezoidal::basic(above, p).unwrap();
+        assert!((b.minor_external - 0.001).abs() < 1e-12, "{p}: {b:?}");
+    }
+}
+
 #[test]
 fn names_and_designations() {
     for s in Series::ALL {

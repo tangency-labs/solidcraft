@@ -2206,6 +2206,43 @@ fn sizes_by_their_numbers() {
     }
 }
 
+/// A millimetre size off the lists is held to six decimals, whole nanometres, as a custom thread's numbers are:
+/// `write_size` writes it so, and `read` reads the designation back as the size written, with four decimals (8.5001
+/// mm) or six (a pitch a nanometre off ISO 261's coarse 1.25 mm, so no longer M8). Numbers that are no whole number
+/// of nanometres are refused, naming the precision, not rounded: a seventh decimal, 25.4 / 21 mm. A size its
+/// family's rule makes no thread of, which `read` refuses, is not written either (a trapezoidal pitch off ISO
+/// 2902's list).
+#[test]
+fn a_size_off_the_lists_reads_back_as_written() {
+    for (item, d, p, written) in [
+        (Item::IsoMetricFine, 8.5001, 1.0, "M8.5001x1"),
+        (Item::IsoMetricCoarse, 8.0, 1.25 + 1e-6, "M8x1.250001"),
+        (Item::Mj, 7.0001, 0.9, "MJ7.0001x0.9"),
+        (Item::Trapezoidal, 25.0001, 5.0, "Tr 25.0001x5"),
+        (Item::ButtressMetric, 25.0001, 5.0, "S25.0001x5"),
+    ] {
+        let made = item.write_size(d, p);
+        assert_eq!(made.as_deref(), Ok(written), "{item} {d} {p}");
+        let back = catalogue::find(written).unwrap().dimensions_mm().unwrap();
+        assert_eq!((back.major, back.pitch), (d, p), "{written}");
+    }
+    for (item, d, p) in [
+        (Item::IsoMetricFine, 8.0 + 1e-7, 1.0),
+        (Item::IsoMetricFine, 8.0, 25.4 / 21.0),
+        (Item::Mj, 7.5, 0.9 + 1e-7),
+    ] {
+        let refused = item.write_size(d, p);
+        let precision = matches!(
+            failure(&refused),
+            Some(ThreadFailure::NotFound { what }) if what.contains("six decimals")
+        );
+        assert!(precision, "{item} {d} {p}: {refused:?}");
+    }
+    assert!(catalogue::read("Tr 25x4.3").is_err());
+    let off_plan = Item::Trapezoidal.write_size(25.0, 4.3);
+    assert!(off_plan.is_err(), "{off_plan:?}");
+}
+
 /// The size a cylinder takes, by ISO 261, ISO 2306, ASME B1.1, the handbook's drills and ISO 7-1, the cases of the
 /// Thread tool's automatic sizing with their values: a shaft by its major diameter (8 mm M8; 6.35 mm 1/4-20 UNC, and
 /// among the coarse sizes M6; 10 mm 3/8-16 UNC; 20.955 mm R 1/2), a hole by its nominal (12 mm M12; 20.955 mm ISO
@@ -2412,6 +2449,36 @@ fn a_tapped_holes_drills() {
     );
 }
 
+/// A taper thread's tapped hole is gauged, so it accepts the same drills in each internal class it has as with
+/// none (1/2 NPT's internal thread, H28 table VII.2; Rc 1/2, ISO 7-1). A class it does not have is refused as
+/// `Thread::limits` refuses it: a UNJ class and NPSM's 2B on 1/2 NPT, an ISO 965 class on Rc 1/2, and the internal
+/// class on R 1/2, whose hole ISO 7-1 makes Rc.
+#[test]
+fn a_taper_tapped_hole_takes_its_own_classes_alone() {
+    let find = |text: &str| catalogue::find(text).unwrap();
+    for text in ["1/2 NPT", "Rc 1/2"] {
+        let t = find(text);
+        let internal = class_of(t, "internal", Side::Internal);
+        let basic = t.tap_drill_range(None);
+        assert!(basic.is_ok(), "{text}: {basic:?}");
+        assert_eq!(t.tap_drill_range(Some(&internal)), basic, "{text}");
+    }
+    let six_h = Class::Metric(metric::Class::from_name("6H").unwrap());
+    for (text, class) in [
+        ("1/2 NPT", Class::Unj(unj::Class::B3)),
+        ("1/2 NPT", Class::Pipe(pipe::Class::B2)),
+        ("Rc 1/2", six_h),
+        ("R 1/2", Class::Pipe(pipe::Class::Internal)),
+    ] {
+        let t = find(text);
+        let refused = t.tap_drill_range(Some(&class));
+        let not_found = matches!(failure(&refused), Some(ThreadFailure::NotFound { .. }));
+        assert!(not_found, "{text} {class}: {refused:?}");
+        let limits = t.limits(class);
+        assert_eq!(failure(&refused), failure(&limits), "{text} {class}");
+    }
+}
+
 /// A groove's own geometry, worked by hand from ISO 68-1 for M10 (P 1.5, H = P sqrt3/2 = 1.299038, depth 5H/8 =
 /// 0.811899, flanks 30 degrees, so that the groove narrows by 2 tan 30 = 1.154701 per millimetre of radius towards
 /// its crest): the external groove is P/4 = 0.375 wide at its root, 4.188101, and P - P/8 = 1.3125 at its crest, 5;
@@ -2522,17 +2589,66 @@ fn a_grooves_own_geometry() {
     assert!(near(wide, points[2][1] - points[1][1], 1e-12), "{wide}");
 }
 
+/// A hole's section goes in past the face or the crest by the groove's reach, but no more than half the way to the
+/// axis. `Custom Square1.125x1` is half a pitch deep each side, so its minor radius is (1.125 - 1) / 2 = 0.0625 mm,
+/// under its reach of 0.1 P = 0.1 mm: its section stops halfway to the axis, 0.03125 mm from it for a face at the
+/// minor diameter or outside it and half the face's radius for a face inside it, the groove 0.5 mm wide there (square
+/// flanks: the pitch less the crest flat at every radius). A hole with room for the whole reach goes in by all of
+/// it: M10's, its minor radius 4.188 mm against 0.15 mm, and `Custom Square17x3`'s, 7 mm against 0.3 mm. Every
+/// catalogue thread's hole has that room.
+#[test]
+fn a_holes_section_stays_off_the_axis() {
+    let tiny = catalogue::find("Custom Square1.125x1")
+        .unwrap()
+        .groove(Side::Internal)
+        .unwrap();
+    assert!(
+        near(tiny.crest_r, 0.0625, 1e-12) && near(tiny.reach(), 0.1, 1e-12),
+        "{tiny:?}"
+    );
+    for (face, inner) in [(tiny.crest_r, 0.0625), (0.1, 0.0625), (0.01, 0.01)] {
+        let (points, wide) = tiny.section(face);
+        let radii: Vec<f64> = points.iter().map(|p| p[0]).collect();
+        let want = [inner / 2.0, tiny.root_r, tiny.root_r, inner / 2.0];
+        assert_eq!(radii.len(), 4, "{face}: {points:?}");
+        for (got, r) in radii.iter().zip(want) {
+            assert!(near(*got, r, 1e-12), "{face}: {points:?}");
+        }
+        assert!(near(wide, 0.5, 1e-12), "{face}: {wide}");
+    }
+    for designation in ["M10", "Custom Square17x3"] {
+        let nut = catalogue::find(designation)
+            .unwrap()
+            .groove(Side::Internal)
+            .unwrap();
+        let inner = nut.crest_r - nut.reach();
+        assert!(inner > nut.crest_r / 2.0, "{nut:?}");
+        let (points, wide) = nut.section(nut.crest_r);
+        let ends = (points[0][0], points[3][0]);
+        assert_eq!(ends, (inner, inner), "{designation}");
+        assert_eq!(wide, nut.width(inner), "{designation}");
+    }
+    for t in catalogue::all() {
+        if let Ok(nut) = t.groove(Side::Internal) {
+            let room = nut.crest_r - nut.reach();
+            assert!(room > nut.crest_r / 2.0, "{t}: {nut:?}");
+        }
+    }
+}
+
 /// Designations as their standards write them. ISO 965-1's dash before a class, an en dash in typeset text, is read
 /// as the hyphen (`M20 × 2 – 5H` is M20x2 in class 5H). `read_as_written` refuses what a designation writes that its
 /// standard does not, which `read` reads all the same or reads as nothing: an ISO metric size followed by an end
 /// shaped as a class that is no ISO 965-1 class (no crest grade 5 on a shaft, no position d, no unified 2A, no grade
 /// 9 in a hole), a class written the same for both diameters (ISO 965-1 writes 6g once), and a unified symbol of
 /// another series than the size and pitch stand in (ASME B1.1's UNF 1/4 in has 28 threads per inch, so 1/4-20 UNF
-/// is 1/4-20 UNC; #10-32 is UNF's; 1/4-21 is a special thread, UNS). Any other text reads as `read` reads it, or is
-/// refused as it refuses it. ISO 965-1's classes from its grades: a shaft's pitch diameter grades 3 to 9 and crest
-/// grades 4, 6 and 8 in positions e, f, g and h, a hole's grades 4 to 8 in positions G and H; a lone grade is one
-/// both diameters take (3 x 4 = 12 outside, 5 x 2 = 10 inside) and a pair a pitch class then a different crest
-/// class of the same position (7 x 3 x 4 - 12 = 72 outside, 5 x 5 x 2 - 10 = 40 inside).
+/// is 1/4-20 UNC; #10-32 is UNF's; 1/4-21 is a special thread, UNS). A trailing left hand (`M8-6g6g-LH`,
+/// `1/4-20 UNF LH`) or an en dash before the class hides none of these, and a reading keeps its hand. Any other
+/// text reads as `read` reads it, or is refused as it refuses it. ISO 965-1's classes from its grades: a shaft's
+/// pitch diameter grades 3 to 9 and crest grades 4, 6 and 8 in positions e, f, g and h, a hole's grades 4 to 8 in
+/// positions G and H; a lone grade is one both diameters take (3 x 4 = 12 outside, 5 x 2 = 10 inside) and a pair a
+/// pitch class then a different crest class of the same position (7 x 3 x 4 - 12 = 72 outside, 5 x 5 x 2 - 10 = 40
+/// inside).
 #[test]
 fn designations_are_read_as_written() {
     use catalogue::{read_as_written as written, Misread};
@@ -2548,6 +2664,7 @@ fn designations_are_read_as_written() {
         ("M8-9H", "9H"),
         ("M8x1 - 6d6d", "6d6d"),
         ("M8–5g", "5g"),
+        ("M8-5g-LH", "5g"),
     ] {
         assert!(catalogue::read(text).is_err(), "{text}");
         assert_eq!(
@@ -2560,6 +2677,8 @@ fn designations_are_read_as_written() {
         ("M8-6g6g", "6g6g"),
         ("M8x1-6H6H", "6H6H"),
         ("M8 – 6g6g", "6g6g"),
+        ("M8-6g6g-LH", "6g6g"),
+        ("M8x1 – 6H6H LH", "6H6H"),
     ] {
         assert!(catalogue::read(text).is_ok(), "{text}");
         let refused = written(text);
@@ -2574,6 +2693,10 @@ fn designations_are_read_as_written() {
         ("#10-32 UNC", Item::Unc, "#10-32 UNF"),
         ("1/4-21 UNC", Item::Unc, "1/4-21 UNS"),
         ("1/4-20 unf-2a", Item::Unf, "1/4-20 UNC"),
+        ("1/4-20 UNF -LH", Item::Unf, "1/4-20 UNC"),
+        ("1/4-20 UNF LH", Item::Unf, "1/4-20 UNC"),
+        ("1/4-20 unf-2a lh", Item::Unf, "1/4-20 UNC"),
+        ("1/4-20 UNF–2A", Item::Unf, "1/4-20 UNC"),
     ] {
         assert!(catalogue::read(text).is_ok(), "{text}");
         match written(text) {
@@ -2582,6 +2705,10 @@ fn designations_are_read_as_written() {
             }
             other => panic!("{text}: {other:?}"),
         }
+    }
+    for text in ["1/4-20 UNC-2A LH", "M8x1-6g-LH", "M8x1 – 6g LH"] {
+        let hand = written(text).map(|r| (r.left_hand, r.thread));
+        assert_eq!(hand, Ok((true, catalogue::find(text).unwrap())), "{text}");
     }
     for text in [
         "M8-6g",
@@ -2636,6 +2763,29 @@ fn designations_are_read_as_written() {
         assert_eq!(class_of(class), None, "{class}");
     }
     assert_eq!(class_of("6g".repeat(5000).as_str()), None);
+}
+
+/// An inch buttress size off the preferred series whose basic dimensions the handbook's rule refuses (`1/2-1 BUTT`:
+/// D - 1.32542 p is below zero) is refused where it is read, as a size of another pitch is; `3/4-20 BUTT` still reads.
+#[test]
+fn an_inch_buttress_size_with_no_basic_dimensions_is_refused_where_it_is_read() {
+    for text in [
+        "1/2-1 BUTT",
+        "1/2-2 BUTT",
+        "0.5-2.5 BUTT-2A",
+        "1/2-1.1 BUTT",
+    ] {
+        assert!(
+            matches!(
+                failure(&catalogue::read(text)),
+                Some(ThreadFailure::Invalid { .. })
+            ),
+            "{text}"
+        );
+        assert!(catalogue::find(text).is_err(), "{text}");
+    }
+    let t = catalogue::find("3/4-20 BUTT").unwrap();
+    assert!(!t.is_listed() && t.dimensions().is_ok());
 }
 
 /// A thread's nominal, as its standard writes its size without the pitch, the threads per inch or the series'

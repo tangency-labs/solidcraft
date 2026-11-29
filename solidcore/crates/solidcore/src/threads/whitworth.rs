@@ -1036,7 +1036,10 @@ pub fn limits_by_rule(diameter_in: f64, tpi: f64, class: Class) -> crate::Result
 }
 
 /// The crest diameters of the American truncated form of any Whitworth diameter (inches) and threads per inch
-/// ([`TruncatedCrests`]; provenance as in [`limits_by_rule`]).
+/// ([`TruncatedCrests`]; provenance as in [`limits_by_rule`]). [`ThreadFailure::Invalid`] where the screw's smallest
+/// major diameter, [`TruncatedCrests::screw_major_max`] less [`TruncatedCrests::screw_major_tolerance`], would not be
+/// above zero: the tolerance 0.052 p + 0.0030 in has a fixed part, so on a diameter of a few thousandths of an inch
+/// (0.0013 in at 1000 threads per inch) it passes the largest major diameter while the minor diameter is positive.
 pub fn american_truncated_crests(diameter_in: f64, tpi: f64) -> crate::Result<TruncatedCrests> {
     let (d, e) = checked_thread(diameter_in, tpi)?;
     let provenance = if table_thread(d, e).is_some() {
@@ -1323,6 +1326,16 @@ fn truncated_crests(
         i128::from(mp) * 80 + i128::from(m0) * e,
         e,
     )?);
+    // The tolerance's fixed 0.0030 in can pass the largest major diameter of a diameter of a few thousandths of an
+    // inch whose minor diameter is positive (0.0013 in at 1000 threads per inch: 0.0012 less 0.0031).
+    if major_max.sub(major_tol)?.0 <= 0 {
+        return Err(SolidError::new(
+            OP,
+            ThreadFailure::Invalid {
+                why: "the screw's smallest major diameter of the truncated form would not be positive",
+            },
+        ));
+    }
     let nut_max = k.add(nut_band(eighths)?)?;
     Ok(TruncatedCrests {
         screw_major_max: major_max.to_f64()?,

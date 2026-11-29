@@ -79,12 +79,14 @@ pub fn largest_major(item: ThreadItem) -> Option<f64> {
 
 /// A size of `item` by its basic major diameter and pitch, millimetres: the listed one's
 /// designation where one matches ([`size_of`]), else for an item with sizes off its lists
-/// (`off_list_sizes`) its family's spelling (`M8.5x1`, numbers as Rust writes a float shortest).
+/// (`off_list_sizes`) its family's spelling (`M8.5x1`, each number to six decimals, which `find`
+/// reads back as the same size).
 ///
 /// # Errors
 ///
-/// `ThreadRefusal::NotFound` for an item that has its listed sizes alone; the kernel's refusal of
-/// numbers that are no length above zero.
+/// `ThreadRefusal::NotFound` for an item that has its listed sizes alone and for millimetre numbers
+/// of more than six decimals; the kernel's refusal of numbers that are no length above zero or that
+/// make no thread of the item.
 pub fn write_size(item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Result<String, ThreadRefusal> {
     kernel().write_size(item, major_mm, pitch_mm)
 }

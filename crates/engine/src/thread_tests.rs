@@ -1799,6 +1799,41 @@ fn a_tapped_holes_class_is_saved_and_kept_through_an_edit() {
     assert!(failed.iter().any(|e| e.contains("a Unified tapped hole's class is 1B, 2B or 3B")), "{failed:?}");
 }
 
+/// An edit that gives a tapped hole no class keeps its class (#16336) by the size the hole's
+/// `thread` comes to, a text parameter evaluated as the hole reads it: M8 6H edited to a parameter
+/// that comes to M10 keeps 6H, and to one that comes to 1/4-20 UNC drops it. A class the edit
+/// gives is the hole's, an empty one taking it off.
+#[test]
+fn a_tapped_holes_class_is_kept_through_an_edit_to_a_text_parameter() {
+    let class_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Hole { thread_class, .. } => thread_class.clone(),
+        _ => panic!("expected a hole"),
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "tap_size", "expression": "M10", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "inch_size", "expression": "1/4-20 UNC", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 12, "body_name": "Plate"}));
+    let classed = json!({"position": [20, 30, 12], "thread": "M8", "depth": 10, "thread_class": "6H"});
+    let hole = run(&mut s, "solid.hole", classed)["feature"].as_u64().unwrap();
+    let edit = |thread: &str, class: Option<&str>| {
+        let mut params = json!({"position": [20, 30, 12], "thread": thread, "depth": 10});
+        if let Some(class) = class {
+            params["thread_class"] = json!(class);
+        }
+        json!({"feature": hole, "command": "solid.hole", "params": params})
+    };
+    run(&mut s, "timeline.redefine", edit("tap_size", None));
+    assert_eq!(class_of(&s, hole).as_deref(), Some("6H"), "the parameter comes to M10, which takes 6H: kept");
+    assert!((s.model.state().threads[0].major_diameter - 10.0).abs() < 1e-9, "tapped M10");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "M10 in 6H rebuilds");
+    run(&mut s, "timeline.redefine", edit("tap_size", Some("")));
+    assert_eq!(class_of(&s, hole), None, "an empty class takes it off");
+    run(&mut s, "timeline.redefine", edit("tap_size", Some("6H")));
+    assert_eq!(class_of(&s, hole).as_deref(), Some("6H"), "a class given is the hole's");
+    run(&mut s, "timeline.redefine", edit("inch_size", None));
+    assert_eq!(class_of(&s, hole), None, "the parameter comes to 1/4-20 UNC, which doesn't take 6H: dropped");
+}
+
 /// A Unified tapped hole's class is one the thread catalogue gives its size: 1/4-32 UNEF has 2B
 /// and 3B but no 1B (ASME B1.1 gives classes 1A and 1B to UNC and UNF from 1/4 in only), 9/16-12
 /// UNC has 1B, 2B and 3B. A class the catalogue does not give is refused naming the ones it does,
@@ -2459,6 +2494,32 @@ fn a_tapped_hole_given_no_diameter_drills_the_tap_makers_drill() {
     assert_eq!(drilled(json!({"position":[10,10,10],"thread":"M8"})), "6.8 mm");
     assert_eq!(drilled(json!({"position":[25,10,10],"thread":"1/4-20 UNC"})), "5.1054 mm");
     assert_eq!(drilled(json!({"position":[33,10,10],"thread":"M8","diameter":"6.7 mm"})), "6.7 mm");
+}
+
+/// A tapped hole takes only a drill its thread takes, whichever input chose it: a bolt's
+/// `clearance` hole given with the thread is held to the drills a given `diameter` is (M8 with no
+/// class: 6.647 to 6.8 mm), so M8 with an M8 clearance, ISO 273's normal 9 mm, is refused as a 9 mm
+/// diameter is, the design left as it was. A clearance hole alone and a tapped hole alone are
+/// drilled as before: the table's 9 mm and the thread service's 6.8 mm.
+#[test]
+fn a_tapped_hole_given_a_clearance_size_takes_only_a_drill_the_thread_takes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"}));
+    let before = s.doc.to_json();
+    let mut refusal = |p: Value| s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    let by_clearance = refusal(json!({"position":[10,10,10],"thread":"M8","clearance":"M8"}));
+    assert!(by_clearance.contains("from 6.647 to 6.8 mm") && by_clearance.contains("9 mm is larger than the standard drill"), "{by_clearance}");
+    assert_eq!(by_clearance, refusal(json!({"position":[10,10,10],"thread":"M8","diameter":9})));
+    assert_eq!(s.doc.to_json(), before, "a refused hole leaves the design as it was");
+    let mut drilled = |p: Value| {
+        let id = run(&mut s, "solid.hole", p)["feature"].as_u64().unwrap();
+        match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Hole { diameter, .. } => diameter.to_string(),
+            k => panic!("{k:?}"),
+        }
+    };
+    assert_eq!(drilled(json!({"position":[10,10,10],"clearance":"M8"})), "9 mm");
+    assert_eq!(drilled(json!({"position":[25,10,10],"thread":"M8"})), "6.8 mm");
 }
 
 /// A Unified size is drilled with the thread service's drill: the federal handbook H28's for

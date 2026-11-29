@@ -3435,13 +3435,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An edit that sends no tolerance class keeps the hole's while its new thread takes it (one of
     // the internal classes the thread service gives it), and drops it with a size that doesn't
-    // (#16336).
+    // (#16336). The thread is the size it comes to, as `solid.hole` reads it: a text parameter or
+    // expression evaluated, a designation as written. A class the edit sends, an empty one
+    // included, is the hole's.
     if let FeatureKind::Hole { thread_class: Some(class), .. } = &old.kind
         && cid == "solid.hole"
         && let Some(parameters) = params.as_object_mut()
         && !parameters.contains_key("thread_class")
         && let Some(thread) = parameters.get("thread").and_then(Value::as_str)
-        && let Ok(tapped) = super::threads::tapped_thread(thread)
+        && let Ok(tapped) = super::threads::tapped_thread(&s.doc.eval_thread_designation(thread.trim(), &s.doc.param_values().0))
         && tapped.check_class(class, true).is_ok()
     {
         parameters.insert("thread_class".into(), json!(class));

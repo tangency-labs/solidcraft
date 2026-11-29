@@ -47,7 +47,7 @@
 //! thread is the answer:
 //!
 //! 1. the catalogue's own spelling, or any spelling a family's reader takes, of a thread the catalogue lists;
-//! 2. the pipe threads in any case and spacing (`RP3/4`, `G1/2A` with its class `A`, `BSPP 1/4`, `1/2-14NPT`),
+//! 2. the pipe threads in any case and spacing (`RP3/4`, `G1/2A` with its class `A`, `BSPP 1/4`, `1/2-14npt`),
 //!    the internal pipe threads Rc and Rp among them, and an inch buttress size the handbook's rules give off its
 //!    preferred series (`3/4-20 BUTT`);
 //! 3. the spellings CAD programs' thread and hole tools write, of a catalogue thread or of a size off the
@@ -986,15 +986,20 @@ impl Item {
 
     /// A size of the item by its basic major diameter and pitch, millimetres: the designation of the thread the item
     /// lists with them ([`Item::size_of`]: `M8` of the coarse series for 8 and 1.25); else, for an item whose sizes
-    /// [`read`] reads off its lists ([`Item::off_list_sizes`]), the spelling its family's rule reads: `M<d>x<P>` for
-    /// ISO metric (`M8.5x1`, and `M8x1` of the coarse series for 8 and 1), `MJ<d>x<P>`, `Tr <d>x<P>` and
-    /// `S<d>x<P>`, each number as Rust writes a float shortest (`8.5`, `0.75`); an inch size and its threads per inch
-    /// as its family writes them (`1/4-21 UNS`, `1 1/4-6 ACME`, `1-7 BUTT`).
+    /// [`read`] reads off its lists ([`Item::off_list_sizes`]), the spelling its family's rule reads, which [`read`]
+    /// reads back as the same size: `M<d>x<P>` for ISO metric (`M8.5x1`, and `M8x1` of the coarse series for 8 and
+    /// 1), `MJ<d>x<P>`, `Tr <d>x<P>` and `S<d>x<P>`, each number to six decimals without trailing zeros (`8.5`,
+    /// `0.75`, `8.5001`: [`Special`] holds them in nanometres); an inch size and its threads per inch as its family
+    /// writes them (`1/4-21 UNS`, `1 1/4-6 ACME`, `1-7 BUTT`).
     ///
-    /// [`ThreadFailure::NotFound`] for an item whose sizes are its lists alone and for inch numbers that are no whole
-    /// number of ten-thousandths of an inch and hundredths of a thread per inch (within [`FIND_TOLERANCE`]);
-    /// [`ThreadFailure::NotFinite`] or [`ThreadFailure::OutOfRange`] for a diameter not above zero or above the
-    /// metric family's largest ([`metric::MAX_DIAMETER`]) and a pitch not above zero or above the diameter.
+    /// [`ThreadFailure::NotFound`] for an item whose sizes are its lists alone, for millimetre numbers that are no
+    /// whole number of nanometres (within [`SAME_SIZE_MM`]: a seventh decimal, or a float such as 25.4 / 21, whose
+    /// designation would not read back as written) and for inch numbers that are no whole number of ten-thousandths
+    /// of an inch and hundredths of a thread per inch (within [`FIND_TOLERANCE`]); [`ThreadFailure::NotFinite`] or
+    /// [`ThreadFailure::OutOfRange`] for a diameter not above zero or above the metric family's largest
+    /// ([`metric::MAX_DIAMETER`]) and a pitch not above zero or above the diameter; and the family's rule's refusal
+    /// of numbers that make no thread of the item (a pitch too coarse for the diameter, a trapezoidal pitch off ISO
+    /// 2902's list), which [`read`] refuses alike.
     pub fn write_size(self, major_mm: f64, pitch_mm: f64) -> crate::Result<String> {
         if let Some(t) = self.size_of(major_mm, pitch_mm) {
             return Ok(t.designation());
@@ -1009,20 +1014,30 @@ impl Item {
         }
         let d = checked_in_range("major diameter", major_mm, 0.0, metric::MAX_DIAMETER)?;
         let p = checked_in_range("pitch", pitch_mm, 0.0, d)?;
-        let prefix = match self {
-            Item::IsoMetricCoarse | Item::IsoMetricFine => "M",
-            Item::Mj => "MJ",
-            Item::Trapezoidal => "Tr ",
-            Item::ButtressMetric => "S",
+        let item = match self {
+            // ISO 261's rule is one for both its series: `read` reads a size off them as the fine series' (`M8.5x1`).
+            Item::IsoMetricCoarse | Item::IsoMetricFine => Item::IsoMetricFine,
+            Item::Mj | Item::Trapezoidal | Item::ButtressMetric => self,
             // The inch items: UNS, Acme, Stub Acme and the inch buttress thread.
             _ => return self.inch_size(d, p),
         };
-        Ok(format!("{prefix}{d}x{p}"))
+        let (Some(major), Some(pitch)) = (whole_nanometres(d), whole_nanometres(p)) else {
+            return Err(SolidError::new(
+                OP,
+                ThreadFailure::NotFound {
+                    what: "millimetre size of those numbers to six decimals (whole nanometres)",
+                },
+            ));
+        };
+        // The thread `read` reads the designation as: the family's rule makes it, or refuses the numbers as it would.
+        let thread = Special::thread(item, major, pitch)?;
+        Ok(thread.designation())
     }
 
     /// A size off an inch item's lists by its numbers in millimetres, as the item's family writes it ([`Special`]):
     /// its major diameter a whole number of ten-thousandths of an inch and its threads per inch of hundredths, each
-    /// within [`FIND_TOLERANCE`]; [`ThreadFailure::NotFound`] otherwise.
+    /// within [`FIND_TOLERANCE`]; [`ThreadFailure::NotFound`] otherwise, and the family's rule's refusal of numbers
+    /// that make no thread.
     fn inch_size(self, major_mm: f64, pitch_mm: f64) -> crate::Result<String> {
         let held = |x: f64, per: f64| {
             let n = (x * per).round();
@@ -1033,12 +1048,10 @@ impl Item {
         let major = held(major_mm / MM_PER_INCH, 10_000.0);
         let tpi = held(MM_PER_INCH / pitch_mm, 100.0);
         match (major, tpi) {
-            (Some(major), Some(pitch)) => Ok(Special {
-                item: self,
-                major,
-                pitch,
+            (Some(major), Some(pitch)) => {
+                let thread = Special::thread(self, u64::from(major), u64::from(pitch))?;
+                Ok(thread.designation())
             }
-            .designation()),
             _ => Err(SolidError::new(
                 OP,
                 ThreadFailure::NotFound {
@@ -1395,15 +1408,43 @@ impl FamilyThread {
 /// - [`Item::Acme`] and [`Item::StubAcme`]: a size and pitch off the series (`1 1/4-6 ACME`), with
 ///   [`acme::basic`] and [`acme::limits`].
 ///
-/// The numbers are held exactly: the diameter in micrometres (a millimetre item) or ten-thousandths of an inch
-/// (an inch item), the pitch in micrometres or the threads per inch in hundredths.
+/// The numbers are held exactly: the diameter in nanometres (a millimetre item: six decimals, as a custom thread's
+/// numbers are, [`custom`]) or ten-thousandths of an inch (an inch item), the pitch in nanometres or the threads per
+/// inch in hundredths. A designation gives a millimetre item's numbers to six decimals at most ([`read`]), and
+/// [`Item::write_size`] writes them so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Special {
     item: Item,
-    /// The major diameter: micrometres for a millimetre item, ten-thousandths of an inch for an inch item.
-    major: u32,
-    /// The pitch in micrometres for a millimetre item; the threads per inch in hundredths for an inch item.
-    pitch: u32,
+    /// The major diameter: nanometres for a millimetre item, ten-thousandths of an inch for an inch item.
+    major: u64,
+    /// The pitch in nanometres for a millimetre item; the threads per inch in hundredths for an inch item.
+    pitch: u64,
+}
+
+/// The decimals of a millimetre a millimetre item's size off its lists is read and written to ([`Special`]): six,
+/// whole nanometres.
+const MM_PLACES: usize = 6;
+
+/// Nanometres in a millimetre.
+const NM_PER_MM: u64 = 1_000_000;
+
+/// Nanometres in a micrometre, the unit of ISO 2902's pitches ([`trapezoidal::Pitch::from_um`]).
+const NM_PER_UM: u64 = 1000;
+
+/// A length held in nanometres, in millimetres: the float nearest its six-place decimal. A size's numbers are below
+/// 10^15 nm (nine whole digits of a millimetre at most, [`fixed`]), below 2^53, so they convert exactly before the
+/// division.
+fn nm_to_mm(nm: u64) -> f64 {
+    nm as f64 / 1e6
+}
+
+/// A length in millimetres as whole nanometres, as a size off the lists holds it ([`Special`]): `None` where it lies
+/// further than [`SAME_SIZE_MM`] from a whole nanometre (a seventh decimal, or a float of many digits such as 25.4 /
+/// 21) or rounds to none.
+fn whole_nanometres(mm: f64) -> Option<u64> {
+    let nm = (mm * 1e6).round();
+    let whole = (mm - nm / 1e6).abs() <= SAME_SIZE_MM && nm >= 1.0;
+    whole.then_some(nm as u64)
 }
 
 impl Special {
@@ -1418,23 +1459,23 @@ impl Special {
     /// The major diameter in the unit of the standard.
     fn major_value(self) -> f64 {
         if self.is_inch() {
-            f64::from(self.major) / 10_000.0
+            self.major as f64 / 10_000.0
         } else {
-            f64::from(self.major) / 1000.0
+            nm_to_mm(self.major)
         }
     }
 
     /// The threads per inch of an inch item.
     fn tpi_value(self) -> Option<f64> {
-        self.is_inch().then_some(f64::from(self.pitch) / 100.0)
+        self.is_inch().then_some(self.pitch as f64 / 100.0)
     }
 
     /// The pitch in the unit of the standard.
     fn pitch_value(self) -> f64 {
         if self.is_inch() {
-            100.0 / f64::from(self.pitch)
+            100.0 / self.pitch as f64
         } else {
-            f64::from(self.pitch) / 1000.0
+            nm_to_mm(self.pitch)
         }
     }
 
@@ -1472,10 +1513,11 @@ impl Special {
     /// `S25x5`, `1-7 BUTT`, `1 1/4-6 ACME`, `1 1/4-6 Stub ACME`.
     fn designation(self) -> String {
         let (d, p) = (mm_label(self.major), mm_label(self.pitch));
-        let tpi = tpi_label(self.pitch);
+        let major = inch_number(self.major);
+        let tpi = tpi_label(inch_number(self.pitch));
         let fraction = |separator: &str, places: u32| {
-            inch_fraction_label(self.major, separator)
-                .unwrap_or_else(|| inch_decimal_label(self.major, places))
+            inch_fraction_label(major, separator)
+                .unwrap_or_else(|| inch_decimal_label(major, places))
         };
         match self.item {
             Item::Mj => format!("MJ{d}x{p}"),
@@ -1483,7 +1525,7 @@ impl Special {
             Item::ButtressMetric => format!("S{d}x{p}"),
             Item::Uns => format!(
                 "{}-{tpi} UNS",
-                unified::Size::from_ten_thousandths(self.major).label(unified::Spelling::Spaced)
+                unified::Size::from_ten_thousandths(major).label(unified::Spelling::Spaced)
             ),
             Item::Acme => format!("{}-{tpi} ACME", fraction(" ", 4)),
             Item::StubAcme => format!("{}-{tpi} Stub ACME", fraction(" ", 4)),
@@ -1502,14 +1544,19 @@ impl Special {
             )),
             Item::Uns => Ok(unified_dimensions(unified::basic(d, self.tpi()?)?, unit)),
             Item::Trapezoidal => {
-                let pitch = trapezoidal::Pitch::from_um(self.pitch).ok_or_else(|| {
-                    SolidError::new(
-                        OP,
-                        ThreadFailure::NotFound {
-                            what: "pitch of ISO 2902's list for a trapezoidal size",
-                        },
-                    )
-                })?;
+                // ISO 2902's pitches are whole micrometres.
+                let pitch = u32::try_from(self.pitch / NM_PER_UM)
+                    .ok()
+                    .filter(|_| self.pitch % NM_PER_UM == 0)
+                    .and_then(trapezoidal::Pitch::from_um)
+                    .ok_or_else(|| {
+                        SolidError::new(
+                            OP,
+                            ThreadFailure::NotFound {
+                                what: "pitch of ISO 2902's list for a trapezoidal size",
+                            },
+                        )
+                    })?;
                 Ok(trapezoidal_dimensions(trapezoidal::basic(d, pitch)?, unit))
             }
             Item::ButtressMetric => Ok(buttress_dimensions(
@@ -1546,8 +1593,9 @@ impl Special {
                 .map(Class::Metric)
                 .collect(),
             Item::Mj => {
-                // FED-STD-H28/21B 5.2.1: 4H6H up to and including 5 mm (`metric::MJ_4H6H_UP_TO`, hundredths).
-                let internal = if self.major <= metric::MJ_4H6H_UP_TO * 10 {
+                // FED-STD-H28/21B 5.2.1: 4H6H up to and including 5 mm (`metric::MJ_4H6H_UP_TO`, hundredths of a
+                // millimetre, 10 000 nm each).
+                let internal = if self.major <= u64::from(metric::MJ_4H6H_UP_TO) * 10_000 {
                     "4H6H"
                 } else {
                     "4H5H"
@@ -1571,7 +1619,7 @@ impl Special {
                 let mut c = vec![acme::Class::G2];
                 if self.item == Item::Acme {
                     c.extend([acme::Class::G3, acme::Class::G4]);
-                    if self.major >= acme::CENTRALIZING_FROM {
+                    if self.major >= u64::from(acme::CENTRALIZING_FROM) {
                         c.extend([
                             acme::Class::C2,
                             acme::Class::C3,
@@ -1638,7 +1686,7 @@ impl Special {
 
     /// The thread of `item` with these numbers (see [`Special`] for their units), when the family's rule makes a
     /// thread of them; the rule's refusal otherwise.
-    fn thread(item: Item, major: u32, pitch: u32) -> crate::Result<Thread> {
+    fn thread(item: Item, major: u64, pitch: u64) -> crate::Result<Thread> {
         let thread = Thread {
             family: FamilyThread::Special(Special { item, major, pitch }),
             item,
@@ -1648,14 +1696,21 @@ impl Special {
     }
 }
 
-/// A number of micrometres as a designation writes it in millimetres: `7`, `0.9`, `8.5`, `0.125`.
-fn mm_label(um: u32) -> String {
-    let (whole, rest) = (um / 1000, um % 1000);
+/// A number of nanometres as a designation writes it in millimetres, to six decimals without trailing zeros: `7`,
+/// `0.9`, `8.5`, `0.125`, `8.5001`, `1.250001`.
+fn mm_label(nm: u64) -> String {
+    let (whole, rest) = (nm / NM_PER_MM, nm % NM_PER_MM);
     if rest == 0 {
         return whole.to_string();
     }
-    let digits = format!("{rest:03}");
+    let digits = format!("{rest:06}");
     format!("{whole}.{}", digits.trim_end_matches('0'))
+}
+
+/// An inch item's number as its family's labels take it, ten-thousandths of an inch or hundredths of a thread per
+/// inch: the readers and [`Item::write_size`] give it as a `u32` ([`Special`]), so it narrows back whole.
+fn inch_number(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Threads per inch held in hundredths as a designation writes them: `20`, `4 1/2`, `11.75`.
@@ -2736,11 +2791,13 @@ impl Thread {
     /// ISO 2306's 6.8 mm; ISO 2306's Rp 1/2 drill, 18.5 mm, lies under its minor diameter, 18.631 mm); a taper
     /// thread, from its drill, its minor diameter at the small end, to its internal minor diameter at the gauge
     /// plane, the crest of its internal groove there ([`Thread::groove`]; Rc 1/2: 17.806 to 18.631 mm, ISO 7-1),
-    /// whatever its class (it is toleranced by gauging). The basic minor diameter is the basic dimensions'
-    /// ([`Dimensions::minor_internal`]), else the crest of the internal groove, else the drill.
+    /// the same in each internal class it has (it is toleranced by gauging and has no limits of size). The basic
+    /// minor diameter is the basic dimensions' ([`Dimensions::minor_internal`]), else the crest of the internal
+    /// groove, else the drill.
     ///
-    /// [`ThreadFailure::Invalid`] for a class of the external thread; a class the thread does not take is refused
-    /// as [`Thread::limits`] refuses it; and the refusals of [`Thread::default_tap_drill`].
+    /// [`ThreadFailure::Invalid`] for a class of the external thread; a class the thread does not take, a taper
+    /// thread's as any other's, is refused as [`Thread::limits`] refuses it ([`ThreadFailure::NotFound`]); and the
+    /// refusals of [`Thread::default_tap_drill`].
     pub fn tap_drill_range(&self, class: Option<&Class>) -> crate::Result<(f64, f64)> {
         if class.is_some_and(|c| c.side() != Side::Internal) {
             return Err(SolidError::new(
@@ -2753,6 +2810,16 @@ impl Thread {
         let drill = self.default_tap_drill()?;
         let ordered = |a: f64, b: f64| (a.min(b), a.max(b));
         if self.form().taper.is_some() {
+            // Gauged, not toleranced by limits: a class it does not have is refused as `limits` refuses one, and
+            // its own are not asked for the limits of size it has none of.
+            if class.is_some_and(|&c| !self.offers(c)) {
+                return Err(SolidError::new(
+                    OP,
+                    ThreadFailure::NotFound {
+                        what: "class of this catalogue thread",
+                    },
+                ));
+            }
             let minor = 2.0 * self.groove(Side::Internal)?.crest_r;
             return Ok(ordered(drill, minor));
         }
@@ -3198,7 +3265,8 @@ impl Groove {
     /// `crest_flat / (2 (tan flank_lo + tan flank_hi))`. ISO 68-1's profile allows P/8 / (4 tan 30 degrees) =
     /// 0.054 P outside and P/4 / (4 tan 30 degrees) = 0.108 P inside, so an ISO thread takes the whole 0.05 P or
     /// 0.1 P; a narrower crest takes less (a 90 degree V's P/32). Parallel flanks never meet (the square thread):
-    /// the whole 0.05 P or 0.1 P.
+    /// the whole 0.05 P or 0.1 P. A parallel section in a hole reaches no more than half the way to the axis
+    /// ([`Groove::section`]).
     pub fn reach(&self) -> f64 {
         let usual = if self.internal { 0.1 } else { 0.05 } * self.pitch;
         let widen = det::tan(self.flank_lo) + det::tan(self.flank_hi);
@@ -3217,7 +3285,9 @@ impl Groove {
     ///
     /// A parallel groove's section is the groove from its root out to the face or its crest, whichever lies further
     /// into the air (out from a shaft, in towards a hole's axis), and on by its reach ([`Groove::reach`]), so that
-    /// the cut leaves no skin of the face. A taper groove's reaches past its crest by its reach, its edge on the
+    /// the cut leaves no skin of the face. In a hole it goes on by no more than half the way to the axis, which keeps
+    /// the section off the axis in a hole of under two reaches' radius (`Custom Square1.125x1`'s minor radius,
+    /// 0.0625 mm, against its reach of 0.1 mm). A taper groove's reaches past its crest by its reach, its edge on the
     /// cone whose radius changes by half the taper per unit of length along +z, as the groove's radii do along its
     /// thread; the crest cone at the standard's crest diameter then forms the crest. Its diameters grow towards +z
     /// for a positive taper, so a thread whose diameters grow towards -z of the section is cut with the groove's
@@ -3245,7 +3315,9 @@ impl Groove {
             return (points, z_hi - z_lo);
         }
         let (r0, r1) = if self.internal {
-            (face_r.min(self.crest_r) - reach, self.root_r)
+            // In by the reach, but never more than half the way to the axis.
+            let inner = face_r.min(self.crest_r);
+            ((inner - reach).max(inner / 2.0), self.root_r)
         } else {
             (self.root_r, face_r.max(self.crest_r) + reach)
         };
@@ -3752,24 +3824,29 @@ pub enum Misread {
 /// thread); a unified callout whose symbol names another series than its size and pitch stand in
 /// ([`Misread::SymbolMismatch`]: `1/4-20 UNF`, which [`read`] reads as `1/4-20 UNC`; `1/4-21 UNC`, which it reads as
 /// the special thread `1/4-21 UNS`); and an ISO metric class written the same for both diameters
-/// ([`Misread::RepeatedClass`]: `M8-6g6g`, which [`read`] reads as class `6g`). The checks are made in that order,
-/// each on the text after its last hyphen or en dash (a class) or its last word (a unified symbol, before a class's
-/// hyphen); the symbol `UN` and the special series' `UNS` name no series of their own.
+/// ([`Misread::RepeatedClass`]: `M8-6g6g`, which [`read`] reads as class `6g`). The checks are made in that order
+/// on the callout as [`read`] reads it, each en dash a hyphen and a trailing `LH` taken off (`1/4-20 UNF -LH` and
+/// `M8-6g6g-LH` are refused as `1/4-20 UNF` and `M8-6g6g` are; a reading keeps its hand, [`Reading::left_hand`]):
+/// each on its text after the last hyphen (a class) or its last word (a unified symbol, before a class's hyphen);
+/// the symbol `UN` and the special series' `UNS` name no series of their own.
 pub fn read_as_written(designation: &str) -> Result<Reading, Misread> {
     let text = designation.trim();
+    // The callout the checks look at, as `read` reads it: each en dash a hyphen, a trailing `LH` taken off.
+    let dashed = text.replace(EN_DASH, "-");
+    let (callout, _) = without_hand(&dashed);
     let reading = match read(text) {
         Ok(reading) => reading,
         Err(refused) => {
-            return Err(not_a_class(text).map_or(Misread::Refused(refused), Misread::NotAClass));
+            return Err(not_a_class(callout).map_or(Misread::Refused(refused), Misread::NotAClass));
         }
     };
-    if let Some(named) = unified_symbol(text).filter(|&named| named != reading.thread.item()) {
+    if let Some(named) = unified_symbol(callout).filter(|&named| named != reading.thread.item()) {
         return Err(Misread::SymbolMismatch {
             named,
             found: reading.thread,
         });
     }
-    if let Some(class) = repeated_class(text, reading.thread) {
+    if let Some(class) = repeated_class(callout, reading.thread) {
         return Err(Misread::RepeatedClass(class));
     }
     Ok(reading)
@@ -3781,11 +3858,11 @@ fn is_iso_metric(item: Item) -> bool {
 }
 
 /// The end of an ISO metric designation shaped as a tolerance class that is none ([`Misread::NotAClass`]): the text
-/// after the last hyphen (or en dash), its spaces trimmed, is a grade and a letter once or twice (`5g`, `6d6d`) and
-/// the text before it a size [`read`] reads as an ISO metric coarse or fine thread. `None` for any other text.
-fn not_a_class(text: &str) -> Option<String> {
-    let dashed = text.replace(EN_DASH, "-");
-    let (size, class) = dashed.rsplit_once('-')?;
+/// after the callout's last hyphen, its spaces trimmed, is a grade and a letter once or twice (`5g`, `6d6d`) and
+/// the text before it a size [`read`] reads as an ISO metric coarse or fine thread. `None` for any other text. The
+/// callout is the text as [`read`] reads it, each en dash a hyphen and its hand taken off ([`read_as_written`]).
+fn not_a_class(callout: &str) -> Option<String> {
+    let (size, class) = callout.rsplit_once('-')?;
     let class = class.trim();
     let shaped = |grade: u8, letter: u8| grade.is_ascii_digit() && letter.is_ascii_alphabetic();
     let class_shaped = match *class.as_bytes() {
@@ -3801,14 +3878,14 @@ fn not_a_class(text: &str) -> Option<String> {
 }
 
 /// An ISO metric class written the same for both diameters ([`Misread::RepeatedClass`]): the thread is of the ISO
-/// metric coarse or fine series and the text after the designation's last hyphen (or en dash), its spaces trimmed,
-/// is a grade and a letter twice over (`6g6g`). `None` for any other designation.
-fn repeated_class(text: &str, thread: Thread) -> Option<String> {
+/// metric coarse or fine series and the text after the callout's last hyphen (the text as [`read`] reads it, its
+/// hand taken off: [`read_as_written`]), its spaces trimmed, is a grade and a letter twice over (`6g6g`). `None`
+/// for any other designation.
+fn repeated_class(callout: &str, thread: Thread) -> Option<String> {
     if !is_iso_metric(thread.item()) {
         return None;
     }
-    let dashed = text.replace(EN_DASH, "-");
-    let (_, class) = dashed.rsplit_once('-')?;
+    let (_, class) = callout.rsplit_once('-')?;
     let class = class.trim();
     match *class.as_bytes() {
         [g1, l1, g2, l2]
@@ -3821,9 +3898,10 @@ fn repeated_class(text: &str, thread: Thread) -> Option<String> {
 }
 
 /// The item a unified callout's symbol names ([`Misread::SymbolMismatch`]): its last word up to a class's hyphen,
-/// `UNC`, `UNF` or `UNEF` in any case. `None` for any other text.
-fn unified_symbol(text: &str) -> Option<Item> {
-    let word = text.split_whitespace().next_back().unwrap_or_default();
+/// `UNC`, `UNF` or `UNEF` in any case, of the callout as [`read`] reads it, its hand taken off
+/// ([`read_as_written`]). `None` for any other text.
+fn unified_symbol(callout: &str) -> Option<Item> {
+    let word = callout.split_whitespace().next_back().unwrap_or_default();
     let symbol = word.split('-').next().unwrap_or_default();
     match symbol.to_ascii_uppercase().as_str() {
         "UNC" => Some(Item::Unc),
@@ -3848,8 +3926,9 @@ fn without_hand(text: &str) -> (&str, bool) {
 }
 
 /// A decimal number above zero in units of 10^-`places` (`2.5` with three places is 2500): digits with at most one
-/// point and at most `places` decimals after trailing zeros are dropped. `None` for anything else.
-fn fixed(text: &str, places: usize) -> Option<u32> {
+/// point, at most nine whole digits and at most `places` decimals after trailing zeros are dropped. `None` for
+/// anything else.
+fn fixed(text: &str, places: usize) -> Option<u64> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let fraction = fraction.trim_end_matches('0');
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -3868,7 +3947,7 @@ fn fixed(text: &str, places: usize) -> Option<u32> {
             .checked_mul(10)?
             .checked_add(u64::from(b.checked_sub(b'0')?))?;
     }
-    u32::try_from(value).ok().filter(|&v| v > 0)
+    (value > 0).then_some(value)
 }
 
 /// Threads per inch in hundredths: `20`, `11.5`, `11.75`, `4 1/2` or `4-1/2`.
@@ -3877,7 +3956,7 @@ fn tpi_hundredths(text: &str) -> Option<u32> {
     if t.contains('/') {
         return parse_fraction(t, 4)?.checked_mul(25);
     }
-    fixed(t, 2)
+    u32::try_from(fixed(t, 2)?).ok()
 }
 
 /// The size and the threads per inch of `1/4-20`, `1-1/8-7`, `2-4 1/2` or `2-4-1/2`.
@@ -3892,7 +3971,7 @@ fn size_and_tpi(head: &str) -> Option<(&str, String)> {
 }
 
 /// The number of starts of a lead and a pitch (any one unit): their quotient, a whole number from 1 to 8.
-fn starts_of(lead: u32, pitch: u32) -> Option<u8> {
+fn starts_of(lead: u64, pitch: u64) -> Option<u8> {
     let n = lead.checked_div(pitch)?;
     if lead.checked_rem(pitch)? != 0 {
         return None;
@@ -3915,8 +3994,8 @@ fn lead_refused() -> SolidError {
 fn listed_or_special(
     listed: Option<FamilyThread>,
     item: Item,
-    major: u32,
-    pitch: u32,
+    major: u64,
+    pitch: u64,
 ) -> crate::Result<Thread> {
     listed
         .and_then(|f| Thread::try_from(f).ok())
@@ -3974,9 +4053,9 @@ fn pipe_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     }))
 }
 
-/// ISO metric and MJ: `M<d>x<p>` with any diameter and pitch, the multi-start `M<d>xPh<lead>P<p>` (ISO 965-1),
-/// `M<d>` with the coarse pitch, each with a class after a hyphen (`M8x1-6g`), spaces anywhere, `x` or `×`, a
-/// decimal point or comma.
+/// ISO metric and MJ: `M<d>x<p>` with any diameter and pitch, each to six decimals ([`Special`]), the multi-start
+/// `M<d>xPh<lead>P<p>` (ISO 965-1), `M<d>` with the coarse pitch, each with a class after a hyphen (`M8x1-6g`),
+/// spaces anywhere, `x` or `×`, a decimal point or comma.
 fn metric_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     // A class after the size: the case of its letter names its side, so it is read before the text is folded.
@@ -3999,7 +4078,7 @@ fn metric_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     };
     let Some((d, pitch)) = rest.split_once('X') else {
         // `M8`: the coarse pitch, which the family's reader gives (`M5.5` and an MJ size have none).
-        fixed(rest, 3)?;
+        fixed(rest, MM_PLACES)?;
         let thread = metric::Thread::from_designation(body)
             .and_then(|m| Thread::try_from(FamilyThread::Metric(m)))
             .map_err(|_| {
@@ -4016,18 +4095,18 @@ fn metric_spelled(text: &str) -> Option<crate::Result<Spelled>> {
             class,
         }));
     };
-    let d = fixed(d, 3)?;
+    let d = fixed(d, MM_PLACES)?;
     let (pitch, starts) = match pitch.strip_prefix("PH").and_then(|r| r.split_once('P')) {
         Some((lead, p)) => {
-            let (lead, p) = (fixed(lead, 3)?, fixed(p, 3)?);
+            let (lead, p) = (fixed(lead, MM_PLACES)?, fixed(p, MM_PLACES)?);
             match starts_of(lead, p) {
                 Some(n) => (p, n),
                 None => return Some(Err(lead_refused())),
             }
         }
-        None => (fixed(pitch, 3)?, 1),
+        None => (fixed(pitch, MM_PLACES)?, 1),
     };
-    let listed = metric::find(profile, f64::from(d) / 1000.0, f64::from(pitch) / 1000.0)
+    let listed = metric::find(profile, nm_to_mm(d), nm_to_mm(pitch))
         .ok()
         .map(FamilyThread::Metric);
     Some(
@@ -4063,8 +4142,9 @@ fn unified_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     let listed = unified::find(size.inches(), f64::from(tpi) / 100.0)
         .ok()
         .map(FamilyThread::Unified);
+    let (major, tpi) = (u64::from(size.ten_thousandths()), u64::from(tpi));
     Some(
-        listed_or_special(listed, Item::Uns, size.ten_thousandths(), tpi).map(|thread| Spelled {
+        listed_or_special(listed, Item::Uns, major, tpi).map(|thread| Spelled {
             thread,
             starts: 1,
             class: class.map(str::to_string),
@@ -4073,8 +4153,8 @@ fn unified_spelled(text: &str) -> Option<crate::Result<Spelled>> {
 }
 
 /// The threads on ISO 2902's plan: trapezoidal `Tr<d>x<p>`, the multi-start `Tr<d>x<lead>(P<p>)` (ISO 2903) and
-/// `Tr<d>` with the preferred pitch of the plan's line, and the metric buttress thread `S` alike; spaces anywhere,
-/// `x` or `×`, a decimal point or comma, any case.
+/// `Tr<d>` with the preferred pitch of the plan's line, and the metric buttress thread `S` alike; each number to six
+/// decimals ([`Special`]), spaces anywhere, `x` or `×`, a decimal point or comma, any case.
 fn plan_spelled(text: &str, item: Item) -> Option<crate::Result<Spelled>> {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let t = t.to_ascii_uppercase().replace('×', "X").replace(',', ".");
@@ -4083,8 +4163,8 @@ fn plan_spelled(text: &str, item: Item) -> Option<crate::Result<Spelled>> {
     if !rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let family = |d: u32, p: u32| -> Option<FamilyThread> {
-        let (d, p) = (f64::from(d) / 1000.0, f64::from(p) / 1000.0);
+    let family = |d: u64, p: u64| -> Option<FamilyThread> {
+        let (d, p) = (nm_to_mm(d), nm_to_mm(p));
         if item == Item::Trapezoidal {
             trapezoidal::find(d, p).ok().map(FamilyThread::Trapezoidal)
         } else {
@@ -4093,12 +4173,12 @@ fn plan_spelled(text: &str, item: Item) -> Option<crate::Result<Spelled>> {
     };
     let Some((d, pitch)) = rest.split_once('X') else {
         // `Tr40`: the preferred pitch of the plan's line (ISO 2902), for the buttress thread one of its series.
-        let d = fixed(rest, 3)?;
-        let preferred = u16::try_from(d / 1000)
+        let d = fixed(rest, MM_PLACES)?;
+        let preferred = u16::try_from(d / NM_PER_MM)
             .ok()
-            .filter(|_| d % 1000 == 0)
+            .filter(|_| d % NM_PER_MM == 0)
             .and_then(trapezoidal::plan_line)
-            .map(|line| line.preferred().um());
+            .map(|line| u64::from(line.preferred().um()) * NM_PER_UM);
         let listed = preferred.and_then(|p| family(d, p));
         return Some(
             listed
@@ -4118,16 +4198,17 @@ fn plan_spelled(text: &str, item: Item) -> Option<crate::Result<Spelled>> {
                 }),
         );
     };
-    let d = fixed(d, 3)?;
+    let d = fixed(d, MM_PLACES)?;
     let (pitch, starts) = match pitch.split_once("(P") {
         Some((lead, p)) => {
-            let (lead, p) = (fixed(lead, 3)?, fixed(p.strip_suffix(')')?, 3)?);
+            let lead = fixed(lead, MM_PLACES)?;
+            let p = fixed(p.strip_suffix(')')?, MM_PLACES)?;
             match starts_of(lead, p) {
                 Some(n) => (p, n),
                 None => return Some(Err(lead_refused())),
             }
         }
-        None => (fixed(pitch, 3)?, 1),
+        None => (fixed(pitch, MM_PLACES)?, 1),
     };
     Some(
         listed_or_special(family(d, pitch), item, d, pitch).map(|thread| Spelled {
@@ -4175,8 +4256,9 @@ fn acme_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     let listed = acme::find_in(series, size.inches(), f64::from(tpi) / 100.0)
         .ok()
         .map(FamilyThread::Acme);
+    let (major, tpi) = (u64::from(size.ten_thousandths()), u64::from(tpi));
     Some(
-        listed_or_special(listed, item, size.ten_thousandths(), tpi).map(|thread| Spelled {
+        listed_or_special(listed, item, major, tpi).map(|thread| Spelled {
             thread,
             starts: 1,
             class: after.or(before).map(str::to_string),
@@ -4196,7 +4278,8 @@ fn buttress_class(c: &str) -> Option<&str> {
 /// The inch buttress thread: `<size>-<tpi> BUTT`, `N BUTT`, `PUSH-BUTT` or `PULL-BUTT` with any size and threads
 /// per inch, in any case, with a class after it or before the word (`2.5-8 BUTT-2A`). The family's reader takes
 /// any diameter from 1/2 to 24 in with a preferred pitch, the series' or not; another pitch is a size the
-/// handbook's basic form gives, without its tolerances.
+/// handbook's basic form gives, without its tolerances. Either way a size whose basic dimensions the rule refuses
+/// (`1/2-1 BUTT`, a pitch too coarse for the diameter) is refused here, where it is read.
 fn buttress_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     let upper = text
         .split_whitespace()
@@ -4220,11 +4303,14 @@ fn buttress_spelled(text: &str) -> Option<crate::Result<Spelled>> {
         .ok()
         .filter(|t| t.series() == buttress::Series::Inch);
     if let Some(t) = family {
-        return Some(Ok(Spelled {
-            thread: Thread {
-                family: FamilyThread::Buttress(t),
-                item: Item::ButtressInch,
-            },
+        // As `Special::thread` below: a size whose basic dimensions the family's rule refuses names no thread
+        // (`1/2-1 BUTT`: the pitch is too coarse for the diameter).
+        let thread = Thread {
+            family: FamilyThread::Buttress(t),
+            item: Item::ButtressInch,
+        };
+        return Some(thread.dimensions().map(|_| Spelled {
+            thread,
             starts: 1,
             class,
         }));
@@ -4232,8 +4318,9 @@ fn buttress_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     let (size, tpi) = size_and_tpi(head)?;
     let size = unified::Size::parse(size)?;
     let tpi = tpi_hundredths(&tpi)?;
+    let (major, tpi) = (u64::from(size.ten_thousandths()), u64::from(tpi));
     Some(
-        Special::thread(Item::ButtressInch, size.ten_thousandths(), tpi).map(|thread| Spelled {
+        Special::thread(Item::ButtressInch, major, tpi).map(|thread| Spelled {
             thread,
             starts: 1,
             class,

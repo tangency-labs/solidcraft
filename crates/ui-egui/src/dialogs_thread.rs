@@ -602,12 +602,13 @@ pub(crate) fn hole_thread_error(opts: &HoleOpts) -> Option<&str> {
 }
 
 /// The command's `thread_class` for a tapped hole of `designation` with the Class row's `class`.
-/// A size with a Class row (the service gives it classes in a hole) always gives it, an empty one
-/// for none, so an edit that takes the class off takes it off (an edit that gives none keeps the
-/// hole's class, #16336). A size without one gives none, so an edit keeps the class it was saved
-/// with.
-pub(crate) fn hole_class_param(designation: &str, class: Option<&str>) -> Option<Value> {
-    let t = thread(designation)?;
+/// `designation` may be a text parameter or expression, read by the size it comes to now, as the
+/// Class row is. A size with a Class row (the service gives it classes in a hole) always gives it,
+/// an empty one for none, so an edit that takes the class off takes it off (an edit that gives
+/// none keeps the hole's class, #16336). A size without one gives none, so an edit keeps the class
+/// it was saved with.
+pub(crate) fn hole_class_param(doc: &Document, designation: &str, class: Option<&str>) -> Option<Value> {
+    let t = thread(&evaluated_designation(doc, designation))?;
     (!t.classes_on(true).is_empty()).then(|| json!(class.unwrap_or_default()))
 }
 
@@ -650,6 +651,15 @@ fn tap_drill_label(designation: &str) -> Option<String> {
 /// A length in mm to four places, without trailing zeros (`6.8`, `13.9`, `5.1054`).
 fn trimmed(mm: f64) -> String {
     let text = format!("{mm:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A custom thread's number (a length in mm, a V's angle in degrees) to the six places the thread
+/// service holds it to, without trailing zeros (`1.500001`, `47.5`): what the Custom series' rows
+/// hold when a designation fills them ([`CustomRows::of`]), so that a row left as it is makes the
+/// same number again. Numbers that are only shown keep four places ([`trimmed`]).
+fn six_places(value: f64) -> String {
+    let text = format!("{value:.6}");
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -893,8 +903,10 @@ impl CustomRows {
 
     /// The rows of a custom designation the thread service reads (`Custom Tr20x2.5`), its profile
     /// and numbers as the service reads them ([`threads::custom_parts`]: the thread's custom
-    /// profile, a V at the angle read); none for any other text. A 60° or a 55° V is its own
-    /// choice, a V of another angle a V at an angle.
+    /// profile, a V at the angle read), each number to the service's six places ([`six_places`]),
+    /// so that changing one row keeps the others' numbers (`Custom Tr20x1.500001` keeps its pitch
+    /// through a new diameter); none for any other text. A 60° or a 55° V is its own choice, a V
+    /// of another angle a V at an angle.
     fn of(designation: &str) -> Option<CustomRows> {
         let (profile, diameter, pitch) = threads::custom_parts(designation)?;
         let listed = |choice: &CustomProfile| match (*choice, profile) {
@@ -903,13 +915,13 @@ impl CustomRows {
         };
         let index = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
         let angle = match profile {
-            CustomProfile::V(a) if index == V_AT_AN_ANGLE => format!("{} deg", trimmed(a)),
+            CustomProfile::V(a) if index == V_AT_AN_ANGLE => format!("{} deg", six_places(a)),
             _ => V_ANGLE.into(),
         };
         Some(CustomRows {
             profile: index,
-            diameter: format!("{} mm", trimmed(diameter)),
-            pitch: format!("{} mm", trimmed(pitch)),
+            diameter: format!("{} mm", six_places(diameter)),
+            pitch: format!("{} mm", six_places(pitch)),
             angle,
             source: designation.to_string(),
             error: None,

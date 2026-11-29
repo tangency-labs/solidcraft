@@ -126,16 +126,13 @@ fn scaled_half_even(x: f64, n: i32) -> Option<u128> {
         numerator <<= shift;
     } else {
         let shift = exponent.unsigned_abs();
-        if shift >= 127 {
-            // A numerator below 2^126 over at least 2^127 is less than a half: it rounds to zero.
-            return if numerator.leading_zeros() >= 2 {
-                Some(0)
-            } else {
-                None
-            };
-        }
-        if denominator.leading_zeros() <= shift {
-            return None;
+        if denominator.leading_zeros() < shift {
+            // The divisor, denominator * 2^shift, is 2^128 or more, above every numerator: the quotient is below
+            // one and rounds to one only above its half, denominator * 2^(shift - 1) (a tie goes to the even 0).
+            // A half that leaves 128 bits is above every numerator too.
+            let half = shift - 1;
+            let above = denominator.leading_zeros() >= half && numerator > denominator << half;
+            return Some(u128::from(above));
         }
         denominator <<= shift;
     }
@@ -162,6 +159,69 @@ fn decimal_text(negative: bool, digits: u128, places: u32) -> String {
         out.push_str(fraction);
     }
     out
+}
+
+/// The shortest text that reads back as `x`, as Python's `repr` chooses it, in plain digits as Rust's `Display`
+/// writes a float (`0.0001`, never `1e-04`). `None` for a value that is not finite.
+///
+/// Both take, of the shortest texts that read back as `x`, the one nearest to its exact binary value. Of two as
+/// near, Python's `repr` (David Gay's `dtoa`) takes the one whose last digit is even and `Display` the one farther
+/// from zero: the float 101065508335255.125 is `101065508335255.12` in Python and `101065508335255.13` in
+/// `Display`. Such a tie is turned to the even text (`even_neighbour`); every other text is `Display`'s.
+fn repr_text(x: f64) -> Option<String> {
+    if !x.is_finite() {
+        return None;
+    }
+    let text = format!("{x}");
+    Some(even_neighbour(x, &text).unwrap_or(text))
+}
+
+/// The text one unit in the last place from `text`, the shortest text of `x`, when the two tie as `repr_text`
+/// says: `text` ends in an odd digit, the exact value of `x` lies halfway between the two, and the neighbour
+/// also reads back as `x`. `None` otherwise.
+///
+/// With `D` the digits of `text` and `p` its decimals, the halfway point is `(2D ± 1) / (2^(p+1) 5^p)`, and `x`
+/// is `odd * 2^e`, `odd` the odd part of its mantissa. The two are equal when the powers of two cancel
+/// (`e + p + 1 = 0`) and `odd * 5^p` is `2D ± 1`; as `2D + 1` is below 2 * 10^17 (a shortest text has at most 17
+/// digits), a tie has at most 24 decimals, and a whole number is never one.
+fn even_neighbour(x: f64, text: &str) -> Option<String> {
+    let (negative, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = body.split_once('.')?;
+    let places = u32::try_from(fraction.len()).ok().filter(|&p| p <= 24)?;
+    let mut digits: u128 = 0;
+    for b in whole.bytes().chain(fraction.bytes()) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits = digits.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+    }
+    if digits % 2 == 0 {
+        return None;
+    }
+    let (_, mantissa, exponent) = decompose(x);
+    let zeros = mantissa.trailing_zeros();
+    let odd = u128::from(mantissa.checked_shr(zeros)?);
+    let power = exponent
+        .checked_add(i32::try_from(zeros).ok()?)?
+        .checked_add(i32::try_from(places).ok()?)?
+        .checked_add(1)?;
+    if power != 0 {
+        return None;
+    }
+    let k = odd.checked_mul(5u128.checked_pow(places)?)?;
+    let twice = digits.checked_mul(2)?;
+    let neighbour = if k.checked_add(1)? == twice {
+        digits.checked_sub(1)?
+    } else if twice.checked_add(1)? == k {
+        digits.checked_add(1)?
+    } else {
+        return None;
+    };
+    let candidate = decimal_text(negative, neighbour, places);
+    (candidate.parse::<f64>().ok()? == x).then_some(candidate)
 }
 
 /// Python's `round(x, ndigits)` on a float.
@@ -472,8 +532,8 @@ pub enum R40Tie {
 
 /// The R40 step nearest to `x` by ratio: the step k whose value a satisfies sqrt(a' a) <= x < sqrt(a a''), a' and
 /// a'' its neighbours, a value on a boundary going as `tie` says. `None` for a value that is not finite and
-/// positive, and where a neighbour of `x` is not a normal float above zero (from about 9.5e306 up, and below
-/// about 2.2e-308).
+/// positive, and where a step of `x`'s decade or the next step is not a normal float above zero (from 1e308 up, and
+/// below 1e-307).
 ///
 /// The scripts compare `|log(a / x)|` with `|log(b / x)|`. Here the decade comes from the number's text
 /// ([`decimal_exponent`]) and the comparison is made on the values without a logarithm, so the step is the same on
@@ -481,6 +541,11 @@ pub enum R40Tie {
 /// written; they can differ only for a value within a unit in the last place of a boundary, which no value of the
 /// tables comes near (the trapezoidal test `rule_values_are_far_from_every_rounding_boundary` and the metric test of
 /// the rule's margins show it).
+///
+/// The values are compared scaled by one power of two that brings `x` near 1. That moves no rounding of a product
+/// or a root (the digits of a float do not depend on its exponent), but keeps the products of a far decade inside
+/// the range of a float: 1.06e200 x 1.12e200 is infinite and 1.06e-200 x 1.12e-200 is zero, while the step of
+/// 1.11e200 is the step of 1.11, 8000 steps on.
 pub fn r40_step(x: f64, tie: R40Tie) -> Option<i32> {
     if !(x.is_finite() && x > 0.0) {
         return None;
@@ -497,11 +562,24 @@ pub fn r40_step(x: f64, tie: R40Tie) -> Option<i32> {
     }
     let up = k.checked_add(1)?;
     let (a, b) = (r40_value(k)?, r40_value(up)?);
+    // x is a normal float (a is one and not above it): 2^-(exponent + 52) brings it between 1 and 2, or between 2
+    // and 4 at the top of the range, where that power would not be a normal float.
+    let (_, _, exponent) = decompose(x);
+    let s = pow2(exponent.checked_add(52)?.checked_neg()?.max(-1022))?;
+    let (x, a, b) = (x * s, a * s, b * s);
     let goes_up = match tie {
         R40Tie::Larger => x >= (a * b).sqrt(),
         R40Tie::Smaller => x * x > a * b,
     };
     Some(if goes_up { up } else { k })
+}
+
+/// 2^n as an `f64` for the normal powers of two, n from -1022 to 1023, which a float holds exactly.
+fn pow2(n: i32) -> Option<f64> {
+    u64::try_from(n.checked_add(1023)?)
+        .ok()
+        .filter(|b| (1..=2046).contains(b))
+        .map(|b| f64::from_bits(b << 52))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -560,6 +638,7 @@ pub fn inch_decimal_label(ten_thousandths: u32, places: u32) -> String {
 /// 1/`scale`, when it is a whole number of them: `parse_fraction("1 1/8", 10000)` is 11250 and
 /// `parse_fraction("2 1/2", 4)` is 10. `None` for anything else: no fraction, a zero or improper fraction (`0/4`,
 /// `5/4`), a value that is not a whole number of units (`1/3` in ten-thousandths) or that leaves a `u32`, and a zero scale.
+/// A fraction in higher terms reads as its value (`1250000/5000000` as `1/4`).
 pub fn parse_fraction(text: &str, scale: u32) -> Option<u32> {
     if scale == 0 {
         return None;
@@ -574,13 +653,15 @@ pub fn parse_fraction(text: &str, scale: u32) -> Option<u32> {
     if den == 0 || num == 0 || num >= den {
         return None;
     }
-    let part = num.checked_mul(scale)?;
+    // In 64 bits, which hold the product of two `u32`: the part is below the scale, as the fraction is below one.
+    let part = u64::from(num).checked_mul(u64::from(scale))?;
+    let den = u64::from(den);
     if part.checked_rem(den)? != 0 {
         return None;
     }
     whole
         .checked_mul(scale)?
-        .checked_add(part.checked_div(den)?)
+        .checked_add(u32::try_from(part.checked_div(den)?).ok()?)
 }
 
 /// `numlib.fraction_name(v)`: the name of a drill of `v` inches as a fraction of 64ths in lowest terms (`17/64`,
@@ -722,23 +803,28 @@ impl Decimal {
         if scale > MAX_SCALE {
             return None;
         }
+        // A negative value is built below zero, so that the text of `i128::MIN` reads back.
         let mut c: i128 = 0;
         for b in whole.bytes().chain(fraction.bytes()) {
-            c = c.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+            let digit = i128::from(b - b'0');
+            c = c.checked_mul(10)?;
+            c = if negative {
+                c.checked_sub(digit)?
+            } else {
+                c.checked_add(digit)?
+            };
         }
-        Some(signed(if negative { -c } else { c }, scale, negative))
+        Some(signed(c, scale, negative))
     }
 
     /// `Decimal(repr(x))`: the decimal of the shortest text that reads back as `x`.
     ///
-    /// Rust's `Display` for `f64` writes the shortest digits that round-trip, choosing the one nearest to the exact
-    /// value when several are as short, which is what Python's `repr` writes; it never uses an exponent. `None`
-    /// for a non-finite `x` or one whose digits do not fit (beyond about 1e38, or below 1e-36).
+    /// The digits are those Python's `repr` writes: the shortest that read back as `x`, of several as short the
+    /// nearest to the exact value, and of two as near the one whose last digit is even (101065508335255.125 is
+    /// 101065508335255.12, where Rust's `Display` writes 101065508335255.13). `None` for a non-finite `x` or one
+    /// whose digits do not fit (beyond about 1e38, or below 1e-36).
     pub fn from_f64_repr(x: f64) -> Option<Decimal> {
-        if !x.is_finite() {
-            return None;
-        }
-        Decimal::parse(&format!("{x}"))
+        Decimal::parse(&repr_text(x)?)
     }
 
     /// `Decimal(repr(round(x, places)))`: the exact decimal a float stands for at `places` decimals.
@@ -835,8 +921,9 @@ impl Decimal {
 
     /// `(self / divisor).quantize(Decimal(10) ** -places, rounding=ROUND_HALF_EVEN)` for a dividend that is not
     /// negative and a positive divisor, exactly (`mil_unj`'s table I: a multiple of the pitch, `Decimal(k) /
-    /// Decimal(n)`). `None` for a negative dividend, a divisor that is not positive, or where the exact arithmetic
-    /// leaves 128 bits.
+    /// Decimal(n)`). `None` for a negative dividend, a divisor that is not positive, a quotient of more than
+    /// [`PYTHON_DECIMAL_DIGITS`] digits at `places` (where Python's quantize raises `InvalidOperation`), or where
+    /// the exact arithmetic leaves 128 bits.
     ///
     /// Python divides to 28 significant digits first and rounds that quotient. The two agree whenever the 28-digit
     /// quotient does not round onto a tie at `places` that the exact quotient is not: that needs a run of about
@@ -854,7 +941,7 @@ impl Decimal {
             .ok()?
             .checked_mul(10u128.checked_pow(self.scale)?)?;
         let q = divide_half_even(numerator, denominator)?;
-        Decimal::new(i128::try_from(q).ok()?, places)
+        in_context(Decimal::new(i128::try_from(q).ok()?, places)?)
     }
 
     /// `float(self)`: the nearest `f64` (`-0.0` for a negative zero).
@@ -1231,6 +1318,14 @@ mod tests {
         assert_eq!(q("0.649519", "4.5", 6), Decimal::parse("0.144338"));
         assert_eq!(q("1", "0", 4), None);
         assert_eq!(q("-1", "3", 4), None);
+        // Python's 28 digits: (Decimal(10**28) / Decimal(1)).quantize(Decimal(1)) raises InvalidOperation, as
+        // Decimal(1) / Decimal(3) quantized to 30 places does; 28 digits are a quotient.
+        assert_eq!(q("10000000000000000000000000000", "1", 0), None);
+        assert_eq!(q("1", "3", 30), None);
+        assert_eq!(
+            q("9999999999999999999999999999", "1", 0),
+            Decimal::parse("9999999999999999999999999999")
+        );
     }
 
     #[test]
@@ -1280,6 +1375,14 @@ mod tests {
         assert_eq!(parse_fraction("4294967295 1/2", 10000), None);
         assert_eq!(parse_fraction("12", 4), None);
         assert_eq!(parse_fraction("1/2", 0), None);
+        // A fraction in higher terms reads as its value, though its numerator times the scale leaves a u32.
+        assert_eq!(parse_fraction("1250000/5000000", 10000), Some(2500));
+        assert_eq!(parse_fraction("1 1250000/5000000", 10000), Some(12500));
+        assert_eq!(
+            parse_fraction("4294967294/4294967295", u32::MAX),
+            Some(4294967294)
+        );
+        assert_eq!(parse_fraction("1250001/5000000", 10000), None);
     }
 
     // `numlib.fraction_name`, moved here from the tap drill family.
@@ -1404,8 +1507,9 @@ mod tests {
     }
 
     /// The edges of the exact rounding: a whole number comes back unchanged; a value so small that its binary
-    /// exponent is below -126 rounds to zero when its scaled numerator is below 2^126 (3e-23 at 22 places: the
-    /// numerator is about 2^125.3). Every value here is what Python's `round` gives.
+    /// exponent is -127 or below is still rounded on its exact value, though its divisor is 2^127 or more: at 22
+    /// places 5.1e-23 (a numerator of about 2^126.03 over 2^127) rounds to 1e-22, and 3e-23 (2^125.3 over 2^127) and
+    /// 2.6e-23 (2^126.06 over 2^128) round to zero. Every value here is what Python's `round` gives.
     #[test]
     fn py_round_at_its_edges() {
         assert_eq!(py_round(4503599627370497.0, 2), Some(4503599627370497.0));
@@ -1416,6 +1520,10 @@ mod tests {
         assert_eq!(py_round(1e-30, 22), Some(0.0));
         assert_eq!(py_round(1.5e-22, 22), Some(1e-22)); // its binary value lies below the half, as Python gives
         assert_eq!(py_round_int(3e-23), Some(0));
+        assert_eq!(py_round(5.1e-23, 22), Some(1e-22));
+        assert_eq!(py_round(-5.1e-23, 22), Some(-1e-22));
+        assert_eq!(py_round(2.6e-23, 22), Some(0.0));
+        assert_eq!(py_round(-2.6e-23, 22), Some(-0.0));
     }
 
     /// A size label in ten-thousandths: the whole inches are ten thousand ten-thousandths.
@@ -1427,5 +1535,78 @@ mod tests {
         assert_eq!(inch_decimal_label(35900, 4), "3.5900");
         assert_eq!(inch_decimal_label(5313, 3), "0.5313");
         assert_eq!(inch_decimal_label(240_000, 3), "24.000");
+    }
+
+    /// The shortest text of a float as Python's `repr` writes it: of two shortest texts as near to the float, the
+    /// one whose last digit is even, so the decimal and the fraction of a stored number are Python's. Each float
+    /// here lies halfway between two shortest texts that both read back as it. The even one is nearer to zero for
+    /// the first four, where Rust's `Display` writes the other (`101065508335255.13`), and farther for the others.
+    #[test]
+    fn repr_ties_go_to_the_even_digit() {
+        for (x, want) in [
+            (101065508335255.125, "101065508335255.12"),
+            (-101065508335255.125, "-101065508335255.12"),
+            (16348450985886.0625, "16348450985886.062"),
+            (1063402172872233.25, "1063402172872233.2"),
+            (16348450985886.1875, "16348450985886.188"),
+            (1063402172872233.75, "1063402172872233.8"),
+        ] {
+            let got = Decimal::from_f64_repr(x).unwrap();
+            assert_eq!(got.to_string(), want, "{x}");
+            assert_eq!(Ratio::from_f64_repr(x), Ratio::parse(want), "{x}");
+        }
+        assert_eq!(
+            Ratio::from_f64_repr(101065508335255.125),
+            Ratio::new(2526637708381378, 25)
+        );
+        // No tie: the one nearest text, whatever its last digit.
+        assert_eq!(Decimal::from_f64_repr(0.3).unwrap().to_string(), "0.3");
+        assert_eq!(Decimal::from_f64_repr(2.675).unwrap().to_string(), "2.675");
+        assert_eq!(Ratio::from_f64_repr(2.675), Ratio::new(107, 40));
+    }
+
+    /// The text of every decimal reads back as it, the coefficients `i128::MIN` and `i128::MAX` at the smallest and
+    /// the largest scale included; a coefficient beyond either end is refused.
+    #[test]
+    fn decimal_text_reads_back_at_the_limits() {
+        for c in [i128::MIN, i128::MIN + 1, -1, 0, 1, i128::MAX] {
+            for scale in [0, MAX_SCALE] {
+                let x = Decimal::new(c, scale).unwrap();
+                let back = Decimal::parse(&x.to_string()).unwrap();
+                assert_eq!((back.coefficient(), back.scale()), (c, scale), "{x}");
+                assert_eq!(back.is_sign_negative(), x.is_sign_negative(), "{x}");
+            }
+        }
+        assert_eq!(
+            Decimal::parse("-170141183460469231731687303715884105729"),
+            None
+        );
+        assert_eq!(
+            Decimal::parse("170141183460469231731687303715884105728"),
+            None
+        );
+        assert_eq!(
+            Decimal::parse("-170.141183460469231731687303715884105729"),
+            None
+        );
+    }
+
+    /// Far from 1 the products of neighbouring R40 numbers leave the range of a float (1.06e200 x 1.12e200 is
+    /// infinite, 1.06e-200 x 1.12e-200 is zero); the step is still the step of the same digits near 1, so many
+    /// decades on, up to the ends of the range.
+    #[test]
+    fn r40_steps_far_from_one() {
+        for tie in [R40Tie::Larger, R40Tie::Smaller] {
+            assert_eq!(r40_step(1.11, tie), Some(2));
+            assert_eq!(r40_step(1.06e200, tie), Some(8001));
+            assert_eq!(r40_step(1.11e200, tie), Some(8002));
+            assert_eq!(r40_step(1.06e-200, tie), Some(-7999));
+            assert_eq!(r40_step(1.11e-200, tie), Some(-7998));
+            assert_eq!(r40_step(9.9e307, tie), Some(12320));
+            assert_eq!(r40_step(1.03e-307, tie), Some(-12279));
+            assert_eq!(r40_step(1e-307, tie), Some(-12280));
+            assert_eq!(r40_step(1e308, tie), None);
+            assert_eq!(r40_step(9.99e-308, tie), None);
+        }
     }
 }

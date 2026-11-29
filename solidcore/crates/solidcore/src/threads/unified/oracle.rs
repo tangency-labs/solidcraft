@@ -104,7 +104,8 @@ pub fn nominal(t: Thread) -> String {
     t.size.label(spelling)
 }
 
-/// The text of the column `length_of_engagement_basis` (`h28_unified.engagement_basis`).
+/// The text of the column `length_of_engagement_basis` (`h28_unified.engagement_basis`); none for a
+/// length of engagement of the caller's own, which the database never writes.
 pub fn engagement_basis(e: Engagement) -> Option<String> {
     match e {
         Engagement::OneDiameter => Some("one diameter".to_string()),
@@ -112,6 +113,8 @@ pub fn engagement_basis(e: Engagement) -> Option<String> {
             "nine pitches; tolerance based on a diameter of {} in",
             format_g(based_on)?
         )),
+        // The database writes no row with a length of engagement of the caller's own.
+        Engagement::Given { .. } => None,
     }
 }
 

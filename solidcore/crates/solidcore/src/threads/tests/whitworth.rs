@@ -620,6 +620,39 @@ fn a_nut_minor_reaching_its_pitch_diameter_is_refused() {
     );
 }
 
+/// The review's finding on the truncated crests: `american_truncated_crests(0.0013, 1000.0)` gave the screw's largest
+/// major diameter 0.0012 in with the minus tolerance 0.0031 in (0.052 p + 0.0030), a smallest of -0.0019 in, while
+/// the minor diameter was positive. Now `Invalid`: at 1000 threads per inch 0.0032 in is refused (a smallest of 0)
+/// and 0.0033 in given (0.0032 less 0.0031); every answer of a sweep has a smallest above zero. The sizes of the
+/// tables keep their crests (`crest_table_every_cell`).
+#[test]
+fn a_screw_major_tolerance_passing_the_largest_major_diameter_is_refused() {
+    let refused = |d: f64| {
+        matches!(
+            failure(&whitworth::american_truncated_crests(d, 1000.0)),
+            Some(ThreadFailure::Invalid { .. })
+        )
+    };
+    assert!(whitworth::basic(0.0013, 1000.0).is_ok());
+    assert!(refused(0.0013) && refused(0.0032));
+    let c = whitworth::american_truncated_crests(0.0033, 1000.0).unwrap();
+    assert_eq!(
+        (c.screw_major_max, c.screw_major_tolerance),
+        (0.0032, 0.0031)
+    );
+    let mut answered = 0;
+    for k in 1..=400 {
+        let d = f64::from(k) / 10000.0;
+        for n in [40.0, 135.0, 360.0, 1000.0] {
+            if let Ok(c) = whitworth::american_truncated_crests(d, n) {
+                answered += 1;
+                assert!(c.screw_major_max > c.screw_major_tolerance, "{d} {n}");
+            }
+        }
+    }
+    assert!(answered > 0);
+}
+
 /// The accepted ranges end at `MAX_DIAMETER_IN` and `MAX_TPI` (and the BA numbers at `MAX_DIAMETER_IN` too): at
 /// the bound a number is not out of range, just beyond it is.
 #[test]

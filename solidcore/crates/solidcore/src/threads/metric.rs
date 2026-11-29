@@ -811,10 +811,16 @@ pub fn find(profile: Profile, diameter: f64, pitch: f64) -> crate::Result<Thread
 /// The largest diameter, mm, [`find`] and [`basic`] accept.
 pub const MAX_DIAMETER: f64 = 10000.0;
 
-fn checked_thread(diameter: f64, pitch: f64, up_to: f64) -> crate::Result<()> {
+/// Refuses a diameter or a pitch not above zero or above `up_to`, and a pitch so coarse that the profile's root
+/// diameter of the external thread at the basic size ([`Basic::minor_external`]) would not be above zero.
+fn checked_thread(profile: Profile, diameter: f64, pitch: f64, up_to: f64) -> crate::Result<()> {
     checked_in_range("diameter", diameter, 0.0, up_to)?;
     checked_in_range("pitch", pitch, 0.0, up_to)?;
-    if diameter - K_MINOR_EXTERNAL * pitch <= 0.0 {
+    let k_root = match profile {
+        Profile::M => K_MINOR_EXTERNAL,
+        Profile::Mj => K_MJ_ROOT,
+    };
+    if diameter - k_root * pitch <= 0.0 {
         return Err(SolidError::new(
             OP,
             ThreadFailure::Invalid {
@@ -826,11 +832,12 @@ fn checked_thread(diameter: f64, pitch: f64, up_to: f64) -> crate::Result<()> {
 }
 
 /// The basic dimensions of a metric thread of any diameter and pitch, millimetres. [`ThreadFailure::Invalid`] where
-/// the pitch is so coarse that the external minor diameter would not be above zero, or so fine beside the diameter
-/// (below about 1e-16 of it) that the minor, pitch and major diameters would not be strictly in order
+/// the pitch is so coarse that the profile's root diameter of the external thread ([`Basic::minor_external`]:
+/// D - 1.226869 P for M, D - 1.154701 P for MJ) would not be above zero, or so fine beside the diameter (below
+/// about 1e-16 of it) that the minor, pitch and major diameters would not be strictly in order
 /// ([`crate::threads::types::checked_basic_in_order`]).
 pub fn basic(profile: Profile, diameter: f64, pitch: f64) -> crate::Result<Basic> {
-    checked_thread(diameter, pitch, MAX_DIAMETER)?;
+    checked_thread(profile, diameter, pitch, MAX_DIAMETER)?;
     let (d, p) = (diameter, pitch);
     let basic = match profile {
         Profile::M => Basic {
@@ -996,9 +1003,10 @@ fn r3(x: f64) -> crate::Result<f64> {
 /// says. An MJ thread takes a class of position H or h only.
 ///
 /// Refused with [`ThreadFailure::Invalid`]: a pitch so coarse that the basic minor diameter of the external thread
-/// would not be above zero, and any result that is not a thread ([`Limits::checked_as_thread`]). The MJ external
-/// classes reach that first: their smallest minor diameter, d2 min - 0.565805 P, goes below zero for a diameter
-/// under about 1.5 P (1 mm at 0.8 mm pitch), which no series has.
+/// would not be above zero (the profile's, as [`basic`] has it: D - 1.226869 P for M, D - 1.154701 P for MJ), and
+/// any result that is not a thread ([`Limits::checked_as_thread`]). The MJ external classes reach that first: their
+/// smallest minor diameter, d2 min - 0.565805 P, goes below zero for a diameter under about 1.5 P (1 mm at 0.8 mm
+/// pitch), which no series has.
 pub fn limits(
     profile: Profile,
     diameter: f64,
@@ -1013,7 +1021,7 @@ pub fn limits(
         iso965::DIAMETER_SPAN.1,
     )?;
     checked_in_range("pitch", p, 0.0, iso965::PITCH_SPAN.1)?;
-    checked_thread(d, p, iso965::DIAMETER_SPAN.1)?;
+    checked_thread(profile, d, p, iso965::DIAMETER_SPAN.1)?;
     if profile == Profile::Mj
         && !matches!(class.position, Position::InternalH | Position::ExternalH)
     {

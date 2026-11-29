@@ -257,6 +257,38 @@ fn sanitary_fittings() {
     assert_eq!(Series::SanitaryFitting.threads().len(), 6);
 }
 
+/// A sanitary fitting thread's designation ends in `sanitary fitting` and, where it names one, the thread's own
+/// fitting size, with a hyphen or a space: the fitting size of another thread, and other words after `sanitary`,
+/// are refused.
+#[test]
+fn a_sanitary_designation_names_the_threads_own_fitting_size() {
+    let one = Thread::from_designation("1.462-8 Acme form, sanitary fitting 1").unwrap();
+    assert_eq!(one.fitting_size(), Some("1"));
+    assert_eq!(
+        Thread::from_designation("1.462-8 sanitary fitting").unwrap(),
+        one
+    );
+    let t = Thread::from_designation("1.994-8 sanitary fitting 1 1/2").unwrap();
+    assert_eq!(t.fitting_size(), Some("1-1/2"));
+    for bad in [
+        "1.462-8 Acme form, sanitary fitting 4",
+        "1.462-8 sanitary fitting 1-1/2",
+        "1.994-8 Acme form, sanitary fitting 1",
+        "1.462-8 sanitary fitting 1 2",
+        "1.462-8 sanitary fitting, 1",
+        "1.462-8 sanitary fittings",
+        "1.462-8 sanitary",
+    ] {
+        assert!(
+            matches!(
+                failure(&Thread::from_designation(bad)),
+                Some(ThreadFailure::NotFound { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn names_round_trip() {
     for s in Series::ALL {
@@ -322,6 +354,38 @@ fn any_size_by_the_formulas() {
         Side::External
     )
     .is_ok());
+}
+
+/// The centralizing classes begin at 1/2 in (`acme::CENTRALIZING_FROM`) for the free function as for the threads of
+/// the series: below it both refuse them, at 1/2 in both give the same limits, and the general purpose classes are
+/// given below it.
+#[test]
+fn the_centralizing_classes_begin_at_half_an_inch() {
+    let gp = Series::GeneralPurpose;
+    let quarter = acme::find(0.25, 16.0).unwrap();
+    let half = acme::find(0.5, 10.0).unwrap();
+    for c in Class::ALL.into_iter().filter(|c| c.is_centralizing()) {
+        assert!(!quarter.classes().contains(&c));
+        assert!(half.classes().contains(&c));
+        for side in [Side::External, Side::Internal] {
+            assert!(quarter.limits(c, side).is_err());
+            for d in [0.25, 0.4999] {
+                assert!(
+                    matches!(
+                        failure(&acme::limits(gp, d, 16.0, c, side)),
+                        Some(ThreadFailure::Invalid { why }) if why.contains("1/2 in")
+                    ),
+                    "{d} {c} {side}"
+                );
+            }
+            assert_eq!(
+                acme::limits(gp, 0.5, 10.0, c, side).unwrap(),
+                half.limits(c, side).unwrap(),
+                "{c} {side}"
+            );
+        }
+    }
+    assert!(acme::limits(gp, 0.25, 16.0, Class::G2, Side::External).is_ok());
 }
 
 /// Hostile numbers to every public function: an error or a finite answer, never a panic.

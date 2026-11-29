@@ -1492,6 +1492,34 @@ fn a_custom_thread_is_made_from_its_profile_diameter_and_pitch() {
     assert_eq!((&p["series"], &p["designation"]), (&json!("custom"), &json!("Custom 8x1x90")), "{p}");
 }
 
+/// Review of #23155: the Custom series' rows hold a custom thread's numbers to the six places the
+/// thread service holds them to, so a row left as it is keeps its number. Reopened, `Custom
+/// Tr8x1.500001` fills the Pitch row with 1.500001 mm, and a new diameter alone keeps that pitch
+/// and with it ISO 2904's crest clearance for a pitch over 1.5 mm, 0.25 mm (a pitch of 1.5 mm
+/// takes 0.15 mm, which would move the external root by 0.2 mm). A V at an angle typed keeps its
+/// diameter and its angle through a new pitch.
+#[test]
+fn a_custom_threads_rows_keep_its_numbers_to_six_places() {
+    let mut h = shaft();
+    let Sel::Face { point, .. } = thread_face(&h.app, "Body1") else { panic!("a face") };
+    let made = json!({"face":[point.x, point.y, point.z], "series":"custom", "designation":"Custom Tr8x1.500001"});
+    let id = h.app.run("solid.thread", made).unwrap()["feature"].as_u64().unwrap();
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let rows = options(&h).custom.unwrap();
+    assert_eq!((rows.profile, rows.diameter.as_str(), rows.pitch.as_str()), (2, "8 mm", "1.500001 mm"));
+    type_in(&mut h, "thread.diameter", "9 mm");
+    assert_eq!(params(&h)["params"]["designation"], "Custom Tr9x1.500001", "the Pitch row was left as it was");
+
+    // A V at an angle typed: its diameter and its angle stay through a new pitch.
+    type_in(&mut h, "Designation", "Custom 8.000001x1.25x47.123456");
+    let rows = options(&h).custom.unwrap();
+    assert_eq!((rows.profile, rows.diameter.as_str(), rows.angle.as_str()), (V_AT_AN_ANGLE, "8.000001 mm", "47.123456 deg"));
+    type_in(&mut h, "thread.pitch", "1 mm");
+    assert_eq!(params(&h)["params"]["designation"], "Custom 8.000001x1x47.123456");
+}
+
 #[test]
 fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_command() {
     for source in ["size_name", "size_name + ''"] {

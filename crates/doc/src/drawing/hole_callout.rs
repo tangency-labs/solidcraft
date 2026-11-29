@@ -35,7 +35,8 @@
 //!   internal side, read by the kernel's thread service: [`crate::tapped_thread`]), by the
 //!   service's designation of its size however it was typed (`m8X1` is `M8x1`, the coarse
 //!   `M8x1.25` is `M8`), with the tolerance class and hand the feature keeps (`M22x1-6H-LH`,
-//!   `1/4-20 UNC-2B-LH`). With its own thread depth, the drill gets a line of its own and the
+//!   `1/4-20 UNC-2B-LH`), left where the designation ends in `LH` (`M8x1-LH`), as the feature
+//!   cuts it. With its own thread depth, the drill gets a line of its own and the
 //!   thread line that depth, both from the face the hole starts on: the feature counts its thread
 //!   from below any counterbore or countersink, so the callout adds that recess. A thread that
 //!   reaches the floor of a blind hole is one line.
@@ -123,7 +124,8 @@ pub struct HoleCallout {
     /// The tapped thread's tolerance class as the feature keeps it (`6H`, `2B`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_class: Option<String>,
-    /// The tapped thread's hand, right or left: present with `thread`.
+    /// The tapped thread's hand, right or left, as the feature cuts it (left where its designation
+    /// ends in `LH`): present with `thread`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hand: Option<ThreadHand>,
     /// The thread's depth when the feature gives it one, from the face the hole starts on as the
@@ -418,8 +420,12 @@ fn measure(
         _ => None,
     }
     .map(|d| d / 2.0);
+    // The hand the feature cuts its thread with (`eval_thread.rs`): the one it keeps, left where
+    // the designation ends in `LH` (`M8x1-LH`). The designation shown names the size alone, and
+    // the text writes the hand after it.
     let hand = match (&tapped, hand) {
         (Some(_), ThreadHand::Both) => return Ok(Resolution::Failed { reason: "a tapped hole's thread is right- or left-hand, never both".into() }),
+        (Some(t), _) if t.left_hand => Some(ThreadHand::Left),
         (Some(_), h) => Some(*h),
         (None, _) => None,
     };

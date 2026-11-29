@@ -547,7 +547,7 @@ fn metric_beyond_the_tables() {
     let mut points = 0;
     let mut refused = 0;
     // The whole accepted range: pitches above 0 up to 8 mm (the tables' span starts at 0.2), diameters over 0.99 up
-    // to 355 mm. An MJ external thread just above the smallest diameter the M bound allows (d > 1.226869 P) would
+    // to 355 mm. An MJ external thread just above the smallest diameter the MJ bound allows (d > 1.154701 P) would
     // get a negative smallest minor diameter (findings M1 of the second review, M3): `limits` refuses it.
     let mut pitches: Vec<f64> = (20..=800)
         .step_by(15)

@@ -44,8 +44,9 @@ pub trait Threads: Backend {
     ///
     /// # Errors
     ///
-    /// `ThreadRefusal::NotFound` for an item that has its listed sizes alone; the kernel's refusal
-    /// of numbers that are no length.
+    /// `ThreadRefusal::NotFound` for an item that has its listed sizes alone and for millimetre
+    /// numbers of more than six decimals; the kernel's refusal of numbers that are no length or
+    /// make no thread of the item.
     fn write_size(&self, item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Result<String, ThreadRefusal>;
     /// The size of `item` a cylinder of `diameter_mm` takes on a side, by the standards' sizes,
     /// basic diameters and tap drills (a hole by `rule`); `None` where it takes none.

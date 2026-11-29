@@ -8647,7 +8647,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     // expression by the size it comes to now); the refusal is the document's.
                     crate::dialogs_thread::tapped_size(&s.doc, &opts.thread)?;
                     params["thread"] = json!(opts.thread.trim());
-                    if let Some(class) = crate::dialogs_thread::hole_class_param(&opts.thread, opts.thread_class.as_deref()) {
+                    if let Some(class) = crate::dialogs_thread::hole_class_param(&s.doc, &opts.thread, opts.thread_class.as_deref()) {
                         params["thread_class"] = class;
                     }
                     if !opts.thread_full_depth {

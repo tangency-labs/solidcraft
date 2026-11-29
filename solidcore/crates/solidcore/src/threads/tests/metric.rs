@@ -1098,6 +1098,55 @@ fn an_mj_minor_diameter_below_zero_is_refused() {
     );
 }
 
+/// A pitch too coarse for the diameter is judged by the profile's root diameter of the external thread at the
+/// basic size (`Basic::minor_external`): D - 1.226869 P for M, and for MJ, whose root is rounded, the larger
+/// D - 1.154701 P. At 1.2 mm and 1 mm pitch the MJ root is 0.045299 mm and both MJ minor diameters lie below the pitch
+/// diameter: `basic` gives the dimensions and `limits` the internal class 4H6H, while the external class 4h6h is
+/// refused as no thread (its smallest minor diameter would be below zero), not as too coarse. The M root would be
+/// 1.2 - 1.226869 mm, below zero: both refuse M1.2x1 as too coarse. Each profile's bound is where its root reaches
+/// zero.
+#[test]
+fn a_coarse_pitch_is_judged_by_the_profiles_root() {
+    let too_coarse = |f: Option<&ThreadFailure>| match f {
+        Some(ThreadFailure::Invalid { why }) => why.contains("too coarse"),
+        _ => false,
+    };
+    let class = |name: &str| Class::from_name(name).unwrap();
+    let b = metric::basic(Profile::Mj, 1.2, 1.0).unwrap();
+    assert_eq!((b.minor_external * 1e6).round(), 45_299.0);
+    assert!(b.minor_external.max(b.minor_internal) < b.pitch_diameter);
+    let nut = metric::limits(Profile::Mj, 1.2, 1.0, class("4H6H"))
+        .unwrap()
+        .limits;
+    assert_eq!(
+        (nut.major_min, nut.pitch_min, nut.minor_min),
+        (Some(1.2), Some(0.55), Some(0.226))
+    );
+    let screw = metric::limits(Profile::Mj, 1.2, 1.0, class("4h6h"));
+    let refused = failure(&screw);
+    assert!(
+        matches!(refused, Some(ThreadFailure::Invalid { .. })) && !too_coarse(refused),
+        "{screw:?}"
+    );
+    let m_basic = metric::basic(Profile::M, 1.2, 1.0);
+    assert!(too_coarse(failure(&m_basic)), "{m_basic:?}");
+    let m_nut = metric::limits(Profile::M, 1.2, 1.0, class("6H"));
+    assert!(too_coarse(failure(&m_nut)), "{m_nut:?}");
+    for (profile, k) in [
+        (Profile::M, metric::K_MINOR_EXTERNAL),
+        (Profile::Mj, metric::K_MJ_ROOT),
+    ] {
+        for p in [0.5, 1.0, 8.0] {
+            let at = metric::basic(profile, k * p, p);
+            let above = metric::basic(profile, k * p * (1.0 + 1e-9), p);
+            assert!(
+                too_coarse(failure(&at)) && above.is_ok(),
+                "{profile:?} {p}: {at:?} {above:?}"
+            );
+        }
+    }
+}
+
 /// The review's finding M4: the three grade 6 formulas gave NaN, infinity or a negative number for input outside
 /// their domain; now `None`. Inside it they give the same numbers as before.
 #[test]
@@ -1145,7 +1194,7 @@ fn r40_helpers_give_no_zero() {
     assert_eq!(num::r40_value(i32::MAX), None);
     assert_eq!(num::r40_value(400), Some(1e10));
     assert_eq!(num::r40_value(0), Some(1.0));
-    assert_eq!(num::r40_step(1e-300, R40Tie::Larger), Some(-11999));
+    assert_eq!(num::r40_step(1e-300, R40Tie::Larger), Some(-12000));
     assert_eq!(num::r40_step(5e-324, R40Tie::Larger), None);
     for k in -12_000..12_000 {
         if let Some(v) = num::r40_value(k) {

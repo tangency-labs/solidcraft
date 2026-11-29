@@ -465,8 +465,10 @@ impl Thread {
 
     /// The designation, one spelling for every thread: `G 1 1/2`, `R 1/2`, `Rc 1/2`, `Rp 1/2` as ISO 7-1 and ISO
     /// 228-1 write them, and `3/8-18 NPT`, `1-1/4-11 1/2 NPSM` as the federal handbook writes its examples
-    /// (`3/8--18NPT`, `1--11 1/2NPSH`; for the dryseal threads it adds the word `DRYSEAL`, `1/8--27 DRYSEAL NPTF`,
-    /// which is left out here and accepted by [`Thread::from_designation`]).
+    /// (`3/8--18NPT`, `1--11 1/2NPSH`, the scan's `--` a dash) but with a space before the symbol; for the dryseal
+    /// threads the handbook adds the word `DRYSEAL` (`1/8--27 DRYSEAL NPTF`), which is left out here.
+    /// [`Thread::from_designation`] also reads a pipe thread as the handbook writes it, with a hyphen for the dash
+    /// (`3/8-18NPT`, `1/8-27 DRYSEAL NPTF`).
     pub fn designation(self) -> String {
         if self.series.is_iso() {
             format!(
@@ -487,8 +489,10 @@ impl Thread {
 
     /// The thread a designation names. Accepted: the spelling of [`Thread::designation`]; the size spaced or
     /// hyphenated (`1 1/4`, `1-1/4`); for the ISO threads no space after the symbol (`G1/2`); for the American
-    /// threads the threads per inch as `11 1/2`, `11-1/2` or `11.5`, or left out (`1/2 NPT`), and the word
-    /// `DRYSEAL` before NPTF, NPSF and NPSI. A class letter is not part of a designation.
+    /// threads the threads per inch as `11 1/2`, `11-1/2` or `11.5`, or left out (`1/2 NPT`), no space between the
+    /// threads per inch and the symbol as the handbook writes it (`1/8-27NPSC`, `3/8-18NPT`), and the word
+    /// `DRYSEAL` before NPTF, NPSF and NPSI. With threads per inch other than the size's own, a designation names
+    /// no thread. A class letter is not part of a designation.
     pub fn from_designation(text: &str) -> crate::Result<Thread> {
         let not_found = || {
             SolidError::new(
@@ -557,6 +561,10 @@ impl Thread {
                 for n in &tpis {
                     out.push(format!("{s}-{n} {sym}"));
                 }
+            }
+            // The handbook's own spelling, the symbol straight after the threads per inch: `1/8--27NPSC`.
+            for n in &tpis {
+                out.push(format!("{s}-{n}{}", self.series.name()));
             }
         }
         out

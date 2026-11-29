@@ -5487,10 +5487,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
     };
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    // A tapped hole drilled to another size than the thread service's drill: one the thread takes
-    // in the hole's tolerance class, the drills the thread service gives it (the internal thread's
-    // minor diameter: the class's limits of it, else from the basic minor diameter to the drill).
-    if let (Some(tapped), Some(_)) = (&tapped, expr(p, "diameter")) {
+    // A tapped hole drilled to another size than the thread service's drill, a `diameter` given or
+    // a bolt's `clearance` hole: one the thread takes in the hole's tolerance class, the drills the
+    // thread service gives it (the internal thread's minor diameter: the class's limits of it, else
+    // from the basic minor diameter to the drill).
+    if let Some(tapped) = &tapped
+        && (expr(p, "diameter").is_some() || str_(p, "clearance").is_some())
+    {
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }

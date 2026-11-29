@@ -1257,13 +1257,23 @@ pub enum Engagement {
         /// The diameter the tolerance is based on, inches.
         based_on: f64,
     },
+    /// A length of engagement of the caller's own ([`Options::length_of_engagement`]) in place of the series' one,
+    /// with the diameter the series puts in the formula.
+    Given {
+        /// The length of engagement, inches.
+        length: f64,
+        /// The diameter the tolerance is based on, inches: the nominal diameter where the series' length is one
+        /// diameter, the diameter of the size's range where it is nine pitches.
+        based_on: f64,
+    },
 }
 
 /// How [`limits`] is to work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
     /// A length of engagement of the caller's own, inches, used in the tolerance formula in place of the series'
-    /// one (with the same diameter). With it, no cell is kept as printed.
+    /// one (with the same diameter). With it, no cell is kept as printed, and the result's engagement is
+    /// [`Engagement::Given`].
     pub length_of_engagement: Option<f64>,
     /// Keep the cells the handbook prints one unit from the construction ([`KEPT_AS_PRINTED`]), with what its row
     /// builds on them. On by default, as the database's files have them.
@@ -1312,7 +1322,8 @@ pub struct ClassLimits {
     pub minor_min_four_places: Option<f64>,
     /// The four-place value of a largest minor diameter given to three places.
     pub minor_max_four_places: Option<f64>,
-    /// The length of engagement the tolerance is based on.
+    /// The length of engagement the tolerance is based on: the series' one ([`engagement`]), or the caller's own
+    /// ([`Engagement::Given`]).
     pub engagement: Engagement,
     /// Every limit that differs from the construction because of a cell kept as printed.
     pub kept_as_printed: Vec<KeptLimit>,
@@ -1404,7 +1415,8 @@ pub fn pitch_tolerance_2a(diameter_in: f64, tpi: f64, series: Series) -> crate::
     tolerance_2a(diameter_in, tpi, series, None)
 }
 
-/// The length of engagement and the diameter a thread's tolerance is based on (`h28_unified.tolerance_basis`).
+/// The length of engagement and the diameter a thread's tolerance is based on (`h28_unified.tolerance_basis`): the
+/// series' own, one diameter or nine pitches.
 pub fn engagement(diameter_in: f64, tpi: f64, series: Series) -> crate::Result<Engagement> {
     checked_thread(diameter_in, tpi)?;
     let (dd, _, one) = tolerance_basis(diameter_in, tpi, series);
@@ -1474,6 +1486,13 @@ impl Constructed {
     }
 }
 
+/// The scripts' size test (`abs(dd - d) < 1e-9`): whether the diameter `d`, inches, is the size of a row of the
+/// handbook's tables, in ten-thousandths of an inch. The cells kept as printed, the misprints and the provenance all
+/// pick the row by it, so a diameter is the row for all three or for none.
+fn is_row_size(ten_thousandths: u32, d: f64) -> bool {
+    (f64::from(ten_thousandths) / 10000.0 - d).abs() < 1e-9
+}
+
 fn kept_cells(
     d: f64,
     tpi: f64,
@@ -1481,10 +1500,7 @@ fn kept_cells(
     class: Class,
 ) -> impl Iterator<Item = &'static PrintedCell> {
     KEPT_AS_PRINTED.iter().filter(move |k| {
-        (f64::from(k.size) / 10000.0 - d).abs() < 1e-9
-            && f64::from(k.tpi) == tpi
-            && k.series == series
-            && k.class == class
+        is_row_size(k.size, d) && f64::from(k.tpi) == tpi && k.series == series && k.class == class
     })
 }
 
@@ -1643,7 +1659,9 @@ fn float(x: Option<Decimal>) -> crate::Result<Option<f64>> {
 /// builds on them; without it, or with a length of engagement of the caller's own, the construction alone.
 /// The provenance is [`Provenance::HandbookTable`] when the handbook prints the thread and class (a thread of the
 /// series, see [`Thread::printed_in`]) and the cells are the handbook's (the cells kept as printed, no length of
-/// engagement of one's own), else [`Provenance::HandbookConstruction`].
+/// engagement of one's own), else [`Provenance::HandbookConstruction`]. The thread is the one whose size the
+/// diameter is by the test that picks the kept cells (within 1e-9 in): a diameter [`find_in`] takes for a size but
+/// that is not the size (0.62501 in for 5/8 in) is worked out with that diameter, by the construction.
 ///
 /// Refused with [`ThreadFailure::Invalid`]: a pitch so coarse that the basic minor diameter of the external thread
 /// would not be above zero; a pitch so fine that the external classes would not fit the internal ones (the largest
@@ -1700,16 +1718,20 @@ pub fn limits(
     }
     let misprint_not_followed = MISPRINTS_NOT_FOLLOWED
         .iter()
-        .find(|m| {
-            (f64::from(m.size) / 10000.0 - d).abs() < 1e-9
-                && f64::from(m.tpi) == n
-                && m.class == class
-        })
+        .find(|m| is_row_size(m.size, d) && f64::from(m.tpi) == n && m.class == class)
         .copied();
-    let engagement = engagement(d, n, series)?;
-    let printed = options.as_printed
-        && le.is_none()
-        && find_in(series, d, n).is_ok_and(|t| t.printed_in(class));
+    let engagement = match le {
+        Some(length) => Engagement::Given {
+            length,
+            based_on: tolerance_basis(d, n, series).0,
+        },
+        None => engagement(d, n, series)?,
+    };
+    // The handbook's row: the thread of the series whose size the diameter is, by the test of the kept cells.
+    let row = find_in(series, d, n)
+        .ok()
+        .filter(|t| is_row_size(t.size.ten_thousandths, d));
+    let printed = options.as_printed && le.is_none() && row.is_some_and(|t| t.printed_in(class));
     Ok(ClassLimits {
         class,
         side: class.side(),

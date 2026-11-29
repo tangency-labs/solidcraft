@@ -10,7 +10,8 @@
 //!   threads per inch, [`find_in`] one of any series, and [`Thread::from_designation`] one by its designation
 //!   (`1 1/8-5 ACME`, `1/2-10 Stub ACME`).
 //! - [`Thread::limits`] gives the limits of size of a class and side; [`limits`] works them out for any diameter
-//!   and pitch by the same formulas (handbook table XII.9, section XIII, figure 19.3 of FED-STD-H28/19A).
+//!   and pitch by the same formulas (handbook table XII.9, section XIII, figure 19.3 of FED-STD-H28/19A), the
+//!   centralizing classes from 1/2 in up, as the threads of the series have them ([`CENTRALIZING_FROM`]).
 //! - [`Class::goes_with`] says which external class goes with which internal class: the general purpose classes
 //!   all go together; of the centralizing classes an external 2C goes with an internal 2C, 3C or 4C, 3C with 3C
 //!   or 4C, 4C with 4C only, and 5C and 6C, made on the smaller basic diameter B = D - 0.025 sqrt(D)
@@ -181,8 +182,14 @@ pub const SERIES: [(u32, u16); 23] = [
 
 /// The centralizing classes begin at 1/2 in: the columns of the handbook's tables XII.11 and XII.12
 /// (`h28_power.ACME_C_SIZES`, "the centralizing series begins at 1/2 in"; `build_limits.centralizing_rows`). In
-/// ten-thousandths of an inch.
+/// ten-thousandths of an inch. [`Thread::classes`] gives them from this size up; [`limits`] refuses them below it.
 pub const CENTRALIZING_FROM: u32 = 5000;
+
+/// Whether a diameter (inches) takes the centralizing classes: from [`CENTRALIZING_FROM`] up. [`Thread::classes`]
+/// and [`limits`] both ask it, so a diameter has them in both or in neither.
+fn takes_centralizing(diameter_in: f64) -> bool {
+    diameter_in >= f64::from(CENTRALIZING_FROM) / 10000.0
+}
 
 /// A dairy sanitary fitting thread of FED-STD-H28/19A, par. 7.4 ("The following special series is standard").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,7 +710,10 @@ impl Thread {
     /// The thread a designation names. Accepted: the size as a fraction with a space or a hyphen (`1 1/8`,
     /// `1-1/8`) or as a decimal (`1.125`), a hyphen, the threads per inch, and `ACME` or `STUB ACME`, in any case
     /// (`1 1/8-5 ACME`, `1/2-10 Stub ACME`); a sanitary fitting thread by its basic major diameter and threads per
-    /// inch (`1.462-8 Acme form, sanitary fitting 1`, `1.462-8 sanitary fitting`).
+    /// inch, then `sanitary fitting` and, where it is written, the thread's own fitting size, with a hyphen or a
+    /// space (`1.462-8 Acme form, sanitary fitting 1`, `1.994-8 sanitary fitting 1 1/2`,
+    /// `1.462-8 sanitary fitting`). The fitting size of another thread (`1.462-8 Acme form, sanitary fitting 4`),
+    /// or other words after `sanitary`, are refused.
     pub fn from_designation(text: &str) -> crate::Result<Thread> {
         let not_found = || {
             SolidError::new(
@@ -714,7 +724,19 @@ impl Thread {
             )
         };
         let upper = text.trim().to_ascii_uppercase();
-        let (head, series) = if let Some(i) = upper.find("SANITARY") {
+        let (head, series, fitting) = if let Some(i) = upper.find("SANITARY") {
+            // `SANITARY FITTING` and the fitting size, if written: its words joined by hyphens, as the standard
+            // prints it (`1-1/2`).
+            let tail: Vec<&str> = upper
+                .get(i..)
+                .ok_or_else(not_found)?
+                .split_whitespace()
+                .collect();
+            let fitting = match tail.as_slice() {
+                ["SANITARY", "FITTING"] => None,
+                ["SANITARY", "FITTING", size @ ..] => Some(size.join("-")),
+                _ => return Err(not_found()),
+            };
             let head = upper.get(..i).ok_or_else(not_found)?;
             let head = head.trim().trim_end_matches(',').trim();
             let head = head
@@ -723,18 +745,22 @@ impl Thread {
                 .trim()
                 .trim_end_matches(',')
                 .trim();
-            (head.to_string(), Series::SanitaryFitting)
+            (head.to_string(), Series::SanitaryFitting, fitting)
         } else if let Some(h) = upper.strip_suffix("STUB ACME") {
-            (h.trim().to_string(), Series::Stub)
+            (h.trim().to_string(), Series::Stub, None)
         } else if let Some(h) = upper.strip_suffix("ACME") {
-            (h.trim().to_string(), Series::GeneralPurpose)
+            (h.trim().to_string(), Series::GeneralPurpose, None)
         } else {
             return Err(not_found());
         };
         let (size, tpi) = head.rsplit_once('-').ok_or_else(not_found)?;
         let size = parse_size(size.trim()).ok_or_else(not_found)?;
         let tpi: u16 = tpi.trim().parse().map_err(|_| not_found())?;
-        Thread::new(series, size, tpi).ok_or_else(not_found)
+        let thread = Thread::new(series, size, tpi).ok_or_else(not_found)?;
+        if fitting.is_some_and(|f| thread.fitting_size() != Some(f.as_str())) {
+            return Err(not_found());
+        }
+        Ok(thread)
     }
 
     /// The series.
@@ -807,7 +833,7 @@ impl Thread {
         match self.series {
             Series::GeneralPurpose => {
                 let mut c = vec![Class::G2, Class::G3, Class::G4];
-                if self.size >= CENTRALIZING_FROM {
+                if takes_centralizing(self.diameter_in()) {
                     c.extend([Class::C2, Class::C3, Class::C4, Class::C5, Class::C6]);
                 }
                 c
@@ -1043,11 +1069,12 @@ fn allowance(class: Class, d: f64) -> crate::Result<f64> {
 /// this function, like the database, puts the diameter itself into the formula.
 ///
 /// Errors: a number that is not finite or out of range (diameter above 0 up to 5.5 in, 100 in for the sanitary
-/// class; threads per inch above 0 up to 1000), a class not of the series, and [`ThreadFailure::Invalid`] for
-/// numbers whose limits would not make a thread ([`Limits::checked_as_thread`]): a pitch so coarse for the diameter
-/// that a limit would not be positive, or a pitch so fine that the rounded limits of a diameter would cross or two
-/// diameters would touch (Stub Acme from about 40 threads per inch, general purpose from about 80; the tables stop
-/// at 16).
+/// class; threads per inch above 0 up to 1000), a class not of the series, a centralizing class for a diameter
+/// below 1/2 in ([`CENTRALIZING_FROM`]; [`Thread::classes`] gives none there either), and
+/// [`ThreadFailure::Invalid`] for numbers whose limits would not make a thread ([`Limits::checked_as_thread`]): a
+/// pitch so coarse for the diameter that a limit would not be positive, or a pitch so fine that the rounded limits
+/// of a diameter would cross or two diameters would touch (Stub Acme from about 40 threads per inch, general
+/// purpose from about 80; the tables stop at 16).
 pub fn limits(
     series: Series,
     diameter_in: f64,
@@ -1070,6 +1097,14 @@ pub fn limits(
     };
     let d = checked_in_range("diameter", diameter_in, 0.0, up_to)?;
     let n = checked_in_range("threads per inch", tpi, 0.0, MAX_TPI)?;
+    if class.is_centralizing() && !takes_centralizing(d) {
+        return Err(SolidError::new(
+            OP,
+            ThreadFailure::Invalid {
+                why: "the centralizing classes begin at 1/2 in",
+            },
+        ));
+    }
     let out = match series {
         Series::SanitaryFitting => sanitary(d, n, side)?,
         Series::Stub => general(d, n, class, side, STUB_HEIGHT)?,

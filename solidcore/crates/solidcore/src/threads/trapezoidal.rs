@@ -1331,13 +1331,20 @@ pub fn find(d_mm: f64, p_mm: f64) -> crate::Result<Thread> {
 }
 
 /// The basic dimensions of a trapezoidal thread of any diameter (millimetres, up to 355) and a pitch of ISO
-/// 2902's list (ISO 2904:2020 clause 5).
+/// 2902's list (ISO 2904:2020 clause 5). [`ThreadFailure::Invalid`] where the diameter is not above P + 2 ac, at
+/// which the bolt's minor diameter d3 = d - P - 2 ac is zero. The diameter is compared with that boundary, a whole
+/// number of micrometres, not through the subtractions, which on it can leave a remainder that would pass for a
+/// root (1.8 - 1.5 - 2 x 0.15 gives about 5.6e-17 mm).
 pub fn basic(d_mm: f64, pitch: Pitch) -> crate::Result<Basic> {
     let d = check_diameter(d_mm)?;
     let p = pitch.mm();
-    let ac = f64::from(crest_clearance_um(pitch)) / 1000.0;
+    let ac_um = crest_clearance_um(pitch);
+    let ac = f64::from(ac_um) / 1000.0;
+    // P + 2 ac as the float nearest its decimal, as a diameter written as that decimal is. The root is checked as
+    // well, so that whatever the rounding an answer's root is above zero.
+    let least = f64::from(pitch.um() + 2 * ac_um) / 1000.0;
     let minor_external = d - p - 2.0 * ac;
-    if minor_external <= 0.0 {
+    if d <= least || minor_external <= 0.0 {
         return Err(SolidError::new(
             OP,
             ThreadFailure::Invalid {

@@ -251,13 +251,10 @@ pub const METRIC_HELD_OUT: [(u16, u32); 5] = [
     (200, 18000),
 ];
 
+/// Whether [`Series::Metric`] has this pair: the rule gives it ([`metric_rule_gives`]) and [`METRIC_HELD_OUT`] does
+/// not hold it.
 fn is_metric_pair(diameter: u16, pitch: Pitch) -> bool {
-    let in_plan = trapezoidal::plan_line(diameter).is_some_and(|l| l.pitches().contains(&pitch));
-    in_plan
-        && diameter >= METRIC_FROM_MM
-        && !METRIC_DIAMETERS_LEFT_OUT.contains(&diameter)
-        && !METRIC_PITCHES_LEFT_OUT_UM.contains(&pitch.um())
-        && !METRIC_HELD_OUT.contains(&(diameter, pitch.um()))
+    metric_rule_gives(diameter, pitch) && !METRIC_HELD_OUT.contains(&(diameter, pitch.um()))
 }
 
 /// Whether the rule of the metric series (the plan from 10 mm, without 11 mm and 1.5 mm) gives this pair, before

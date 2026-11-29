@@ -26,8 +26,8 @@ pub struct Ratio {
     den: i128,
 }
 
-fn gcd(a: i128, b: i128) -> i128 {
-    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
+/// The greatest common divisor of two magnitudes: `b` when `a` is 0, `a` when `b` is 0.
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     // At most about 180 steps for 128-bit numbers (Euclid's algorithm halves every two steps).
     for _ in 0..400 {
         // `None` once b is 0, when a is the greatest common divisor.
@@ -35,30 +35,37 @@ fn gcd(a: i128, b: i128) -> i128 {
         a = b;
         b = t;
     }
-    // Both arguments come from i128 values whose quotient is kept, so the divisor fits unless both are i128::MIN.
-    i128::try_from(a).unwrap_or(1)
+    a
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    // Every caller passes a denominator, above zero, so the divisor is no larger than it and fits.
+    i128::try_from(gcd_u128(a.unsigned_abs(), b.unsigned_abs())).unwrap_or(1)
 }
 
 impl Ratio {
     /// Zero.
     pub const ZERO: Ratio = Ratio { num: 0, den: 1 };
 
-    /// `numerator / denominator`, reduced. `None` for a zero denominator or where the sign cannot be moved
-    /// (`i128::MIN`).
+    /// `numerator / denominator`, reduced on the magnitudes of the two, so that `i128::MIN` reduces as any other
+    /// value does: 0/`i128::MIN` is 0/1 and `i128::MIN`/`i128::MIN` is 1/1. `None` for a zero denominator or where a
+    /// reduced part does not fit (1/`i128::MIN`, whose positive denominator would be 2^127, and `i128::MIN`/-1).
     pub fn new(numerator: i128, denominator: i128) -> Option<Ratio> {
         if denominator == 0 {
             return None;
         }
-        let g = gcd(numerator, denominator);
-        if g == 0 {
-            return None;
-        }
-        let (mut n, mut d) = (numerator.checked_div(g)?, denominator.checked_div(g)?);
-        if d < 0 {
-            n = n.checked_neg()?;
-            d = d.checked_neg()?;
-        }
-        Some(Ratio { num: n, den: d })
+        let (n, d) = (numerator.unsigned_abs(), denominator.unsigned_abs());
+        let g = gcd_u128(n, d); // at least 1, as d is not 0
+        let (n, d) = (n.checked_div(g)?, d.checked_div(g)?);
+        let num = if (numerator < 0) == (denominator < 0) {
+            i128::try_from(n).ok()?
+        } else {
+            0i128.checked_sub_unsigned(n)?
+        };
+        Some(Ratio {
+            num,
+            den: i128::try_from(d).ok()?,
+        })
     }
 
     /// A whole number.
@@ -80,16 +87,17 @@ impl Ratio {
     }
 
     /// Reads a decimal (`0.640327`, `-1.5`), a fraction (`3/8`), or a whole number and a fraction (`1 1/4`), as
-    /// `fractions.Fraction` and the rule modules' `tf` read them. `None` for anything else or beyond 30 digits.
+    /// `fractions.Fraction` and the rule modules' `tf` read them. `None` for anything else or beyond 30 digits: the
+    /// whole number of a mixed number is digits only (`1/2 1/4` and `1.5 1/4` are `None`).
     pub fn parse(text: &str) -> Option<Ratio> {
         let t = text.trim();
         if let Some((whole, frac)) = t.split_once(' ') {
-            let w = Ratio::parse_plain(whole)?;
+            let w = parse_digits(whole, false)?;
             let f = Ratio::parse_plain(frac.trim())?;
-            if !frac.contains('/') || w.num < 0 || f.num < 0 {
+            if !frac.contains('/') || f.num < 0 {
                 return None;
             }
-            return w.checked_add(f);
+            return Ratio { num: w, den: 1 }.checked_add(f);
         }
         Ratio::parse_plain(t)
     }
@@ -125,13 +133,11 @@ impl Ratio {
     }
 
     /// The fraction a float's shortest text stands for (Python's `Fraction(repr(x))`, as the rule modules read a
-    /// stored number): `0.1` is 1/10, not the binary value. `None` for a non-finite value or one whose text has more
-    /// than 30 digits (about 1e30 and up, or tiny values).
+    /// stored number): `0.1` is 1/10, not the binary value. The text is the one Python's `repr` writes, as for
+    /// `Decimal::from_f64_repr`: of two shortest texts as near to the float, the one whose last digit is even.
+    /// `None` for a non-finite value or one whose text has more than 30 digits (about 1e30 and up, or tiny values).
     pub fn from_f64_repr(x: f64) -> Option<Ratio> {
-        if !x.is_finite() {
-            return None;
-        }
-        Ratio::parse(&format!("{x}"))
+        Ratio::parse(&super::repr_text(x)?)
     }
 
     /// The sum, `None` on overflow.
@@ -224,22 +230,62 @@ impl PartialOrd for Ratio {
 }
 
 impl Ord for Ratio {
+    /// By value, exactly, for every pair, so that two values compare equal only when they are equal.
     fn cmp(&self, other: &Ratio) -> Ordering {
-        // a/b against c/d with b, d > 0: a*d against c*b; on overflow compare as floats (only for absurd values).
+        // a/b against c/d with b, d > 0: a*d against c*b where both products fit; otherwise (only absurd values) by
+        // the sign and then the magnitudes.
         if let (Some(l), Some(r)) = (
             self.num.checked_mul(other.den),
             other.num.checked_mul(self.den),
         ) {
-            l.cmp(&r)
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            let (l, r) = (
-                self.num as f64 / self.den as f64,
-                other.num as f64 / other.den as f64,
-            );
-            l.partial_cmp(&r).unwrap_or(Ordering::Equal)
+            return l.cmp(&r);
+        }
+        let magnitudes = |x: &Ratio, y: &Ratio| {
+            cmp_magnitudes(
+                x.num.unsigned_abs(),
+                x.den.unsigned_abs(),
+                y.num.unsigned_abs(),
+                y.den.unsigned_abs(),
+            )
+        };
+        match (self.num < 0, other.num < 0) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => magnitudes(self, other),
+            // Both below zero: the larger magnitude is the smaller value.
+            (true, true) => magnitudes(other, self),
         }
     }
+}
+
+/// `a/b` against `c/d` for magnitudes with `b` and `d` above zero, exactly and without a product: the whole parts
+/// first, then the remainders `r/b` against `s/d` (both between 0 and 1) as their reciprocals the other way round,
+/// `d/s` against `b/r`. Each round is a step of Euclid's algorithm on both fractions (the terms of their continued
+/// fractions), so a zero remainder ends it within about 190 rounds on 128-bit numbers.
+fn cmp_magnitudes(mut a: u128, mut b: u128, mut c: u128, mut d: u128) -> Ordering {
+    for _ in 0..400 {
+        // `None` only for a zero denominator, which no round makes: a zero remainder ends the comparison first.
+        let (Some(p), Some(r), Some(q), Some(s)) = (
+            a.checked_div(b),
+            a.checked_rem(b),
+            c.checked_div(d),
+            c.checked_rem(d),
+        ) else {
+            break;
+        };
+        if p != q {
+            return p.cmp(&q);
+        }
+        match (r == 0, s == 0) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
+        }
+        (a, b, c, d) = (d, s, b, r);
+    }
+    // Not reached (see above).
+    Ordering::Equal
 }
 
 impl fmt::Display for Ratio {
@@ -385,7 +431,7 @@ mod tests {
     }
 
     /// The edges of reading text: a whole number and a fraction must both be at least zero (a zero whole number
-    /// or fraction adds nothing), and a decimal may have up to 30 digits.
+    /// or fraction adds nothing), the whole number is written in digits, and a decimal may have up to 30 digits.
     #[test]
     fn parse_at_its_edges() {
         assert_eq!(Ratio::parse("0 1/2"), Ratio::new(1, 2));
@@ -393,6 +439,10 @@ mod tests {
         assert_eq!(Ratio::parse("-1 1/2"), None);
         assert_eq!(Ratio::parse("1 -1/2"), None);
         assert_eq!(Ratio::parse("1 2"), None);
+        assert_eq!(Ratio::parse("1/2 1/4"), None);
+        assert_eq!(Ratio::parse("1.5 1/4"), None);
+        assert_eq!(Ratio::parse("1. 1/4"), None);
+        assert_eq!(Ratio::parse("12 3/4"), Ratio::new(51, 4));
         let thirty = "123456789012345678901234567890";
         assert_eq!(
             Ratio::parse(thirty),
@@ -445,5 +495,70 @@ mod tests {
             Ratio::parse("0.25").unwrap().round(1, Tie::Even),
             Ratio::new(1, 5)
         );
+    }
+
+    /// A fraction is reduced on the magnitudes of its parts, so `i128::MIN` reduces as any other value does; a
+    /// reduced part that leaves `i128` is refused (1/`i128::MIN` would need the denominator 2^127).
+    #[test]
+    fn reduces_at_the_minimum() {
+        let parts = |r: Option<Ratio>| r.map(|r| (r.numerator(), r.denominator()));
+        assert_eq!(Ratio::new(0, i128::MIN), Some(Ratio::ZERO));
+        assert_eq!(Ratio::new(i128::MIN, i128::MIN), Some(Ratio::int(1)));
+        assert_eq!(parts(Ratio::new(i128::MIN, 1)), Some((i128::MIN, 1)));
+        assert_eq!(parts(Ratio::new(i128::MIN, 4)), Some((i128::MIN / 4, 1)));
+        assert_eq!(parts(Ratio::new(2, i128::MIN)), Some((-1, 1 << 126)));
+        assert_eq!(parts(Ratio::new(-6, -4)), Some((3, 2)));
+        assert_eq!(parts(Ratio::new(6, -4)), Some((-3, 2)));
+        assert_eq!(parts(Ratio::new(0, -5)), Some((0, 1)));
+        assert_eq!(Ratio::new(1, i128::MIN), None);
+        assert_eq!(Ratio::new(i128::MIN, -1), None);
+        assert_eq!(Ratio::new(i128::MIN, 0), None);
+    }
+
+    /// Where the cross products leave `i128`, two values still compare exactly, so the order agrees with `==`:
+    /// for n = 10^20, (n + 1)/n is above (n + 2)/(n + 1), though both are 1.0 as floats.
+    #[test]
+    fn compares_exactly_beyond_the_cross_products() {
+        let n = 10i128.pow(20);
+        let a = Ratio::new(n + 1, n).unwrap();
+        let b = Ratio::new(n + 2, n + 1).unwrap();
+        assert!(a.numerator().checked_mul(b.denominator()).is_none());
+        assert_ne!(a, b);
+        assert_eq!(a.cmp(&b), Ordering::Greater);
+        assert_eq!(b.cmp(&a), Ordering::Less);
+        assert_eq!(a.cmp(&a), Ordering::Equal);
+        let minus = |r: Ratio| Ratio::new(-r.numerator(), r.denominator()).unwrap();
+        assert!(minus(a) < minus(b) && minus(a) < b && minus(b) < a);
+        let set = std::collections::BTreeSet::from([a, b, minus(a), minus(b)]);
+        assert_eq!(set.len(), 4);
+        // At the ends of i128: MAX/(MAX - 1) is below (MAX - 1)/(MAX - 2), MIN/3 below (MIN + 1)/3.
+        let m = i128::MAX;
+        let xs = [
+            a,
+            b,
+            minus(a),
+            minus(b),
+            Ratio::new(m, m - 1).unwrap(),
+            Ratio::new(m - 1, m - 2).unwrap(),
+            Ratio::new(i128::MIN, 3).unwrap(),
+            Ratio::new(i128::MIN + 1, 3).unwrap(),
+            Ratio::new(i128::MIN, 1).unwrap(),
+            Ratio::new(m, 1).unwrap(),
+            Ratio::new(1, m).unwrap(),
+            Ratio::ZERO,
+        ];
+        assert!(xs[4] < xs[5] && xs[6] < xs[7]);
+        // Every pair agrees with `==` both ways round, and the order is transitive.
+        for x in xs {
+            for y in xs {
+                assert_eq!(x.cmp(&y) == Ordering::Equal, x == y, "{x} {y}");
+                assert_eq!(x.cmp(&y), y.cmp(&x).reverse(), "{x} {y}");
+                for z in xs {
+                    if x < y && y < z {
+                        assert!(x < z, "{x} {y} {z}");
+                    }
+                }
+            }
+        }
     }
 }

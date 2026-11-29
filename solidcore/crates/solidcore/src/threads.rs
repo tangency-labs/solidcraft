@@ -124,11 +124,19 @@
 //!
 //! # Never a panic, always a thread
 //!
-//! Every public function is total: any number a caller can pass (NaN, infinities, zero, negative, absurdly large)
-//! gives an `Err` or `None`. The module does no file or network access and builds for `wasm32-unknown-unknown`.
-//! Every function that can fail returns [`crate::Result`]; a failure is a [`crate::SolidError::Failed`] whose
-//! reason is a [`ThreadFailure`] (read it with [`crate::SolidError::thread_failure`]) and whose operation names
-//! the module that refused (`threads::unified`, `threads::pipe::american`).
+//! Every public function is total: whatever number a caller passes (NaN, infinities, zero, negative, absurdly
+//! large), it gives a value, an `Err` or `None`, never a panic. The module does no file or network access and
+//! builds for `wasm32-unknown-unknown`.
+//!
+//! An operation that refuses for a reason (a designation it cannot read, a thread it does not find, a size or pitch
+//! its construction does not reach, a class the thread does not have) returns [`crate::Result`]; a failure is a
+//! [`crate::SolidError::Failed`] whose reason is a [`ThreadFailure`] (read it with
+//! [`crate::SolidError::thread_failure`]) and whose operation names the module that refused (`threads::unified`,
+//! `threads::pipe::american`). A function with no reason to give returns an `Option`, `None` where it has no
+//! answer: a series or a class by its name, the thread of a series at given numbers if the series has it, the size
+//! a cylinder takes ([`catalogue::Item::fit`]), and the exact arithmetic of [`num`]. The helpers of [`num`] work
+//! on numbers, not threads: they take zero and negative values as the scripts' expressions do
+//! (`num::py_round(0.0, 2)` is `Some(0.0)`), and [`num`] says for which inputs each gives `None`.
 //!
 //! A result is always a thread or an error. Every function that gives limits of size checks them last with one
 //! shared rule ([`Limits::checked_as_thread`]): every limit given is a finite number above zero, no largest limit

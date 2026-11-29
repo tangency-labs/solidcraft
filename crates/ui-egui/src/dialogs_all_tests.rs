@@ -4577,6 +4577,29 @@ fn editing_parameter_tapped_holes_keeps_automatic_and_explicit_drills() {
     }
 }
 
+/// A tapped hole whose thread is a text parameter sends its Class row, read for the size the
+/// parameter comes to: the class chosen, or an empty one when the row is None, so the edit takes
+/// the class off.
+#[test]
+fn a_parameter_tapped_hole_sends_its_class_row() {
+    for (row, sent) in [(None, ""), (Some("6H"), "6H")] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,10,10],"thread":"size_name","thread_class":"6H","depth":8})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        let Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole dialog") };
+        opts.thread_class = row.map(str::to_string);
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert_eq!(p["thread"], "size_name");
+            assert_eq!(p["thread_class"], sent, "the Class row {row:?}");
+        }
+    }
+}
+
 #[test]
 fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
     for source in ["size_name", "size_name + ''"] {

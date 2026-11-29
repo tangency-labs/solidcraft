@@ -808,7 +808,9 @@ pub struct ClassLimits {
     /// Every limit kept as printed, with the construction's value.
     pub kept_as_printed: Vec<KeptLimit>,
     /// [`Provenance::SpecificationTable`] for a thread of the series with the printed cells kept (the sheet
-    /// prints it), [`Provenance::SpecificationConstruction`] otherwise.
+    /// prints it), [`Provenance::SpecificationConstruction`] otherwise. The thread is the one whose size the
+    /// diameter is by the test that picks the kept cells (within 1e-9 in): a diameter [`find`] takes for a size but
+    /// that is not the size (0.25001 in for 1/4-20) is worked out with that diameter, by the construction.
     pub provenance: Provenance,
 }
 
@@ -866,9 +868,16 @@ fn amount_off(tpi: f64) -> f64 {
         .map_or(0.0010, |(_, v)| *v)
 }
 
+/// The scripts' size test (`abs(dd - d) < 1e-9`): whether the diameter `d` is the nominal size of a column of the
+/// sheet, `column_in` (both inches). The cells kept as printed and the provenance both pick the column by it, so a
+/// diameter is the column for both or for neither.
+fn is_column_size(column_in: f64, d: f64) -> bool {
+    (column_in - d).abs() < 1e-9
+}
+
 fn kept_cells(d: f64, tpi: f64, class: Class) -> impl Iterator<Item = &'static PrintedCell> {
     KEPT_AS_PRINTED.iter().filter(move |k| {
-        (f64::from(k.size) / 10000.0 - d).abs() < 1e-9
+        is_column_size(f64::from(k.size) / 10000.0, d)
             && f64::from(k.tpi) == tpi
             && k.class.is_none_or(|c| c == class)
     })
@@ -972,7 +981,11 @@ pub fn limits(diameter_in: f64, tpi: f64, class: Class, options: Options) -> Res
             });
         }
     }
-    let printed = options.as_printed && find(d, n).is_ok();
+    // The sheet's column: the thread whose size the diameter is, by the test of the kept cells.
+    let column = find(d, n)
+        .ok()
+        .filter(|t| is_column_size(t.nominal_diameter(), d));
+    let printed = options.as_printed && column.is_some();
     Ok(ClassLimits {
         class,
         side: Side::Internal,

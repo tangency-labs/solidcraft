@@ -344,6 +344,25 @@ fn metric_series_and_held_out_pairs() {
     assert_eq!((b.pitch_diameter, b.minor_internal), (8.5, 7.0));
 }
 
+/// The metric series is the rule's pairs less the held-out ones, pair by pair: over every diameter from 0 to 400 mm
+/// and every pitch of ISO 2902, `Thread::metric` and `find_metric` take a pair exactly when `metric_rule_gives` does
+/// and `METRIC_HELD_OUT` does not hold it.
+#[test]
+fn the_metric_series_is_the_rule_less_the_held_out_pairs() {
+    let mut taken = 0;
+    for d in 0..=400u16 {
+        for p in Pitch::ALL {
+            let held_out = METRIC_HELD_OUT.contains(&(d, p.um()));
+            let want = buttress::metric_rule_gives(d, p) && !held_out;
+            assert_eq!(Thread::metric(d, p).is_some(), want, "S{d}x{p}");
+            let found = buttress::find_metric(f64::from(d), p.mm());
+            assert_eq!(found.is_ok(), want, "S{d}x{p}");
+            taken += usize::from(want);
+        }
+    }
+    assert_eq!(taken, 174);
+}
+
 /// The inch series: 35 diameters, 237 threads; the suggested pitches for each range.
 #[test]
 fn inch_series() {

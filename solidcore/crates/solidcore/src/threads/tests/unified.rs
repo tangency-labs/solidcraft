@@ -323,6 +323,44 @@ fn a_special_thread_in_no_series() {
     assert_eq!(l.provenance, Provenance::HandbookConstruction);
 }
 
+/// A length of engagement of one's own is the one the result names, with the diameter the series puts in the
+/// formula: 1/4-20 UNC over 0.5 in takes 0.5 in into its tolerance, a wider one than over its one diameter, and
+/// 13/16-16 over 2 in keeps the 3/4 in its range bases the tolerance on. Without one, the series' own.
+#[test]
+fn a_length_of_engagement_of_ones_own_is_the_one_named() {
+    let own = |le: f64| Options {
+        length_of_engagement: Some(le),
+        ..Options::default()
+    };
+    let given = |length, based_on| Engagement::Given { length, based_on };
+    let one = unified::limits(0.25, 20.0, Series::Unc, Class::A2, Options::default()).unwrap();
+    assert_eq!(one.engagement, Engagement::OneDiameter);
+    let long = unified::limits(0.25, 20.0, Series::Unc, Class::A2, own(0.5)).unwrap();
+    assert_eq!(long.engagement, given(0.5, 0.25));
+    assert!(long.pitch_tolerance > one.pitch_tolerance);
+    let l = unified::limits(0.8125, 16.0, Series::Un16, Class::A2, own(2.0)).unwrap();
+    assert_eq!(l.engagement, given(2.0, 0.75));
+    assert_eq!(
+        unified::engagement(0.8125, 16.0, Series::Un16).unwrap(),
+        Engagement::NinePitches { based_on: 0.75 }
+    );
+}
+
+/// The provenance and the cells kept as printed pick the handbook's row by one test: 0.62501 in, which `find` takes
+/// for 5/8 in, is worked out with that diameter, keeps no printed cell and is the construction's; 5/8-11 UNC itself
+/// keeps the printed allowance and is the handbook's table.
+#[test]
+fn a_diameter_near_a_size_is_the_constructions() {
+    assert_eq!(unified::find(0.62501, 11.0).unwrap(), thread(0.625, 11.0));
+    let near = unified::limits(0.62501, 11.0, Series::Unc, Class::A2, Options::default()).unwrap();
+    assert_eq!(near.provenance, Provenance::HandbookConstruction);
+    assert!(near.kept_as_printed.is_empty());
+    assert_eq!(near.allowance, Some(0.0017));
+    let exact = thread(0.625, 11.0).limits(Class::A2).unwrap();
+    assert_eq!(exact.provenance, Provenance::HandbookTable);
+    assert_eq!(exact.allowance, Some(0.0016));
+}
+
 /// The handbook's own series tables list the standard-series pairs too (`primary/h28_unified.json`, `series`).
 #[test]
 fn handbook_series_tables() {
