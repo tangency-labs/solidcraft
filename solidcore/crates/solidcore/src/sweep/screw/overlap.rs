@@ -3,8 +3,6 @@
 //! section's curves cross each other's copies, each crossing is polished to rounding, and each
 //! stretch between crossings is classed by which side of the copy its material lies.
 
-#![allow(dead_code)] // used by the screw sweep's union build; that piece removes this line
-
 use super::{bad, bspline_of, MAX_TURNS, OP};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
@@ -486,6 +484,7 @@ pub(super) fn arrange(
 
 impl Section {
     /// The most turns the section meets: the copies `|n| <= reach` that touch it.
+    #[cfg(test)]
     pub(super) fn reach(&self) -> usize {
         self.reach
     }
