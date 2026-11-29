@@ -147,7 +147,7 @@ fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<
     let manifest = dir.join("Cargo.toml");
     let package = if manifest.exists() {
         let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
-        let value: toml::Value = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        let value: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
         if let Some(info) = value.get("package") {
             if info.get("publish").and_then(toml::Value::as_bool) == Some(false) {
                 return Ok(());
