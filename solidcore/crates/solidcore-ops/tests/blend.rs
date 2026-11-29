@@ -10254,6 +10254,15 @@ fn pocket_with_boss_rounded(dx: f64, dy: f64, gap: f64, r: f64) -> Result<Body, 
 /// foot's round, `A` turned about the boss's axis (Pappus: its first moment about the boss's wall
 /// is `r^3 (5/6 - pi/4)`), `2 pi (5 A + r^3 (5/6 - pi/4))`. The two rounds share only the point
 /// where they touch.
+///
+/// The same within the solvers' tolerance on either side, gap `2 r + d`: at `d = 1e-5` the
+/// rails miss by `d` and meet at their nearest point; at `d = -1.5e-5` they cross twice,
+/// `2 sqrt(2 (r + 5) d)` apart, and the rounds overlap in a lens of about
+/// `(4/3) sqrt(2 (r + 5) |d|) |d| r`, under 3e-7, far inside the 1e-9 relative bound, so the
+/// same closed form grades all three. Each body is checked at every level: the two vertices at
+/// the touch are one, and the lens leaves no face or edge coinciding with another (Face 32, 33,
+/// 34 run at level 2). The cylinder's seam is at +x: on the +x side it is the touch itself, and
+/// at the overlap it lies between the two crossings, within the tolerance of the wall's rail.
 #[test]
 fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
     all_fixes();
@@ -10262,18 +10271,90 @@ fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
         let expected = 90.0 * 90.0 * 8.0 - 40.0 * 40.0 * 5.0 + 125.0 * PI + 160.0 * a
             - 4.0 * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0)
             + 2.0 * PI * (5.0 * a + det::powi(r, 3) * (5.0 / 6.0 - PI / 4.0));
-        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            let body = pocket_with_boss_rounded(dx, dy, 2.0 * r, r)
-                .unwrap_or_else(|e| panic!("r {r}, side ({dx}, {dy}): {e:?}"));
-            assert_eq!(body.solid_count().unwrap(), 1, "r {r}, side ({dx}, {dy})");
+        for d in [0.0, 1e-5, -1.5e-5] {
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let case = format!("r {r}, gap 2 r + {d:e}, side ({dx}, {dy})");
+                let body = pocket_with_boss_rounded(dx, dy, 2.0 * r + d, r)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert_eq!(body.solid_count().unwrap(), 1, "{case}");
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let actual = volume(&body);
+                assert!(
+                    rel(actual, expected) < 1e-9,
+                    "{case}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// #19502's full round with a third round touching it at a point: the wall and plate of
+/// [`a_full_round_whose_rails_meet_along_part_of_one_of_them`] turned so that the wall's end is
+/// the top (z = 0; the wall x 9…10, y −50…0, the plate x 0…10, y 0…1), its two long edges
+/// rounded 0.5, whose rails run together along x = 9.5 and the top one's on over the plate to
+/// y = 1; and a R0.2 boss standing on the plate's top at (9.2, 0.5), its foot rounded 0.1, so
+/// that its rail touches the top round's run-on part at (9.5, 0.5). The top round's rail is
+/// then split at the touch before the faces are made, and split again after the stitch where
+/// the lower round's rail runs along it: both splits apply to one rail. The four quarter turns
+/// put the touch at the boss rail's seam vertex (the first) or inside it.
+///
+/// The volume: the wall and plate, 1200; the boss above the top, `pi 0.2^2`; the full round
+/// takes `(1 - pi/4) 0.5^2` of the section along its two edges, 51 and 50 long; the boss's foot
+/// round adds `2 pi (0.2 A + 0.1^3 (5/6 - pi/4))`, `A = 0.1^2 (1 - pi/4)` (Pappus). The rounds
+/// share only the touch point. At r 0.0999 the rails do not touch and the same form holds.
+#[test]
+fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    // a quarter turn about z, `q` times
+    let turn = |q: usize, p: [f64; 3]| -> [f64; 3] {
+        let (mut x, mut y) = (p[0], p[1]);
+        for _ in 0..q {
+            (x, y) = (-y, x);
+        }
+        [x, y, p[2]]
+    };
+    let boxed = |q: usize, lo: [f64; 3], hi: [f64; 3]| {
+        let (a, b) = (turn(q, lo), turn(q, hi));
+        make_box(
+            [a[0].min(b[0]), a[1].min(b[1]), lo[2]],
+            [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), hi[2] - lo[2]],
+        )
+        .unwrap()
+    };
+    let (rho, a) = (0.2, 1.0 - PI / 4.0);
+    for q in 0..4 {
+        for rb in [0.1, 0.0999] {
+            let case = format!("turn {q}, boss round {rb}");
+            let wall = boxed(q, [9.0, -50.0, -20.0], [10.0, 0.0, 0.0]);
+            let plate = boxed(q, [0.0, 0.0, -20.0], [10.0, 1.0, 0.0]);
+            let mut b = boolean(wall, plate, BooleanOp::Union).unwrap().unwrap();
+            let c = turn(q, [9.2, 0.5, 0.0]);
+            let boss = make_cylinder([c[0], c[1], -0.5], rho, 1.5).unwrap();
+            b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+            let edges = [
+                edge_at(&b, turn(q, [10.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.2, 0.7, 0.0])),
+            ];
+            blend(
+                &b,
+                Blend::Round,
+                &edges,
+                &[0.5, 0.5, rb],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let want = 1200.0 + PI * rho * rho - a * 0.25 * 101.0
+                + 2.0 * PI * (rho * a * rb * rb + det::powi(rb, 3) * (5.0 / 6.0 - PI / 4.0));
+            let got = b.volume(1e-11).unwrap();
             assert!(
-                body.check(CheckLevel::Basic).unwrap().is_valid(),
-                "r {r}, side ({dx}, {dy})"
-            );
-            let actual = volume(&body);
-            assert!(
-                rel(actual, expected) < 1e-9,
-                "r {r}, side ({dx}, {dy}): {actual} != {expected}"
+                (got - want).abs() <= 1e-9 * want,
+                "{case}: {got} vs closed form {want}"
             );
         }
     }

@@ -39,7 +39,6 @@ use crate::topology::{EdgeId, FaceId};
 /// One rail of a blend on its original face, for the touch test.
 struct TouchRail {
     geom: FilletGeomId,
-    side: usize,
     rail: EdgeId,
     face: FaceId,
     curve: Curve,
@@ -51,13 +50,14 @@ struct TouchRail {
 
 impl SessionObjects<'_> {
     /// Splits the rails of `solvers`' blends where the rails of two blends meet at a point on
-    /// a face they share (`curve_point_crossings` within the solvers' tolerance: a touch,
-    /// placed where the rails are nearest; never a stretch where they run together), each rail at the meetings inside it (farther than that
-    /// tolerance from its ends), the pieces after the first joining its geometry's other
-    /// rails on that side right after it, in the order they follow it, as a rail split at a
-    /// cliff does. A meeting at an end of both rails
-    /// (a corner's) splits neither. Rails whose bands overlap by more than the tolerance
-    /// were refused by the band check before.
+    /// a face they share (the points of `curve_contacts` within the solvers' tolerance: a
+    /// crossing, or a touch placed where the rails are nearest; never a stretch where they
+    /// run together, nor an end of one landing on the other, both the stitch's and the
+    /// mapping's), each rail at the meetings inside it (farther than that tolerance from its
+    /// ends). The pieces after the first join its geometry's other rails on that side right
+    /// after it, in the order they follow it, as a rail split at a cliff does. A meeting at an
+    /// end of both rails (a corner's) splits neither. Rails whose bands overlap by more than
+    /// the tolerance were refused by the band check before.
     ///
     /// # Errors
     ///
@@ -109,7 +109,6 @@ impl SessionObjects<'_> {
                         }
                         rails.push(TouchRail {
                             geom: g,
-                            side,
                             rail,
                             face,
                             hull: super::control_hull_box(curve),
@@ -137,10 +136,10 @@ impl SessionObjects<'_> {
                         continue;
                     }
                 }
-                // where they meet at a point: rails that run together along a stretch (a
+                // where they meet at a point; rails that run together along a stretch (a
                 // full round's rails of unequal lengths) share one edge there, which the
                 // stitch and the mapping split out (`FilletBrep::fillet_brep_pieces_along`)
-                let crossings = crate::intersect::api_intersectors::curve_point_crossings(
+                let contacts = crate::intersect::api_intersectors::curve_contacts(
                     k,
                     &a.curve,
                     &a.curve.natural_interval(),
@@ -148,15 +147,12 @@ impl SessionObjects<'_> {
                     &b.curve.natural_interval(),
                     tol,
                 )?;
-                for (ta, tb) in crossings {
-                    let pa = a.curve.evaluate_point(k, ta)?;
-                    let pb = b.curve.evaluate_point(k, tb)?;
-                    let inside =
-                        |r: &TouchRail, p: Point3| r.ends.iter().all(|e| e.distance(p) > tol);
-                    if inside(a, pa) {
+                let inside = |r: &TouchRail, p: Point3| r.ends.iter().all(|e| e.distance(p) > tol);
+                for &(ta, tb) in &contacts.points {
+                    if inside(a, a.curve.evaluate_point(k, ta)?) {
                         touches.entry(i).or_default().push(ta);
                     }
-                    if inside(b, pb) {
+                    if inside(b, b.curve.evaluate_point(k, tb)?) {
                         touches.entry(j).or_default().push(tb);
                     }
                 }
@@ -188,7 +184,7 @@ impl SessionObjects<'_> {
             if pieces.len() < 2 {
                 continue;
             }
-            let (geom, side, rail) = (r.geom, r.side, r.rail);
+            let (geom, rail) = (r.geom, r.rail);
             let new = crate::blend::fillet_solver::p1::RetainedRailOwnership::with_context(
                 k,
                 &mut self.pseudo,
@@ -199,22 +195,14 @@ impl SessionObjects<'_> {
                     )
                 },
             )?;
-            // the pieces follow the rail they were split from: before the side's other rails
-            // when it is the side's rail, else right after it among them
-            let record = self.pseudo.geom_mut(geom)?;
-            let others = if side == 0 {
-                &mut record.other_rails1
-            } else {
-                &mut record.other_rails2
-            };
-            let at = others.iter().position(|&o| o == rail).map_or(0, |k| k + 1);
-            *others = others
-                .iter()
-                .take(at)
-                .copied()
-                .chain(new)
-                .chain(others.iter().skip(at).copied())
-                .collect();
+            // the pieces follow the rail they were split from
+            if !self
+                .pseudo
+                .geom_mut(geom)?
+                .insert_rail_pieces_after(rail, new)
+            {
+                return Err(invalid("a rail split at a touch is not its geometry's"));
+            }
         }
         Ok(())
     }

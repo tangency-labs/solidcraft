@@ -4179,7 +4179,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let target = self.target.ok_or_else(no_target)?;
         // not upstream (#23835): a rail is split where another blend's rail meets it, so the
         // faces are made with the vertex the face between two touching rails passes twice
-        access.faces_split_touching_rails(k, &self.solvers.clone())?;
+        let solvers = self.solvers.clone();
+        if let Err(stage) = caught(access.faces_split_touching_rails(k, &solvers))? {
+            self.error.code = FilletErrorType::EdgeProblem as i32;
+            self.error.comment =
+                "Fillet Error: unable to split rails where two blends touch on a face".into();
+            return Err(failure_after(stage));
+        }
         let fillet = access.faces_new_brep(k)?;
         self.fillet = Some(fillet);
         let tolerance = access.faces_tolerance(k, target)?;
