@@ -3743,12 +3743,16 @@ fn a_long_acyclic_link_graph_opens_and_can_be_inserted() {
     let insert = top.execute("component.insert_design", &json!({"path": entry}));
     assert!(open["link_warning"].is_null() && insert.is_ok(), "open replied {open}; insert returned {insert:?}");
     assert!((volume(&mut top) - 2000.0).abs() < 1e-6);
-    // A cycle at the far end still has to produce the same typed diagnostic.
+    // A loop at the far end, node4095 <-> node4096, does not pass through the unsaved session
+    // the entry is linked into: nothing can link back to a design that has no file, so the new
+    // edge closes no loop and the insert is valid. Opening the entry still warns about the loop.
     node.links.insert(1, solidcraft_doc::DesignLink { path: "node4095.sc".into(), ..Default::default() });
     std::fs::write(dir.join("node4096.sc"), solidcraft_io::write_design(&node).unwrap()).unwrap();
-    let error = top.execute("component.insert_design", &json!({"path": entry})).unwrap_err();
-    assert!(matches!(error, crate::EngineError::LinkCycle { .. }), "{error}");
-    assert!(names_link_cycle(&error.to_string(), &["node4095.sc", "node4096.sc"]), "{error}");
+    let inserted = Session::default().execute("component.insert_design", &json!({"path": entry}));
+    assert!(inserted.is_ok(), "{}", inserted.unwrap_err());
+    let reopened = run(&mut Session::default(), "doc.open", json!({"path": entry}));
+    let warning = reopened["link_warning"].as_str().unwrap_or_default();
+    assert!(names_link_cycle(warning, &["node4095.sc", "node4096.sc"]), "{reopened}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3871,6 +3875,9 @@ fn a_loop_below_b_does_not_block_linking_b_into_an_unrelated_design() {
     let inserted = s.execute("component.insert_design", &json!({"path": b}));
     assert!(inserted.is_ok(), "{}", inserted.unwrap_err());
     assert_eq!(s.doc.links.len(), 1);
+    // An unsaved session has nothing that could link to it.
+    let fresh = Session::default().execute("component.insert_design", &json!({"path": b}));
+    assert!(fresh.is_ok(), "{}", fresh.unwrap_err());
     // A loop through the target still refuses: C is linked from B and links B.
     let mut in_loop = Session::default();
     run(&mut in_loop, "doc.open", json!({"path": dir.join("c.sc")}));

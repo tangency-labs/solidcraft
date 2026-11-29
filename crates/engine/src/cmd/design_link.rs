@@ -331,11 +331,10 @@ fn path_bytes(paths: &[String]) -> usize {
 /// refused. A loop below `source` that `root` is not part of is not this link's doing.
 /// `Ok(false)`: the check stopped at a limit.
 ///
-/// A session with no file (`root` is `None`) has no destination to come back to, so there any loop
-/// below `source` is still refused: `a_long_acyclic_link_graph_opens_and_can_be_inserted` expects
-/// it. Whether that should also pass is a decision for the driver (#1511, second half).
+/// A session with no file (`root` is `None`) cannot be on a loop either: nothing can link back to
+/// a design that has no file, so a loop below `source` is not closed by this link.
 pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
-    walk_component_cycles(root, source, paths, None, root.is_none())
+    walk_component_cycles(root, source, paths, None, false)
 }
 
 /// Check the component paths as they will be stored at `path`. A move will also
