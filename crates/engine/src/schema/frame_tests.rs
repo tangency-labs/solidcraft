@@ -870,6 +870,8 @@ fn schemas_cover_trim_parameters_and_results() {
         json!({"point": {"vertex": [150, 0, 0]}}),
         json!({"line": {"sketch": "Stops", "curve": "l1"}}),
         json!({"line": {"edge": [150, 0, 0]}}),
+        json!({"surface": {"face": [150, 0, 0]}}),
+        json!({"body": "Plate"}),
     ] {
         let p = json!({"members": ["Rail", {"feature": 3, "line": "l2"}], "to": to, "gap": "2 mm", "end": "start"});
         assert!(serde_json::from_value::<TrimParams>(p.clone()).is_ok(), "{p}");

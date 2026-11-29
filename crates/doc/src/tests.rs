@@ -301,11 +301,12 @@ mod weld_tests {
         let iso = plain.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
         assert!(iso.silent > 1.34 && iso.silent < 1.35, "{}", iso.silent);
         let aws = WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..Default::default() };
-        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 2.0);
+        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 1.6);
         let mine = WeldSettings { tolerances: [("gap".into(), 0.5)].into_iter().collect(), ..Default::default() };
         mine.validate().unwrap();
         let band = mine.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
-        assert_eq!((band.silent, band.refused_past), (0.5, Some(6.0)));
+        assert_eq!(band.silent, 0.5);
+        assert_eq!(band.refused_past, iso.refused_past, "the user's value moves the silent band only");
         let back: WeldSettings = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
         assert_eq!(back, mine);
         for (key, value) in [("gaps", 0.5), ("gap", -0.1), ("gap", f64::NAN), ("tilt", 1e6)] {
@@ -467,6 +468,7 @@ fn plate_doc() -> (Document, u64) {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
@@ -586,6 +588,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
@@ -2290,6 +2293,7 @@ fn box_fillet_cut_timeline() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
@@ -3419,6 +3423,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
@@ -3941,6 +3946,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to2: None,
             to_offset2: None,
             from_level: false,
+            from_curved_level: false,
             picked_placements: Vec::new(),
             one_sided_direction: None,
             to_ref: None,
@@ -5727,6 +5733,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to_offset: None,
                     from: None,
                     from_level: false,
+                    from_curved_level: false,
                     to_body_apart: true,
                     through_all2: false,
                     to2: None,
@@ -6080,6 +6087,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
                         to_ref: None,
