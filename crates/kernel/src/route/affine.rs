@@ -205,6 +205,14 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// The least turn taking direction `from` onto `to`: the axis it turns about, `from` × `to` (of no
+/// length when they are parallel or either has none), and its angle, 0 to pi.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.turn_between(from, to),
+    }
+}
+
 /// The corners (bottom-left, bottom-right, top-right, top-left) of a parallelogram on a plane:
 /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
 /// `aspect` (height over width) times as high as wide. `None` for no area.

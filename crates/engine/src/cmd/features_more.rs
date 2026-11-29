@@ -1122,11 +1122,15 @@ pub(crate) fn snap_pick(
 ) -> std::result::Result<Option<(Vec3, Option<Vec3>)>, String> {
     let near = |pts: Vec<Vec3>| pts.into_iter().min_by(|a, b| a.dist(at).total_cmp(&b.dist(at)));
     match kind {
+        // The B-rep's own edge ends, not the display mesh's.
         "vertex" => Ok(near(
             st.bodies
                 .iter()
                 .filter(|b| keep(b))
-                .flat_map(|b| b.mesh().edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten().collect::<Vec<_>>())
+                .filter_map(|b| b.body.edges(solidcraft_doc::pick_reach(b)).ok())
+                .flatten()
+                .flat_map(|e| [e.points.first().copied(), e.points.last().copied()])
+                .flatten()
                 .collect(),
         )
         .map(|q| (q, None))),

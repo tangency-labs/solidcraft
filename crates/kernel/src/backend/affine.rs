@@ -129,6 +129,10 @@ impl Affine for Solidcore {
         ops::same_sense(direction, like)
     }
 
+    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+        ops::turn_between(from, to)
+    }
+
     fn rect_of_aspect(&self, bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, aspect: f64) -> Option<[[f64; 2]; 4]> {
         ops::rect_of_aspect(bl, br, top_left, aspect)
     }

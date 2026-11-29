@@ -660,6 +660,14 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     Some([d.x, d.y, d.z])
 }
 
+/// The least turn taking direction `from` onto `to`: the axis it turns about, `from` × `to` (of no
+/// length when they are parallel or either has none), and its angle, 0 to pi.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> ([f64; 3], f64) {
+    let (a, b) = (vec3(from), vec3(to));
+    let axis = a.cross(b);
+    ([axis.x, axis.y, axis.z], axis.length().atan2(a.dot(b)))
+}
+
 /// Express a planar point in units of an axis-aligned chord, with its nose at x = 0, through the
 /// kernel's [`solidcore::prism::transform::chord_coordinates`].
 ///
@@ -801,6 +809,19 @@ mod tests {
         assert_eq!(same_sense([0.0; 3], [0.0, 1.0, 0.0]), None);
         assert_eq!(same_sense([0.0, 1.0, 0.0], [0.0; 3]), None);
         assert_eq!(same_sense([f64::NAN, 1.0, 0.0], [0.0, 1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_least_turn_between_two_directions_is_about_their_cross_product() {
+        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
+        assert_eq!(axis, [0.0, 0.0, 2.0]);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+        let (axis, angle) = turn_between([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+        assert_eq!((axis, angle), ([0.0; 3], std::f64::consts::PI));
+        assert_eq!(
+            turn_between([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0; 3], 0.0)
+        );
     }
 
     #[test]

@@ -242,11 +242,11 @@ fn round_pick(s: &Session, sel: &Sel) -> Option<(Round, Sel)> {
         let edges = kernel::face_edge_indices(&b.body, index);
         let circles: Vec<(usize, kernel::EdgeCircle)> = edges.iter().filter_map(|&e| kernel::edge_circle(&b.body, e).map(|c| (e, c))).collect();
         Ok(match surface {
-            // A wall: its rim nearest the pick along the axis.
-            Some(FaceSurface::Cylinder { .. }) => circles
-                .iter()
-                .min_by(|x, y| ((point - x.1.center).dot(x.1.axis.vec()).abs()).total_cmp(&(point - y.1.center).dot(y.1.axis.vec()).abs()))
-                .map(|&(e, _)| (Round::Side, e)),
+            // A wall: its rim nearest the pick.
+            Some(FaceSurface::Cylinder { .. }) => {
+                let rims: Vec<usize> = circles.iter().map(|&(e, _)| e).collect();
+                if rims.is_empty() { None } else { kernel::circle_edge_at(&b.body, point, f64::MAX, &rims)?.map(|(e, _)| (Round::Side, e)) }
+            }
             // A flat face bounded by circles about one centre only.
             Some(FaceSurface::Plane { .. }) if !circles.is_empty() && circles.len() == edges.len() => {
                 let c = circles[0].1.center;

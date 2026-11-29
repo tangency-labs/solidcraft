@@ -179,8 +179,10 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     else {
         return Err(DocError::Invalid("not an Align".into()));
     };
+    use solidcraft_kernel::affine;
+    let unit = |v: Vec3| affine::directed_unit(v.into()).map(Vec3::from);
     // A plane on either side is worked out now, so the bodies follow it when it moves.
-    let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| n.normalized()));
+    let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| unit(n.0)));
     if let Some(p) = from_plane {
         let pl = doc.resolve_plane_in(vals, p, 0, component, Some(st))?;
         (from, from_normal) = (pl.origin, Some(pl.normal()));
@@ -197,7 +199,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     let (to, to_normal) = match (to_frame, &target) {
         (Some(fr), _) => fr.resolve(doc, st).map(|(o, z)| (o, Some(z)))?,
         (None, Some(pl)) => (pl.origin, Some(pl.normal())),
-        (None, None) => (to.0, to_normal.and_then(|n| n.normalized())),
+        (None, None) => (to.0, to_normal.and_then(|n| unit(n.0))),
     };
     // Flipped, a side that faces no way faces against a plane or frame on the other side.
     let derive = *flip && !*flip_moves_only;
@@ -215,21 +217,21 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     if let Some((a, b)) = ways {
         // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point. Coaxial, the
         // bodies turn the least way onto the axis, and `flip` turns them over from there.
-        let meet = if coaxial.is_some() && a.dot(b) >= 0.0 { b } else { b * -1.0 };
+        let meet = coaxial.and_then(|_| affine::same_sense(b.into(), a.into())).map_or(b * -1.0, Vec3::from);
         let want = if *flip { meet * -1.0 } else { meet };
-        let axis = a.cross(want);
-        let ang = axis.len().atan2(a.dot(want));
-        let axis = axis.normalized().unwrap_or_else(|| a.any_perp());
+        let (axis, ang) = affine::turn_between(a.into(), want.into());
+        let axis = unit(axis.into()).unwrap_or_else(|| a.any_perp());
         if ang.abs() > 1e-12 {
             m = rotation(from, axis, ang);
         }
     }
     // Onto a plane the point goes straight along the plane's normal (nothing slides
     // across it); onto a point it lands on it.
+    let along = |n: Vec3| affine::distance_along(from.into(), n.into(), to.into());
     let d = match (&target, to_normal, coaxial) {
-        (Some(_), Some(n), _) => n * (to - from).dot(n),
+        (Some(_), Some(n), _) => n * along(n),
         // Across the target's axis only: the bodies keep their place along it.
-        (None, _, Some(n)) => (to - from) - n * (to - from).dot(n),
+        (None, _, Some(n)) => (to - from) - n * along(n),
         _ => to - from,
     };
     // Point-to-point alignment can keep only the chosen world X/Y/Z directions,
@@ -243,8 +245,8 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
             let mut kept = Vec3::ZERO;
             let mut used = false;
             for a in dirs {
-                if let Some(a) = a.0.normalized() {
-                    kept += a * d.dot(a);
+                if let Some(a) = unit(a.0) {
+                    kept += a * affine::distance_along([0.0; 3], a.into(), d.into());
                     used = true;
                 }
             }
