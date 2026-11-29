@@ -9,7 +9,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::det::atan2;
+use crate::math::det::{atan2, cos};
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -61,6 +61,22 @@ fn circle_tube_angle(frame: &Axis2Placement, p: Point3, n: Vec3) -> Result<f64> 
     Ok(atan2(n.dot(z), n.dot(rho)).to_degrees())
 }
 
+/// The tube angles `[lo, hi]` (degrees) clipped where the pipe folds through the axis
+/// (`major + radius cos a = 0`): a fan end past the fold is replaced by it. `None` when both ends are past.
+fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    if radius <= major {
+        return Some((lo, hi));
+    }
+    let outside = |a: f64| major + radius * cos(a.to_radians()) <= 0.0;
+    let fold = atan2((radius * radius - major * major).sqrt(), -major).to_degrees();
+    match (outside(lo), outside(hi)) {
+        (false, false) => Some((lo, hi)),
+        (true, true) => None,
+        (true, false) => Some((lo.signum() * fold, hi)),
+        (false, true) => Some((lo, hi.signum() * fold)),
+    }
+}
+
 /// The support of the edge `curve` over `ivl` between the faces with outward unit `normals` at
 /// the parameter `at`, for a ball of `radius`: the pipe about the edge over the fan from the
 /// first normal to the second, moved in by its radius toward the centre. `None` where the curve
@@ -85,6 +101,9 @@ pub fn edge_support(
         if hi - lo >= 180.0 || hi - lo <= 0.0 {
             return Ok(None);
         }
+        let Some((lo, hi)) = clip_at_fold(major, radius, lo, hi) else {
+            return Ok(None);
+        };
         let domain = Extent2d::from_bounds(0.0, lo, 360.0, hi);
         let torus = Torus::create_canonical(
             k,
@@ -95,7 +114,7 @@ pub fn edge_support(
             Some(&domain),
         )?;
         let pipe: Surface = torus.into();
-        return finish(k, pipe, Spine::Circle { frame, radius: major }, radius).map(Some);
+        return finish(k, pipe, &Spine::Circle { frame, radius: major }, radius).map(Some);
     }
     if let Some((point, dir)) = curve.is_line(k, 3, 1.0e-8)? {
         let dir = dir.unitize()?;
@@ -121,13 +140,13 @@ pub fn edge_support(
             height,
         )?;
         let pipe: Surface = cylinder.into();
-        return finish(k, pipe, Spine::Line { point, dir }, radius).map(Some);
+        return finish(k, pipe, &Spine::Line { point, dir }, radius).map(Some);
     }
     Ok(None)
 }
 
 /// Moves the pipe in by its radius on the side the pipe's normal faces away from the spine.
-fn finish(k: &Kernel, pipe: Surface, spine: Spine, radius: f64) -> Result<EdgeSupport> {
+fn finish(k: &Kernel, pipe: Surface, spine: &Spine, radius: f64) -> Result<EdgeSupport> {
     let domain = pipe.natural_uv_domain_with_nurb(k)?;
     let mid = Point2::new(
         0.5 * (domain.min().x + domain.max().x),
@@ -232,6 +251,43 @@ mod tests {
         .unwrap()
         .into();
         let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 90.0), [Vec3::Z, Vec3::X], 45.0, 1.0)
+            .unwrap();
+        assert!(r.is_none());
+    }
+
+    /// A fan past the pipe's fold is clipped at the fold: its support stays on the edge and its pipe does not pass the axis.
+    #[test]
+    fn a_fan_past_the_pipe_s_fold_is_clipped_there() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let normals = [Vec3::Z, Vec3::new(-1.0, 0.0, 0.0)];
+        let e = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let dist = |q: Point3| {
+            let rho = (q.x * q.x + q.y * q.y).sqrt();
+            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+        };
+        check_support(&k, &e, 10.0, dist, |q: Point3| q.z >= 10.0 - 1e-12);
+        let d = e.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        for v in [d.min().y, d.max().y] {
+            assert!(7.0 + 10.0 * v.to_radians().cos() >= -1e-9);
+        }
+    }
+
+    /// A fan wholly past the pipe's fold has no support.
+    #[test]
+    fn a_fan_wholly_past_the_fold_has_no_support() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let normals = [Vec3::new(-0.8, 0.0, 0.6), Vec3::new(-1.0, 0.0, 0.0)];
+        let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 10.0)
             .unwrap();
         assert!(r.is_none());
     }
