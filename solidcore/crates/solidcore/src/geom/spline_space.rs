@@ -826,18 +826,27 @@ impl Monotone {
     /// # Errors
     ///
     /// As [`Monotone::new`]; [`NurbsFailure::Input`] for a factor that is not a number in
-    /// `(0, MAX_END_FACTOR]`.
+    /// `(0, MAX_END_FACTOR]`; [`NurbsFailure::Numerical`] for an end slope that overflows
+    /// once scaled (a finite secant near the largest number times the factor).
     pub fn with_end_factors(x: Vec<f64>, y: Vec<f64>, factors: [f64; 2]) -> Result<Monotone> {
         if !factors.iter().all(|f| *f > 0.0 && *f <= MAX_END_FACTOR) {
             return refuse(NurbsFailure::Input);
         }
         let mut f = Monotone::new(x, y)?;
+        let last = f.m.len().saturating_sub(1);
+        let [first_factor, last_factor] = factors;
+        // The end slope is the factor times the end secant either way (scaled through two
+        // points, the change of speed's `τ'(0) = σ` through more): a finite secant can
+        // overflow there, and then the end slope is not a number.
+        for (k, factor) in [(0, first_factor), (last, last_factor)] {
+            if !f.m.get(k).is_some_and(|m| (m * factor).is_finite()) {
+                return refuse(NurbsFailure::Numerical);
+            }
+        }
         if f.m.len() > 2 {
             f.ends = factors;
             return Ok(f);
         }
-        let last = f.m.len().saturating_sub(1);
-        let [first_factor, last_factor] = factors;
         for (k, factor) in [(0, first_factor), (last, last_factor)] {
             if factor != 1.0 {
                 if let Some(slot) = f.m.get_mut(k) {
@@ -853,13 +862,18 @@ impl Monotone {
     fn speed(&self, k: usize, s: f64) -> Option<[f64; 3]> {
         let n = self.x.len();
         let [first, last] = self.ends;
-        // τ(s) = s + (σ − 1) s (1 − s)³ and its derivatives
+        // τ(s) = s + (σ − 1) s (1 − s)³ and its derivatives, written with σ itself:
+        // `τ' = 1 + (σ − 1) g = σ g + (1 − g)` with `g = (1 − s)² (1 − 4s)`, so at the end
+        // (`g = 1`) it is σ exactly, where `σ − 1` would round to −1 for σ below 2^-53 and
+        // give 0. `τ = σ s r³ + s (1 − r³)` the same way. `τ'' = (σ − 1) g'` keeps σ − 1:
+        // rounding it moves `τ''` by a part of `τ''` itself.
         let quartic = |sigma: f64, s: f64| {
-            let (a, r) = (sigma - 1.0, 1.0 - s);
+            let r = 1.0 - s;
+            let (r3, g) = (r * r * r, r * r * (1.0 - 4.0 * s));
             [
-                s + a * s * r * r * r,
-                1.0 + a * r * r * (1.0 - 4.0 * s),
-                a * r * (12.0 * s - 6.0),
+                sigma * s * r3 + s * (1.0 - r3),
+                sigma * g + (1.0 - g),
+                (sigma - 1.0) * r * (12.0 * s - 6.0),
             ]
         };
         if n < 3 {
@@ -1292,6 +1306,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The end slopes of extreme data and factors (#24168 review). A finite secant of 2^1023
+    /// (a rise of 2^508 over 2^-515) times 3 overflows: refused as numerical, through two
+    /// points (the slope scaled) and through three (the change of speed), at either end; at
+    /// factor 1 the same data still builds. A factor of 2^-55 is in range: through three
+    /// points the end slope is that factor times the end secant, at either end, where
+    /// `1 + (σ − 1) g` would round `σ − 1` to −1 and give 0.
+    #[test]
+    fn monotone_end_factors_refuse_an_overflow_and_keep_a_tiny_slope() {
+        let numerical = |r: &Result<Monotone>| {
+            r.as_ref()
+                .is_err_and(|e| matches!(e.nurbs_failure(), Some(NurbsFailure::Numerical)))
+        };
+        let (w, rise) = (
+            crate::math::det::powi(2.0, -515),
+            crate::math::det::powi(2.0, 508),
+        );
+        // the steep secant at the first end, then at the last; through three points the other
+        // interval is a unit wide, so the inner slope stays a number
+        let cases = [
+            (vec![0.0, w], vec![0.0, rise], [[3.0, 1.0], [1.0, 3.0]]),
+            (
+                vec![0.0, w, 1.0],
+                vec![0.0, rise, 2.0 * rise],
+                [[3.0, 1.0], [3.0, 3.0]],
+            ),
+            (
+                vec![-1.0, 0.0, w],
+                vec![0.0, rise, 2.0 * rise],
+                [[1.0, 3.0], [3.0, 3.0]],
+            ),
+        ];
+        for (x, y, scaled) in cases {
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [1.0, 1.0]).is_ok());
+            for factors in scaled {
+                let r = Monotone::with_end_factors(x.clone(), y.clone(), factors);
+                assert!(numerical(&r), "{factors:?}: {r:?}");
+            }
+        }
+        let tiny = crate::math::det::powi(2.0, -55);
+        let (x, y) = (vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]);
+        let first = Monotone::with_end_factors(x.clone(), y.clone(), [tiny, 1.0]).unwrap();
+        let last = Monotone::with_end_factors(x, y, [1.0, tiny]).unwrap();
+        assert_eq!(first.eval(0.0)[1], tiny);
+        assert_eq!(last.eval(1.0)[1], tiny);
     }
 
     #[test]
