@@ -358,6 +358,24 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// A remembered Combine brings back whether to place the tool and the next rule's values, not the
+/// rules it added: those were picked on that Combine's bodies (#23542).
+#[test]
+fn combine_recall_keeps_place_tool_but_not_its_rules() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut combine = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &mut combine.kind else { panic!("combine") };
+    placement.on = true;
+    placement.flip = true;
+    placement.rules.push(serde_json::json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}));
+    remember(&mut h.app, &combine);
+    let recalled = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &recalled.kind else { panic!("combine") };
+    assert!(placement.on && placement.flip, "the choices come back");
+    assert!(placement.rules.is_empty(), "{:?}", placement.rules);
+}
+
 #[test]
 fn primitive_dialog_remembers_values_without_reusing_its_picked_placement() {
     let mut h = Harness::new();

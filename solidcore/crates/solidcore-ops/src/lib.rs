@@ -60,6 +60,7 @@ pub mod curve_knots;
 pub mod curve_plane;
 pub mod curve_sweep;
 pub mod cylinder_wall;
+pub mod datum;
 pub mod develop;
 pub mod dogbone;
 pub mod dome;

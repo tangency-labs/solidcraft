@@ -1325,7 +1325,7 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
         let body = kernel::boolean(&input.body, &tool, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the threads removed everything".into()))?;
         // The check also keeps a bad shoulder trim on the established per-face fallback path.
         super::check_feature_body(&body)?;
-        let faces = crate::lineage::Lineage::unnamed(&tool);
+        let faces = crate::lineage::Lineage::groove(&tool);
         let lineage = input.lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
         checked.push((original.name.clone(), body.clone()));
         if let Some(slot) = next.bodies.get_mut(index) {
@@ -1427,7 +1427,7 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn]) -> Result<Option
         if super::check_feature_body(&body).is_err() {
             return Ok(None);
         }
-        let faces = crate::lineage::Lineage::unnamed(&tool);
+        let faces = crate::lineage::Lineage::groove(&tool);
         let lineage = input.lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
         checked.push((original.name.clone(), body.clone()));
         if let Some(slot) = next.bodies.get_mut(index) {
@@ -1668,8 +1668,8 @@ fn cut_with_flanks(
     });
     let (nb, groove_tool, checked) = made?;
     let nb = nb.ok_or_else(|| DocError::Invalid("the thread removed everything".into()))?;
-    // The groove's faces have no role to name them by.
-    let groove = crate::lineage::Lineage::unnamed(&groove_tool);
+    // The groove's ends are its sweep's caps; its walls have no role to name them by.
+    let groove = crate::lineage::Lineage::groove(&groove_tool);
     let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &groove]));
     let nb = Traced { body: nb, lineage, recipe: None };
     let nb = if continuous_flanks { nb } else { chamfer(nb)? };
