@@ -111,8 +111,8 @@ crates/doc/src/eval.rs:hole_run_on cross,dot
 crates/doc/src/eval.rs:hole_spots normalized
 crates/doc/src/eval.rs:hole_spots_raw normalized
 crates/doc/src/eval.rs:hole_threads dot
-crates/doc/src/eval.rs:hole_tools_reaching dot
 crates/doc/src/eval.rs:least_turn atan2,cross,dot
+crates/doc/src/eval.rs:leave_out_above dot
 crates/doc/src/eval.rs:level_along dot
 crates/doc/src/eval.rs:level_start_reason dot
 crates/doc/src/eval.rs:line_in_sketch_plane dot,normalized

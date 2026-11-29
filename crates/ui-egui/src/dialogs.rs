@@ -12338,15 +12338,17 @@ mod refused_ok_tests {
     fn far_side_seat_row_sends_its_seat_and_edits_keep_it() {
         let mut h = hole_dialog();
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:Far Side").is_none(), "a blind hole has no far side");
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole has no far side");
         if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
             opts.all = true;
             opts.far = 2;
             opts.far_diameter = "12 mm".into();
         }
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:Far Side").is_some());
-        assert!(crate::scenario::rect_of("dialog:widget:Far Angle").is_some());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some());
+        // Its sizes stand in the section, at the bottom of the hole.
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_cs_angle").is_some());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_cs_diameter").is_some());
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["far"], json!({"type": "countersink", "cs_diameter": "12 mm", "cs_angle": "90 deg"}));
         // Distance: no far seat is sent.
@@ -12364,7 +12366,7 @@ mod refused_ok_tests {
         h.frames(1);
         let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
         assert_eq!((opts.far, opts.far_diameter.as_str(), opts.far_depth.as_str()), (1, "11 mm", "3 mm"));
-        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["far"], far);
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
     }
 
     #[test]

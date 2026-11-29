@@ -1060,22 +1060,12 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
-            // A seat on the far side, where a hole that comes out of the part comes out (#17908).
+            // A seat on the far side, where a hole that comes out of the part comes out (#17908);
+            // its sizes stand in the section below, at the bottom of the hole.
             if opts.all || to_object {
                 form_row(ui, "ui.hole_far_side", |ui| {
                     ui_kit::dropdown(ui, "hole_far", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS);
                 });
-                match opts.far {
-                    1 => {
-                        enter |= ui_kit::expr_row_positive(ui, "ui.hole_far_diameter", &mut opts.far_diameter);
-                        enter |= ui_kit::expr_row_positive(ui, "ui.hole_far_depth", &mut opts.far_depth);
-                    }
-                    2 => {
-                        enter |= ui_kit::expr_row_positive(ui, "ui.hole_far_diameter", &mut opts.far_diameter);
-                        enter |= ui_kit::expr_row_positive(ui, "ui.hole_far_angle", &mut opts.far_angle);
-                    }
-                    _ => {}
-                }
             }
             enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
