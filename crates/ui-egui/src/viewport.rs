@@ -11046,8 +11046,20 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
             dialog_accept.unwrap_or(BODIES) == BODIES && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
         let active_bodies = if scoped_bodies { active_body_names(app) } else { None };
         let measuring = measuring_mesh_edges(app);
-        for b in &st.bodies {
+        // Each body's box on screen: a body whose box misses the marquee has nothing it can
+        // take (every edge, face outline and point of it is inside that box), so its mesh is not
+        // walked. A box partly behind the eye has no screen box and is walked as before.
+        let boxes = body_bounds(app, &st);
+        for (i, b) in st.bodies.iter().enumerate() {
             if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_faded(app, b, &active_bodies)) {
+                continue;
+            }
+            if let Some((name, aabb)) = boxes.get(i)
+                && *name == b.name
+                && let Some(r) = screen_box(proj, aabb, 1.0)
+                && r.is_finite()
+                && !r.intersects(bx.rect)
+            {
                 continue;
             }
             let m = b.mesh();
