@@ -906,14 +906,14 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
     // (clockwise turn from the way back, curvature, chord, tag)
     let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
     for (os, o) in leaving {
-        let k = curvature(&os);
+        let (k, length) = (curvature(&os), chord(&os));
         let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
         // Leaving along the way back: just clockwise of it when it bends away to the right of
         // it, a whole turn round otherwise.
-        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(chord(&os))) {
+        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
             raw = if kt - k > 1e-12 { 0.0 } else { TAU };
         }
-        turns.push((raw, k, chord(&os), o));
+        turns.push((raw, k, length, o));
     }
     // Of the first turns, the one bending most to the left comes first; between equal bends (two
     // lines) the tangents decide.
@@ -4240,14 +4240,9 @@ mod tests {
                     break;
                 }
                 corner = Some(end);
-                let back = (-seg.end_tangent()).angle();
                 let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-                let next = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).min_by(|&x, &y| {
-                    let dx = (back - rest[x].start_tangent().angle()).rem_euclid(TAU);
-                    let dy = (back - rest[y].start_tangent().angle()).rem_euclid(TAU);
-                    dx.total_cmp(&dy)
-                });
-                match next {
+                let leaving = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).map(|k| (rest[k], k));
+                match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
                     Some(k) => cur = k,
                     None => break,
                 }
