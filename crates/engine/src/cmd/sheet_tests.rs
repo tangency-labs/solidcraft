@@ -9061,6 +9061,82 @@ fn perforation_runs_through_bends_and_survives_fold_unfold_and_reopen() {
     assert!(rel(volume(&mut reopened), volume_folded) < 1e-9);
 }
 
+/// A 100 x 60 x 0.8 sheet with a field of Ø4 holes on an 8 mm staggered grid, 2 from the edges, its holes in
+/// the flat pattern only (`annotate`) or cut into the solid too (`model`): the session and the field's hole count.
+fn perforated_plate(cut: &str) -> (Session, usize) {
+    let mut s = Session::default();
+    outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
+    run(&mut s, "sheet.perforate", json!({"diameter": "4", "pitch": "8", "margin": "2", "cut": cut}));
+    let n = flat(&mut s)["perforations"][0]["count"].as_u64().unwrap_or(0) as usize;
+    (s, n)
+}
+
+/// #732: a perforation cut into the solid (`cut: model`) has its holes in the B-rep: one cylinder face each
+/// besides the plate's six, so interference and STEP see them. The flat pattern and its DXF keep every hole,
+/// and the volume and mass are those of the field left in the flat pattern only, whose holes come off the
+/// measure. Unfold, refold and a reopened design keep the holes.
+#[test]
+fn a_perforation_cut_into_the_solid_has_its_holes_in_the_b_rep() {
+    let (mut annotated, n) = perforated_plate("annotate");
+    let (mut s, cut_n) = perforated_plate("model");
+    assert!(n > 50 && cut_n == n, "{n} holes, {cut_n} cut");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let faces = m["bodies"][0]["faces"].as_u64().unwrap_or(0) as usize;
+    assert_eq!(faces, 6 + n, "the plate's six faces and one wall a hole");
+    assert_eq!(m["bodies"][0]["face_types"]["cylinder"].as_u64(), Some(n as u64));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let expected = 100.0 * 60.0 * 0.8 - n as f64 * PI * 4.0 * 0.8;
+    assert!(rel(v, expected) < 1e-9, "{v} mm³, not {expected}");
+    assert!(rel(v, volume(&mut annotated)) < 1e-9, "the field's volume, cut or not");
+    let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
+    assert_eq!(perforation_circles(&dxf).len(), n);
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s), expected) < 1e-9, "unfolded");
+    run(&mut s, "sheet.refold", json!({}));
+    let again = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(again["bodies"][0]["faces"].as_u64(), Some((6 + n) as u64));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(rel(volume(&mut reopened), expected) < 1e-9, "reopened");
+    // The volume is the same with the holes in the flat pattern only: the B-rep says they are cut.
+    let m = run(&mut reopened, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["faces"].as_u64(), Some((6 + n) as u64), "reopened");
+    assert_eq!(m["bodies"][0]["face_types"]["cylinder"].as_u64(), Some(n as u64), "reopened");
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+}
+
+/// #732: a bend made through a perforation cut into the solid bends the holes it runs through; those stay in
+/// the flat pattern and the measure only, and the solid has the others. The volume is the same as with the
+/// field left in the flat pattern only.
+#[test]
+fn a_bend_through_a_perforation_cut_into_the_solid_keeps_its_holes_out_of_the_b_rep() {
+    let (mut annotated, n) = perforated_plate("annotate");
+    let (mut s, _) = perforated_plate("model");
+    let fold = json!({"points": [[50, 0, 0.8], [50, 60, 0.8]], "fixed": [20, 30, 0.4]});
+    run(&mut annotated, "sheet.fold", fold.clone());
+    run(&mut s, "sheet.fold", fold);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let walls = m["bodies"][0]["face_types"]["cylinder"].as_u64().unwrap_or(0) as usize;
+    assert!(walls > 0 && walls < n, "{walls} of {n} holes in the solid: the bend's are not");
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!(rel(v, volume(&mut annotated)) < 1e-9, "{v} against {}", volume(&mut annotated));
+}
+
+/// #732: a perforation cut into the solid needs a margin, so no hole touches an edge there, and two such fields
+/// whose holes meet are refused; a field left in the flat pattern only may overlap one.
+#[test]
+fn a_perforation_cut_into_the_solid_needs_a_margin_and_room() {
+    let mut s = Session::default();
+    outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
+    let refused = |s: &mut Session, p: Value| s.execute("sheet.perforate", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = refused(&mut s, json!({"diameter": "4", "pitch": "8", "margin": "0", "cut": "model"}));
+    assert!(e.contains("margin of at least"), "{e}");
+    assert!(refused(&mut s, json!({"diameter": "4", "pitch": "8", "cut": "punch"})).contains("`cut`"));
+    run(&mut s, "sheet.perforate", json!({"diameter": "4", "pitch": "8", "margin": "2", "cut": "model"}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "5", "margin": "1"}));
+    let e = refused(&mut s, json!({"diameter": "3", "pitch": "7", "margin": "2", "cut": "model"}));
+    assert!(e.contains("their holes meet"), "{e}");
+}
+
 /// #732: a real mesh panel - 400 x 470 with Rv 1.0-1.5 is about 94 000 holes - is quick to perforate, measure and
 /// export (the holes never enter the flat-geometry budget).
 #[test]

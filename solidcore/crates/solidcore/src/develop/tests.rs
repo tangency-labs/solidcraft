@@ -7,6 +7,7 @@
 use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+use super::cut_holes;
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
@@ -2178,6 +2179,50 @@ fn perforated_bracket(b: Bend) -> PerforatedBracket {
     (panels, material, bends, zone.clone())
 }
 
+/// Holes of two cut fields that touch are refused ([`cut_holes`]) whatever their sizes and
+/// wherever they fall on its grids: two of radius 1 just within the contact distance whose
+/// centres lie two diameters' cells apart, and a wide hole that touches one of a field of narrow
+/// ones beside it (each a hole's width apart), which the wide hole's cells must not hide.
+#[test]
+fn cut_holes_meet_across_a_grids_cells_and_sizes() {
+    let (panels, material, bends, _) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let cut =
+        |holes: &[((Vec2, f64), u64, bool)]| cut_holes(&panels, &material, &bends, holes, &[]);
+    let pair = [
+        ((Vec2::new(49.999_999_75, 40.0), 1.0), 1, true),
+        ((Vec2::new(52.000_000_25, 40.0), 1.0), 2, true),
+    ];
+    assert_eq!(cut(&pair), Err(HoleRefusal::Meet { fields: [1, 2] }));
+    let narrow: Vec<((Vec2, f64), u64, bool)> = (0..20)
+        .flat_map(|i| {
+            (0..20).map(move |j| {
+                let at = Vec2::new(49.0 + 0.1 * f64::from(i), 39.0 + 0.1 * f64::from(j));
+                ((at, 0.04), 1, true)
+            })
+        })
+        .collect();
+    let with_wide = |gap: f64| {
+        let mut holes = narrow.clone();
+        holes.push((
+            (Vec2::new(49.0 + 1.9 + 0.04 + 2.0 + gap, 40.0), 2.0),
+            2,
+            true,
+        ));
+        cut(&holes)
+    };
+    assert_eq!(
+        with_wide(0.0),
+        Err(HoleRefusal::Meet { fields: [1, 2] }),
+        "touching"
+    );
+    let clear = with_wide(0.01).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        clear.iter().all(|h| h.as_ref().map(|h| h.0) == Some(0)),
+        "{clear:?}"
+    );
+}
+
 /// A perforation hole through a flat panel is a cylinder through the thickness: its volume
 /// π r² t, its walls 2π r t less the two disks it opens, its centroid mid-depth over its centre,
 /// and its inertia the cylinder's, V (3r² + t²)/12 across its axis and V r²/2 about it, turned
@@ -2309,4 +2354,70 @@ fn perforation_holes_the_masses_are_refused_for() {
         refused(&panels, Vec2::new(50.0, 40.0), T),
         Some(HoleRefusal::OnRoll)
     );
+}
+
+/// Which perforation holes go into the solid ([`cut_holes`]): those of a field cut into the solid
+/// that lie on a flat panel clear of the bend, each through its panel. One the bend reaches, and
+/// every hole of a field that is not cut, stay out (their masses are [`hole_masses`]'s). Holes of
+/// two cut fields that meet or touch, and a cut hole that meets a keep-out region, are refused;
+/// holes that keep clear of both are not.
+#[test]
+fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
+    let (panels, material, bends, zone) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, n1] = zone.near;
+    let [f0, f1] = zone.far;
+    let middle = (n0 + n1 + f0 + f1) * 0.25;
+    let base = Vec2::new(50.0, 40.0);
+    let holes = [
+        ((base, 1.0), 7, true),
+        ((middle, 0.5), 7, true),
+        ((base + Vec2::new(5.0, 0.0), 1.0), 8, false),
+    ];
+    let cut =
+        cut_holes(&panels, &material, &bends, &holes, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let on: Vec<Option<usize>> = cut.iter().map(|h| h.as_ref().map(|h| h.0)).collect();
+    assert_eq!(on, vec![Some(0), None, None]);
+    // The hole through the base as a cut-out: two half circles round it, clockwise.
+    let Some((_, outline)) = &cut[0] else {
+        panic!("the hole through the base")
+    };
+    assert_eq!(outline.segs.len(), 2);
+    assert!(outline
+        .signed_area()
+        .is_ok_and(|a| (a.value + PI).abs() < 1e-9));
+    assert!(outline.segs.iter().all(|g| matches!(g, Seg2::Arc { center, radius, sweep, .. }
+        if center.dist(base) < 1e-12 && (radius - 1.0).abs() < 1e-12 && (sweep + PI).abs() < 1e-12)));
+    let pair = |dx: f64| {
+        [
+            ((base, 1.0), 9, true),
+            ((base + Vec2::new(dx, 0.0), 1.0), 7, true),
+        ]
+    };
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(1.5), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] })
+    );
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(2.0), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] }),
+        "touching"
+    );
+    assert!(cut_holes(&panels, &material, &bends, &pair(2.5), &[]).is_ok());
+    // A bead's footprint 3 wide beside the hole: one 1.5 from the hole's edge is clear of it.
+    let footprint = |x: f64| Region2 {
+        outer: polygon(&[
+            Vec2::new(x, 30.0),
+            Vec2::new(x + 3.0, 30.0),
+            Vec2::new(x + 3.0, 50.0),
+            Vec2::new(x, 50.0),
+        ]),
+        holes: Vec::new(),
+    };
+    let one = [((base, 1.0), 7, true)];
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &one, &[footprint(50.5)]),
+        Err(HoleRefusal::KeepOut { field: 7 })
+    );
+    assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
 }

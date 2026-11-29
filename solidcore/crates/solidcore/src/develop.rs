@@ -55,6 +55,7 @@
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
+//! | [`cut_holes`]                | none (`cut: model`, #732)            |
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -95,7 +96,9 @@ pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};
 pub use holes::{note_beside, same_circle, Circle};
 pub use layout::{crossings, curve_through, develop};
-pub use perforation::{flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal};
+pub use perforation::{
+    cut_holes, flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal,
+};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use rigid::{Rigid2, Rigid3};
 pub use sheet::{
