@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.list", "List Plugins", checked!("plugin.list", list)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<ListParams>::new()).output(output_schema_for::<ListResult>)
         .params("List inspected and installed plugin manifests, namespaced entries, declared effects and input schemas; no plugin code runs"),
-    CommandSpec::new("plugin.precompile", "Precompile Plugin", checked!("plugin.precompile", precompile)).noundo().doc_only()
+    CommandSpec::new("plugin.precompile", "Precompile Plugin", checked!("plugin.precompile", precompile)).icon("import").noundo().doc_only()
         .contract(&TypedContract::<crate::schema::plugin::PrecompileParams>::new()).output(output_schema_for::<crate::schema::plugin::PrecompileResult>)
         .params("plugin: name or id of an installed plugin; synchronously compile into the plugin cache without executing guest code"),
     CommandSpec::new("plugin.preview", "Plugin Preview", checked!("plugin.preview", preview)).icon("inspect").noundo().read_only()
