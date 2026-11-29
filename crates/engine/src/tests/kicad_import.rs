@@ -545,7 +545,8 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
             _ => None,
         })
         .collect();
-    for (x, y) in [(7.0, -10.0), (17.0, -10.0), (30.0, -7.0)] {
+    // KiCad's Y points down; the importer flips it and moves the 30 mm board to start at y = 0, so y = 30 - y_kicad.
+    for (x, y) in [(7.0, 20.0), (17.0, 20.0), (30.0, 23.0)] {
         assert!(cylinders.iter().any(|(p, r)| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (r - 2.0).abs() < 1e-6), "{cylinders:?}");
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
