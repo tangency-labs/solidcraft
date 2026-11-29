@@ -1024,6 +1024,27 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// The rim of a block shelled open at its top, a ring face 1.5 wide, moved down 0.2 (#6575):
+/// the wall below it is 8.5 deep, so the move leaves material, and the room test must find it.
+#[test]
+fn a_thin_rim_moves_in() {
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    shell(&b, &o, &[top(&b, &o)], -1.5).unwrap();
+    let shelled = volume(&b);
+    let o = order(&b);
+    offset_faces(&b, &o, &[top(&b, &o)], -0.2)
+        .unwrap_or_else(|e| panic!("rim moved in 0.2: {e:?}"));
+    let rim = 30.0 * 20.0 - 27.0 * 17.0;
+    assert!(
+        rel(volume(&b), shelled - 0.2 * rim) < 1e-9,
+        "{} vs {}",
+        volume(&b),
+        shelled - 0.2 * rim
+    );
+}
+
 #[test]
 fn the_top_moves_out() {
     all_fixes();
