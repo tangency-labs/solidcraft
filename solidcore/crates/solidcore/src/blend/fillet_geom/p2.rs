@@ -3096,26 +3096,27 @@ impl FilletBrep {
             let mid_uv = (uv0 + uv1) * 0.5;
             Point2::new(mid_uv.x, mid_uv.y)
         };
+        // Where neither edge is short the midpoint stays a guess the solve can take: a
+        // crossing guess that fails (a direction it cannot unitize, a foot it cannot drop)
+        // keeps the midpoint, as before the guess was made, and only a stop or an unported
+        // call passes (a mirrors' crossing the midpoint leads to is still refused by the
+        // trace, `SetbackFootMirrored`, never built).
         let setbacks = is_setbacks(fs1) && is_setbacks(fs2);
-        let uv_guess = if past_end || setbacks {
+        let crossing_guess = || {
             second_order_rail_guess(
                 k,
                 target,
                 face,
                 [(fs1, rail_index1), (fs2, rail_index2)],
                 ends,
-            )?
-            .unwrap_or_else(mid_guess)
-        } else if near_tangent {
-            ignore_status(second_order_rail_guess(
-                k,
-                target,
-                face,
-                [(fs1, rail_index1), (fs2, rail_index2)],
-                ends,
-            ))?
-            .flatten()
-            .unwrap_or_else(mid_guess)
+            )
+        };
+        let uv_guess = if past_end {
+            crossing_guess()?.unwrap_or_else(mid_guess)
+        } else if near_tangent || setbacks {
+            ignore_status(crossing_guess())?
+                .flatten()
+                .unwrap_or_else(mid_guess)
         } else {
             mid_guess()
         };
