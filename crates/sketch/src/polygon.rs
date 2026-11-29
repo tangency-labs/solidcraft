@@ -1,7 +1,7 @@
 //! Editable polygon settings and the sketch entities that implement them.
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec2;
@@ -125,23 +125,94 @@ impl SketchPolygon {
         }
     }
 
+    /// `rotation` (radians) as the polygon keeps it: a rotation of less than a whole turn either
+    /// way as it is, a larger one reduced exactly to `[0, TAU)`. Past a turn the spacing of the
+    /// corners, `TAU / sides`, is lost in the rounding of `rotation + TAU * i / sides` (from 1e17
+    /// every corner gets the same angle), so the corners are worked out from the reduced angle.
+    pub fn wrapped_rotation(rotation: f64) -> f64 {
+        if rotation.abs() < TAU { rotation } else { rotation.rem_euclid(TAU) }
+    }
+
+    /// [`SketchPolygon::wrapped_rotation`] for an angle in degrees, reduced exactly by 360 before
+    /// it is turned into radians.
+    pub fn wrapped_rotation_degrees(degrees: f64) -> f64 {
+        if degrees.abs() < 360.0 { degrees.to_radians() } else { degrees.rem_euclid(360.0).to_radians() }
+    }
+
     /// The direction from the centre to the first corner: `rotation` points at a corner of an
     /// inscribed or edge polygon and at the middle of the first side of a circumscribed one.
     fn first_corner_angle(sides: usize, mode: PolygonMode, rotation: f64) -> f64 {
+        let rotation = Self::wrapped_rotation(rotation);
         match mode {
             PolygonMode::Circumscribed => rotation + PI / sides as f64,
             PolygonMode::Inscribed | PolygonMode::Edge => rotation,
         }
     }
 
+    /// The directions from the centre to the corners, in drawing order (counter-clockwise).
+    fn corner_directions(sides: usize, mode: PolygonMode, rotation: f64) -> impl Iterator<Item = Vec2> {
+        let first = Self::first_corner_angle(sides, mode, rotation);
+        (0..sides).map(move |i| Vec2::from_angle(first + TAU * i as f64 / sides as f64))
+    }
+
     /// The corners of a regular polygon round `center` whose support circle has `radius`, in
     /// drawing order (counter-clockwise).
     pub fn corners(center: Vec2, radius: f64, sides: usize, mode: PolygonMode, rotation: f64) -> Vec<Vec2> {
-        let first = Self::first_corner_angle(sides, mode, rotation);
         let reach = Self::corner_radius(radius, sides, mode);
-        (0..sides).map(|i| center + Vec2::from_angle(first + TAU * i as f64 / sides as f64) * reach).collect()
+        Self::corner_directions(sides, mode, rotation).map(|toward| center + toward * reach).collect()
     }
 
+    /// Where a polygon placed from a first click at `first` toward `pointer` is drawn. With a
+    /// typed `rotation` (radians) the polygon keeps the size the pointer gives and turns as
+    /// typed; without one it turns toward the pointer. An inscribed or circumscribed polygon is
+    /// centred on `first`, its support circle through `pointer`; an edge polygon's first side
+    /// runs from `first`, as long as the pointer is far.
+    pub fn placement(mode: PolygonMode, first: Vec2, pointer: Vec2, sides: usize, rotation: Option<f64>) -> PolygonPlacement {
+        let size = first.dist(pointer);
+        match mode {
+            PolygonMode::Inscribed | PolygonMode::Circumscribed => {
+                let rotation = rotation.map_or_else(|| (pointer - first).angle(), Self::wrapped_rotation);
+                PolygonPlacement::Around { center: first, radius: size, rotation }
+            }
+            PolygonMode::Edge => {
+                let end = match rotation {
+                    Some(rotation) => first + Vec2::from_angle(Self::edge_direction(rotation, sides)) * size,
+                    None => pointer,
+                };
+                PolygonPlacement::Edge { start: first, end }
+            }
+        }
+    }
+
+    /// The direction of the first side of an edge polygon whose first corner is at `rotation`
+    /// from its centre: the inverse of [`SketchPolygon::from_edge`]. The side runs
+    /// counter-clockwise, a right angle plus half the angle between corners past the radius.
+    fn edge_direction(rotation: f64, sides: usize) -> f64 {
+        Self::wrapped_rotation(rotation) + FRAC_PI_2 + PI / sides.max(1) as f64
+    }
+}
+
+/// A polygon placement (see [`SketchPolygon::placement`]): what the polygon command takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PolygonPlacement {
+    /// Centred on `center`, its support circle of `radius`, turned by `rotation` radians.
+    Around { center: Vec2, radius: f64, rotation: f64 },
+    /// The first side, from `start` to `end`.
+    Edge { start: Vec2, end: Vec2 },
+}
+
+impl PolygonPlacement {
+    /// The point the placement is drawn to: a point of the support circle at the rotation, or
+    /// the end of the first side.
+    pub fn end(&self) -> Vec2 {
+        match *self {
+            PolygonPlacement::Around { center, radius, rotation } => center + Vec2::from_angle(rotation) * radius,
+            PolygonPlacement::Edge { end, .. } => end,
+        }
+    }
+}
+
+impl SketchPolygon {
     /// The support circle (centre and radius) and the rotation of the regular polygon with
     /// `sides` sides one of which runs from `a` to `b`, the polygon on its left. `None`: the
     /// points are less than 1e-9 apart.
@@ -157,17 +228,23 @@ impl SketchPolygon {
         Some((center, radius, (a - center).angle()))
     }
 
-    /// Whether the outline in `sk` is turned as `rotation` says, within `tolerance`: the first
-    /// corner lies in the direction from the support circle's centre that the rotation gives (the
-    /// two unit directions at most `tolerance` apart). `None`: the outline or the support circle
-    /// is missing, or the first corner is at the centre.
+    /// Whether the outline in `sk` is turned as `rotation` says, within `tolerance`: every corner
+    /// lies in the direction from the support circle's centre that the rotation gives it (the
+    /// two unit directions at most `tolerance` apart), so corners that fell together fail too.
+    /// `None`: the outline or the support circle is missing, or a corner is at the centre.
     pub fn turned_as_recorded(&self, sk: &Sketch, tolerance: f64) -> Option<bool> {
         let center = sk.center(sk.curve_index(&self.support_circle)?)?;
-        let first = sk.curves.get(sk.curve_index(self.curves.first()?)?)?;
-        let CurveKind::Line { a, .. } = first.kind else { return None };
-        let toward = (sk.point(a)? - center).normalized()?;
-        let expected = Vec2::from_angle(Self::first_corner_angle(self.sides, self.mode, self.rotation));
-        Some(toward.dist(expected) <= tolerance)
+        if self.curves.len() != self.sides {
+            return None;
+        }
+        let mut turned = true;
+        for (id, expected) in self.curves.iter().zip(Self::corner_directions(self.sides, self.mode, self.rotation)) {
+            let side = sk.curves.get(sk.curve_index(id)?)?;
+            let CurveKind::Line { a, .. } = side.kind else { return None };
+            let toward = (sk.point(a)? - center).normalized()?;
+            turned &= toward.dist(expected) <= tolerance;
+        }
+        Some(turned)
     }
 }
 

@@ -182,6 +182,7 @@ pub use pattern::SketchPatternKind;
 pub use periodic::periodic_beziers;
 pub use periodic::validate_closed_control;
 pub use polygon::PolygonMode;
+pub use polygon::PolygonPlacement;
 pub use polygon::SketchPolygon;
 pub use profiles::CurvePick;
 pub use profiles::ENDPOINT_JOIN_TOL;

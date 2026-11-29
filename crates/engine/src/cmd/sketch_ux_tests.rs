@@ -1070,6 +1070,112 @@ fn polygon_edit_reports_what_a_new_side_count_removes() {
     assert!(sk.point(sk.point_index(&corners[4]).unwrap()).unwrap().dist(fifth) < 1e-9);
 }
 
+/// The corners of the polygon `polygon` in the sketch, in drawing order.
+fn polygon_corner_points(s: &Session, polygon: &str) -> Vec<solidcore_record::Vec2> {
+    let sk = sketch(s);
+    let record = sk.polygons.iter().find(|p| p.id == polygon).expect("the polygon record");
+    let out = json!({"curves": record.curves});
+    polygon_corners(s, &out).iter().map(|id| sk.point(sk.point_index(id).unwrap()).unwrap()).collect()
+}
+
+fn assert_corners(actual: &[solidcore_record::Vec2], expected: &[[f64; 2]], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    for (a, e) in actual.iter().zip(expected) {
+        assert!(a.dist(v(e[0], e[1])) < 1e-9, "{what}: {actual:?}, expected {expected:?}");
+    }
+}
+
+/// A rotation of many turns is reduced to the turn it ends on: the corners keep their spacing.
+/// From 1e17 radians the spacing used to be lost in the rounding and every corner fell on one
+/// point, with a reply that said it solved; from 1e14 the rounding moved the corners off the
+/// polygon and the edit was refused for relations it did not have.
+#[test]
+fn polygon_edit_reduces_a_rotation_of_many_turns() {
+    use std::f64::consts::TAU;
+    let h = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+    // 2^60 and 2^47 whole turns (7.2e18 and 8.8e14 radians): exactly the first corner at angle 0.
+    let octagon = [[10.0, 0.0], [h, h], [0.0, 10.0], [-h, h], [-10.0, 0.0], [-h, -h], [0.0, -10.0], [h, -h]];
+    let (c72, s72, c144, s144) = (0.30901699437494745, 0.9510565162951535, -0.8090169943749475, 0.5877852522924731);
+    let pentagon = [[10.0, 0.0], [10.0 * c72, 10.0 * s72], [10.0 * c144, 10.0 * s144], [10.0 * c144, -10.0 * s144], [10.0 * c72, -10.0 * s72]];
+    for (turns, sides, expected) in [(2f64.powi(60), 8, &octagon[..]), (2f64.powi(47), 5, &pentagon[..])] {
+        let mut s = new_sketch();
+        let (_, polygon) = hexagon(&mut s);
+        run(&mut s, "sketch.polygon.edit", json!({"polygon": polygon, "rotation": 0.5}));
+        run(&mut s, "sketch.polygon.edit", json!({"polygon": polygon, "rotation": turns * TAU, "sides": sides}));
+        assert_corners(&polygon_corner_points(&s, &polygon), expected, &format!("{turns} turns, {sides} sides"));
+        let record = sketch(&s).polygons.into_iter().find(|p| p.id == polygon).unwrap();
+        assert_eq!(record.rotation, 0.0, "the record keeps the reduced rotation");
+    }
+    for rotation in [1e15, 1e17, 1e300, f64::MAX, -1e300] {
+        let mut s = new_sketch();
+        let (_, polygon) = hexagon(&mut s);
+        run(&mut s, "sketch.polygon.edit", json!({"polygon": polygon, "rotation": rotation}));
+        let corners = polygon_corner_points(&s, &polygon);
+        assert_regular(&corners, v(0.0, 0.0), &format!("rotation {rotation}"));
+        // A regular hexagon of circumradius 10: sides 10 long, area 3 * sqrt(3) / 2 * 100.
+        let area = (0..6).map(|i| corners[i].x * corners[(i + 1) % 6].y - corners[(i + 1) % 6].x * corners[i].y).sum::<f64>() / 2.0;
+        assert!((area - 259.8076211353316).abs() < 1e-6, "rotation {rotation}: area {area}, corners {corners:?}");
+        assert!((corners[0].dist(corners[1]) - 10.0).abs() < 1e-9 && (corners[0].len() - 10.0).abs() < 1e-9, "rotation {rotation}: {corners:?}");
+        let record = sketch(&s).polygons.into_iter().find(|p| p.id == polygon).unwrap();
+        assert!((0.0..TAU).contains(&record.rotation), "rotation {rotation} is kept reduced: {}", record.rotation);
+    }
+}
+
+/// A Fix relation on a corner holds it: the edit is refused, names the relation and changes
+/// nothing. It used to move the locked corner.
+#[test]
+fn polygon_edit_keeps_a_fixed_corner() {
+    let mut s = new_sketch();
+    let (out, polygon) = hexagon(&mut s);
+    let corner = polygon_corners(&s, &out)[2].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [corner]}));
+    let sk = sketch(&s);
+    let at = sk.point_index(&corner).unwrap();
+    let fix = sk.constraints.iter().find(|c| c.kind == solidcraft_sketch::ConstraintKind::Fix { p: at }).expect("the Fix relation").id.clone();
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.polygon.edit", &json!({"polygon": polygon, "rotation": 1.0}));
+    let Err(crate::EngineError::BadParams { msg, .. }) = refused else { panic!("the fixed corner is refused: {refused:?}") };
+    assert!(msg.contains(&corner) && msg.contains(&fix), "{msg}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_corners(&polygon_corner_points(&s, &polygon)[2..3], &[[-5.0, 8.660254037844387]], "the fixed corner");
+}
+
+/// A polygon sharing a corner with another turns, and the other follows the shared corner. A
+/// relation that holds it turned as it was is named.
+#[test]
+fn polygon_edit_turns_a_polygon_sharing_a_corner_and_names_what_holds_it() {
+    let mut s = new_sketch();
+    let (_, first) = hexagon(&mut s);
+    // A second hexagon round (20, 0), its first corner on the first one's at (10, 0).
+    let out = run(&mut s, "sketch.polygon.inscribed", json!({"center":[20,0],"radius":10,"sides":6,"angle":180.0,"connect":true}));
+    let second = out["created"]["polygons"][0].as_str().unwrap().to_string();
+    let shared = polygon_corners(&s, &json!({"curves": sketch(&s).polygons[0].curves}))[0].clone();
+    assert_eq!(polygon_corners(&s, &out)[0], shared, "the hexagons share a corner");
+    run(&mut s, "sketch.polygon.edit", json!({"polygon": first, "rotation": 0.5}));
+    let expected: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let angle = 0.5 + i as f64 * std::f64::consts::PI / 3.0;
+            [10.0 * angle.cos(), 10.0 * angle.sin()]
+        })
+        .collect();
+    assert_corners(&polygon_corner_points(&s, &first), &expected, "the turned hexagon");
+    let other = polygon_corner_points(&s, &second);
+    let sk = sketch(&s);
+    let centre = sk.center(sk.curve_index(out["support_circle"].as_str().unwrap()).unwrap()).unwrap();
+    assert_regular(&other, centre, "the other hexagon");
+    assert_eq!(polygon_corners(&s, &out)[0], shared, "the hexagons still share the corner");
+
+    let mut t = new_sketch();
+    let (out, polygon) = hexagon(&mut t);
+    run(&mut t, "sketch.constraint.horizontal", json!({"line":out["curves"][1]}));
+    let horizontal = sketch(&t).constraints.last().unwrap().id.clone();
+    let before = t.doc.to_json();
+    let refused = t.execute("sketch.polygon.edit", &json!({"polygon": polygon, "rotation": 0.3}));
+    let Err(crate::EngineError::BadParams { msg, .. }) = refused else { panic!("held turned as it was: {refused:?}") };
+    assert!(msg.contains(&horizontal), "{msg}");
+    assert_eq!(t.doc.to_json(), before);
+}
+
 #[test]
 fn deleting_one_polygon_relation_keeps_the_others() {
     let mut s = new_sketch();

@@ -95,6 +95,22 @@ fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, 
     Ok(polygon)
 }
 
+/// What holds sketch point `i` in place, if anything does: a lock, a projection, a Fix or
+/// pierce relation (named), a fixed curve or expressions.
+fn corner_hold(sk: &Sketch, i: usize) -> Option<String> {
+    let point = sk.points.get(i)?;
+    if let Some(c) = sk.constraints.iter().find(|c| match c.kind {
+        ConstraintKind::Fix { p } | ConstraintKind::Pierce { p, .. } => p == i,
+        _ => false,
+    }) {
+        return Some(format!("held in place by the relation `{}`", c.id));
+    }
+    if point.fixed || point.link.is_some() || sk.point_locked(i) {
+        return Some("fixed".into());
+    }
+    point.exprs.is_some().then(|| "placed by expressions".into())
+}
+
 fn construction_circle(sk: &mut Sketch, center: Vec2, radius: f64) -> Result<usize> {
     let i = sk.add_circle(center, radius, None, None)?;
     if let Some(circle) = sk.curves.get_mut(i) {
@@ -189,7 +205,7 @@ pub(super) fn inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let center = req_vec2(cmd, p, "center")?;
     let radius = radius_arg(p, cmd)?;
     let sides = draw_sides(p, cmd)?;
-    let rotation = num(p, "angle").unwrap_or(90.0).to_radians();
+    let rotation = SketchPolygon::wrapped_rotation_degrees(num(p, "angle").unwrap_or(90.0));
     create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Inscribed, rotation, size: None })
 }
 
@@ -198,7 +214,7 @@ pub(super) fn circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let center = req_vec2(cmd, p, "center")?;
     let (radius, size) = circle_size(s, p, cmd)?;
     let sides = sides_expr(s, p, cmd)?;
-    let rotation = num(p, "angle").unwrap_or(90.0).to_radians();
+    let rotation = SketchPolygon::wrapped_rotation_degrees(num(p, "angle").unwrap_or(90.0));
     create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Circumscribed, rotation, size })
 }
 
@@ -220,7 +236,7 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let old = sketch.polygons.iter().find(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
     let sides = sides.unwrap_or(old.sides);
     let mode = req.mode.map(PolygonMode::from).unwrap_or(old.mode);
-    let rotation = req.rotation.unwrap_or(old.rotation);
+    let rotation = req.rotation.map_or(old.rotation, SketchPolygon::wrapped_rotation);
     if (sides, mode, rotation) == (old.sides, old.mode, old.rotation) {
         return reply(old.support_circle.clone(), old.curves.clone(), old.constraints.clone(), Value::Null);
     }
@@ -245,8 +261,8 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         let kept_corners = sides.min(old.sides);
         let kept_sides = if sides == old.sides { sides } else { kept_corners - 1 };
         for id in corner_ids.iter().take(kept_corners) {
-            if sk.point_index(id).and_then(|i| sk.points.get(i)).is_some_and(|point| point.fixed || point.link.is_some() || point.exprs.is_some()) {
-                return Err(bad(EDIT, format!("corner `{id}` is fixed or placed by expressions: free it to edit the polygon")));
+            if let Some(why) = sk.point_index(id).and_then(|i| corner_hold(sk, i)) {
+                return Err(bad(EDIT, format!("corner `{id}` is {why}: free it to edit the polygon")));
             }
         }
         let keep_corner_circle = mode == PolygonMode::Circumscribed;
@@ -284,6 +300,30 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         let circ = sk.curve_index(&old.support_circle).ok_or_else(|| bad(EDIT, "missing polygon support circle"))?;
         let update = empty_polygon(old.id, sides, mode, rotation);
         let polygon = build_outline(sk, update, Support::Existing(circ), kept, EDIT)?;
+        // The polygon goes where the edit puts it and what is joined to it follows: the solve
+        // holds its corners and support circle, so a corner shared with other geometry moves
+        // that geometry rather than turning the polygon back. Relations that keep the polygon
+        // from going there are named.
+        let mut hold = solidcraft_sketch::Hold { points: Vec::new(), radii: vec![circ] };
+        for id in &polygon.curves {
+            if let Some(solidcraft_sketch::CurveKind::Line { a, b }) =
+                sk.curve_index(id).and_then(|i| sk.curves.get(i)).map(|curve| curve.kind.clone())
+            {
+                hold.points.extend([a, b]);
+            }
+        }
+        if let Some(solidcraft_sketch::CurveKind::Circle { c, .. }) = sk.curves.get(circ).map(|curve| curve.kind.clone()) {
+            hold.points.push(c);
+        }
+        let held = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None);
+        if !held.ok() {
+            let others: Vec<&str> = held.failing.iter().map(String::as_str).filter(|id| !polygon.constraints.iter().any(|own| own == id)).collect();
+            let names = if others.is_empty() { String::new() } else { format!(" ({})", others.join(", ")) };
+            return Err(bad(
+                EDIT,
+                format!("other relations on the polygon's sides or corners hold it turned as it was{names}: remove them to turn it"),
+            ));
+        }
         sk.polygons.insert(index.min(sk.polygons.len()), polygon.clone());
         if model {
             doc.prune_model_params();

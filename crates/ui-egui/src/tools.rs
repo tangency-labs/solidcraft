@@ -5,6 +5,7 @@ use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::sketch::{PolygonMode, PolygonPlacement, SketchPolygon};
 
 use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
@@ -1026,12 +1027,11 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         "sketch.polygon.inscribed" | "sketch.polygon.circumscribed" | "sketch.polygon.edge" => {
             let [(first, _), (second, _)] = p.as_slice() else { return Err(solidcraft_ui_text::tr("sketch.polygon.need_two_points").into()) };
             let sides = polygon_sides(app, t)?;
-            let end = polygon_pointer(app, t, *first, *second, sides)?;
-            if t.cmd == "sketch.polygon.edge" {
-                json!({"p0": [first.x, first.y], "p1": [end.x, end.y], "sides": sides})
-            } else {
-                let angle = (end - *first).angle().to_degrees();
-                json!({"center": [first.x, first.y], "radius": first.dist(*second), "sides": sides, "angle": angle})
+            match polygon_placement(app, t, *first, *second, sides)? {
+                PolygonPlacement::Edge { start, end } => json!({"p0": [start.x, start.y], "p1": [end.x, end.y], "sides": sides}),
+                PolygonPlacement::Around { center, radius, rotation } => {
+                    json!({"center": [center.x, center.y], "radius": radius, "sides": sides, "angle": rotation.to_degrees()})
+                }
             }
         }
         "sketch.slot.center_to_center" | "sketch.slot.overall" => {
@@ -1706,22 +1706,23 @@ pub(crate) fn polygon_sides(app: &SolveApp, t: &Tool) -> Result<usize, String> {
     }
 }
 
-// A typed angle replaces the pointer direction while keeping the picked size. When drawing
-// by a side, the stored rotation is the first vertex's radial angle. Its CCW chord turns
-// by a right angle plus half the vertex-to-vertex angle.
-fn polygon_pointer(app: &SolveApp, t: &Tool, first: Vec2, pointer: Vec2, sides: usize) -> Result<Vec2, String> {
-    let Some(mut angle) = t.polygon_settings.rotation(&app.session.doc)? else { return Ok(pointer) };
-    if t.cmd == "sketch.polygon.edge" {
-        angle += std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / sides as f64;
-    }
-    Ok(first + Vec2::from_angle(angle) * first.dist(pointer))
+/// The polygon the placing tool draws, from its first point toward `pointer`: a typed angle
+/// replaces the pointer's direction and keeps the size it picks (the sketch works it out).
+fn polygon_placement(app: &SolveApp, t: &Tool, first: Vec2, pointer: Vec2, sides: usize) -> Result<PolygonPlacement, String> {
+    let mode = match t.cmd {
+        "sketch.polygon.circumscribed" => PolygonMode::Circumscribed,
+        "sketch.polygon.edge" => PolygonMode::Edge,
+        _ => PolygonMode::Inscribed,
+    };
+    let rotation = t.polygon_settings.rotation(&app.session.doc)?;
+    Ok(SketchPolygon::placement(mode, first, pointer, sides, rotation))
 }
 
 pub(crate) fn polygon_placement_outline(app: &SolveApp, t: &Tool, hover: Vec2) -> Option<Vec<Vec2>> {
     let first = t.pts.first()?.0;
     let sides = polygon_sides(app, t).ok()?;
-    let pointer = polygon_pointer(app, t, first, hover, sides).ok()?;
-    polygon_outline(t, pointer, sides as f64)
+    let placement = polygon_placement(app, t, first, hover, sides).ok()?;
+    polygon_outline(t, placement.end(), sides as f64)
 }
 
 /// The polygon's actual straight edges, in the same orientation as the eventual command.

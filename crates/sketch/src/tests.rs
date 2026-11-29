@@ -3712,3 +3712,45 @@ fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
     assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
     assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
 }
+
+/// A polygon placed with a typed rotation keeps the pointer's size and turns as typed; an edge
+/// polygon's first side then runs so that the polygon drawn from it has that rotation (the
+/// inverse of `SketchPolygon::from_edge`). Without a rotation it follows the pointer.
+#[test]
+fn polygon_placement_turns_as_typed_and_keeps_the_pointer_size() {
+    let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+    // A hexagon by a side from the origin, its first corner straight above its centre: the side
+    // runs at 90 + 90 + 30 = 210 degrees, as long as the pointer is far (10).
+    let edge = SketchPolygon::placement(PolygonMode::Edge, v(0.0, 0.0), v(6.0, 8.0), 6, Some(FRAC_PI_2));
+    let PolygonPlacement::Edge { start, end } = edge else { panic!("{edge:?}") };
+    assert!(near(start, v(0.0, 0.0)) && near(end, v(-8.660254037844386, -5.0)), "{edge:?}");
+    let (centre, radius, rotation) = SketchPolygon::from_edge(start, end, 6).unwrap();
+    assert!((rotation - FRAC_PI_2).abs() < 1e-12 && (radius - 10.0).abs() < 1e-12, "{centre:?} {radius} {rotation}");
+    // A square by a side along +x: its first corner is 225 degrees round from its centre (10, 10).
+    let square = SketchPolygon::placement(PolygonMode::Edge, v(0.0, 0.0), v(0.0, 20.0), 4, Some(1.25 * PI));
+    assert!(near(square.end(), v(20.0, 0.0)), "{square:?}");
+    // Round a centre: the radius from the pointer, the typed rotation (three half turns are one).
+    let around = SketchPolygon::placement(PolygonMode::Inscribed, v(1.0, 2.0), v(4.0, 6.0), 6, Some(3.0 * PI));
+    let PolygonPlacement::Around { center, radius, rotation } = around else { panic!("{around:?}") };
+    assert!(near(center, v(1.0, 2.0)) && radius == 5.0 && (rotation - PI).abs() < 1e-12, "{around:?}");
+    assert!(near(around.end(), v(-4.0, 2.0)), "{around:?}");
+    // Without a typed rotation the pointer is where it goes.
+    let free = SketchPolygon::placement(PolygonMode::Circumscribed, v(1.0, 2.0), v(4.0, 6.0), 6, None);
+    assert!(near(free.end(), v(4.0, 6.0)), "{free:?}");
+    let free = SketchPolygon::placement(PolygonMode::Edge, v(1.0, 2.0), v(4.0, 6.0), 6, None);
+    assert_eq!(free, PolygonPlacement::Edge { start: v(1.0, 2.0), end: v(4.0, 6.0) });
+}
+
+/// Every corner of a polygon of many turns keeps its place: the corners of a rotation of 2^60
+/// whole turns are those of none.
+#[test]
+fn polygon_corners_reduce_a_rotation_of_many_turns() {
+    let turns = 2f64.powi(60) * std::f64::consts::TAU;
+    let corners = SketchPolygon::corners(v(0.0, 0.0), 10.0, 4, PolygonMode::Inscribed, turns);
+    for (c, e) in corners.iter().zip([v(10.0, 0.0), v(0.0, 10.0), v(-10.0, 0.0), v(0.0, -10.0)]) {
+        assert!(c.dist(e) < 1e-9, "{corners:?}");
+    }
+    assert_eq!(SketchPolygon::wrapped_rotation(-0.2), -0.2, "less than a turn stays as typed");
+    assert_eq!(SketchPolygon::wrapped_rotation(turns), 0.0);
+    assert_eq!(SketchPolygon::wrapped_rotation_degrees(720.0 + 90.0), 90f64.to_radians());
+}
