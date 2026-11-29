@@ -4,15 +4,16 @@
 //! geometry again and tested it again: on a body of 4400 faces it ran the same 45,000
 //! vertex use solves per check, with about 16 vertex uses new each time (T-1208).
 //!
-//! The geometric tests of a face, an edge or a vertex read only its neighbourhood: a face
-//! its surface, loops, trims, edges and vertices; an edge its curve, vertices and the faces
-//! round it; a vertex its point and the faces and edges at it. Each such neighbourhood has a
-//! content digest ([`crate::geom::content`]): what it is, not which entities it is made of,
-//! so the same neighbourhood in a later body, built anew by the operation in between, has
-//! the same digest. A check that finds a body valid with no report at all keeps every digest
-//! of it as clean; a later check skips the geometric tests of the entities whose digests are
-//! clean, since they would pass again. Its structural tests (links, owners, counts) and the
-//! body-wide tests still run every time.
+//! The geometric tests of a face, an edge or a vertex read only its neighbourhood: a
+//! face its surface, loops, trims, edges and vertices; an edge its curve, vertices, uses
+//! and the surfaces of the faces round it; a vertex its point and the faces and edges at
+//! it. Each such neighbourhood has a content digest ([`crate::geom::content`]): what it
+//! is, not which entities it is made of, so the same neighbourhood in a later body,
+//! built anew by the operation in between, has the same digest. A check that finds a
+//! body valid with no report at all keeps every digest of it as clean; a later check
+//! skips the geometric tests of the entities whose digests are clean, since they would
+//! pass again. Its structural tests (links, owners, counts) and the body-wide tests
+//! still run every time.
 //!
 //! A digest is taken under everything else the tests read: the check level and scope and
 //! the kernel's inputs. An entity whose geometry has no digest (a curve or surface holding
@@ -103,7 +104,7 @@ impl Stars {
             }
         }
         for e in b.edge_list().iter().copied() {
-            if let Some(d) = edge_digest(b, e, salt, &parts, &out.faces) {
+            if let Some(d) = edge_digest(b, e, salt, &parts) {
                 out.edges.insert(e, d);
             }
         }
@@ -278,15 +279,13 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Co
     Some(d.finish())
 }
 
-/// The digest of edge `e`'s neighbourhood: its curve, interval, tolerance and vertices, and
-/// use by use round it, the use's sense, trim and loop membership and its face's digest.
-fn edge_digest(
-    b: &Brep,
-    e: EdgeId,
-    salt: ContentId,
-    parts: &Parts,
-    faces: &HashMap<FaceId, ContentId>,
-) -> Option<ContentId> {
+/// The digest of edge `e`'s neighbourhood, as far as its tests read: its curve, interval,
+/// tolerance and vertices, and use by use round it, the use's sense, loop membership, radial
+/// and mate, trim, and its face use's sense and face's surface (with the face's tolerance and
+/// domain). Not the rest of the faces' boundaries, which no edge test reads (the curve, trim,
+/// gap, binormal and radial tests read each face at the edge, through the use's own trim), so
+/// a hole cut into a face leaves the face's other edges clean.
+fn edge_digest(b: &Brep, e: EdgeId, salt: ContentId, parts: &Parts) -> Option<ContentId> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
     d.tag(0xE);
@@ -307,8 +306,16 @@ fn edge_digest(
         d.hashed(&place(eu1::radial(b, eu).ok()?));
         d.hashed(&place(eu1::mate(b, eu).ok()?));
         parts.trim(b, eu, &mut d)?;
+        // the binormal's face normal takes the face use's sense
+        match eu1::faceuse(b, eu).ok()? {
+            Some(fu) => d.hashed(&b.faceuse(fu).ok()?.orientation),
+            None => d.bool(false),
+        }
         match eu1::face(b, eu).ok()? {
-            Some(f) => d.hashed(faces.get(&f)?),
+            Some(f) => {
+                d.bool(true);
+                parts.surface(b, f, &mut d)?;
+            }
             None => d.bool(false),
         }
     }
