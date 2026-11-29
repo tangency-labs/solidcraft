@@ -159,6 +159,12 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  perf-big [-- TEST ARGS]
+                  the big-design benchmark: a generated robot of about 2,500 bodies opened in
+                  the headless app, each common interaction timed frame by frame (stalls over
+                  50 ms counted), with nothing active, a component active and one isolated;
+                  a table on stdout (crates/ui-egui/src/perf_big_tests.rs; SOLIDCRAFT_PERF_BIG_SCALE,
+                  _ONLY and _JSON). Not part of ci
   web-api-test [--site DIR] [--smoke]  Test the real browser build (default: dist/web); --smoke checks startup, frames and opening a design
   web-offline-test [--site DIR]
                   check in headless Chrome that the web app works offline and updates to a new
@@ -236,6 +242,7 @@ fn main() -> ExitCode {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
             web_offline_test::run_api(site, rest.contains(&"--smoke"))
@@ -253,6 +260,31 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `cargo xtask perf-big`: the big-design benchmark (`perf_big` in ui-egui), built with the
+/// `profiling` profile (release optimisation, incremental) and run alone so frames are timed
+/// without other tests beside them.
+fn cmd_perf_big(rest: &[&str]) -> Result<(), String> {
+    let status = cargo()
+        .args([
+            "test",
+            "--profile",
+            "profiling",
+            "-p",
+            "solidcraft-ui-egui",
+            "--lib",
+            "perf_big_tests::perf_big",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .args(rest.iter().filter(|a| **a != "--"))
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() { Ok(()) } else { Err("perf-big failed".into()) }
 }
 
 /// Workspace root (parent of the xtask crate).
