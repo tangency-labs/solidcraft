@@ -62,7 +62,8 @@ pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
 }
 
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
-/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`].
+/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
+/// but [`write`] still validates spline handles before keeping the edit.
 pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
     let mut doc = (*s.doc).clone();
     let mut sk = read(&doc, id)?.clone();
@@ -151,6 +152,41 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
+
+    #[test]
+    fn inconsistent_spline_guides_are_refused_by_every_store_write_path() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let id = s.active_sketch.unwrap();
+        let out = s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [10, 8], [20, 0]]})).unwrap();
+        let spline = out["curves"][0].as_str().unwrap();
+        s.execute("sketch.spline.handles", &json!({"curve": spline})).unwrap();
+        let mut malformed = super::read(&s.doc, id).unwrap().clone();
+        let guide = malformed.curves.iter().position(|c| c.spline_handle_of.as_deref() == Some(spline)).unwrap();
+        malformed.curves.remove(guide);
+        assert!(matches!(&malformed.curves[malformed.curve_index(spline).unwrap()].kind,
+            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } if pts.len() == 3 && handles.len() == 3));
+        assert_eq!(malformed.curves.iter().filter(|c| c.spline_handle_of.as_deref() == Some(spline)).count(), 2);
+        let before = s.doc.to_json();
+        assert!(super::checked(&malformed).is_err());
+        let mut doc = (*s.doc).clone();
+        assert!(super::write(&mut doc, id, malformed.clone()).is_err());
+        assert_eq!(doc.to_json(), before);
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let drawing = s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.sketch.create", &json!({"owner": drawing["sheets"][0]["id"]})).unwrap();
+        // Prove the sheet target is valid before testing the malformed candidate.
+        super::edit_sheet(&mut s, &json!({}), "test", |_, _| Ok(())).unwrap();
+        let before = s.doc.to_json();
+        assert!(
+            super::edit_sheet(&mut s, &json!({}), "test", |sk, _| {
+                *sk = malformed;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(s.doc.to_json(), before);
+    }
 
     /// No `sketch`, or a null one, is the sketch being edited; anything else that isn't an id or
     /// a name is refused (#6336: sketch.inspect's callers send null for "none given").
