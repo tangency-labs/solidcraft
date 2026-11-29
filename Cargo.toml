@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
 # neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.49.1"
+version = "0.51.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -23,6 +23,7 @@ solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 solidcraft-smlib = { path = "crates/smlib" }
@@ -53,6 +54,7 @@ solidcraft-viewport = { path = "crates/viewport" }
 solidcraft-views = { path = "crates/views" }
 solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
+solidcraft-window-gpu = { path = "crates/window-gpu" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
 solidcraft-mcp = { path = "crates/mcp" }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
@@ -83,6 +85,7 @@ solidcraft-testkit = { path = "crates/testkit" }
 
 # foundation
 thiserror = "2"
+unicode-general-category = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # derive macros (crates/derive); already in the tree through serde_derive
 proc-macro2 = "1"
@@ -109,6 +112,8 @@ ed25519-dalek = { version = "2.1", default-features = false, features = ["std", 
 pgp = { version = "=0.21.1", default-features = false, features = ["wasm"] }
 moxcms = { version = "0.8.1", default-features = false, features = ["extended_range"] }
 semver = "1"
+# Plugin help links are parsed, never hand-split (MIT OR Apache-2.0; already in the lock file).
+url = "2.5"
 
 # constrained Delaunay + Ruppert refinement for trimmed faces (MIT OR Apache-2.0).
 spade = { version = "2.15", default-features = false, features = ["std"] }
@@ -118,6 +123,10 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system"] 
 
 # packages (3MF)
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Blender documents use gzip or Zstandard framing. Both pure-Rust decoders are
+# already transitive dependencies; flate2 (listed with the sheet PDFs below) is
+# MIT/Apache-2.0, ruzstd MIT.
+ruzstd = "0.9"
 quick-xml = "0.41"
 # STEP text in a legacy encoding (GBK, Shift_JIS, …) instead of Part 21 escapes (#2344): detect
 # and decode it. Both MIT OR Apache-2.0 (encoding_rs adds BSD-3-Clause data); encoding_rs is
