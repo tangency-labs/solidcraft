@@ -990,14 +990,14 @@ fn carried(
 
 /// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
 /// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
-/// (`None` where a face has no surface or the drop fails). Also its tube-angle range in degrees.
+/// (`None` where a face has no surface or the drop fails), with those normals.
 fn edge_pipe_support(
     k: &Kernel,
     target: &Brep,
     inputs: &Inputs,
     rail: usize,
     rollover: Rollover,
-) -> Result<Option<(EdgeSupport, (f64, f64))>> {
+) -> Result<Option<(EdgeSupport, [Vec3; 2])>> {
     let Some(curve) = edge::evaluation_curve(target, rollover.edge)? else {
         return Ok(None);
     };
@@ -1024,8 +1024,19 @@ fn edge_pipe_support(
     let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
         return Ok(None);
     };
-    let fan = support.surface.natural_uv_domain_with_nurb(k)?;
-    Ok(Some((support, (fan.min().y, fan.max().y))))
+    Ok(Some((support, normals)))
+}
+
+/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
+/// at least `tol` radians from it.
+///
+/// # Errors
+/// Those of the unit direction of `to` (a zero vector).
+fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
+    let d = to.unitize()?;
+    let angle = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).acos();
+    let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
+    Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
 }
 
 /// [`carried`]'s trial, which leaves the solver rolled on the faces beyond. A face beyond
@@ -1043,15 +1054,15 @@ fn carried_rolled(
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
-    // each rolled side's fan of tube angles, in degrees, for an edge the ball rolls onto
-    let mut fans: [Option<(f64, f64)>; 2] = [None, None];
+    // each rolled side's fan's end normals, for an edge the ball rolls onto
+    let mut fans: [Option<[Vec3; 2]>; 2] = [None, None];
     let mut rollovers = rollovers;
     for (rail, rollover) in rollovers.iter_mut().enumerate() {
         let Some(rollover) = rollover else {
             continue;
         };
         if rollover.onto_edge {
-            let Some((support, fan)) = edge_pipe_support(k, target, inputs, rail, *rollover)?
+            let Some((support, normals)) = edge_pipe_support(k, target, inputs, rail, *rollover)?
             else {
                 return Ok(false);
             };
@@ -1061,7 +1072,7 @@ fn carried_rolled(
             rollover.opposite_normals = support.offset * offset < 0.0;
             roll_solver_surface(k, solver.base_mut(), rail, &support.surface, *rollover)?;
             if let Some(slot) = fans.get_mut(rail) {
-                *slot = Some(fan);
+                *slot = Some(normals);
             }
             continue;
         }
@@ -1076,7 +1087,6 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
-    let angle_tol = inputs.tangency.to_degrees();
     for section in &rolled {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
@@ -1084,11 +1094,22 @@ fn carried_rolled(
             };
             let uv = section.uv_pos(side_of(rail));
             if rollover.onto_edge {
-                // the contact lies on the edge: inside the fan by more than the angle tolerance
-                let Some((lo, hi)) = fans.get(rail).copied().flatten() else {
+                // the ball lies in the fan: its direction from the contact is between the
+                // fan's end normals, each at least the tangency tolerance from it
+                let Some([n0, n1]) = fans.get(rail).copied().flatten() else {
                     return Ok(false);
                 };
-                if !(uv.y > lo + angle_tol && uv.y < hi - angle_tol) {
+                let Some(slot) = solver.base().surface(rail)? else {
+                    return Ok(false);
+                };
+                let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                let centre = crate::blend::fillet_solver::p2::eval_offset(
+                    k,
+                    solver.base_mut(),
+                    rail,
+                    uv,
+                )?;
+                if !in_fan(centre - contact, n0, n1, inputs.tangency)? {
                     return Ok(false);
                 }
                 continue;
