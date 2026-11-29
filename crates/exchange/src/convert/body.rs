@@ -262,8 +262,9 @@ fn is_spline(s: &RecordSurface) -> bool {
         | RecordSurface::Torus { .. }
         | RecordSurface::BallPatch { .. }
         | RecordSurface::PlacedRevolution { .. }
-        // A blend's face holds its certified net as its NURBS form.
-        | RecordSurface::Blend { .. } => false,
+        // A blend's or a sweep's face holds its certified net as its NURBS form.
+        | RecordSurface::Blend { .. }
+        | RecordSurface::Sweep { .. } => false,
     }
 }
 

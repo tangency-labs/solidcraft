@@ -179,6 +179,8 @@ impl Design {
                             tool_bodies: Vec::new(),
                             sketch: None,
                             line: None,
+                            curves: Vec::new(),
+                            extend: true,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features
@@ -201,6 +203,8 @@ impl Design {
                         tool: None,
                         sketch: None,
                         loops: false,
+                        wires: Vec::new(),
+                        direction: None,
                     };
                     let id = doc.add_feature(kind, Some(name)).map_err(|e| Error::Invalid(format!("split_face `{name}`: {e}")))?;
                     (vec![FeatureId(id)], vec![body.clone()])

@@ -89,6 +89,19 @@ fn language_preference_cancel_restores_previous_locale() {
     assert_eq!(h.app.tr("ui.preferences"), "Preferences");
 }
 
+/// "Close" is also the Hole dialog's close-fit label (`ui.fit_close`), which a bare English
+/// text resolves to: the About window's button must say 关闭, not the fit's 紧.
+#[test]
+fn about_closes_with_the_generic_close_translation() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "zh".into();
+    h.app.home.open = false;
+    h.app.help.about = true;
+    h.frames(3);
+    assert!(h.widget("关闭").is_some(), "the About window's button reads 关闭");
+    assert!(h.widget("紧").is_none(), "the hole fit's label must not label the close button");
+}
+
 /// A first start (no saved language) shows `System` as the interface language choice (#10138).
 #[test]
 fn language_dropdown_defaults_to_system() {
@@ -137,7 +150,11 @@ fn window_chrome_renders_in_the_active_language() {
         });
         h.step(&json!({"click": [select.x, select.y]})).unwrap();
         h.frames(2);
-        assert!(h.widget(filter).is_some(), "{lang}: the selection filter must show {filter:?}");
+        let heading = filter.to_uppercase();
+        assert!(
+            h.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text() == heading)),
+            "{lang}: the shared selection menu heading must render {heading:?}"
+        );
         assert!(h.widget(faces).is_some(), "{lang}: the Faces checkbox must show {faces:?}");
     }
 }

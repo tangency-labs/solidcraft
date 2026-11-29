@@ -771,7 +771,7 @@ fn sketch_lines_in(
     }
     // 3D curves are in world coordinates already.
     let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1112,9 +1112,12 @@ fn build_scene(
     let mut thread_budget = crate::cosmetic_threads::Budget::default();
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name)).collect();
+    // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
+    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
     warm_visible_meshes(&visible);
     for body in visible {
+        // How much of its opacity the body is shown with.
+        let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = body.mesh();
         // The body's appearance (or imported colour) and faces with looks of their own, as in
@@ -1133,14 +1136,15 @@ fn build_scene(
             s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, Rgb(l.color[0], l.color[1], l.color[2]))).collect()
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid, so the selection colour reads.
+        // body is drawn solid but for its display opacity, so the selection colour reads.
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity >= solidcraft_viewport::SEE_THROUGH;
+        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
             face_colors,
             opacity,
+            shown,
             closed: body.is_closed(),
             hatch: Default::default(),
             values: None,
@@ -1148,6 +1152,7 @@ fn build_scene(
         let at = sc.meshes.len() - 1;
         if cosmetic_threads
             && thread_budget.available()
+            && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
             && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
         {
@@ -1159,7 +1164,7 @@ fn build_scene(
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: 1.0, width: 1.2, on_top: false });
+            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1168,7 +1173,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 1.6, on_top: false });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false });
                 segments.push((a, b));
             }
         }
@@ -1187,7 +1192,7 @@ fn build_scene(
         }
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines().iter().flat_map(|lines| lines.iter()) {
+    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false });
     }
     for ss in &st.sketches {
@@ -1197,6 +1202,12 @@ fn build_scene(
         }
         for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active });
+        }
+        for wire in &ss.sketch.wires {
+            if let Some(diameter) = wire.ink_diameter {
+                let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+                sc.lines.push(SceneLine { points: wire.pts.clone(), color, alpha: 1.0, width: (diameter * 8.0).clamp(0.5, 1024.0), on_top: false });
+            }
         }
     }
     Ok(sc)
@@ -1607,12 +1618,13 @@ pub(crate) mod sketch_work {
 /// The camera the design's own Home view goes to, when it keeps one (`view.set_home`, #19972).
 /// Without one, Home frames the model from the iso view ([`home_camera`]).
 pub fn home_view(s: &Session) -> Option<Camera> {
-    s.doc.home_view.as_ref().map(crate::cmd::browser::camera_of)
+    // The Home as it was set, turned into the design's frame: every caller animates or sets to it.
+    s.doc.home_view.as_ref().map(|v| crate::cmd::browser::camera_of(v).in_frame(s.doc.view_frame))
 }
 
 /// Camera framing the model (iso view).
 pub fn home_camera(s: &Session) -> Result<Camera> {
-    let mut c = Camera::default();
+    let mut c = Camera { frame: s.doc.view_frame, ..Camera::default() };
     let b = bounds(s)?;
     if !b.is_empty() {
         c.fit(&solidcraft_render::view_bounds(&b));
