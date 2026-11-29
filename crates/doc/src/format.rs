@@ -1568,7 +1568,7 @@ mod tests {
         let mut sketch = Sketch::new();
         // Keep the issue's point ordering and line orientation, using synthetic coordinates.
         for n in 1..=15 {
-            sketch.add_point(Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
         }
         sketch
             .add_curve(
