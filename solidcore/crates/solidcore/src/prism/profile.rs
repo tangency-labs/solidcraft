@@ -830,7 +830,9 @@ impl Loop2 {
     }
 
     /// Its signed area (positive counter-clockwise), the sum of its segments' Green terms, with a
-    /// proved bound on its rounding.
+    /// proved bound on its rounding. Where a segment ends apart from where the next starts (a
+    /// join left open within its tolerance), the gap counts as the straight chord across it, so
+    /// the area does not depend on where the loop lies; a closed loop has no such terms.
     ///
     /// # Errors
     ///
@@ -839,15 +841,22 @@ impl Loop2 {
         let mut value = 0.0;
         let mut bound = 0.0;
         let mut size = 0.0_f64;
-        for s in &self.segs {
-            let (v, b) = s
-                .area_term()
-                .ok_or_else(|| SolidError::invalid_input(OP_AREA, "a malformed segment"))?;
-            value += v;
-            bound += b;
-            size += v.abs();
+        let mut terms = 0;
+        let nexts = self.segs.iter().cycle().skip(1);
+        for (s, next) in self.segs.iter().zip(nexts) {
+            let (end, start) = (s.end(), next.start());
+            let chord = (end != start).then_some(Seg2::Line { a: end, b: start });
+            for t in std::iter::once(s).chain(chord.as_ref()) {
+                let (v, b) = t
+                    .area_term()
+                    .ok_or_else(|| SolidError::invalid_input(OP_AREA, "a malformed segment"))?;
+                value += v;
+                bound += b;
+                size += v.abs();
+                terms += 1;
+            }
         }
-        bound += gamma(self.segs.len() + 1) * size;
+        bound += gamma(terms + 1) * size;
         if !(value.is_finite() && bound.is_finite()) {
             return Err(SolidError::invalid_input(
                 OP_AREA,
@@ -1030,6 +1039,20 @@ pub fn check_regions<'a>(
 /// twice (`same` keys for two of its segments) into loops that pass every point once. Each split
 /// leaves two shorter loops, so the work is bounded by the segment count.
 pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> bool) -> Vec<Loop2> {
+    simple_loops_with_data(
+        segs.into_iter().map(|(key, seg)| (key, seg, ())).collect(),
+        same,
+    )
+    .into_iter()
+    .map(|(lp, _)| lp)
+    .collect()
+}
+
+/// The same construction, carrying data through each segment subsequence.
+pub fn simple_loops_with_data<K: Clone, T: Clone>(
+    segs: Vec<(K, Seg2, T)>,
+    same: impl Fn(&K, &K) -> bool,
+) -> Vec<(Loop2, Vec<T>)> {
     let mut todo = vec![segs];
     let mut out = Vec::new();
     while let Some(segs) = todo.pop() {
@@ -1040,23 +1063,21 @@ pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> boo
                 .find(|(_, b)| same(&a.0, &b.0))
                 .map(|(j, _)| (i, j))
         });
-        match repeat {
-            Some((i, j)) => {
-                // segments i..j close a loop of their own; the rest, from j round to i, another
-                let inner: Vec<(K, Seg2)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
-                let rest: Vec<(K, Seg2)> = segs
-                    .get(j..)
-                    .into_iter()
-                    .flatten()
-                    .chain(segs.get(..i).into_iter().flatten())
-                    .cloned()
-                    .collect();
-                todo.push(inner);
-                todo.push(rest);
-            }
-            None => out.push(Loop2 {
-                segs: segs.into_iter().map(|(_, s)| s).collect(),
-            }),
+        if let Some((i, j)) = repeat {
+            // segments i..j close a loop of their own; the rest, from j round to i, another
+            let inner: Vec<(K, Seg2, T)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
+            let rest: Vec<(K, Seg2, T)> = segs
+                .get(j..)
+                .into_iter()
+                .flatten()
+                .chain(segs.get(..i).into_iter().flatten())
+                .cloned()
+                .collect();
+            todo.push(inner);
+            todo.push(rest);
+        } else {
+            let (segs, data) = segs.into_iter().map(|(_, s, data)| (s, data)).unzip();
+            out.push((Loop2 { segs }, data));
         }
     }
     out

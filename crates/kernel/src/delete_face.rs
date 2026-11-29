@@ -393,6 +393,56 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 /// gap by extending the neighbours. The result's history is over `[body]`.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
+    heal_selection(body, faces).map_err(|e| match &e {
+        KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(e),
+        _ => e,
+    })
+}
+
+/// The planar heal's refusal when its rebuilt faces do not close up.
+const OPEN_GAP: &str = "the neighbouring faces do not close the gap";
+
+/// The refusal for an open gap, naming the faces to add where the selection leaves faces
+/// standing with at most one other face to meet (the last side of a wall whose top, ends and
+/// other side are selected, #23699): nothing can close such a face, but with it in the selection
+/// the rest heals. A face is named only once the heal with it has been tried and works; Delete
+/// Face never takes away a face that was not picked. `None` keeps the plain refusal.
+fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelError> {
+    let rec = crate::native::brep_record(body).ok()?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(&rec, f)).collect();
+    for (f, edges) in face_edges.iter().enumerate() {
+        for e in edges {
+            edge_faces.entry(*e).or_default().push(f);
+        }
+    }
+    let stranded: Vec<usize> = face_edges
+        .iter()
+        .enumerate()
+        .filter(|(f, _)| !del.contains(f))
+        .filter(|(f, edges)| {
+            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
+            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
+            across().any(|g| del.contains(&g)) && met.len() <= 1
+        })
+        .map(|(f, _)| f)
+        .collect();
+    if stranded.is_empty() {
+        return None;
+    }
+    let with: Vec<usize> = del.iter().chain(&stranded).copied().collect();
+    heal_selection(body, &with).ok()?;
+    let points =
+        stranded.iter().map(|&f| crate::surface_untrim::face_point(body, f).map(crate::boundary_network::point_text)).collect::<Result<Vec<_>>>().ok()?;
+    let (which, them) = if points.len() == 1 { ("the face at", "it") } else { ("the faces at", "them") };
+    Some(fail(format!(
+        "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
+        points.join(", ")
+    )))
+}
+
+fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     body.require_brep("Delete Face")?;
     let rec = crate::native::brep_record(body)?;
     let n = rec.faces.len();
@@ -713,7 +763,7 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
         history.sort_by_key(|(fi, _)| *fi);
         let finished = asm.finish().map_err(|e| {
             log::debug!("delete_faces assembly finish failed: {e}");
-            fail("the neighbouring faces do not close the gap")
+            fail(OPEN_GAP)
         })?;
         let healed = crate::assemble::body_with_history(finished, &asm, body, history.into_iter().map(|(_, h)| h).collect())?;
         Ok(confirm_planar_heal(body, &rec, &del, &planes, healed))
@@ -1463,6 +1513,28 @@ mod tests {
         assert!(msg.contains("the neighbouring faces do not close the gap"), "{msg}");
         assert!(!msg.contains("rebuilding the B-rep"), "{msg}");
         assert!(!msg.contains("outer loop"), "{msg}");
+    }
+
+    /// #23699: deleting the top, both ends and one side of a wall standing on a plate leaves the
+    /// wall's other side standing on the plate with nothing to close against. The refusal names
+    /// that face by a point on it, and with it in the selection the wall goes, leaving the plate.
+    #[test]
+    fn a_wall_side_left_standing_is_named_in_the_refusal() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(400.0, 200.0, 40.0)).unwrap();
+        let wall = box_solid(Vec3::new(180.0, 40.0, 40.0), Vec3::new(220.0, 160.0, 120.0)).unwrap();
+        let body = boolean(&plate, &wall, BoolOp::Union).unwrap().unwrap();
+        let top_ends_and_side =
+            [Vec3::new(200.0, 100.0, 120.0), Vec3::new(220.0, 100.0, 80.0), Vec3::new(200.0, 40.0, 80.0), Vec3::new(200.0, 160.0, 80.0)];
+        let picked = picked_faces(&body, &top_ends_and_side);
+        let msg = delete_faces(&body, &picked).unwrap_err().to_string();
+        assert!(msg.contains("the neighbouring faces do not close the gap"), "{msg}");
+        let other_side = picked_faces(&body, &[Vec3::new(180.0, 100.0, 80.0)]);
+        let named = crate::surface_untrim::face_point(&body, other_side[0]).unwrap();
+        assert!((named.x - 180.0).abs() < 1e-6, "{named:?}");
+        assert!(msg.contains(&crate::boundary_network::point_text(named)), "{msg}");
+        let all: Vec<usize> = picked.iter().chain(&other_side).copied().collect();
+        let plate_left = delete_faces(&body, &all).unwrap();
+        assert!((volume(&plate_left) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&plate_left));
     }
 
     /// A plate 40 x 20 x 4 with its corner at (0, 20) rounded r5 (centre (5, 15)), and a pocket

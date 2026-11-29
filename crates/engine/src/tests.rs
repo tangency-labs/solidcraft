@@ -2487,6 +2487,52 @@ fn extrude_auto_operation() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 15.0 - 100.0 * 8.0) < 1e-6);
 }
 
+/// Owner report 2026-11-28: dragging an extrude's distance in a design of thousands of bodies took
+/// about a second an update, as `auto` classified its probes against every body. Only bodies
+/// whose exact box holds a probe are asked now: a handful of point tests an update, whatever
+/// the number of bodies, and the same operation as before.
+#[test]
+fn extrude_auto_operation_asks_only_the_bodies_at_its_probes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Target"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "body_name": "Cell"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Cell"], "dir1": [1, 0, 0], "count1": 50, "spacing1": 4, "dir2": [0, 1, 0], "count2": 50, "spacing2": 4}),
+    );
+    let bodies = s.model.state().bodies.len();
+    assert!(bodies > 2000, "{bodies} bodies");
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    // The answers of a design holding the target alone, where nothing was ever culled.
+    let mut alone = Session::default();
+    run(&mut alone, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Target"}));
+    let mut asked = Vec::new();
+    for d in [-40.0, -19.0, -5.0, -0.05, 0.05, 1.0, 5.0, 30.0, 80.0] {
+        for direction in ["positive", "negative", "symmetric"] {
+            let p = json!({"face": [20, 15, 20], "distance": d, "direction": direction});
+            // The Extrude window names every shown body as a participant.
+            let mut named = p.clone();
+            named["participants"] = json!(names);
+            for p in [&p, &named] {
+                let before = crate::cmd::auto_operation_point_tests();
+                let op = auto_operation(&s, p).unwrap();
+                asked.push(crate::cmd::auto_operation_point_tests() - before);
+                assert_eq!(
+                    op,
+                    auto_operation(&alone, &json!({"face": [20, 15, 20], "distance": d, "direction": direction})).unwrap(),
+                    "{d} {direction}"
+                );
+            }
+        }
+    }
+    // Two probes a side, each in the target alone.
+    assert!(asked.iter().all(|&n| n <= 4), "point tests an update: {asked:?}");
+    // A cell of the grid is still found: pushed into one, the extrude cuts it.
+    assert_eq!(auto_operation(&s, &json!({"face": [141, 41, 2], "distance": -1})).unwrap(), Some("cut"));
+    assert_eq!(auto_operation(&s, &json!({"face": [141, 41, 2], "distance": 1})).unwrap(), Some("join"));
+}
+
 /// #467: the automatic operation is decided where the extrude starts. A profile on a plate's top
 /// going down cuts; started From Object at the plate's bottom (or 15 mm lower by a start offset)
 /// the same distance goes out of it, and joins.
@@ -8566,29 +8612,27 @@ fn block_with_a_square_notch() -> Session {
     s
 }
 
-/// #18545: the top loop of a block with a 4.8 mm square notch in an edge, chamfered 4 and 2 mm,
-/// failed inside the blend (status 1001): the notch's side walls are 2.4 mm long, too short for
-/// the 4 mm side. It is refused naming the largest scale of the two distances that builds
-/// (2.4 / 4 less one step, 0.599); that scale builds, and 2 by 1 mm builds as before.
+/// #18545, #22797: the top loop of a block with a 4.8 mm square notch in an edge, chamfered `a`
+/// across the top and `b` down the walls. The notch's side edges are 2.4 mm long; #18545 refused
+/// a chamfer wider than them (it had failed inside the blend, status 1001), and #22797 builds it:
+/// in plan each side edge's chamfer is a parallelogram between the parallel mitres from the
+/// notch's mouth and inner corners. At depth `d <= b` every chamfer plane has moved in by
+/// `t = a (1 - d / b)`, so the section is the top's outline offset by `t` with sharp corners,
+/// `A(t) = (60 - 2t)(40 - 2t) - 2.4 (4.8 + 2t)`, and the notch (12.5 deep) is deeper than `b`:
+/// `V = 59856 - b (102.4 a - 4 a^2 / 3)`, 59656.5333 at 2 by 1 and 59079 + 7/15 at 4 by 2.
 #[test]
-fn an_unequal_chamfer_too_large_for_a_notch_names_the_scale_that_fits() {
+fn an_unequal_chamfer_wider_than_a_notch_s_side_edges_builds() {
     let edges =
         json!([[30, -10, 25], [-30, 10, 25], [-15, -20, 25], [16.2, 20, 25], [-16.2, 20, 25], [2.4, 18.8, 25], [-2.4, 18.8, 25], [0, 17.6, 25]]);
-    let chamfer = |d1: f64, d2: f64| {
+    for (a, b) in [(2.0_f64, 1.0_f64), (4.0, 2.0)] {
         let mut s = block_with_a_square_notch();
-        s.execute("solid.chamfer", &json!({"edges": edges, "distance": d1, "distance2": d2, "body": "Base"})).map(|_| ()).map_err(|e| e.to_string())
-    };
-    assert_eq!(chamfer(2.0, 1.0), Ok(()));
-    let e = chamfer(4.0, 2.0).unwrap_err();
-    assert!(!e.contains("1001"), "{e}");
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
-    let scale: f64 = e
-        .split_once("the largest that fits is ")
-        .and_then(|(_, rest)| rest.split_once(" times the distances given"))
-        .and_then(|(n, _)| n.parse().ok())
-        .unwrap_or_else(|| panic!("no scale named: {e}"));
-    assert!((scale - 0.599).abs() < 1e-9, "{e}");
-    assert_eq!(chamfer(4.0 * scale, 2.0 * scale), Ok(()), "the scale named builds");
+        if let Err(e) = s.execute("solid.chamfer", &json!({"edges": edges, "distance": a, "distance2": b, "body": "Base"})) {
+            panic!("{a} x {b}: {e}");
+        }
+        let want = 59856.0 - b * (102.4 * a - 4.0 * a * a / 3.0);
+        let v = volume(&mut s);
+        assert!((v - want).abs() <= 1e-6 * want, "{a} x {b}: {v} vs {want}");
+    }
 }
 
 /// #19691: a 1 mm extrusion of a closed spline with a 0.48 mm notch in its top rim 0.0001 mm

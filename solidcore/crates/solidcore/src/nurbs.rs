@@ -39,7 +39,6 @@ pub mod network;
 pub mod nurbs_crv;
 pub mod nurbs_srf;
 pub mod spiral;
-pub mod spline_space;
 pub mod srf_adv;
 pub mod srf_basic;
 pub mod srf_common;

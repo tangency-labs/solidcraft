@@ -7,7 +7,7 @@
 //!
 //! Upstream: none (not upstream; solidcore-native). Moved from SolidCraft's
 //! `crates/kernel/src/network.rs` with its results (#23840): the method below is that
-//! construction's, on the kernel's spline space ([`super::spline_space`]).
+//! construction's, on the kernel's spline space ([`crate::geom::spline_space`]).
 //!
 //! | Rust                 | Upstream |
 //! |----------------------|----------|
@@ -69,16 +69,34 @@
 //! evaluation is checked, and nothing here panics. No recursion.
 
 use crate::error::{Result, SolidError};
-use crate::math::Vec3;
+use crate::geom::spline_space::{embed, Cond, Interpolant, Linear, Monotone, Space};
+use crate::math::{det, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::CPoint;
-use crate::nurbs::spline_space::{embed, gt, hold, Cond, Interpolant, Linear, Monotone, Space};
 use crate::nurbs::srf_basic::Surface;
 use crate::query::api_queries::point_distance;
 
 pub mod sources;
 
 const OP: &str = "nurbs::network";
+
+/// `x` held within `[lo, hi]`, a NaN left one, as `f64::clamp` does. An if-chain, not
+/// `f64::clamp`: the panic-site check reads named bounds as unproven.
+#[allow(clippy::manual_clamp)]
+fn hold(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Whether `a > b` (false where either is NaN).
+fn gt(a: f64, b: f64) -> bool {
+    matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
+}
 
 /// Most curves in one direction of a network.
 pub const MAX_NETWORK_CURVES: usize = 32;
@@ -2055,11 +2073,8 @@ fn end_conditions(
             if !gt(len, 0.0) {
                 return refuse(NetworkRefusal::NoDirection { v: vl, u: ul });
             }
-            if d1.dot(frame.n).abs() > TANGENT_TOL.sin() * len {
-                let degrees = (d1.dot(frame.n).abs() / len)
-                    .clamp(0.0, 1.0)
-                    .asin()
-                    .to_degrees();
+            if d1.dot(frame.n).abs() > det::sin(TANGENT_TOL) * len {
+                let degrees = det::asin((d1.dot(frame.n).abs() / len).clamp(0.0, 1.0)).to_degrees();
                 return refuse(NetworkRefusal::LeavesFace {
                     v: vl,
                     u: ul,
@@ -2069,7 +2084,7 @@ fn end_conditions(
             }
             let a = d1.dot(frame.b);
             let outward = if end == 0 { a } else { -a };
-            if outward <= TANGENT_TOL.sin() * len {
+            if outward <= det::sin(TANGENT_TOL) * len {
                 return refuse(NetworkRefusal::TurnsBack { v: vl, u: ul });
             }
             let c = d1.dot(frame.t);
@@ -2541,7 +2556,12 @@ mod tests {
         // A plane z = 0.3x + 0.2y + 1 bounded by two arcs bulging out and two lines.
         let on = |x: f64, y: f64| v(x, y, 0.3 * x + 0.2 * y + 1.0);
         let arc = |y: f64, sign: f64| {
-            move |t: f64| on(10.0 * t, y + sign * 2.0 * (std::f64::consts::PI * t).sin())
+            move |t: f64| {
+                on(
+                    10.0 * t,
+                    y + sign * 2.0 * det::sin(std::f64::consts::PI * t),
+                )
+            }
         };
         let s = built(
             vec![curve(arc(0.0, -1.0)), curve(arc(8.0, 1.0))],
@@ -2609,8 +2629,8 @@ mod tests {
         let r = 10.0;
         let arc = move |t: f64| {
             v(
-                r * (std::f64::consts::FRAC_PI_2 * t).cos(),
-                r * (std::f64::consts::FRAC_PI_2 * t).sin(),
+                r * det::cos(std::f64::consts::FRAC_PI_2 * t),
+                r * det::sin(std::f64::consts::FRAC_PI_2 * t),
                 0.0,
             )
         };
@@ -2723,8 +2743,8 @@ mod tests {
         let arc = |z: f64, r: f64| {
             move |t: f64| {
                 v(
-                    r * (std::f64::consts::PI * t).cos(),
-                    r * (std::f64::consts::PI * t).sin(),
+                    r * det::cos(std::f64::consts::PI * t),
+                    r * det::sin(std::f64::consts::PI * t),
                     z,
                 )
             }
@@ -2758,8 +2778,8 @@ mod tests {
         let (a, b, c) = (v(30.0, 0.0, 0.0), v(0.0, 30.0, 0.0), v(30.0, 15.0, 50.0));
         let arc = |t: f64| {
             v(
-                30.0 * (std::f64::consts::FRAC_PI_2 * t).cos(),
-                30.0 * (std::f64::consts::FRAC_PI_2 * t).sin(),
+                30.0 * det::cos(std::f64::consts::FRAC_PI_2 * t),
+                30.0 * det::sin(std::f64::consts::FRAC_PI_2 * t),
                 0.0,
             )
         };
@@ -2896,7 +2916,7 @@ mod tests {
         for k in 0..=10 {
             let u = f64::from(k) / 10.0;
             let (d1, _) = deriv_v(&s, u, 1e-5);
-            let angle = (d1.z / d1.length()).asin().to_degrees().abs();
+            let angle = det::asin(d1.z / d1.length()).to_degrees().abs();
             assert!(
                 angle < 1e-3 && d1.y > 0.0,
                 "u = {u}: leaves the plane at {angle}°"
@@ -2916,7 +2936,7 @@ mod tests {
         let curvature = |s: &Surface, u: f64| {
             let (d1, d2) = deriv_v(s, u, 1e-4);
             // Curvature of the v-curve: |d1 × d2| / |d1|³.
-            d1.cross(d2).length() / d1.length().powi(3)
+            d1.cross(d2).length() / det::powi(d1.length(), 3)
         };
         let g2 = cyl(Continuity::G2);
         for k in 0..=4 {
@@ -2947,14 +2967,14 @@ mod tests {
         let side = |x: f64| {
             move |t: f64| {
                 let a = -std::f64::consts::FRAC_PI_2 + t * 0.927_295_218_001_612_2;
-                v(x, 12.5 * a.cos(), 12.5 + 12.5 * a.sin())
+                v(x, 12.5 * det::cos(a), 12.5 + 12.5 * det::sin(a))
             }
         };
         let far = line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
         let s = built(vec![edge(), far], vec![curve(side(0.0)), curve(side(10.0))]);
         for k in 0..=10 {
             let (d1, _) = deriv_v(&s, f64::from(k) / 10.0, 1e-5);
-            let angle = (d1.z / d1.length()).asin().to_degrees().abs();
+            let angle = det::asin(d1.z / d1.length()).to_degrees().abs();
             assert!(angle < 0.01, "leaves the plane at {angle}°");
         }
         let far = line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
@@ -2984,9 +3004,7 @@ mod tests {
         let su = (at(u + h, w) - at(u - h, w)) / (2.0 * h);
         let sv = (at(u, w + h) - at(u, w - h)) / (2.0 * h);
         let m = su.cross(sv);
-        (m.cross(n).length() / (m.length() * n.length()))
-            .asin()
-            .to_degrees()
+        det::asin(m.cross(n).length() / (m.length() * n.length())).to_degrees()
     }
 
     /// The first u-curve and the first v-curve both G1 (#23840), the network the square
@@ -3002,7 +3020,7 @@ mod tests {
             form: [0.0; 3],
         });
         let saddle = Given(move |at: Vec3| {
-            let norm = (1.0 + (c * at.y).powi(2)).sqrt();
+            let norm = (1.0 + det::powi(c * at.y, 2)).sqrt();
             FaceFrame {
                 normal: v(-c * at.y, 0.0, 1.0) / norm,
                 outward: v(1.0, 0.0, c * at.y) / norm,
@@ -3071,7 +3089,7 @@ mod tests {
         ));
         assert!(!matches!(network_surface(vec![], vec![], TOL), Ok(Ok(_))));
         let circle = curve(|t: f64| {
-            let p = v((6.3 * t).cos(), (6.3 * t).sin(), 0.0);
+            let p = v(det::cos(6.3 * t), det::sin(6.3 * t), 0.0);
             if t >= 1.0 {
                 v(1.0, 0.0, 0.0)
             } else {
@@ -3099,7 +3117,7 @@ mod tests {
         );
         assert!(!matches!(nan, Ok(Ok(_))));
         // A parabola crossing a line twice.
-        let wave = curve(|t: f64| v(10.0 * t, 4.0 * (2.0 * t - 1.0).powi(2) - 1.0, 0.0));
+        let wave = curve(|t: f64| v(10.0 * t, 4.0 * det::powi(2.0 * t - 1.0, 2) - 1.0, 0.0));
         let twice = refused(
             vec![
                 l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
