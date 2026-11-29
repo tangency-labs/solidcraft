@@ -300,7 +300,7 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let loops = sketch.closed_loops(&through);
     let model = !s.sheet_sketching();
     let params_before: Vec<String> = s.doc.params.iter().map(|param| param.name.clone()).collect();
-    let ((polygon, mut removed, detached), info) = edit(s, p, EDIT, true, |sk, doc| {
+    let ((polygon, mut removed, detached, settled), info) = edit(s, p, EDIT, true, |sk, doc| {
         let index = sk.polygons.iter().position(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
         // Remove the record before its old outline so ordinary deletion does not retire it.
         let old = sk.polygons.remove(index);
@@ -395,11 +395,13 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(EDIT, misshapen_refusal(sk, &loops, &broken)));
             }
         }
+        // The loops as the edit leaves them, for the check after the store's own solve.
+        let settled: Vec<ClosedLoop> = loops.iter().map(|l| l.retraced(sk).unwrap_or_else(|| l.clone())).collect();
         sk.polygons.insert(index.min(sk.polygons.len()), polygon.clone());
         if model {
             doc.prune_model_params();
         }
-        Ok((polygon, removed, detached))
+        Ok((polygon, removed, detached, settled))
     })?;
     // Relations a person put on the sides or corners can hold the polygon turned as it was (a
     // side made horizontal): the solve then turns it back, and the edit did not do what it says.
@@ -407,10 +409,10 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if stored.polygons.iter().find(|record| record.id == polygon.id).and_then(|record| record.turned_as_recorded(stored, 1e-6)) == Some(false) {
         return Err(bad(EDIT, "other relations on the polygon's sides or corners hold it turned as it was: remove them to turn it"));
     }
-    // Nor may the solve after the edit leave a loop it moved folded, collapsed or turned over.
-    let broken = misshapen(stored, &loops);
+    // Nor may the solve after the edit fold, collapse or turn over a loop the edit placed.
+    let broken = misshapen(stored, &settled);
     if !broken.is_empty() {
-        return Err(bad(EDIT, misshapen_refusal(stored, &loops, &broken)));
+        return Err(bad(EDIT, misshapen_refusal(stored, &settled, &broken)));
     }
     // A parameter only a removed dimension used goes with it, as `sketch.delete` does.
     if model && !removed.dimensions.is_empty() {

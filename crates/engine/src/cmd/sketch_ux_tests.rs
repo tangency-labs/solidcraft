@@ -1278,6 +1278,44 @@ fn polygon_edit_turns_a_polygon_on_its_side_at_every_rotation() {
     assert!(bad.is_empty(), "{} edits left the other polygon out of place: {bad:?}", bad.len());
 }
 
+/// The stepped turn keeps the design's history and parameters as a plain edit does: a hexagon
+/// whose inner radius is the parameter r (centred on the origin), with another on its side, is
+/// set to rotation 1.1; undo puts the design back exactly, redo turns it again, and r from 10 to
+/// 12 then scales both about the origin. Expected from the geometry: the other hexagon's corners
+/// are the drawn ones turned by 1.1 less the rotation drawn, and scaled by 12 / 10, its centre
+/// likewise; its area that of a regular hexagon of inner radius 12, 6 * 12^2 * tan(pi / 6) =
+/// 2 sqrt 3 * 144.
+#[test]
+fn polygon_edit_on_a_parameter_sized_polygon_keeps_undo_and_the_parameter() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    let out = run(&mut s, "sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": "r", "sides": 6}));
+    let a = out["created"]["polygons"][0].as_str().unwrap().to_string();
+    let (_, b) = polygon_on_side(&mut s, &out, 6);
+    let drawn = polygon_corner_points(&s, &b);
+    // The edit sets the rotation; the polygon turns by the change from the one it was drawn with.
+    let turn = 1.1 - sketch(&s).polygons.iter().find(|p| p.id == a).unwrap().rotation;
+    let mean = |c: &[solidcore_record::Vec2]| c.iter().fold(v(0.0, 0.0), |acc, &p| acc + p) * (1.0 / c.len() as f64);
+    let before = s.doc.to_json();
+    let reply = run(&mut s, "sketch.polygon.edit", json!({"polygon": a, "rotation": 1.1}));
+    assert_eq!(reply["sketch"]["solved"], true, "{reply}");
+    assert!(turned_with(&s, &b, &drawn, turn), "{:?}", polygon_corner_points(&s, &b));
+    let after = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "undo puts the design back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after, "redo turns it again");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    let corners = polygon_corner_points(&s, &b);
+    let scaled: Vec<_> = drawn.iter().map(|&p| p * 1.2).collect();
+    assert!(turned_with(&s, &b, &scaled, turn), "the other hexagon follows the size: {corners:?}");
+    let area = twice_signed_area(&corners) / 2.0;
+    let expected = 2.0 * 3f64.sqrt() * 144.0;
+    assert!((area - expected).abs() < 1e-6 * expected, "{area} against {expected}");
+    let centre = mean(&corners);
+    assert!(centre.dist(turned(mean(&drawn), turn) * 1.2) < 1e-6, "{centre:?}");
+}
+
 /// Three hexagons in a row, each sharing a side with the next: turning the first turns the
 /// whole row round its centre, and each keeps its area and orientation.
 #[test]
@@ -1348,6 +1386,44 @@ fn polygon_edit_keeps_a_polygon_sharing_a_corner_regular() {
         }
     }
     assert!(bad.is_empty(), "{} edits left the polygon on the corner out of shape: {bad:?}", bad.len());
+}
+
+/// A loop the turn reshapes as drawn is no fold: two lines from a fixed point to the hexagon's
+/// corners 0 and 2 bound a loop with its sides 0 and 1 that turns over as the hexagon turns (its
+/// signed area 43.3 drawn, -205.7 turned by 1), which is what the drawing says. The edit goes
+/// through: the corners where the turn puts them, 10 (cos (t + i pi / 3), sin (t + i pi / 3)),
+/// the fixed point where it was and the lines still on it and on the corners.
+#[test]
+fn polygon_edit_lets_lines_to_its_corners_turn_over_with_it() {
+    for rotation in [1.0, 3.0] {
+        let mut s = new_sketch();
+        let (_, a) = hexagon(&mut s);
+        let corner = polygon_corner_points(&s, &a);
+        run(&mut s, "sketch.line", json!({"points":[[30,0],[corner[0].x,corner[0].y]],"connect":true}));
+        run(&mut s, "sketch.line", json!({"points":[[30,0],[corner[2].x,corner[2].y]],"connect":true}));
+        let sk = sketch(&s);
+        let spoke = |sk: &Sketch, i: usize| {
+            let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curves.len() - 2 + i].kind else { panic!("a line") };
+            (sk.points[a].pos, sk.points[b].pos, sk.points[a].id.clone())
+        };
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [spoke(&sk, 0).2]}));
+        let reply = s.execute("sketch.polygon.edit", &json!({"polygon": a, "rotation": rotation}));
+        let reply = reply.unwrap_or_else(|e| panic!("turned by {rotation}: {e}"));
+        assert_eq!(reply["sketch"]["solved"], true, "{reply}");
+        let now = polygon_corner_points(&s, &a);
+        let expected: Vec<[f64; 2]> = (0..6)
+            .map(|i| {
+                let angle = rotation + i as f64 * std::f64::consts::PI / 3.0;
+                [10.0 * angle.cos(), 10.0 * angle.sin()]
+            })
+            .collect();
+        assert_corners(&now, &expected, "the turned hexagon");
+        let sk = sketch(&s);
+        for (i, at) in [(0, now[0]), (1, now[2])] {
+            let (from, to, _) = spoke(&sk, i);
+            assert!(from.dist(v(30.0, 0.0)) < 1e-9 && to.dist(at) < 1e-9, "line {i} from {from:?} to {to:?}");
+        }
+    }
 }
 
 /// Where no placement keeps every profile joined to the edited polygon, the edit is refused,

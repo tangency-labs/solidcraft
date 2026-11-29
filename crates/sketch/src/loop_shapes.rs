@@ -203,22 +203,30 @@ impl ClosedLoop {
     }
 
     /// How `sk` (the sketch the loop was traced in, after a solve; the same point and curve ids)
-    /// breaks the loop, if it does: it bounds no area, runs the other way round, has two corners
-    /// on one point that were apart, or has two sides that cross that did not. `None` also when
-    /// the loop's curves are no longer all there.
+    /// breaks the loop, if it does: it bounds no area, has two corners on one point that were
+    /// apart, runs the other way round, or has two sides that cross that did not. `None` also
+    /// when the loop's curves are no longer all there. A turn-over or a crossing can be what the
+    /// drawing says (lines from a turned polygon's corners to a fixed point): a solve that leaves
+    /// one is worth solving again in steps, not refusing; see [`ClosedLoop::degenerate`].
     pub fn misshapen(&self, sk: &Sketch) -> Option<Misshapen> {
-        let joined = |p: usize, q: usize| p == q || sk.point(p).zip(sk.point(q)).is_some_and(|(a, b)| a.dist(b) <= SAME_POINT * self.shape.size);
-        let pieces = self.pieces(sk, &joined)?;
-        let now = Self::shape(sk, &pieces)?;
+        self.breaks(sk, true)
+    }
+
+    /// Whether `sk` leaves the loop degenerate: bounding no area, or with two corners that were
+    /// apart on one point. No continuous change of a drawing does that unless the drawing itself
+    /// says so (a polygon whose centre is fixed where its corner is pulled).
+    pub fn degenerate(&self, sk: &Sketch) -> Option<Misshapen> {
+        self.breaks(sk, false)
+    }
+
+    fn breaks(&self, sk: &Sketch, reshaped: bool) -> Option<Misshapen> {
+        let (pieces, now) = self.now(sk)?;
         let was = &self.shape;
         let tol = SAME_POINT * was.size;
         if now.area.abs() <= tol * was.size {
             return Some(Misshapen::Collapsed);
         }
-        if now.area.signum() != was.area.signum() {
-            return Some(Misshapen::TurnedOver);
-        }
-        if now.corners.len() <= MAX_PAIRWISE {
+        if now.corners.len() <= MAX_PAIRWISE && pieces.len() == was.corners.len() {
             for (i, (a, p)) in was.corners.iter().zip(&now.corners).enumerate() {
                 for (b, q) in was.corners.iter().zip(&now.corners).skip(i + 1) {
                     if a.dist(*b) > tol && p.dist(*q) <= tol {
@@ -227,7 +235,27 @@ impl ClosedLoop {
                 }
             }
         }
+        if !reshaped {
+            return None;
+        }
+        if now.area.signum() != was.area.signum() {
+            return Some(Misshapen::TurnedOver);
+        }
         (was.simple && !now.simple).then_some(Misshapen::Crossed)
+    }
+
+    /// The loop's pieces and shape in `sk`.
+    fn now(&self, sk: &Sketch) -> Option<(Vec<Piece>, LoopShape)> {
+        let joined = |p: usize, q: usize| p == q || sk.point(p).zip(sk.point(q)).is_some_and(|(a, b)| a.dist(b) <= SAME_POINT * self.shape.size);
+        let pieces = self.pieces(sk, &joined)?;
+        let now = Self::shape(sk, &pieces)?;
+        Some((pieces, now))
+    }
+
+    /// The loop with its shape as `sk` has it (`None` when its curves are no longer a loop).
+    pub fn retraced(&self, sk: &Sketch) -> Option<ClosedLoop> {
+        let (_, shape) = self.now(sk)?;
+        Some(ClosedLoop { shape, ..self.clone() })
     }
 
     /// Whether a point of one of the loop's curves in `sk` is one `moves` says moves.
@@ -472,7 +500,8 @@ const TURN_SOLVES: usize = 200;
 /// them follows them instead of being pulled across to another solution. `sk` has the moved
 /// points at their ends and everything else where it is solved; `loops` are its closed loops
 /// where it is solved ([`Sketch::closed_loops`]). A step that fails, or that leaves one of
-/// `loops` through a point it moves misshapen ([`ClosedLoop::misshapen`]), is halved. Before the
+/// `loops` through a point it moves misshapen from the last step ([`ClosedLoop::misshapen`]), is
+/// halved; at the finest step only a degenerate loop ([`ClosedLoop::degenerate`]) fails it. Before the
 /// last step, relations among held geometry alone are not solved: they move nothing else, and
 /// partway along a turn one that holds where the turn starts and ends need not hold (a side kept
 /// horizontal, a count of sides changing). The last step solves them all.
@@ -500,7 +529,20 @@ pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[C
     // The loops a walk can break: those through a point that moves.
     let free = |p: usize| !is_held(p);
     let watched: Vec<usize> = (0..loops.len()).filter(|&i| loops.get(i).is_some_and(|l| l.moves(sk, &free))).collect();
-    let broken = |at: &Sketch| -> Vec<(usize, Misshapen)> { watched.iter().filter_map(|&i| Some((i, loops.get(i)?.misshapen(at)?))).collect() };
+    // Each step is judged against the last one's shapes. A step may not leave a loop degenerate;
+    // one that turns a loop over or crosses its sides is halved, and accepted at the finest step:
+    // solved from a solution that close, it is the drawing following the turn (lines from the
+    // polygon's corners to a fixed point swinging across it), not a jump to another solution.
+    let mut was: Vec<ClosedLoop> = loops.to_vec();
+    let broken = |was: &[ClosedLoop], at: &Sketch, finest: bool| -> Vec<(usize, Misshapen)> {
+        watched
+            .iter()
+            .filter_map(|&i| {
+                let l = was.get(i)?;
+                Some((i, if finest { l.degenerate(at)? } else { l.misshapen(at)? }))
+            })
+            .collect()
+    };
     let mut partway = sk.clone();
     for c in &mut partway.constraints {
         let (points, curves) = c.kind.indices();
@@ -537,9 +579,14 @@ pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[C
         let end = next == TURN_STEPS;
         let mut step = place(if end { sk } else { &partway }, next as f64 / TURN_STEPS as f64, &solved);
         let report = solve_with(&mut step, hold, Some(&solved), Analysis::StatusOnly, None);
-        let bad = broken(&step);
+        let bad = broken(&was, &step, h == 1);
         if report.keeps_orientation() && bad.is_empty() {
             solved = step.points.iter().map(|p| p.pos).collect();
+            for &i in &watched {
+                if let (Some(l), Some(now)) = (was.get_mut(i), loops.get(i).and_then(|l| l.retraced(&step))) {
+                    *l = now;
+                }
+            }
             t = next;
             h = (2 * h).min(TURN_MAX_STEP);
             if end {
