@@ -6333,7 +6333,9 @@ fn a_round_along_a_whole_circle_builds_alike_on_both_ends_of_a_mirrored_ring() {
 /// hole's wall meet at 45 degrees (normals (0, -1, 0) and (-1, 1, 0) / sqrt 2), square to the
 /// plane z = 50 the rim's piece is symmetric about: the round's section there is the ball's
 /// circle in that plane, its centre r / sin(22.5 deg) from P along the wedge's bisector, so the
-/// round lies r / sin(22.5 deg) - r = 2.42 from P along it.
+/// round lies r / sin(22.5 deg) - r = 2.42 from P along it. A round between a plane and a
+/// cylinder at any angle is an exact class (docs/generic-blend.md section 4: its spine a conic,
+/// here the ellipse where the offsets meet), so both round faces are exact rounds.
 #[test]
 fn a_round_on_a_hole_s_rim_ending_on_a_chamfer_face_at_both_ends_builds() {
     use solidcore_ops::boolean::boolean;
@@ -6403,14 +6405,14 @@ fn a_round_on_a_hole_s_rim_ending_on_a_chamfer_face_at_both_ends_builds() {
         b.classify_point(along(2.0 * reach)).unwrap(),
         PointClass::Inside
     );
-    // the two rim pieces' rounds, each a rolling-ball round kept as its definition
+    // the two rim pieces' rounds, each an exact round between the plane and the cylinder
     let (_, made) = kernel_copy(&b);
     let rounds = made
         .face_list()
         .iter()
         .filter(|&&f| {
             let surface = made.face(f).unwrap().surface.as_ref().unwrap();
-            matches!(surface.procedural_blend(), Some(BlendRef::Procedural(_)))
+            matches!(surface.procedural_blend(), Some(BlendRef::Exact { .. }))
         })
         .count();
     assert_eq!(rounds, 2);

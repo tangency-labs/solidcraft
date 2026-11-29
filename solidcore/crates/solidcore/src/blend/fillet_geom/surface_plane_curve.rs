@@ -342,8 +342,18 @@ pub fn surface_plane_curve(
     // the curve is held to a tenth of `tol` of the exact one: a blend by its definition
     // whose net's bound is within that evaluates as its net (#2510)
     let _scope = NetScope::within(k, 0.1 * tol);
-    // the plane: O + u Pu + v Pv
-    let (origin, plane_u, plane_v) = first_derivs(k, plane, Point2::new(0.0, 0.0))?;
+    // the plane: O + (u - u0) Pu + (v - v0) Pv, read at (u0, v0), its domain's point nearest
+    // (0, 0) ((0, 0) itself where the domain holds it). A plane's domain need not hold (0, 0)
+    // (a chamfer's plane over [40, 120] x [0, 42]), and the plane is evaluated as itself only
+    // over its domain: read at (0, 0), O was its point at the domain's edge, and every uv on
+    // the plane came out shifted by that edge's parameters.
+    let plane_dom = plane.natural_uv_domain_with_nurb(k)?;
+    let nearest = |lo: f64, hi: f64| 0.0_f64.max(lo).min(hi);
+    let base = Point2::new(
+        nearest(plane_dom.min().x, plane_dom.max().x),
+        nearest(plane_dom.min().y, plane_dom.max().y),
+    );
+    let (origin, plane_u, plane_v) = first_derivs(k, plane, base)?;
     let normal = plane_u.cross(plane_v).unitize()?;
     let (g11, g12, g22) = (
         plane_u.dot(plane_u),
@@ -576,7 +586,11 @@ pub fn surface_plane_curve(
                 Vec3::new(a.uv.x, a.uv.y, 0.0),
                 Vec3::new(b.uv.x, b.uv.y, 0.0),
             );
-            let (pa, pb) = (tr.plane_uv(a.x - origin), tr.plane_uv(b.x - origin));
+            let corner = Vec3::new(base.x, base.y, 0.0);
+            let (pa, pb) = (
+                corner + tr.plane_uv(a.x - origin),
+                corner + tr.plane_uv(b.x - origin),
+            );
             if j == 0 {
                 cp3.push(a.x);
                 cp_uv.push(ua);
@@ -991,6 +1005,46 @@ mod tests {
         // an end off the plane is still off it
         let off = [ends[0], Point3::new(0.0, 3.0, 1.0e-3)];
         assert!(!ends_on_both(&k, [&floor, &wall], off, 4.0e-5).unwrap());
+    }
+
+    /// The curve's uv on a plane whose domain does not hold (0, 0) (tangency-labs/solidcore#3441:
+    /// a chamfer's plane over [40, 120] x [0, 42]). The plane `z = 0` is `P(u, v) = (u, v, 0)`
+    /// over [40, 120] x [0, 40], cut by the wall `x = 60` from (60, 10, 0) to (60, 30, 0): the
+    /// crossing is the line `u = 60` on it, so its uv there runs from (60, 10) to (60, 30), and
+    /// every point of it is the curve's point on the plane.
+    #[test]
+    fn a_crossing_s_uv_on_a_plane_whose_domain_misses_the_origin_is_its_own() {
+        let k = Kernel::new(&KernelOptions::default());
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(40.0, 0.0, 120.0, 40.0),
+        ));
+        let wall = Surface::from(Plane::new(
+            Point3::new(60.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0),
+        ));
+        let (start, end) = (Point3::new(60.0, 10.0, 0.0), Point3::new(60.0, 30.0, 0.0));
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &wall, &floor, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.uv_plane.natural_interval();
+        for (t, want) in [(ivl.min(), (60.0, 10.0)), (ivl.max(), (60.0, 30.0))] {
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            assert!((uv.x - want.0).abs() <= 0.1 * tol, "{uv:?}");
+            assert!((uv.y - want.1).abs() <= 0.1 * tol, "{uv:?}");
+        }
+        for i in 0..=10 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 10.0;
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            let on = floor.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!(on.distance(p) <= 0.1 * tol, "{i}: {on:?} {p:?}");
+        }
     }
 
     /// An end off the plane: a typed blend failure that keeps the bare `Upstream`'s status
