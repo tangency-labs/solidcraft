@@ -2677,7 +2677,12 @@ impl PlaneRail {
 /// along both (a concave corner, whose rails cross behind the vertex, or rails that run on
 /// into each other, as round a rim split into arcs) the guess is the midpoint of the rails'
 /// points at the vertex, which those rails meet at or next to.
-fn rails_crossing(rails: [RailAtVertex; 2]) -> Point3 {
+///
+/// `ahead` false (#13710, two chamfers of setbacks): every crossing is taken, the one nearest
+/// that midpoint. A setback rail is its edge's line moved into the face, and at a reflex
+/// corner of the face (the mitre running on past the vertex) the crossing on the face lies
+/// behind the vertex along both; two lines cross once, so nothing is to be told apart.
+fn rails_crossing(rails: [RailAtVertex; 2], ahead: bool) -> Point3 {
     let [r0, r1] = rails;
     let at_vertex = |r: RailAtVertex| r.point + r.binormal * r.offset;
     let mid = (at_vertex(r0) + at_vertex(r1)) * 0.5;
@@ -2709,8 +2714,8 @@ fn rails_crossing(rails: [RailAtVertex; 2]) -> Point3 {
         .filter(|x| {
             x.x.is_finite()
                 && x.y.is_finite()
-                && (*x - p0.q).dot(p0.leaving) > 0.0
-                && (*x - p1.q).dot(p1.leaving) > 0.0
+                && (!ahead
+                    || ((*x - p0.q).dot(p0.leaving) > 0.0 && (*x - p1.q).dot(p1.leaving) > 0.0))
         })
         .min_by(|a, b| a.distance(m).total_cmp(&b.distance(m)));
     match best {
@@ -2778,12 +2783,12 @@ fn plane_rail_crossings(a: PlaneRail, b: PlaneRail) -> [Option<Point2>; 2] {
 /// the side face, read from that face's offset surface and taken within the common face. A
 /// chamfer of setbacks (#13710), whose offsets stand at 0, is offset by its setback along
 /// the face, towards the side its station's foot takes (`setback_tangent` against the other
-/// support's oriented normal): the guess wherever a blend at the vertex is one, since its
-/// rail-rail rows also hold at the crossing of the rails' mirrors across their edges.
+/// support's oriented normal); where both blends are such chamfers, every crossing of their
+/// lines is taken, not only one ahead of the vertex ([`rails_crossing`]). `None` where a
+/// chamfer of setbacks' side is decided by nothing at the vertex (its supports tangent
+/// there): the caller keeps its midpoint guess.
 ///
 /// # Errors
-/// `SetbackFootMirrored` for a chamfer of setbacks whose side nothing decides at the vertex
-/// (its supports tangent there), as its station refuses such a foot.
 /// A [`BlendFailure::Defect`] for a missing end, an edge curve without a second derivative
 /// or a point that drops onto a face nowhere; [`BlendFailure::EdgeWithoutCurve`] for an edge
 /// without its curve and [`BlendFailure::FilletSetUpInvalid`] for no common face; those of
@@ -2794,7 +2799,7 @@ fn second_order_rail_guess(
     face: Option<FaceId>,
     pairs: [(&FilletSolver, usize); 2],
     ends: [Option<(EdgeId, f64, bool)>; 2],
-) -> Result<Point2> {
+) -> Result<Option<Point2>> {
     const OP: &str = OP_RAIL_RAIL;
     let common = face_surface(target, face, OP)?;
     let uv_at = |srf: &Surface, p: Point3| -> Result<Point2> {
@@ -2844,17 +2849,10 @@ fn second_order_rail_guess(
                 side_base.evaluate_normal(k, uv_at(side_base, at)?, Side::Left, Side::Left)?
                     * fs.orientation(other)?;
             let jet = EdgeJet { point: at, d1, d2 };
-            let t = setback_tangent(k, own, uv_at(own, at)?, &jet, into)?.ok_or_else(|| {
-                // no side decided (the supports tangent at the vertex): refused as the
-                // station refuses such a foot
-                SolidError::blend_solver(
-                    OP,
-                    SolverFailure::SetbackFootMirrored {
-                        rail: index,
-                        s: vertex_param,
-                    },
-                )
-            })?;
+            let Some(t) = setback_tangent(k, own, uv_at(own, at)?, &jet, into)? else {
+                // no side decided (the supports tangent at the vertex): no guess here
+                return Ok(None);
+            };
             let offset = stand_off(fs, index, 0.0, OP)?;
             (t, offset)
         } else {
@@ -2876,7 +2874,8 @@ fn second_order_rail_guess(
             offset,
         };
     }
-    uv_at(common, rails_crossing(rails))
+    let both = pairs.iter().all(|(fs, _)| is_setbacks(fs));
+    Ok(Some(uv_at(common, rails_crossing(rails, !both))?))
 }
 
 /// The surface of a target face (`pFace->GetSurface()`, dereferenced).
@@ -3085,19 +3084,19 @@ impl FilletBrep {
         // ~5 degrees of straight): the two 2*offset steps nearly cancel, leaving curvature
         // asymmetry to bias the midpoint onto the spurious second branch of a line-circle
         // rail crossing rather than the true corner branch.
-        // (#13710) a chamfer of setbacks' rails are the feet's lines, each with a second
-        // root mirrored across its edge, which the setback rows hold as well as the rail:
-        // the midpoint of the edges' points lies on the mirrors' side wherever the common
-        // face's corner is reflex (a pocket's rim, its top round more than 180 degrees), and
-        // the solve finds the mirrors' crossing; the second-order crossing of the feet's
-        // own lines is on the face's side
+        // (#13710) two chamfers of setbacks: their rails are the feet's lines, each with a
+        // second root mirrored across its edge, which the setback rows hold as well as the
+        // rail. The midpoint of the edges' points lies on the mirrors' side wherever the
+        // common face's corner is reflex (a pocket's rim, its top round more than 180
+        // degrees), and the solve found the mirrors' crossing; the guess is the crossing of
+        // the feet's own lines. A round or an offsets chamfer meeting one keeps the midpoint.
         let near_tangent = matches!(leavings, [Some(a), Some(b)] if a.dot(b) <= -0.996);
         let mid_guess = || {
             let [uv0, uv1] = uv;
             let mid_uv = (uv0 + uv1) * 0.5;
             Point2::new(mid_uv.x, mid_uv.y)
         };
-        let setbacks = is_setbacks(fs1) || is_setbacks(fs2);
+        let setbacks = is_setbacks(fs1) && is_setbacks(fs2);
         let uv_guess = if past_end || setbacks {
             second_order_rail_guess(
                 k,
@@ -3106,6 +3105,7 @@ impl FilletBrep {
                 [(fs1, rail_index1), (fs2, rail_index2)],
                 ends,
             )?
+            .unwrap_or_else(mid_guess)
         } else if near_tangent {
             ignore_status(second_order_rail_guess(
                 k,
@@ -3114,6 +3114,7 @@ impl FilletBrep {
                 [(fs1, rail_index1), (fs2, rail_index2)],
                 ends,
             ))?
+            .flatten()
             .unwrap_or_else(mid_guess)
         } else {
             mid_guess()

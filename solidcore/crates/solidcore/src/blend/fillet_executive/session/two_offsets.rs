@@ -1577,6 +1577,126 @@ mod tests {
             assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
         }
 
+        /// A pocket's rim round a reflex corner of 300 degrees, its two chamfers of setbacks
+        /// unequal (#13710). The block [0, 100] x [0, 60] x [0, 30] less the wedge pocket
+        /// (z > 10) between the rays from V = (30, 10) at 0 and 60 degrees, so its top is round
+        /// V by 300 degrees. Edge A runs along y = 10 and is chamfered by setbacks 1 and 1.
+        /// Edge B runs along u = (1/2, sqrt 3/2) and is chamfered by 3 and 3. With `δ_A` = 10 - y
+        /// and `δ_B` = (p - V) · (-sqrt 3/2, 1/2), each chamfer is the plane z = 30 - d + δ, and
+        /// beyond both walls (`δ_A`, `δ_B` >= 0) the mitre keeps z <= the larger of the two, and
+        /// beyond one wall only, that wall's chamfer cuts. The rails cross on the top where `δ_A` = 1 and
+        /// `δ_B` = 3, at (30 - 7/sqrt 3, 9, 30). That is behind V along both edges, so no
+        /// crossing ahead of the vertex exists. The midpoint guess of the rails' points at V,
+        /// (28.70, 10.25), lies on rail A's mirror side (y > 10), as `d_B cos 300° > d_A`. The
+        /// solid loses 1 - `δ_A` over A's side, 3 - `δ_B` over B's and the smaller of the two
+        /// beyond both, where positive. Integrated exactly over the linear pieces, that is
+        /// 35 + 2717 sqrt 3/18. The block less the pocket holds 110000 + 25000 sqrt 3/3, which
+        /// leaves (1979370 + 147283 sqrt 3)/18.
+        #[test]
+        fn a_pocket_rim_round_a_300_degree_corner_chamfered_1_and_3_crosses_behind_the_vertex() {
+            use crate::geom::axis2_placement::Axis2Placement;
+            let s3 = 3.0_f64.sqrt();
+            let mut k = fixed_kernel();
+            let block = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                100.0,
+                60.0,
+                30.0,
+            )
+            .unwrap();
+            // the pocket: y >= 10 (above A's ray), and right of B's ray (a box turned 60
+            // degrees about V: its local x along u, its local y along B's outward normal)
+            let above = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, 10.0, 10.0),
+                200.0,
+                200.0,
+                40.0,
+            )
+            .unwrap();
+            let mut right = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(-1.0, -300.0, 10.0),
+                300.0,
+                300.0,
+                40.0,
+            )
+            .unwrap();
+            let place = Axis2Placement::new(
+                Point3::new(30.0, 10.0, 0.0),
+                Vec3::new(0.5, 0.5 * s3, 0.0),
+                Vec3::new(-0.5 * s3, 0.5, 0.0),
+            );
+            crate::topology::brep::p5::transform(&mut k, &mut right, &place, None, false).unwrap();
+            let pocket =
+                crate::boolean::api_brep::boolean_intersection(&mut k, above, right).unwrap();
+            let mut b =
+                crate::boolean::api_brep::boolean_difference(&mut k, block, pocket).unwrap();
+            assert!(closed(&b));
+            let v = Point3::new(30.0, 10.0, 30.0);
+            let n_b = Vec3::new(-0.5 * s3, 0.5, 0.0);
+            let u = Vec3::new(0.5, 0.5 * s3, 0.0);
+            let pick = |b: &Brep, k: &Kernel, on: &dyn Fn(Point3) -> bool| -> EdgeId {
+                let found: Vec<EdgeId> = crate::topology::brep::p1::edges(b, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|&e| along_edge(k, b, e).into_iter().all(on))
+                    .collect();
+                assert_eq!(found.len(), 1, "{found:?}");
+                found[0]
+            };
+            let a = pick(&b, &k, &|q: Point3| {
+                (q.z - 30.0).abs() < 1e-9 && (q.y - 10.0).abs() < 1e-9 && q.x > 30.0
+            });
+            let e_b = pick(&b, &k, &|q: Point3| {
+                (q.z - 30.0).abs() < 1e-9 && (q - v).dot(n_b).abs() < 1e-9 && (q - v).dot(u) > 0.0
+            });
+            let top = face_holding(&k, &b, |bx| {
+                (bx.min().z - 30.0).abs() < 1e-9 && (bx.max().z - 30.0).abs() < 1e-9
+            });
+            assert_eq!(top.len(), 1);
+            chamfer_setbacks(
+                &mut k,
+                &mut b,
+                &[a, e_b],
+                &[[1.0, 1.0], [3.0, 3.0]],
+                &[top[0]; 2],
+            )
+            .unwrap();
+            assert!(closed(&b));
+            // (the chamfers by their definition; A's net does not recertify yet, the open
+            // follow-up this test records by not asking it: `setback_faces` would)
+            let setback_count = crate::topology::brep::p1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&f| {
+                    b.face(f).unwrap().surface.as_ref().is_some_and(|surface| {
+                        matches!(surface.kind(), SurfaceKind::ProceduralBlend(pb)
+                            if pb.definition().chamfer.is_some_and(|c| c.is_setbacks()))
+                    })
+                })
+                .count();
+            assert_eq!(setback_count, 2, "a chamfer of setbacks per edge");
+            let crossing = Point3::new(30.0 - 7.0 / s3, 9.0, 30.0);
+            let nearest = crate::topology::brep::p1::vertices(&b, None)
+                .unwrap()
+                .into_iter()
+                .map(|w| {
+                    crate::topology::vertex::point(&b, w)
+                        .unwrap()
+                        .distance(crossing)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest < 1e-9,
+                "no vertex at the rails' crossing: nearest {nearest}"
+            );
+            let want = (1_979_370.0 + 147_283.0 * s3) / 18.0;
+            let got = volume(&k, &mut b);
+            assert!((got - want).abs() <= 1e-7 * want, "{got} vs {want}");
+        }
+
         /// #2893's rim: a cylinder of radius 5 along (1, 0, 2)/sqrt 5 through (0, 0, -10), cut
         /// flat at z = 10, so its rim is the ellipse about (10, 0, 10) with semi-axes 5 (along
         /// y) and 5 sqrt 5 / 2 (along x). The cylinder's seam is the ruling through (10, 5, 10),
