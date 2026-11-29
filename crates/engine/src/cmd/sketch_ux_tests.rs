@@ -958,7 +958,7 @@ fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_keeps_the_other_re
     assert_eq!(s.doc.to_json(), before);
     run(&mut s, "sketch.delete", json!({"entities":[out["curves"][0]]}));
     let detached = sketch(&s);
-    // Only the relation on the deleted side goes (#1499): of the five equal sides and six corners
+    // Only the relation on the deleted side goes: of the five equal sides and six corners
     // on the circle, the equal from the first side to the second. The rest stay as ordinary
     // relations, and the polygon is no longer editable.
     assert_eq!(detached.constraints.len(), 4 + 6, "{:?}", detached.constraints);
@@ -1001,7 +1001,7 @@ fn polygon_edit_keeps_shared_corners_and_the_relations_on_its_sides() {
     let mut s = new_sketch();
     let (out, polygon) = hexagon(&mut s);
     let corners = polygon_corners(&s, &out);
-    // A line that ends on the first corner (#1497), and a length on the first side (#1498).
+    // A line that ends on the first corner, and a length on the first side.
     let line = run(&mut s, "sketch.line", json!({"points":[[30,0],[10,0]],"connect":true}));
     let line = line["curves"][0].as_str().unwrap().to_string();
     let dim = run(&mut s, "sketch.dimension", json!({"entities":[out["curves"][0]],"value":"10 mm"}));
@@ -1176,6 +1176,210 @@ fn polygon_edit_turns_a_polygon_sharing_a_corner_and_names_what_holds_it() {
     assert_eq!(t.doc.to_json(), before);
 }
 
+/// A dimension that holds the polygon's size is named as a dimension when an edit that changes
+/// the size is refused: a hexagon of radius 10 has sides 10 long; an octagon on the same circle,
+/// 20 sin(pi / 8), which the 10 mm length on its first side does not allow.
+#[test]
+fn polygon_edit_held_by_a_side_length_names_the_dimension() {
+    let mut s = new_sketch();
+    let (out, polygon) = hexagon(&mut s);
+    let dim = run(&mut s, "sketch.dimension", json!({"entities":[out["curves"][0]],"value":"10 mm"}));
+    let dim = dim["created"]["dimensions"][0].as_str().unwrap_or_else(|| panic!("{dim}")).to_string();
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.polygon.edit", &json!({"polygon": polygon, "sides": 8}));
+    let Err(crate::EngineError::BadParams { msg, .. }) = refused else { panic!("held by the length: {refused:?}") };
+    assert!(msg.contains(&format!("the dimension `{dim}`")), "{msg}");
+    assert!(!msg.contains("turned"), "{msg}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Twice the signed area of the closed outline through `corners` (shoelace): positive when
+/// the corners run counter-clockwise.
+fn twice_signed_area(corners: &[solidcore_record::Vec2]) -> f64 {
+    let n = corners.len();
+    (0..n).map(|i| corners[i].cross(corners[(i + 1) % n])).sum()
+}
+
+/// `p` turned by `angle` radians round the origin.
+fn turned(p: solidcore_record::Vec2, angle: f64) -> solidcore_record::Vec2 {
+    let (s, c) = angle.sin_cos();
+    v(c * p.x - s * p.y, s * p.x + c * p.y)
+}
+
+/// A regular polygon of `sides` sides drawn on the far side of corners 1 and 0 of the polygon
+/// whose outline `out` gives, joined to them by coincident relations: the two share that side.
+fn polygon_on_side(s: &mut Session, out: &Value, sides: usize) -> (Value, String) {
+    let corners = polygon_corner_points(s, out["created"]["polygons"][0].as_str().unwrap());
+    let (a, b) = (corners[1], corners[0]);
+    let other = run(s, "sketch.polygon.edge", json!({"p0":[a.x,a.y],"p1":[b.x,b.y],"sides":sides,"connect":false}));
+    let id = other["created"]["polygons"][0].as_str().unwrap().to_string();
+    let (mine, theirs) = (polygon_corners(s, out), polygon_corners(s, &other));
+    run(s, "sketch.constraint.coincident", json!({"a": theirs[0], "b": mine[1]}));
+    run(s, "sketch.constraint.coincident", json!({"a": theirs[1], "b": mine[0]}));
+    (other, id)
+}
+
+/// Every corner of `polygon` is where `expected` has it, turned `angle` round the origin.
+fn turned_with(s: &Session, polygon: &str, expected: &[solidcore_record::Vec2], angle: f64) -> bool {
+    let now = polygon_corner_points(s, polygon);
+    now.len() == expected.len() && now.iter().zip(expected).all(|(a, e)| a.dist(turned(*e, angle)) < 1e-6)
+}
+
+/// A polygon sharing a side with the one edited turns with it. The edit used to put the
+/// edited hexagon at its new place in one jump, and the solve pulled the other one in from far
+/// away onto another solution of "equal sides, corners on a circle": a zig-zag of +60 and -60
+/// degree turns with two pairs of corners on one point (area 100 instead of 259.8), reported
+/// solved. Expected from the geometry: the other hexagon keeps the side it shares and its own
+/// shape, so it is the one drawn, turned round the edited one's centre; a regular hexagon of
+/// side 10 has area 3 * sqrt(3) / 2 * 100, counter-clockwise.
+#[test]
+fn polygon_edit_turns_a_polygon_sharing_a_side_with_it() {
+    let mut s = new_sketch();
+    let (out, a) = hexagon(&mut s);
+    let (_, b) = polygon_on_side(&mut s, &out, 6);
+    let drawn = polygon_corner_points(&s, &b);
+    let reply = run(&mut s, "sketch.polygon.edit", json!({"polygon": a, "rotation": 1.1}));
+    assert_eq!(reply["sketch"]["solved"], true, "{reply}");
+    let corners = polygon_corner_points(&s, &b);
+    let area = twice_signed_area(&corners) / 2.0;
+    assert!((area - 259.8076211353316).abs() < 1e-6, "the other hexagon keeps its area: {area}, {corners:?}");
+    assert!(turned_with(&s, &b, &drawn, 1.1), "the other hexagon turns with the side it shares: {corners:?}");
+    // Its centre is the mirror image of the edited one's across the shared side.
+    let (c0, c1) = (turned(v(10.0, 0.0), 1.1), turned(v(5.0, 8.660254037844386), 1.1));
+    let sk = sketch(&s);
+    let record = sk.polygons.iter().find(|p| p.id == b).unwrap();
+    let centre = sk.center(sk.curve_index(&record.support_circle).unwrap()).unwrap();
+    assert!(centre.dist(c0 + c1) < 1e-6, "{centre:?}");
+}
+
+/// A sweep of that edit: polygons of 3, 4, 5, 6 and 8 sides, each with a hexagon on its
+/// first side, turned from 0 to 6.3 radians in steps of 0.1 and by 1e16. The hexagon must end
+/// where the turn round the edited polygon's centre puts it (the only way it keeps the side it
+/// shares, its shape and its orientation), with a reply that it solved.
+#[test]
+fn polygon_edit_turns_a_polygon_on_its_side_at_every_rotation() {
+    let mut bad = Vec::new();
+    for sides in [3, 4, 5, 6, 8] {
+        let rotations = (0..=63).map(|k| f64::from(k) * 0.1).chain([1e16]);
+        for rotation in rotations {
+            let mut s = new_sketch();
+            let out = run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":sides,"angle":0,"connect":false}));
+            let a = out["created"]["polygons"][0].as_str().unwrap().to_string();
+            let (_, b) = polygon_on_side(&mut s, &out, 6);
+            let drawn = polygon_corner_points(&s, &b);
+            let reply = s.execute("sketch.polygon.edit", &json!({"polygon": a, "rotation": rotation}));
+            let angle = solidcraft_sketch::SketchPolygon::wrapped_rotation(rotation);
+            let solved = reply.as_ref().is_ok_and(|r| r["sketch"]["solved"] == true || r["sketch"].is_null());
+            if !solved || !turned_with(&s, &b, &drawn, angle) {
+                bad.push((sides, rotation));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} edits left the other polygon out of place: {bad:?}", bad.len());
+}
+
+/// Three hexagons in a row, each sharing a side with the next: turning the first turns the
+/// whole row round its centre, and each keeps its area and orientation.
+#[test]
+fn polygon_edit_turns_a_chain_of_polygons_sharing_sides() {
+    let mut s = new_sketch();
+    let (out, a) = hexagon(&mut s);
+    let (second, b) = polygon_on_side(&mut s, &out, 6);
+    // The third on the second's side from its corner 3 to corner 4 (across from the side it
+    // shares with the first), joined by coincident relations.
+    let corners = polygon_corner_points(&s, &b);
+    let (p, q) = (corners[4], corners[3]);
+    let third = run(&mut s, "sketch.polygon.edge", json!({"p0":[p.x,p.y],"p1":[q.x,q.y],"sides":6,"connect":false}));
+    let c = third["created"]["polygons"][0].as_str().unwrap().to_string();
+    let (mine, theirs) = (polygon_corners(&s, &second), polygon_corners(&s, &third));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": theirs[0], "b": mine[4]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": theirs[1], "b": mine[3]}));
+    let drawn: Vec<_> = [&a, &b, &c].iter().map(|id| polygon_corner_points(&s, id)).collect();
+    let reply = run(&mut s, "sketch.polygon.edit", json!({"polygon": a, "rotation": 2.5}));
+    assert_eq!(reply["sketch"]["solved"], true, "{reply}");
+    for (id, corners) in [&a, &b, &c].into_iter().zip(&drawn) {
+        let now = polygon_corner_points(&s, id);
+        assert!((twice_signed_area(&now) / 2.0 - 259.8076211353316).abs() < 1e-6, "{id}: {now:?}");
+        assert!(turned_with(&s, id, corners, 2.5), "{id} turns with the row: {now:?}");
+    }
+}
+
+/// A polygon sharing only a corner with the one edited stays a regular polygon on that corner:
+/// its centre and size are free, so it follows the corner. It used to be left
+/// collapsed (a triangle's corners on one point) or folded (a pentagon with a repeated corner),
+/// reported solved. Expected from the geometry: its corners equally far from its centre and
+/// equally far apart, the first on the edited polygon's corner, counter-clockwise, and its
+/// signed area that of a regular polygon of its radius r, (n / 2) r^2 sin(2 pi / n), with r not
+/// collapsed (more than a tenth of the radius drawn).
+#[test]
+fn polygon_edit_keeps_a_polygon_sharing_a_corner_regular() {
+    use std::f64::consts::{PI, TAU};
+    let mut bad = Vec::new();
+    for (corner, phi) in [(0usize, 1.9f64), (2, 0.3), (5, 3.5), (0, 5.0)] {
+        for (sides, radius) in [(3usize, 10.0), (5, 5.0), (8, 20.0)] {
+            for rotation in [0.4, 1.0, 2.0, 3.0, 4.5, 6.0, 1e16] {
+                let mut s = new_sketch();
+                let (out, a) = hexagon(&mut s);
+                let at = polygon_corner_points(&s, &a)[corner];
+                let centre = at + v(phi.cos(), phi.sin()) * radius;
+                let other = run(
+                    &mut s,
+                    "sketch.polygon.inscribed",
+                    json!({"center":[centre.x,centre.y],"radius":radius,"sides":sides,"angle":(phi + PI).to_degrees(),"connect":false}),
+                );
+                let b = other["created"]["polygons"][0].as_str().unwrap().to_string();
+                let joined = json!({"a": polygon_corners(&s, &other)[0], "b": polygon_corners(&s, &out)[corner]});
+                run(&mut s, "sketch.constraint.coincident", joined);
+                let reply = s.execute("sketch.polygon.edit", &json!({"polygon": a, "rotation": rotation}));
+                let solved = reply.as_ref().is_ok_and(|r| r["sketch"]["solved"] == true);
+                let (now, mine) = (polygon_corner_points(&s, &b), polygon_corner_points(&s, &a));
+                let sk = sketch(&s);
+                let record = sk.polygons.iter().find(|p| p.id == b).unwrap();
+                let c = sk.center(sk.curve_index(&record.support_circle).unwrap()).unwrap();
+                let r = now[0].dist(c);
+                let regular = now.iter().all(|q| (q.dist(c) - r).abs() < 1e-6)
+                    && (0..sides).all(|i| (now[i].dist(now[(i + 1) % sides]) - now[0].dist(now[1])).abs() < 1e-6);
+                let area = twice_signed_area(&now) / 2.0;
+                let expected = sides as f64 / 2.0 * r * r * (TAU / sides as f64).sin();
+                if !solved || !regular || r < radius / 10.0 || (area - expected).abs() > 1e-6 * expected || now[0].dist(mine[corner]) > 1e-6 {
+                    bad.push((corner, phi, sides, rotation, r, area));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} edits left the polygon on the corner out of shape: {bad:?}", bad.len());
+}
+
+/// Where no placement keeps every profile joined to the edited polygon, the edit is refused,
+/// names the profile and changes nothing. Here a triangle's centre is fixed on the edited
+/// hexagon's corner circle, 2 radians round from the corner they share: turned by 2, that corner
+/// lands on the fixed centre, and the triangle's only solution has all its corners there.
+#[test]
+fn polygon_edit_that_collapses_a_joined_polygon_is_refused() {
+    let mut s = new_sketch();
+    let (out, a) = hexagon(&mut s);
+    let centre = v(10.0 * 2f64.cos(), 10.0 * 2f64.sin());
+    // The triangle's first corner on the hexagon's at (10, 0): its radius is that chord, 20 sin 1.
+    let first = v(10.0, 0.0) - centre;
+    let other = run(
+        &mut s,
+        "sketch.polygon.inscribed",
+        json!({"center":[centre.x,centre.y],"radius":first.len(),"sides":3,"angle":first.angle().to_degrees(),"connect":false}),
+    );
+    let b = other["created"]["polygons"][0].as_str().unwrap().to_string();
+    let joined = json!({"a": polygon_corners(&s, &other)[0], "b": polygon_corners(&s, &out)[0]});
+    run(&mut s, "sketch.constraint.coincident", joined);
+    let sk = sketch(&s);
+    let support = sk.curve_index(other["support_circle"].as_str().unwrap()).unwrap();
+    let solidcraft_sketch::CurveKind::Circle { c, .. } = sk.curves[support].kind else { panic!("the support circle") };
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [sk.points[c].id]}));
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.polygon.edit", &json!({"polygon": a, "rotation": 2.0}));
+    let Err(crate::EngineError::BadParams { msg, .. }) = refused else { panic!("the collapse is refused: {refused:?}") };
+    assert!(msg.contains(&b), "{msg}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn deleting_one_polygon_relation_keeps_the_others() {
     let mut s = new_sketch();
@@ -1188,7 +1392,7 @@ fn deleting_one_polygon_relation_keeps_the_others() {
 }
 
 /// A design whose polygon record an older SolidCraft (or a person) left out of step with its
-/// lines opens with the polygon as plain lines and relations, and says so (#1496).
+/// lines opens with the polygon as plain lines and relations, and says so.
 #[test]
 fn a_stale_polygon_record_opens_as_plain_lines() {
     let mut s = Session::default();

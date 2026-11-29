@@ -1,6 +1,6 @@
 //! Regular sketch polygons and in-place editing around an existing support circle.
 
-use solidcraft_sketch::{PolygonMode, SketchPolygon};
+use solidcraft_sketch::{ClosedLoop, Misshapen, PolygonMode, SketchPolygon};
 
 use super::*;
 
@@ -109,6 +109,60 @@ fn corner_hold(sk: &Sketch, i: usize) -> Option<String> {
         return Some("fixed".into());
     }
     point.exprs.is_some().then(|| "placed by expressions".into())
+}
+
+/// The loops of `loops` that `sk` leaves misshapen ([`ClosedLoop::misshapen`]), by index.
+fn misshapen(sk: &Sketch, loops: &[ClosedLoop]) -> Vec<(usize, Misshapen)> {
+    loops.iter().enumerate().filter_map(|(i, l)| Some((i, l.misshapen(sk)?))).collect()
+}
+
+/// Why an edit is refused that would leave `broken` (of `loops`) misshapen: each loop named, a
+/// polygon by its id and another profile by its curves, with how it would break.
+fn misshapen_refusal(sk: &Sketch, loops: &[ClosedLoop], broken: &[(usize, Misshapen)]) -> String {
+    let named: Vec<String> = broken
+        .iter()
+        .filter_map(|&(i, how)| {
+            let l = loops.get(i)?;
+            let polygon = sk.polygons.iter().find(|p| p.curves.len() == l.curves.len() && p.curves.iter().all(|c| l.curves.contains(c)));
+            let name = match polygon {
+                Some(p) => format!("the polygon `{}`", p.id),
+                None => {
+                    let ids: Vec<String> = l.curves.iter().take(6).map(|c| format!("`{c}`")).collect();
+                    let more = if l.curves.len() > 6 { ", ..." } else { "" };
+                    format!("the profile of {}{more}", ids.join(", "))
+                }
+            };
+            Some(format!("{name} would {}", how.describe()))
+        })
+        .collect();
+    let what = if named.is_empty() { "geometry joined to the polygon would fold or collapse".to_string() } else { named.join("; ") };
+    format!("{what}: nothing joined to the polygon keeps its shape there; free what holds it, or detach it, to edit the polygon")
+}
+
+/// Why an edit is refused whose held solve the relations `failing` (other than the polygon's own
+/// `own`) did not let through: they hold the polygon as it is. A dimension is named as one,
+/// as what holds its size (a side length that a new count of sides cannot keep).
+fn held_refusal(sk: &Sketch, failing: &[String], own: &[String]) -> String {
+    let (mut dimensions, mut relations) = (Vec::new(), Vec::new());
+    for id in failing.iter().filter(|id| !own.contains(id)) {
+        let dimension = sk.constraints.iter().any(|c| c.id == *id && c.kind.is_dimension());
+        if dimension { &mut dimensions } else { &mut relations }.push(format!("`{id}`"));
+    }
+    let mut parts = Vec::new();
+    if !dimensions.is_empty() {
+        let noun = if dimensions.len() == 1 { "the dimension" } else { "the dimensions" };
+        parts.push(format!("{noun} {}", dimensions.join(", ")));
+    }
+    if !relations.is_empty() {
+        let noun = if relations.len() == 1 { "the relation" } else { "the relations" };
+        parts.push(format!("{noun} {}", relations.join(", ")));
+    }
+    if parts.is_empty() {
+        return "other relations on the polygon's sides or corners hold it as it is: remove them to edit it".into();
+    }
+    let one = dimensions.len() + relations.len() == 1;
+    let (verb, them) = if one { ("holds", "it") } else { ("hold", "them") };
+    format!("{} on the polygon's sides or corners {verb} it as it is: remove {them} to edit the polygon", parts.join(" and "))
 }
 
 fn construction_circle(sk: &mut Sketch, center: Vec2, radius: f64) -> Result<usize> {
@@ -240,6 +294,10 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if (sides, mode, rotation) == (old.sides, old.mode, old.rotation) {
         return reply(old.support_circle.clone(), old.curves.clone(), old.constraints.clone(), Value::Null);
     }
+    // The drawing's closed loops as it is solved now: the edit leaves every one it moves its shape.
+    let through: Vec<usize> =
+        old.curves.iter().filter_map(|id| sketch.curves.get(sketch.curve_index(id)?)).flat_map(|curve| curve.kind.point_ids()).collect();
+    let loops = sketch.closed_loops(&through);
     let model = !s.sheet_sketching();
     let params_before: Vec<String> = s.doc.params.iter().map(|param| param.name.clone()).collect();
     let ((polygon, mut removed, detached), info) = edit(s, p, EDIT, true, |sk, doc| {
@@ -298,6 +356,8 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
             corner_circle: old.corner_circle.as_deref().filter(|_| keep_corner_circle).and_then(|id| sk.curve_index(id)),
         };
         let circ = sk.curve_index(&old.support_circle).ok_or_else(|| bad(EDIT, "missing polygon support circle"))?;
+        // Where the kept corners are drawn, before the new outline moves them.
+        let drawn: Vec<(usize, Vec2)> = kept.points.iter().filter_map(|&i| Some((i, sk.point(i)?))).collect();
         let update = empty_polygon(old.id, sides, mode, rotation);
         let polygon = build_outline(sk, update, Support::Existing(circ), kept, EDIT)?;
         // The polygon goes where the edit puts it and what is joined to it follows: the solve
@@ -315,14 +375,25 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(solidcraft_sketch::CurveKind::Circle { c, .. }) = sk.curves.get(circ).map(|curve| curve.kind.clone()) {
             hold.points.push(c);
         }
+        let start = sk.clone();
         let held = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None);
         if !held.ok() {
-            let others: Vec<&str> = held.failing.iter().map(String::as_str).filter(|id| !polygon.constraints.iter().any(|own| own == id)).collect();
-            let names = if others.is_empty() { String::new() } else { format!(" ({})", others.join(", ")) };
-            return Err(bad(
-                EDIT,
-                format!("other relations on the polygon's sides or corners hold it turned as it was{names}: remove them to turn it"),
-            ));
+            return Err(bad(EDIT, held_refusal(sk, &held.failing, &polygon.constraints)));
+        }
+        // One jump can pull what is joined to the polygon onto another solution of its relations
+        // (a polygon sharing a side folded into a zig-zag, one sharing a corner collapsed), which
+        // breaks no relation. Then the polygon is turned there in steps, each solved from the
+        // last, so what is joined to it follows; where no step keeps every loop, it is refused.
+        let jumped = misshapen(sk, &loops);
+        if !jumped.is_empty() {
+            *sk = start;
+            let centre = sk.center(circ).ok_or_else(|| bad(EDIT, "missing polygon centre"))?;
+            let moves = drawn.iter().filter_map(|&(i, from)| Some((i, from, sk.point(i)?))).collect();
+            let turn = solidcraft_sketch::HeldTurn { centre, moves };
+            if let Err(broken) = solidcraft_sketch::solve_held_turn(sk, &hold, &turn, &loops) {
+                let broken = if broken.is_empty() { jumped } else { broken };
+                return Err(bad(EDIT, misshapen_refusal(sk, &loops, &broken)));
+            }
         }
         sk.polygons.insert(index.min(sk.polygons.len()), polygon.clone());
         if model {
@@ -335,6 +406,11 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stored = sketch_store::read_stored(s, p, EDIT)?;
     if stored.polygons.iter().find(|record| record.id == polygon.id).and_then(|record| record.turned_as_recorded(stored, 1e-6)) == Some(false) {
         return Err(bad(EDIT, "other relations on the polygon's sides or corners hold it turned as it was: remove them to turn it"));
+    }
+    // Nor may the solve after the edit leave a loop it moved folded, collapsed or turned over.
+    let broken = misshapen(stored, &loops);
+    if !broken.is_empty() {
+        return Err(bad(EDIT, misshapen_refusal(stored, &loops, &broken)));
     }
     // A parameter only a removed dimension used goes with it, as `sketch.delete` does.
     if model && !removed.dimensions.is_empty() {

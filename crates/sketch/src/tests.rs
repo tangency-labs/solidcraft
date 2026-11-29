@@ -3805,3 +3805,43 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
         }
     }
 }
+
+/// A drawing's closed loops are its outlines of whole curves: a square alone is one loop, two
+/// squares sharing a corner (joined by a coincident relation) are two, and a triangle on the
+/// first square's corner whose sides cross that square is a third, of its own three sides.
+/// Curves not joined to the points asked about are left out.
+#[test]
+fn closed_loops_are_the_outlines_of_whole_curves() {
+    let mut sk = Sketch::new();
+    let square = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    let CurveKind::Line { a: first, .. } = sk.curves[square[0]].kind else { panic!("a line") };
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 1, "{loops:?}");
+    assert_eq!(loops[0].curves.len(), 4);
+    let other = rect(&mut sk, [v(10.0, 10.0), v(20.0, 10.0), v(20.0, 20.0), v(10.0, 20.0)]);
+    let CurveKind::Line { a: corner, .. } = sk.curves[other[0]].kind else { panic!("a line") };
+    let CurveKind::Line { b: shared, .. } = sk.curves[square[1]].kind else { panic!("a line") };
+    sk.add_constraint(ConstraintKind::Coincident { p: corner, q: shared }, None).unwrap();
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 2, "{loops:?}");
+    assert!(loops.iter().all(|l| l.curves.len() == 4), "{loops:?}");
+    let (b, c) = (sk.add_point(v(15.0, 5.0), None).unwrap(), sk.add_point(v(-5.0, 15.0), None).unwrap());
+    let triangle = [sk.add_line_pts(first, b, None).unwrap(), sk.add_line_pts(b, c, None).unwrap(), sk.add_line_pts(c, first, None).unwrap()];
+    let ids: Vec<String> = triangle.iter().map(|&l| sk.curves[l].id.clone()).collect();
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 3, "{loops:?}");
+    assert!(
+        loops.iter().any(|l| {
+            let mut mine = l.curves.clone();
+            mine.sort();
+            let mut want = ids.clone();
+            want.sort();
+            mine == want
+        }),
+        "{loops:?}"
+    );
+    let apart = rect(&mut sk, [v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0), v(50.0, 10.0)]);
+    assert_eq!(sk.closed_loops(&[first]).len(), 3);
+    let CurveKind::Line { a: far, .. } = sk.curves[apart[0]].kind else { panic!("a line") };
+    assert_eq!(sk.closed_loops(&[far]).len(), 1);
+}
