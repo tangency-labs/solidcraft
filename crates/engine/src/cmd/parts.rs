@@ -50,17 +50,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | hex_bolt | hex_nut | washer | set_screw | dowel_pin | bearing | \
          hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss); size (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers); length? (mm, inch parts too; screws, bolts, set screws, pins; default a standard length near 2.5 d); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
          shank into the hole, whichever way the face points) or on a flat face (seated at that point, head out of the face), or a list of \
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point); material?: physical material (default \"Steel\"); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order)",
+         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, warnings? (non-blocking)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -84,6 +84,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
     ("washer", "Plain washer", "ISO 7089"),
+    ("washer_narrow", "Plain washer, narrow series", "ISO 7092 / DIN 433"),
     ("set_screw", "Hex socket set screw, flat point", "ISO 4026"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
     ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (6000/6200/600 series)"),
@@ -100,6 +101,35 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("washer_sae", "Plain washer, SAE (narrow)", "ANSI B18.22.1 Type A"),
     ("washer_uss", "Plain washer, USS (wide)", "ANSI B18.22.1 Type A"),
 ];
+
+/// The ids other than a family's own that `parts.insert` and `parts.library` take for it: the
+/// standards' names and a common one, as (alias, family).
+const FAMILY_ALIASES: &[(&str, &str)] = &[("din_433", "washer_narrow"), ("iso_7092", "washer_narrow"), ("narrow_washer", "washer_narrow")];
+
+/// A family's id, from the id or the alias it was asked for by (any case).
+fn canonical_family(id: &str) -> String {
+    let wanted = id.trim().to_ascii_lowercase();
+    FAMILY_ALIASES.iter().find(|a| a.0 == wanted).map_or_else(|| id.to_string(), |a| a.1.to_string())
+}
+
+/// The hardness classes of a plain washer, softest first. ISO 7089 and ISO 7092 define 200 HV and
+/// 300 HV; 380 HV is accepted too, for hardened washers.
+const HARDNESS_CLASSES: &[&str] = &["200 HV", "300 HV", "380 HV"];
+
+/// The families that have a hardness class: the ISO plain washers.
+fn has_hardness(family: &str) -> bool {
+    matches!(family, "washer" | "washer_narrow")
+}
+
+/// The property classes of a steel screw or bolt (ISO 898-1) that `property_class` takes.
+const PROPERTY_CLASSES: &[&str] = &["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9"];
+
+/// The property classes at which a washer under 300 HV is too soft for the screw's clamp load.
+const HIGH_PROPERTY_CLASSES: &[&str] = &["10.9", "12.9"];
+
+/// The key of a standard part's own properties in its component's metadata: an object under a
+/// reverse-DNS key, kept by the metadata as it is (no change to the design format).
+const PART_PROPERTIES: &str = "com.solidcraft.part";
 
 /// ISO metric coarse: (size, d, pitch).
 const METRIC: [(&str, f64, f64); 14] = [
@@ -247,6 +277,26 @@ const WASHER: [(&str, f64, f64, f64); 14] = [
     ("M20", 21.0, 37.0, 3.0),
     ("M24", 25.0, 44.0, 4.0),
     ("M30", 31.0, 56.0, 4.0),
+];
+
+/// ISO 7092 (DIN 433) narrow plain washers, small series: (size, inner d1, outer d2, thickness h).
+const NARROW_WASHER: &[(&str, f64, f64, f64)] = &[
+    ("M1.6", 1.7, 3.5, 0.3),
+    ("M2", 2.2, 4.5, 0.3),
+    ("M2.5", 2.7, 5.0, 0.5),
+    ("M3", 3.2, 6.0, 0.5),
+    ("M4", 4.3, 8.0, 0.5),
+    ("M5", 5.3, 9.0, 1.0),
+    ("M6", 6.4, 11.0, 1.6),
+    ("M8", 8.4, 15.0, 1.6),
+    ("M10", 10.5, 18.0, 1.6),
+    ("M12", 13.0, 20.0, 2.0),
+    ("M14", 15.0, 24.0, 2.5),
+    ("M16", 17.0, 28.0, 2.5),
+    ("M20", 21.0, 34.0, 3.0),
+    ("M24", 25.0, 39.0, 4.0),
+    ("M30", 31.0, 50.0, 4.0),
+    ("M36", 37.0, 60.0, 5.0),
 ];
 
 /// ISO 4026: (size, socket s, socket depth t). The standard starts at M1.6.
@@ -816,6 +866,10 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (_, d1, d2, h) = WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7089"))?;
             Shape::Ring { d_in: d1, d_out: d2, h }
         }
+        "washer_narrow" => {
+            let (_, d1, d2, h) = NARROW_WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7092"))?;
+            Shape::Ring { d_in: d1, d_out: d2, h }
+        }
         "set_screw" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, s, t) = SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4026"))?;
@@ -1134,6 +1188,7 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
             "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
             "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
             "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
+            "washer_narrow" => NARROW_WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
             "set_screw" => SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
             "dowel_pin" => DOWEL.iter().map(|d| json!({"size": format!("{d}"), "d": d})).collect(),
             "bearing" => BEARINGS.iter().map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3})).collect(),
@@ -1196,8 +1251,8 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
         PartFamily { family: id.into(), name: name.into(), standard: standard.into(), system: system.into(), sizes, lengths, threads }
     };
     match str_(p, "family") {
-        Some(f) if FAMILIES.iter().any(|x| x.0 == f) => {
-            reply("parts.library", PartsLibrary { families: None, family: Some(fam(f)), param_warnings: Vec::new() })
+        Some(f) if FAMILIES.iter().any(|x| x.0 == canonical_family(f)) => {
+            reply("parts.library", PartsLibrary { families: None, family: Some(fam(&canonical_family(f))), param_warnings: Vec::new() })
         }
         Some(f) => Err(bad("parts.library", format!("unknown part family `{f}`"))),
         None => reply(
@@ -1238,6 +1293,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
         "washer" => "ISO 7089",
+        "washer_narrow" => "ISO 7092",
         "set_screw" => "ISO 4026",
         "dowel_pin" => "ISO 8734",
         "hex_bolt_gost" => "GOST 7798-70",
@@ -1294,6 +1350,7 @@ fn label(family: &str) -> &'static str {
         "dowel_pin" | "dowel_pin_gost" => "Dowel Pin",
         "hex_nut_thin_gost" => "Thin Hex Nut",
         "washer_large_gost" => "Large Washer",
+        "washer_narrow" => "Narrow Washer",
         "hex_cap_screw_inch" => "Hex Cap Screw",
         "hex_nut_inch" => "Hex Nut",
         "washer_sae" => "SAE Washer",
@@ -1330,9 +1387,11 @@ fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
 /// hole picked in `at`, or place it at `point`, or leave it at the origin.
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
-    let family = str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?.to_string();
+    let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
     let size = str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?.to_string();
     let sh = shape(&family, &size, length_param(p, cmd)?).map_err(|e| bad(cmd, e))?;
+    let hardness = hardness_param(p, cmd, &family)?;
+    let property_class = property_class_param(p, cmd, &family, &sh)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
@@ -1367,6 +1426,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
     set_identity(s, comp, identity(&family, &size, &sh, mode), None);
+    set_part_properties(s, comp, hardness, property_class);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
         component: comp,
@@ -1377,6 +1437,9 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         occurrences: None,
         joints: None,
         directions: Vec::new(),
+        hardness_class: hardness.map(str::to_string),
+        property_class: property_class.map(str::to_string),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
@@ -1439,7 +1502,129 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     if out.directions.is_empty() {
         out.directions = vec![head_direction(s, occ)];
     }
+    out.warnings = soft_washer_warnings(s, comp);
     reply(cmd, out)
+}
+
+/// `hardness_class` as a call gives it, as the class's own spelling (`300HV` and `300 hv` read as
+/// `300 HV`); only the ISO plain washers have one.
+fn hardness_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static str>> {
+    let given = match p.get("hardness_class") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) => v,
+        Some(_) => return Err(bad(cmd, format!("`hardness_class` must be one of {}", HARDNESS_CLASSES.join(", ")))),
+    };
+    let key = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let class = HARDNESS_CLASSES.iter().copied().find(|c| key(c) == key(given)).ok_or_else(|| {
+        bad(cmd, format!("`hardness_class` must be one of {}, not `{}`", HARDNESS_CLASSES.join(", "), super::features::brief(given)))
+    })?;
+    if !has_hardness(family) {
+        return Err(bad(cmd, "`hardness_class` is for the ISO plain washers (washer, washer_narrow)"));
+    }
+    Ok(Some(class))
+}
+
+/// `property_class` as a call gives it: a class of ISO 898-1, for a screw or a bolt.
+fn property_class_param(p: &Value, cmd: &str, family: &str, sh: &Shape) -> Result<Option<&'static str>> {
+    let given = match p.get("property_class") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) => v.trim(),
+        Some(_) => return Err(bad(cmd, format!("`property_class` must be one of {}", PROPERTY_CLASSES.join(", ")))),
+    };
+    let class = PROPERTY_CLASSES.iter().copied().find(|c| *c == given).ok_or_else(|| {
+        bad(cmd, format!("`property_class` must be one of {}, not `{}`", PROPERTY_CLASSES.join(", "), super::features::brief(given)))
+    })?;
+    if is_inch(family) {
+        return Err(bad(
+            cmd,
+            "`property_class` is an ISO 898-1 class, for a metric screw or bolt: inch parts have none here (SAE and ASTM grades are not supported)",
+        ));
+    }
+    if !matches!(sh, Shape::Screw { .. }) {
+        return Err(bad(cmd, "`property_class` is for a screw or a bolt"));
+    }
+    Ok(Some(class))
+}
+
+/// Save a standard part's hardness class and property class as its part properties: an object
+/// under [`PART_PROPERTIES`] in its component's metadata. Nothing is saved when neither is given.
+fn set_part_properties(s: &mut Session, comp: u64, hardness: Option<&str>, property_class: Option<&str>) {
+    use solidcraft_doc::metadata::Owner;
+    let mut props = serde_json::Map::new();
+    for (key, value) in [("hardness_class", hardness), ("property_class", property_class)] {
+        if let Some(v) = value {
+            props.insert(key.to_string(), Value::String(v.to_string()));
+        }
+    }
+    if props.is_empty() {
+        return;
+    }
+    let Some(c) = s.doc.components.iter().find(|c| c.id == comp) else { return };
+    let mut m = c.metadata.clone();
+    if m.set(Owner::Component, PART_PROPERTIES, Value::Object(props)).is_ok()
+        && m != c.metadata
+        && let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp)
+    {
+        c.metadata = m;
+    }
+}
+
+/// One of a standard part's saved part properties (`hardness_class`, `property_class`).
+fn part_property(s: &Session, comp: u64, key: &str) -> Option<String> {
+    let c = s.doc.components.iter().find(|c| c.id == comp)?;
+    c.metadata.get(PART_PROPERTIES)?.get(key)?.as_str().map(str::to_string)
+}
+
+/// Warnings for a washer of 200 HV, the softest class, under a screw of property class 10.9 or
+/// 12.9: the clamp load of such a screw can embed it. A washer and a screw are one when the
+/// screw's axis passes through the washer's bore and the washer lies on its shank, under the
+/// head. Only pairs with `comp`, the part just inserted (a washer or a screw), are reported, so
+/// each call warns of what it has made.
+fn soft_washer_warnings(s: &Session, comp: u64) -> Vec<String> {
+    let soft = HARDNESS_CLASSES.first().copied().unwrap_or("");
+    let name = |c: u64| s.doc.components.iter().find(|x| x.id == c).map_or_else(String::new, |x| x.name.clone());
+    let washer = |c: u64| -> Option<f64> {
+        let part = s.doc.parts.get(&c)?;
+        if !has_hardness(&part.family) || part_property(s, c, "hardness_class").as_deref() != Some(soft) {
+            return None;
+        }
+        match shape(&part.family, &part.size, None) {
+            Ok(Shape::Ring { d_in, .. }) => Some(d_in),
+            _ => None,
+        }
+    };
+    let screw = |c: u64| -> Option<(String, f64)> {
+        let part = s.doc.parts.get(&c)?;
+        let class = part_property(s, c, "property_class").filter(|k| HIGH_PROPERTY_CLASSES.contains(&k.as_str()))?;
+        match shape(&part.family, &part.size, part.length) {
+            Ok(Shape::Screw { len, .. }) => Some((class, len)),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for w in &s.doc.occurrences {
+        let Some(d_in) = washer(w.component) else { continue };
+        let at = solidcraft_doc::apply_point(&world_of(s, w.id), Vec3::ZERO);
+        for sc in s.doc.occurrences.iter().filter(|o| w.component == comp || o.component == comp) {
+            let Some((class, len)) = screw(sc.component) else { continue };
+            // The washer's point in the screw's own frame (a rigid placement): z along its axis.
+            let Some(inv) = solidcraft_doc::mat_inverse(&world_of(s, sc.id)) else { continue };
+            let local = solidcraft_doc::apply_point(&inv, at);
+            let (along, off_axis) = (local.z, (local.x * local.x + local.y * local.y).sqrt());
+            // On the shank: from its tip to the underside of the head, a little past it.
+            if off_axis <= d_in / 2.0 && along <= 1e-6 && along >= -len - 1e-6 {
+                let message = format!(
+                    "{} is {soft}, softer than 300 HV, under a property class {class} screw ({}): it can embed under the clamp load; use 300 HV or harder",
+                    name(w.component),
+                    name(sc.component)
+                );
+                if !out.contains(&message) {
+                    out.push(message);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The way a placed part's head points in the world: its +z.
@@ -3016,5 +3201,178 @@ mod tests {
 
         // Unknown material error
         assert!(s.execute("parts.insert", &json!({"family":"hex_nut","size":"M6","material":"Vibranium"})).is_err());
+    }
+
+    /// #24109: the ISO 7092 (DIN 433) narrow washers, M1.6 to M36, under their id and aliases.
+    #[test]
+    fn iso_7092_narrow_washers_follow_the_standard_table() {
+        let l = run(&mut Session::default(), "parts.library", json!({"family": "washer_narrow"}));
+        assert_eq!((l["standard"].as_str(), l["system"].as_str()), (Some("ISO 7092 / DIN 433"), Some("metric")), "{l}");
+        let sizes: Vec<&str> = l["sizes"].as_array().unwrap().iter().filter_map(|x| x["size"].as_str()).collect();
+        assert_eq!((sizes.len(), sizes.first().copied(), sizes.last().copied()), (16, Some("M1.6"), Some("M36")), "{sizes:?}");
+        // (size, inner d1, outer d2, thickness h)
+        for (size, d1, d2, h) in
+            [("M6", 6.4, 11.0, 1.6), ("M8", 8.4, 15.0, 1.6), ("M12", 13.0, 20.0, 2.0), ("M1.6", 1.7, 3.5, 0.3), ("M36", 37.0, 60.0, 5.0)]
+        {
+            let row = l["sizes"].as_array().unwrap().iter().find(|r| r["size"] == size).cloned().unwrap();
+            assert_eq!((row["inner"].as_f64(), row["outer"].as_f64(), row["thickness"].as_f64()), (Some(d1), Some(d2), Some(h)), "{size}");
+            let mut s = Session::default();
+            let r = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": size}));
+            assert_eq!(r["name"], format!("Narrow Washer {size}"), "{r}");
+            let (lo, hi) = bbox(&s, &format!("Narrow Washer {size}"));
+            assert!((hi.x - lo.x - d2).abs() < 1e-6 && (hi.z - lo.z - h).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+        }
+        // Narrower than the ISO 7089 washer of the same size, which is unchanged.
+        let w = run(&mut Session::default(), "parts.library", json!({"family": "washer"}));
+        let m6 = w["sizes"].as_array().unwrap().iter().find(|r| r["size"] == "M6").cloned().unwrap();
+        assert_eq!((m6["inner"].as_f64(), m6["outer"].as_f64(), m6["thickness"].as_f64()), (Some(6.4), Some(12.0), Some(1.6)), "{m6}");
+        assert_eq!(w["standard"], "ISO 7089");
+        // The ids that mean the same family.
+        for alias in ["iso_7092", "din_433", "narrow_washer", "ISO_7092"] {
+            assert_eq!(run(&mut Session::default(), "parts.library", json!({"family": alias}))["family"], "washer_narrow", "{alias}");
+            let mut s = Session::default();
+            let r = run(&mut s, "parts.insert", json!({"family": alias, "size": "M8"}));
+            let comp = r["component"].as_u64().unwrap();
+            assert_eq!(s.doc.parts.get(&comp).map(|p| p.family.as_str()), Some("washer_narrow"), "{alias}");
+            let number = s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER));
+            assert_eq!(number, Some("ISO 7092 M8"), "{alias}");
+        }
+        let e = Session::default().execute("parts.insert", &json!({"family": "washer_narrow", "size": "M64"})).unwrap_err().to_string();
+        assert!(e.contains("ISO 7092"), "{e}");
+    }
+
+    /// A narrow washer seats on a hole's face as a plain one does, and resizes in place.
+    #[test]
+    fn a_narrow_washer_seats_on_a_hole_like_a_plain_one() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        let narrow = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": "M6", "at": [23.2, 15, 10]}));
+        assert_eq!(narrow["directions"], json!([[0.0, 0.0, 1.0]]), "{narrow}");
+        assert!(narrow["joint"].is_u64() && narrow["occurrences"].as_array().map(Vec::len) == Some(1), "{narrow}");
+        let (lo, hi) = bbox(&s, "Narrow Washer M6");
+        assert!((lo.z - 10.0).abs() < 1e-6 && (hi.z - 11.6).abs() < 1e-6 && (hi.x - lo.x - 11.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((hi.x + lo.x) / 2.0 - 20.0).abs() < 1e-6 && ((hi.y + lo.y) / 2.0 - 15.0).abs() < 1e-6, "on the hole's axis: {lo:?} {hi:?}");
+        let r = run(&mut s, "parts.resize", json!({"component": narrow["component"], "size": "M8"}));
+        assert_eq!(r["name"], "Narrow Washer M8", "{r}");
+        let (lo, hi) = bbox(&s, "Narrow Washer M8");
+        assert!((hi.x - lo.x - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        // A plain washer of the same size sits at the same height.
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut p, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        let plain = run(&mut p, "parts.insert", json!({"family": "washer", "size": "M6", "at": [23.2, 15, 10]}));
+        assert_eq!(plain["directions"], narrow["directions"]);
+    }
+
+    /// #24109: the hardness class is saved as a part property and comes back in the reply; without
+    /// it the reply and the part are as they were.
+    #[test]
+    fn a_washers_hardness_class_is_a_part_property() {
+        let mut s = Session::default();
+        for (family, alias) in [("washer", "washer"), ("washer_narrow", "din_433")] {
+            for class in ["200 HV", "300 HV", "380 HV"] {
+                let r = run(&mut s, "parts.insert", json!({"family": alias, "size": "M6", "hardness_class": class}));
+                assert_eq!(r["hardness_class"], class, "{family}: {r}");
+                assert!(r.get("warnings").is_none() && r.get("property_class").is_none(), "{r}");
+                let comp = r["component"].as_u64().unwrap();
+                let c = s.doc.components.iter().find(|c| c.id == comp).unwrap();
+                assert_eq!(c.metadata.get(super::PART_PROPERTIES), Some(&json!({"hardness_class": class})), "{family}");
+                // A resize keeps it.
+                run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+                assert_eq!(super::part_property(&s, comp, "hardness_class").as_deref(), Some(class));
+            }
+        }
+        // Spelt another way, it is the same class.
+        let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "hardness_class": "300hv"}));
+        assert_eq!(r["hardness_class"], "300 HV", "{r}");
+        // Left out: no property, no field.
+        let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6"}));
+        assert!(r.get("hardness_class").is_none() && r.get("warnings").is_none(), "{r}");
+        let comp = r["component"].as_u64().unwrap();
+        assert!(s.doc.components.iter().find(|c| c.id == comp).unwrap().metadata.get(super::PART_PROPERTIES).is_none());
+        // Refused: an unknown class, a family without classes.
+        let made = s.doc.components.len();
+        for p in [
+            json!({"family": "washer", "size": "M6", "hardness_class": "250 HV"}),
+            json!({"family": "washer", "size": "M6", "hardness_class": 300}),
+            json!({"family": "washer_gost", "size": "M6", "hardness_class": "300 HV"}),
+            json!({"family": "hex_nut", "size": "M6", "hardness_class": "300 HV"}),
+            json!({"family": "washer", "size": "M6", "property_class": "10.9"}),
+            json!({"family": "hex_bolt", "size": "M6", "property_class": "11.9"}),
+        ] {
+            assert!(s.execute("parts.insert", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
+    }
+
+    /// #24109: `property_class` takes every ISO 898-1 class on a metric screw and is refused on an
+    /// inch part, with the reason.
+    #[test]
+    fn property_class_is_for_metric_screws() {
+        let mut s = Session::default();
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "5.6"}));
+        assert_eq!(r["property_class"], "5.6", "{r}");
+        let comp = r["component"].as_u64().unwrap();
+        assert_eq!(super::part_property(&s, comp, "property_class").as_deref(), Some("5.6"));
+        let made = s.doc.components.len();
+        let e = s
+            .execute("parts.insert", &json!({"family": "hex_cap_screw_inch", "size": "1/2-13 UNC", "property_class": "8.8"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ISO 898-1") && e.contains("inch parts have none"), "{e}");
+        assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
+    }
+
+    /// #24109: a washer of 200 HV on the shank of a 10.9 or 12.9 screw warns, whichever is placed
+    /// last; a washer of 300 HV or more, a lower class or a washer off the screw's axis does not.
+    #[test]
+    fn a_soft_washer_under_a_high_class_screw_warns() {
+        let warnings = |r: &Value| r["warnings"].as_array().cloned().unwrap_or_default();
+        for class in ["10.9", "12.9"] {
+            // The washer first, the screw on it (head underside 1.6 above the washer's seating plane).
+            let mut s = Session::default();
+            let w = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}));
+            assert!(warnings(&w).is_empty(), "{w}");
+            let r = run(
+                &mut s,
+                "parts.insert",
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": class, "point": [0, 0, 1.6]}),
+            );
+            assert_eq!(r["property_class"], class, "{r}");
+            let list = warnings(&r);
+            assert_eq!(list.len(), 1, "{r}");
+            let text = list[0].as_str().unwrap_or_default();
+            assert!(text.contains("Narrow Washer M6") && text.contains("200 HV") && text.contains(class) && text.contains("300 HV"), "{text}");
+            // The screw first, the washer under its head.
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 20, "property_class": class, "point": [0, 0, 2]}));
+            let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0.4]}));
+            assert_eq!(warnings(&r).len(), 1, "{r}");
+            assert_eq!(r["hardness_class"], "200 HV", "{r}");
+        }
+        // No warning for 300 HV or 380 HV, a class under 10.9, a washer with no class, one beside
+        // the screw, or one past the screw's tip.
+        let screw = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "12.9", "point": [0, 0, 1.6]});
+        for (washer, screw) in [
+            (json!({"family": "washer_narrow", "size": "M6", "hardness_class": "300 HV", "point": [0, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "380 HV", "point": [0, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "point": [0, 0, 0]}), screw.clone()),
+            (
+                json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}),
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "8.8", "point": [0, 0, 1.6]}),
+            ),
+            (
+                json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}),
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "point": [0, 0, 1.6]}),
+            ),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [30, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, -30]}), screw.clone()),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", washer.clone());
+            let r = run(&mut s, "parts.insert", screw);
+            assert!(warnings(&r).is_empty(), "{washer} {r}");
+        }
     }
 }

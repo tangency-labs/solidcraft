@@ -29,7 +29,8 @@ pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
     /// countersunk_socket_screw, hex_bolt, hex_nut, washer, set_screw, dowel_pin, bearing, hex_bolt_gost,
     /// socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost, hex_nut_thin_gost, washer_gost,
-    /// washer_large_gost, dowel_pin_gost, hex_cap_screw_inch, hex_nut_inch, washer_sae or washer_uss.
+    /// washer_large_gost, dowel_pin_gost, hex_cap_screw_inch, hex_nut_inch, washer_sae, washer_uss or
+    /// washer_narrow (ISO 7092 / DIN 433; also taken as iso_7092, din_433 or narrow_washer).
     #[serde(deserialize_with = "family")]
     pub family: String,
     /// The size, as `parts.library` lists it: `M6`, `608` for a bearing, `1/2-13 UNC` for an
@@ -62,6 +63,32 @@ pub struct PartsInsertParams {
     /// the start chamfered; slower, and refused past 80 turns).
     #[serde(default)]
     pub thread: Option<String>,
+    /// For an ISO plain washer (`washer`, `washer_narrow`): its hardness class, `200 HV`, `300 HV`
+    /// or `380 HV`, saved as a part property. Left out: none is recorded.
+    #[serde(default)]
+    #[schemars(schema_with = "hardness_class_schema")]
+    pub hardness_class: Option<String>,
+    /// For a screw or bolt: its property class (ISO 898-1), saved as a part property. A washer
+    /// of 200 HV under a screw of 10.9 or 12.9 makes the insert warn.
+    #[serde(default)]
+    #[schemars(schema_with = "property_class_schema")]
+    pub property_class: Option<String>,
+}
+
+fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "For an ISO plain washer (washer, washer_narrow): its hardness class, saved as a part property (default: none recorded). The spelling is one of the listed values; the command also reads `300hv`.",
+        "type": ["string", "null"],
+        "enum": ["200 HV", "300 HV", "380 HV", null]
+    })
+}
+
+fn property_class_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "For a screw or bolt: its property class (ISO 898-1), saved as a part property. A washer of 200 HV under a 10.9 or 12.9 screw makes the insert warn.",
+        "type": ["string", "null"],
+        "enum": ["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9", null]
+    })
 }
 
 /// Resolve bore picks before placing custom hardware. Each pick names its world body.
@@ -299,6 +326,16 @@ pub struct InsertedPart {
     /// world coordinates and in pick order: the direction that was chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<[f64; 3]>,
+    /// The washer's hardness class (`200 HV`, `300 HV` or `380 HV`), when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardness_class: Option<String>,
+    /// The screw's property class, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_class: Option<String>,
+    /// Non-blocking notes on what was placed: a washer under 300 HV with a screw of property
+    /// class 10.9 or 12.9. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
