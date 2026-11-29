@@ -1064,16 +1064,23 @@ impl Frame {
 
 /// Refuses, before anything is built, an edge listed twice in `edges` (native invalid input)
 /// and two of `edges` of `target` that meet at a vertex (a bead not built yet, naming the
-/// vertex: their corner). With `run_on`, two edges that lie between the same two faces may
-/// meet at a vertex: two planes meet in one line, so the edges run on along it (the planar
-/// bead's frames refuse faces that are not planes) and their beads end square there, flush
-/// when their sections match. The foot blend's entry point passes `false`: it joins no
+/// vertex: their corner). With `run_on`, two edges whose beads lie between the same two faces
+/// may meet at a vertex: two planes meet in one line, so the edges run on along it (the
+/// planar bead's frames refuse faces that are not planes) and their beads end square there,
+/// flush when their sections match. An edge's two faces are `pairs[i]` where named, else its
+/// own two faces; on an edge between more than two faces with no pair named they are none,
+/// and its corners are refused. The foot blend's entry point passes `false`: it joins no
 /// pieces of one joint yet.
 ///
 /// # Errors
 ///
 /// Those named; those of the edges' vertices and faces.
-fn refuse_repeats_and_corners(target: &Brep, edges: &[EdgeId], run_on: bool) -> Result<()> {
+fn refuse_repeats_and_corners(
+    target: &Brep,
+    edges: &[EdgeId],
+    pairs: &[Option<[FaceId; 2]>],
+    run_on: bool,
+) -> Result<()> {
     // an edge listed twice would be two beads in one place
     for (i, e) in edges.iter().enumerate() {
         if edges.get(..i).is_some_and(|before| before.contains(e)) {
@@ -1081,20 +1088,24 @@ fn refuse_repeats_and_corners(target: &Brep, edges: &[EdgeId], run_on: bool) -> 
         }
     }
     // beads meeting at a vertex need a corner piece
-    let mut seen: std::collections::BTreeMap<VertexId, EdgeId> = std::collections::BTreeMap::new();
-    for &e in edges {
+    let mut seen: std::collections::BTreeMap<VertexId, usize> = std::collections::BTreeMap::new();
+    for (i, &e) in edges.iter().enumerate() {
         let (start, end) = edge::start_end_vertices(target, e)?;
         for v in [start, end].into_iter().flatten() {
-            let Some(other) = seen.insert(v, e).filter(|&other| other != e) else {
+            let Some(j) = seen.insert(v, i).filter(|&j| j != i) else {
                 continue;
             };
             if run_on {
-                let (mine, theirs) = (
-                    edge::faces(target, e, None)?,
-                    edge::faces(target, other, None)?,
-                );
-                if mine.len() == 2 && theirs.len() == 2 && mine.iter().all(|f| theirs.contains(f)) {
-                    continue;
+                let mine = bead_faces(target, e, pairs.get(i).copied().flatten())?;
+                let theirs = edges
+                    .get(j)
+                    .map(|&other| bead_faces(target, other, pairs.get(j).copied().flatten()))
+                    .transpose()?
+                    .flatten();
+                if let (Some(mine), Some(theirs)) = (mine, theirs) {
+                    if mine.iter().all(|f| theirs.contains(f)) {
+                        continue;
+                    }
                 }
             }
             return Err(not_built(
@@ -1162,7 +1173,7 @@ pub fn beads_apart(
             "one face pair per edge, or none",
         ));
     }
-    refuse_repeats_and_corners(target, edges, true)?;
+    refuse_repeats_and_corners(target, edges, pairs, true)?;
     // every frame first, so a refused edge leaves nothing built; a sagitta too large is
     // refused with the smallest fit over all edges, so a retry at it builds on every one
     let mut frames = Vec::new();
@@ -1273,7 +1284,7 @@ pub fn bead_body(
             "one face pair per edge, or none",
         ));
     }
-    refuse_repeats_and_corners(target, edges, false)?;
+    refuse_repeats_and_corners(target, edges, pairs, false)?;
     let spans = if spans.is_empty() {
         vec![BeadSpan::new(0.0, 1.0)?]
     } else {
@@ -1322,7 +1333,7 @@ pub fn bead_body(
             continue;
         }
         // the shaped ends: the planar sweep's, cut at its ends
-        let gap = if !between_planes(target, e)? {
+        let gap = if !between_planes(target, e, pair)? {
             Some(WeldGap::EndShapeOnCurvedJoint)
         } else if sagitta == 0.0 {
             Some(WeldGap::EndShapeOfFlatBead)
@@ -1399,15 +1410,21 @@ pub fn bead_body(
     Ok(body)
 }
 
-/// Whether `edge_id` of `target` is straight between two planes.
-fn between_planes(target: &Brep, edge_id: EdgeId) -> Result<bool> {
+/// Whether `edge_id` of `target` is straight and its bead's two faces (`pair` where named,
+/// else the edge's faces) are planes; other faces of the edge outside their corner do not
+/// count.
+fn between_planes(target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Result<bool> {
     let straight = target
         .edge(edge_id)?
         .curve
         .as_ref()
         .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+    let faces = match pair {
+        Some(pair) => pair.to_vec(),
+        None => edge_faces(target, edge_id)?,
+    };
     let mut planes = true;
-    for f in edge_faces(target, edge_id)? {
+    for f in faces {
         planes &= target
             .face(f)?
             .surface
@@ -1531,6 +1548,23 @@ fn span_parameters(
         Ok(found.end_param.max(lo).min(hi))
     };
     spans.iter().map(|s| Ok([at(s.from)?, at(s.to)?])).collect()
+}
+
+/// The two faces a bead on `edge_id` of `target` lies between: `pair` where named, else the
+/// edge's own two faces; none on an edge between other than two faces with no pair named.
+///
+/// # Errors
+///
+/// Those of the edge uses.
+fn bead_faces(
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+) -> Result<Option<[FaceId; 2]>> {
+    if pair.is_some() {
+        return Ok(pair);
+    }
+    Ok(<[FaceId; 2]>::try_from(edge_faces(target, edge_id)?).ok())
 }
 
 /// The faces on `edge_id` of `target`, through its edge uses.
