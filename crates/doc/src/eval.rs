@@ -16249,7 +16249,7 @@ pub(crate) fn extent_sides(
 }
 
 /// Operation and targets of a feature that makes tools.
-fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
+pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
     match &f.kind {
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Form { operation, targets, .. }

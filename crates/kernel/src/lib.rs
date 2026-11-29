@@ -578,6 +578,7 @@ pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::measure::ParallelTurnError;
+pub use solidcore_ops::measure::box_max_distance_to_point;
 pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;

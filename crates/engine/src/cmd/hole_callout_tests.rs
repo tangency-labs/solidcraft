@@ -1014,3 +1014,142 @@ fn material_off_the_axis_inside_a_counterbore_or_its_bore_is_not_invisible() {
         assert_not_open(label, &callout(&mut s, "MB"));
     }
 }
+
+/// The 60 x 30 x 8 plate with a Ø6 hole through it from (15, 15, 8), the bore x 12..18.
+fn through_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    run(s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "name": "H"}));
+}
+
+fn reason(c: &Value) -> &str {
+    c["reason"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn a_plug_across_a_through_holes_mouth_closes_its_start_and_gives_no_depth() {
+    // Plugs of the bore's size that fill its mouth: standing proud, flush with the start face,
+    // and a thin one across it. From the start face the hole has no depth at all.
+    for (z0, h) in [(7.0, 2.0), (7.0, 1.0), (7.9, 0.3)] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [15, 15, z0], "axis": [0, 0, 1], "diameter": 6, "height": h, "operation": "join"}));
+        assert!(solid_at(&s, 15.0, 15.0, 8.0 - 0.05), "plug {z0}+{h} fills the mouth");
+        let c = callout(&mut s, "H");
+        assert_eq!(c["status"], "failed", "plug {z0}+{h}: {c}");
+        assert_eq!(reason(&c), "a later feature closes part of the hole's start", "plug {z0}+{h}: {c}");
+    }
+    // A plug clear of the mouth, in the bore or at its exit, makes the hole blind down to the
+    // plug's top: the plate's 8 less the top's height.
+    for (z0, h) in [(4.0, 1.0), (0.0, 1.0)] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [15, 15, z0], "axis": [0, 0, 1], "diameter": 6, "height": h, "operation": "join"}));
+        let c = callout(&mut s, "H");
+        let deep = 8.0 - (z0 + h);
+        assert_eq!(
+            reason(&c),
+            format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
+            "plug {z0}+{h}: {c}"
+        );
+    }
+}
+
+#[test]
+fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() {
+    let exit = "a later feature closes part of the hole's exit";
+    // Slabs under the plate's bottom (the exit, z = 0) from x up: the bore runs x 12..18. Over
+    // a third of the exit, and a hundredth inside the bore's line (the axis clear).
+    for x in [16.0, 18.0 - 1e-2] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [x, 0, -5], "length": 60.0 - x, "width": 30, "height": 5, "operation": "join"}));
+        let c = callout(&mut s, "H");
+        assert_eq!(c["status"], "failed", "slab from x {x}: {c}");
+        assert_eq!(reason(&c), exit, "slab from x {x}: {c}");
+    }
+    // On the bore's line, and a thousandth inside it (within the hole's own tolerance), the
+    // exit stays open.
+    for x in [18.0, 18.0 - 1e-3] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [x, 0, -5], "length": 60.0 - x, "width": 30, "height": 5, "operation": "join"}));
+        assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"], "slab from x {x}");
+    }
+    // A slab across the whole exit closes the hole on its axis: blind, the plate's 8 deep.
+    let mut s = Session::default();
+    through_plate(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -5], "length": 60, "width": 30, "height": 5, "operation": "join"}));
+    let c = callout(&mut s, "H");
+    assert_eq!(reason(&c), "a later feature closed the hole or put material on its axis: it is now blind, 8.00 mm deep", "{c}");
+    // With a block on the axis rising out of that slab into the bore, blind down to its top.
+    let top = 2.0;
+    run(&mut s, "solid.box", json!({"corner": [13, 13, -5], "length": 4, "width": 4, "height": 5.0 + top, "operation": "join"}));
+    let c = callout(&mut s, "H");
+    let deep = 8.0 - top;
+    assert_eq!(reason(&c), format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"), "{c}");
+    // The same off the axis under a countersunk hole's exit.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "type": "countersink", "cs_diameter": 12, "cs_angle": 90, "name": "H"}));
+    run(&mut s, "solid.box", json!({"corner": [16, 0, -5], "length": 44, "width": 30, "height": 5, "operation": "join"}));
+    let c = callout(&mut s, "H");
+    assert_eq!(reason(&c), exit, "countersink: {c}");
+    // A rod (Ø30 along x) drilled from a flat at z = 10 exits on its round underside; a block
+    // joined under one side of that exit (y from 1, clear of the axis at y = 0).
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "diameter": 30, "height": 60, "body_name": "Rod"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -15, 10], "length": 60, "width": 30, "height": 10, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 0, 10], "diameter": 6, "name": "H"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"]);
+    run(&mut s, "solid.box", json!({"corner": [25, 1, -20], "length": 10, "width": 10, "height": 5.4, "operation": "join"}));
+    let c = callout(&mut s, "H");
+    assert_eq!(reason(&c), exit, "round exit: {c}");
+    // A flange joined through a wall at the plate's end, 25 under the exit and touching none of
+    // the hole, is in its line past its exit.
+    let mut s = Session::default();
+    through_plate(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [55, 0, -30], "length": 5, "width": 30, "height": 30, "operation": "join"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"], "the wall is clear of the hole's line");
+    run(&mut s, "solid.box", json!({"corner": [16, 0, -30], "length": 44, "width": 30, "height": 5, "operation": "join"}));
+    let c = callout(&mut s, "H");
+    assert_eq!(reason(&c), "a later feature puts material in the hole's line past its exit", "flange: {c}");
+}
+
+#[test]
+fn a_through_hole_in_two_plates_far_apart_is_followed_into_the_far_one() {
+    // One hole through two 30 x 30 x 2 plates 58 apart (the far plate's top 60 under the start):
+    // the far plate is past either plate's own size (its diagonal, about 42) but within the
+    // hole's reach, so the hole is followed by where its bodies lie, not by their size.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 98], "body_name": "Near"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 38], "body_name": "Far"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 100], "diameter": 6, "name": "H"}));
+    assert!(!solid_at(&s, 15.0, 15.0, 39.0), "the hole goes through the far plate");
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"]);
+    // A block joined to the far plate, filling a third of its bore off the axis.
+    run(&mut s, "solid.box", json!({"corner": [16, 10, 38], "length": 10, "width": 10, "height": 2, "operation": "join", "targets": ["Far"]}));
+    assert!(solid_at(&s, 17.0, 15.0, 39.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+}
+
+#[test]
+fn a_callout_after_only_cuts_and_sketches_measures_no_hole_space() {
+    // Features that only take material away (more holes, a cut) or add none to a body (a
+    // sketch) cannot have put any in the hole's space: the callout reads without a boolean.
+    let mut s = Session::default();
+    through_plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "Next"}));
+    run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 5, "width": 30, "height": 3, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Marks"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 5], "id": "m"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (c, kernel) = solidcraft_kernel::profile::capture(|| callout(&mut s, "H"));
+    assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
+    assert_eq!(kernel.boolean_ms, 0.0, "{c}");
+    // A join anywhere is measured, and still reads the hole open.
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
+    let (c, kernel) = solidcraft_kernel::profile::capture(|| callout(&mut s, "H"));
+    assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
+    assert!(kernel.boolean_ms > 0.0, "{c}");
+}

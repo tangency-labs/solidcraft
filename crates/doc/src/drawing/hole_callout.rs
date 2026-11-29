@@ -24,8 +24,12 @@
 //!   face the hole starts on, which must still start it just outside its widest rim: a hole whose
 //!   start face a later cut, press-pull or boss moved or covered reads as failed. So does a
 //!   through hole with anything of its body on its axis as far as it drills (a later join that
-//!   closed it), and a hole that a later pattern or mirror copies (the copies are not counted
-//!   yet). A later `solid.move` of the hole's body is followed, so the hole is
+//!   closed it, or a plug across its mouth, which closes its start); a hole a later feature put
+//!   material in off its axis, which says where from exact levels along the hole (its start,
+//!   inside it, its exit, or its line past the exit); and a hole that a later pattern or mirror
+//!   copies (the copies are not counted yet). Only a later feature that may add material is
+//!   looked for in the hole's space: one that only cuts or intersects, a sketch or construction
+//!   geometry, cannot. A later `solid.move` of the hole's body is followed, so the hole is
 //!   looked for where the move put it, and `start` and `direction` are in the frame of the model
 //!   as it is now (of the hole's own component, the same for every placement of it). A body
 //!   moved any other way reads as failed.
@@ -61,7 +65,7 @@ use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
-use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Result, display_units};
+use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
 /// too, so a callout and a dimension on one sheet read alike.
@@ -287,7 +291,8 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let before = model.state_before(f.id);
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_copy(doc, model, f.id, body);
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied)
+    let may_add = later_may_add(doc, model, f.id);
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, may_add)
 }
 
 /// Whether a Pattern or Mirror after feature `id` copies its holes: one that replays the feature
@@ -298,6 +303,26 @@ fn later_copy(doc: &Document, model: &Model, id: u64, body: &str) -> bool {
         let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { return false };
         let (FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. }) = &g.kind else { return false };
         bodies.iter().any(|b| *b == body) || crate::eval::replayed_sources(doc, features).iter().any(|s| s.id == id)
+    })
+}
+
+/// Whether a feature after feature `id` may have put material where it had none: any but a
+/// sketch or construction feature, and one that only cuts or intersects (its tools take
+/// material away and add none), evaluated or suppressed. A feature that failed counts as one
+/// that may have.
+fn later_may_add(doc: &Document, model: &Model, id: u64) -> bool {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return true };
+    model.results.iter().skip(i + 1).filter(|r| !r.skipped).any(|r| {
+        let Some(g) = doc.feature(r.id) else { return true };
+        if g.suppressed {
+            return false;
+        }
+        if r.error.is_some() {
+            return true;
+        }
+        let removes = matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect);
+        let marks = matches!(g.kind, FeatureKind::Sketch { .. }) || g.kind.is_construction();
+        !(removes || marks)
     })
 }
 
@@ -354,7 +379,9 @@ fn sketch_points(doc: &Document, sketch: u64) -> BTreeSet<&str> {
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just
 /// after the feature) and found in `after` (the model as it is now), where `motion` (of the body
-/// it is in) carried it. Failed when `after` has no face of that hole there.
+/// it is in) carried it. Failed when `after` has no face of that hole there. `may_add`: a later
+/// feature may have put material in the hole's space ([`later_may_add`]); with none, the
+/// space is not measured.
 fn measure(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -365,6 +392,7 @@ fn measure(
     index: usize,
     motion: &dyn Fn(&str) -> Result<Mat>,
     copied: &dyn Fn(&str) -> bool,
+    may_add: bool,
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -518,6 +546,15 @@ fn measure(
     // A through hole has nothing of its body on its axis, as far as it drills (through all, or
     // its depth): a later feature closed it or put material in its way.
     let below = 1e-3 * (1.0 + r);
+    // The ray starts just below the start, in the hole's mouth: material there (a plug across
+    // the mouth) closes the hole at its start, and the ray, starting inside it, would read its
+    // far face as the hole's depth.
+    let mouth = start + direction * below;
+    if matches!(extent, Extent::Through)
+        && bore_bodies(after, &bore).iter().any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
+    {
+        return Ok(Resolution::Failed { reason: Filled::Start.reason().into() });
+    }
     if matches!(extent, Extent::Through)
         && let Some((hit, _)) = first_face(after, &bore, start + direction * below, direction)
         && depth.is_none_or(|depth| hit + below < depth)
@@ -531,8 +568,9 @@ fn measure(
     // the axis the rays above run on, is a lip or a web the callout's depth does not describe. It
     // comes after the check above: a through hole closed at its exit by a join is the blind hole
     // that check names, and the join's material in the hole's way is that same closure.
-    if filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth) {
-        return Ok(Resolution::Failed { reason: "a later feature closes part of the hole's start or puts material inside the hole".into() });
+    let through = matches!(extent, Extent::Through);
+    if may_add && let Some(filled) = filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth, through) {
+        return Ok(Resolution::Failed { reason: filled.reason().into() });
     }
     let callout = HoleCallout {
         count: spots.len(),
@@ -615,23 +653,94 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
     })
 }
 
-/// The volume of the bodies of `st` that hold the bore `prefix` inside the space the hole leaves
-/// empty, measured from the start `at` (drilling along `dir`): the bore of radius `r`, the
-/// counterbore or countersink of `form`, and a thin slice above the start across the mouth. The
-/// space is drawn a hair inside the hole's faces, so the hole's own walls and floor are not in it.
-/// A through hole runs as far as its bodies go; a failed measurement counts as none.
-fn volume_in_hole(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, form: &Form, depth: Option<f64>) -> f64 {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
-    use solidcraft_kernel::BoolOp;
-    let bodies: Vec<_> =
-        st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect();
-    // How far a through hole is followed: across the biggest of its bodies.
-    let reach = bodies
+/// Where material a later feature put in a hole's space sits, along the hole from its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filled {
+    /// Across its mouth: it reaches the face the hole starts on.
+    Start,
+    /// In the hole, clear of its start and of a through hole's exit.
+    Inside,
+    /// Across part of a through hole's exit: it reaches the exit's farthest point from inside
+    /// the hole or from past the exit.
+    Exit,
+    /// In a through hole's line past its exit, touching none of it.
+    PastExit,
+    /// Where the material that was already in the hole's line (a through hole past its exit)
+    /// leaves the new material's place unread.
+    Unread,
+}
+
+impl Filled {
+    fn reason(self) -> &'static str {
+        match self {
+            Filled::Start => "a later feature closes part of the hole's start",
+            Filled::Inside => "a later feature puts material inside the hole",
+            Filled::Exit => "a later feature closes part of the hole's exit",
+            Filled::PastExit => "a later feature puts material in the hole's line past its exit",
+            Filled::Unread => "a later feature closes part of the hole or puts material inside it or in its line past its exit",
+        }
+    }
+}
+
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`.
+fn bore_bodies<'a>(st: &'a ModelState, prefix: &str) -> Vec<&'a crate::ModelBody> {
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect()
+}
+
+/// The plane through the start `at` square to the hole's direction `dir`: levels along its
+/// normal are depths into the hole.
+fn depth_plane(at: Vec3, dir: Vec3) -> Option<solidcore_record::Plane> {
+    solidcore_record::Plane::from_normal(at, dir)
+}
+
+/// How far from the start `at` any point of `bodies` lies, at most: to the farthest corner of
+/// each one's exact box (solidcore-ops' `box_max_distance_to_point`), the farthest of them, so
+/// the hole's space followed this far along it leaves none of them out. `None` when no box
+/// can be measured.
+fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
+    bodies
         .iter()
         .filter_map(|b| b.body.exact_bounds().ok())
-        .map(|bb| ((bb.max.x - bb.min.x).powi(2) + (bb.max.y - bb.min.y).powi(2) + (bb.max.z - bb.min.z).powi(2)).sqrt())
-        .fold(0.0_f64, f64::max);
-    let run = depth.unwrap_or(reach);
+        .filter_map(|bb| {
+            let corner = |v: Vec3| [v.x, v.y, v.z];
+            solidcraft_kernel::box_max_distance_to_point(corner(bb.min), corner(bb.max), [at.x, at.y, at.z]).ok()
+        })
+        .filter(|d| d.is_finite())
+        .reduce(f64::max)
+}
+
+/// The solid of revolution about the hole's axis (from the start `at`, drilling along `dir`) of
+/// the profile `pts`, in (distance from the axis, height above the start).
+fn about_axis(at: Vec3, dir: Vec3, pts: &[solidcore_record::Vec2]) -> Vec<solidcraft_kernel::Body> {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let region = Region2 { outer: Loop2::polygon(pts), holes: Vec::new() };
+    solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_default()
+}
+
+/// The material of `bodies` inside `tools`: each piece of it, and its volume (a failed piece
+/// counts as none).
+fn common(bodies: &[&crate::ModelBody], tools: &[solidcraft_kernel::Body]) -> (f64, Vec<solidcraft_kernel::Body>) {
+    use solidcraft_kernel::BoolOp;
+    let (mut total, mut pieces) = (0.0, Vec::new());
+    for b in bodies {
+        for tool in tools {
+            if let Ok(Some(piece)) = solidcraft_kernel::boolean(tool, &b.body, BoolOp::Intersect) {
+                total += piece.volume_at(0.0).unwrap_or(0.0).max(0.0);
+                pieces.push(piece);
+            }
+        }
+    }
+    (total, pieces)
+}
+
+/// The space a hole leaves empty, from its start `at` (drilling along `dir`) as far as `run`:
+/// the bore of radius `r`, the counterbore or countersink of `form`, and a thin slice above the
+/// start across the mouth, drawn a hair (`e`) inside the hole's faces so that its own walls and
+/// floor are not in it. Empty when the hole is too small to draw one.
+fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidcraft_kernel::Body>, f64) {
+    use solidcore_record::Vec2;
     let wide = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
@@ -640,7 +749,7 @@ fn volume_in_hole(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, fo
     let e = 1e-3 * (1.0 + wide);
     let top = e;
     if !(wide.is_finite() && run.is_finite() && run > 4.0 * e && r > 2.0 * e) {
-        return 0.0;
+        return (Vec::new(), e);
     }
     // The profile in (distance from the axis, height above the start).
     let mut pts = vec![Vec2::new(0.0, top)];
@@ -648,36 +757,42 @@ fn volume_in_hole(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, fo
         Form::Simple | Form::Drilled { .. } => pts.push(Vec2::new(r - e, top)),
         Form::Counterbore { diameter, depth: cb } => {
             if !(*cb > 2.0 * e && *cb < run) {
-                return 0.0;
+                return (Vec::new(), e);
             }
             pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, e - cb), Vec2::new(r - e, e - cb)]);
         }
         Form::Countersink { diameter, angle } => {
             let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
             if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
-                return 0.0;
+                return (Vec::new(), e);
             }
             pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, 0.0), Vec2::new(r - e, -sink)]);
         }
     }
     pts.extend([Vec2::new(r - e, e - run), Vec2::new(0.0, e - run)]);
-    let up = -dir;
-    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return 0.0 };
-    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
-    let Ok(tools) = solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU) else { return 0.0 };
-    let mut total = 0.0;
-    for b in &bodies {
-        for tool in &tools {
-            if let Ok(Some(common)) = solidcraft_kernel::boolean(tool, &b.body, BoolOp::Intersect) {
-                total += common.volume_at(0.0).unwrap_or(0.0).max(0.0);
-            }
-        }
-    }
-    total
+    (about_axis(at, dir, &pts), e)
 }
 
-/// Whether `after` has more material inside the hole than `own` (the model just after the hole
-/// feature, with the hole at `from`) had: the hole at `to` there now, moved with its body.
+/// How deep below its start `at` (drilling along `dir`) a through hole of radius `r` exits the
+/// bodies of `own` (the model just after the hole) that hold it, at its exit's farthest point:
+/// the deepest level of their material in a thin sleeve round the bore, `w` wide, followed as
+/// far as `reach`. `None` when no sleeve can be drawn or none of it holds material.
+fn exit_depth(own: &[&crate::ModelBody], at: Vec3, dir: Vec3, r: f64, w: f64, reach: f64) -> Option<f64> {
+    use solidcore_record::Vec2;
+    if !(reach.is_finite() && reach > 0.0 && w > 0.0) {
+        return None;
+    }
+    let tools = about_axis(at, dir, &[Vec2::new(0.0, w), Vec2::new(r + w, w), Vec2::new(r + w, -reach - w), Vec2::new(0.0, -reach - w)]);
+    let (_, pieces) = common(own, &tools);
+    let plane = depth_plane(at, dir)?;
+    pieces.iter().filter_map(|p| solidcraft_kernel::levels_along(p, &plane).ok()).map(|[_, high]| high).filter(|h| h.is_finite()).reduce(f64::max)
+}
+
+/// Whether `after` (the model as it is now, the hole at `to`, moved with its body) has more
+/// material in the hole's space than `own` (the model just after the hole feature, the hole at
+/// `from`) had, and where it sits. The space runs to the hole's depth, or for a hole with none
+/// as far as its bodies reach along it, in either model; `through` is a hole that reads through.
+/// The model now is measured first: an open hole has none, and the model before is not read.
 #[allow(clippy::too_many_arguments)]
 fn filled_since(
     own: &ModelState,
@@ -688,9 +803,48 @@ fn filled_since(
     r: f64,
     form: &Form,
     depth: Option<f64>,
-) -> bool {
-    let (was, now) = (volume_in_hole(own, prefix, from.0, from.1, r, form, depth), volume_in_hole(after, prefix, to.0, to.1, r, form, depth));
-    now > was + 1e-6 * (1.0 + r * r)
+    through: bool,
+) -> Option<Filled> {
+    let (was_bodies, now_bodies) = (bore_bodies(own, prefix), bore_bodies(after, prefix));
+    let reach = || match (reach_from(&was_bodies, from.0), reach_from(&now_bodies, to.0)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let run = depth.or_else(reach)?;
+    let (tools, e) = hole_space(to.0, to.1, r, form, run);
+    let (now, pieces) = common(&now_bodies, &tools);
+    let least = 1e-6 * (1.0 + r * r);
+    if now <= least {
+        return None;
+    }
+    let (was_tools, _) = hole_space(from.0, from.1, r, form, run);
+    let (was, _) = common(&was_bodies, &was_tools);
+    if now <= was + least {
+        return None;
+    }
+    if was > least {
+        return Some(Filled::Unread);
+    }
+    // Where the new material lies along the hole, from its start, exactly.
+    let plane = depth_plane(to.0, to.1)?;
+    let levels: Vec<[f64; 2]> = pieces.iter().filter_map(|p| solidcraft_kernel::levels_along(p, &plane).ok()).collect();
+    let (Some(low), Some(high)) = (levels.iter().map(|l| l[0]).reduce(f64::min), levels.iter().map(|l| l[1]).reduce(f64::max)) else {
+        return Some(Filled::Unread);
+    };
+    if low <= 2.0 * e {
+        return Some(Filled::Start);
+    }
+    if !through {
+        return Some(Filled::Inside);
+    }
+    let Some(exit) = exit_depth(&was_bodies, from.0, from.1, r, 4.0 * e, run) else { return Some(Filled::Unread) };
+    Some(if low > exit + 2.0 * e {
+        Filled::PastExit
+    } else if high >= exit - 2.0 * e {
+        Filled::Exit
+    } else {
+        Filled::Inside
+    })
 }
 
 /// The cosine of the angle between unit directions `a` and `b`, through the kernel
