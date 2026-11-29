@@ -598,6 +598,9 @@ fn roll_solver_surface(
     if let Some(slot) = solver.rolled_faces.get_mut(rail) {
         *slot = Some(rollover.face);
     }
+    if let Some(slot) = solver.rolled_edges.get_mut(rail) {
+        *slot = rollover.onto_edge.then_some(rollover.edge);
+    }
     if rollover.opposite_normals {
         if let Some(o) = solver.orientations.get_mut(rail) {
             *o *= -1.0;
@@ -1006,9 +1009,11 @@ fn carried(
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
+    let saved_edges = solver.base().rolled_edges;
     let trial = probe(carried_rolled(k, target, solver, inputs, sides, rollovers));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
+    solver.base_mut().rolled_edges = saved_edges;
     Ok(trial?.unwrap_or(false))
 }
 
@@ -1508,10 +1513,11 @@ impl SessionObjects<'_> {
         k: &Kernel,
         id: FilletSolverId,
     ) -> Result<bool> {
-        let (rolled, proof, geoms, fit, edgeuses) = {
+        let (rolled, rolled_edges, proof, geoms, fit, edgeuses) = {
             let base = self.solver(id)?.base();
             (
                 base.rolled_faces,
+                base.rolled_edges,
                 base.rollover_proof,
                 base.fillet_geoms(),
                 base.approx_tol_3d,
@@ -1533,8 +1539,12 @@ impl SessionObjects<'_> {
                     Some(eu) => eu1::face(self.target, eu)?,
                     None => None,
                 };
-                let within =
-                    rail_within_face(k, self.target, &self.pseudo, rail, onto, orig_face, fit);
+                let within = match rolled_edges.get(which).copied().flatten() {
+                    Some(edge) => rail_on_edge(k, &*self.target, &self.pseudo, rail, edge, fit),
+                    None => {
+                        rail_within_face(k, self.target, &self.pseudo, rail, onto, orig_face, fit)
+                    }
+                };
                 if probe(within)? != Some(true) {
                     return Ok(false);
                 }
@@ -1542,6 +1552,93 @@ impl SessionObjects<'_> {
         }
         Ok(true)
     }
+}
+
+/// The curve of rail `rail` of the fillet B-rep `pseudo` and its trimmed span `[lo, hi]`, or `None`
+/// where the span is empty or not finite.
+///
+/// # Errors
+/// Those of the curve and interval lookups.
+fn rail_span(pseudo: &FilletBrep, rail: EdgeId) -> Result<Option<(Curve, f64, f64)>> {
+    let fillets = pseudo.brep();
+    let Some(curve) = edge::curve(fillets, rail)?.cloned() else {
+        return Ok(None);
+    };
+    // `trim_rail_and_uv_curves` trims `curve` in place without rewriting `edge::interval`:
+    // intersect the edge interval with the curve's natural interval so we always inspect the
+    // trimmed rail span.
+    let nat = curve.natural_interval();
+    let edge_ivl = edge::interval(fillets, rail)?;
+    let (lo, hi) = if edge_ivl.min().is_finite()
+        && edge_ivl.max().is_finite()
+        && edge_ivl.min() < edge_ivl.max()
+    {
+        let ilo = edge_ivl.min().max(nat.min());
+        let ihi = edge_ivl.max().min(nat.max());
+        if ilo < ihi {
+            (ilo, ihi)
+        } else {
+            (nat.min(), nat.max())
+        }
+    } else {
+        (nat.min(), nat.max())
+    };
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Ok(None);
+    }
+    Ok(Some((curve, lo, hi)))
+}
+
+/// Whether rail `rail` of the fillet B-rep `pseudo` lies on the sharp edge `edge_id` it rolled
+/// onto: its middle and its trimmed ends drop onto that edge's curve within its interval and
+/// within the bound [`rail_within_face`] uses for a face (`fit` and the edge's zone). The fan is
+/// proved at the carry's sections, not here.
+///
+/// # Errors
+/// Those of the lookups, the drop and the evaluations.
+fn rail_on_edge(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    rail: EdgeId,
+    edge_id: EdgeId,
+    fit: f64,
+) -> Result<bool> {
+    let Some((curve, lo, hi)) = rail_span(pseudo, rail)? else {
+        return Ok(false);
+    };
+    let Some(edge_curve) = edge::curve(target, edge_id)?.cloned() else {
+        return Ok(false);
+    };
+    let edge_ivl = edge::interval(target, edge_id)?;
+    let tolerance = target.tolerance();
+    let zone = tolerance.max(edge::tolerance(target, edge_id)?);
+    if !fit.is_finite() || !zone.is_finite() {
+        return Ok(false);
+    }
+    let surface_tol = fit.max(tolerance);
+    // rounded up: the sum and the product, gamma_2
+    let gap = (surface_tol + 2.0 * zone) * (1.0 + crate::nurbs::math::gamma(2));
+    for t in [0.5 * (lo + hi), lo, hi] {
+        let p = curve.evaluate_point(k, t)?;
+        let on = edge_curve.drop_point(
+            k,
+            &edge_ivl,
+            p,
+            None,
+            crate::math::BIG_DOUBLE,
+            None,
+            crate::geom::global_solver::SolverOperation::Minimize,
+        )?;
+        if !on.success || on.parameter < edge_ivl.min() || on.parameter > edge_ivl.max() {
+            return Ok(false);
+        }
+        let q = edge_curve.evaluate_point(k, on.parameter)?;
+        if (p - q).length() > gap {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the rail edge `rail` of the fillet B-rep `pseudo` lies on face `face` of `target`:
@@ -1571,32 +1668,9 @@ fn rail_within_face(
     orig_face: Option<FaceId>,
     fit: f64,
 ) -> Result<bool> {
-    let fillets = pseudo.brep();
-    let Some(curve) = edge::curve(fillets, rail)?.cloned() else {
+    let Some((curve, lo, hi)) = rail_span(pseudo, rail)? else {
         return Ok(false);
     };
-    // `trim_rail_and_uv_curves` trims `curve` in place without rewriting `edge::interval`:
-    // intersect the edge interval with the curve's natural interval so we always inspect the
-    // trimmed rail span.
-    let nat = curve.natural_interval();
-    let edge_ivl = edge::interval(fillets, rail)?;
-    let (lo, hi) = if edge_ivl.min().is_finite()
-        && edge_ivl.max().is_finite()
-        && edge_ivl.min() < edge_ivl.max()
-    {
-        let ilo = edge_ivl.min().max(nat.min());
-        let ihi = edge_ivl.max().min(nat.max());
-        if ilo < ihi {
-            (ilo, ihi)
-        } else {
-            (nat.min(), nat.max())
-        }
-    } else {
-        (nat.min(), nat.max())
-    };
-    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-        return Ok(false);
-    }
     let tolerance = target.tolerance();
     if !fit.is_finite() {
         return Ok(false);
