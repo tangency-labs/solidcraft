@@ -5073,3 +5073,74 @@ fn a_hole_by_its_faces_edge_shells_to_its_closed_form() {
     let want = 60000.0 - PI * 2.4 * 2.4 * 10.0 - cavity;
     shells_to(&b, &[], 1.0, want, "hole 0.00001 from the edge");
 }
+
+/// The ball of radius 5 about the origin less the cylinder of radius 3 along z (a napkin ring),
+/// grown by `distance` with rounded convex edges and merged, as SolidCraft #23493 calls it.
+fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
+    use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let counts = ring.counts().unwrap();
+    let grown = session::with_body("SmApiOffsetBrepFull", &ring, |k, b| {
+        let expect = crate::body::Expect::of(k, b)?;
+        let options = OffsetOptions {
+            distance,
+            extend_convex_edges: false,
+            merge_results: true,
+        };
+        match offset_brep_simple(k, b, options) {
+            Ok(made) => super::replace(k, b, made, expect),
+            Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+        }
+    })
+    .and_then(|r| r);
+    (ring, counts, grown)
+}
+
+/// SolidCraft #23493 (B1): the napkin ring grown by 1. Its rims are the circles of radius 3 at
+/// z = +-4, and the tube of radius 1 about each is part of a ring torus (1 < 3), which cannot
+/// fold, so the offset builds. The ring is revolved about z, and a point's nearest point of it
+/// lies in its own meridian half-plane, so the grown ring is the solid revolved from the
+/// meridian section S = {r >= 3, r^2 + z^2 <= 25} grown by the disc of radius 1: S, the band
+/// 2 <= r <= 3 along the hole, the band 5 <= rho <= 6 along the ball (rho^2 = r^2 + z^2,
+/// |z| <= rho 4/5), and at each rim (3, +-4) the sector of the unit disc between the two
+/// outward normals (-1, 0) and (3, +-4) / 5, the angle pi - t0 with t0 = atan(4 / 3). By Pappus
+/// V = 2 pi M and A = 2 pi L, M the section's first moment about the axis and L that of its
+/// boundary:
+/// - M = 128/3 (S) + 20 (hole band, 8 (3^2 - 2^2) / 2) + 728/15 (ball band, (6^3 - 5^3) / 3
+///   2 sin t0) + 2 (3/2 (pi - t0) - 4/15) (sectors) = 332/3 + 3 (pi - t0);
+/// - L = 16 (r = 2 over 8) + 57.6 (36 2 sin t0) + 2 (3 (pi - t0) - 4/5) = 72 + 6 (pi - t0).
+///
+/// Each face of the ring is moved onto its offset and each rim gets its tube: two faces more
+/// than the ring.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_napkin_ring_grows_by_its_rims_ring_tori() {
+    all_fixes();
+    let (grown, [faces, edges, vertices], made) = grown_napkin_ring(1.0);
+    made.unwrap();
+    assert!(grown.is_manifold_solid().unwrap());
+    grown.check_solid().unwrap();
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let turn = PI - det::atan2(4.0, 3.0);
+    let (moment, boundary) = (332.0 / 3.0 + 3.0 * turn, 72.0 + 6.0 * turn);
+    let (want_volume, want_area) = (2.0 * PI * moment, 2.0 * PI * boundary);
+    let tolerance = grown.tolerance().unwrap();
+    let (measured_volume, measured_area) = (volume(&grown), grown.area(1e-8).unwrap());
+    // each measure within its relative accuracy, the faces placed within the body's tolerance
+    let bound = 1e-8 * want_volume + tolerance * want_area;
+    assert!(
+        (measured_volume - want_volume).abs() <= bound,
+        "volume {measured_volume} vs {want_volume} within {bound}"
+    );
+    assert!(
+        rel(measured_area, want_area) <= 1e-8,
+        "area {measured_area} vs {want_area}"
+    );
+    let [f, _, _] = grown.counts().unwrap();
+    assert_eq!(f, faces + 2, "the ring's {faces} faces, {edges} edges, {vertices} vertices");
+}
