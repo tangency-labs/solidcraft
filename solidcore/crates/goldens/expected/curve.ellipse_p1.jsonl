@@ -2060,7 +2060,7 @@
 {"case":"inc_circle_scale_arc_0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[2558000.720610729,3675493.4544399036,195070784.64804965]],"n":158}}}
 {"case":"inc_circle_scale_arc_1","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[14348843.754510073,14348844.101806428,1100216879.8253293]],"n":158}}}
 {"case":"inc_circle_scale_arc_2","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[42671.49998372551,42671.847280080845,2548437.2106298767]],"n":158}}}
-{"case":"inc_circle_scale_arc_3","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28508.747132650245,28508.747132650245,993892.575080466]],"n":107}}}
+{"case":"inc_circle_scale_arc_3","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28510.74713282572,28510.74713282572,994057.5750916053]],"n":107}}}
 {"case":"inc_circle_scale_arc_4","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[36174.469687109544,36174.469687109544,1402170.006642945]],"n":107}}}
 {"case":"inc_circle_scale_arc_5","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[28487.686782904224,28487.686782904224,992806.423931387]],"n":107}}}
 {"case":"inc_ellipse_equal_radii","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[45209.97056274847,45253.42640687116,4526419.374167429],[922.5,922.5,11910.5]],"n":275}}}

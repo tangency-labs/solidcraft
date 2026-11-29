@@ -2498,12 +2498,15 @@ impl Ellipse {
 /// scaled zero of coordinates as large as `scale`, `SM_EFF_ZERO * (1 + scale)`: the chord
 /// between them, at most the larger radius times the angle between them, is within it. An
 /// angle measured from a point is off by the rounding of its coordinates over the radius, so
-/// a small ellipse far from the origin cannot tell such angles apart.
+/// a small ellipse far from the origin cannot tell such angles apart. The angles are never
+/// more than `SM_EFF_ZERO_DEG` apart, the angle within which the table set-up takes a knot's
+/// angle as an interval end: an ellipse no larger than the zero has every angle at one point.
 #[must_use]
 pub(crate) fn same_point_angles(e: &Ellipse, a_deg: f64, b_deg: f64, scale: f64) -> bool {
     // (a radius may be signed)
     let radius = max2(e.radius_x.abs(), e.radius_y.abs());
-    radius * ((a_deg - b_deg) * PI / 180.0).abs() <= EFF_ZERO * (1.0 + scale)
+    let apart_deg = (a_deg - b_deg).abs();
+    apart_deg <= EFF_ZERO_DEG && radius * (apart_deg * PI / 180.0) <= EFF_ZERO * (1.0 + scale)
 }
 
 /// `SmPolarConversion::SetUpPolarConversion(cpQuadCircle, .., ..)` of `pc` for the
