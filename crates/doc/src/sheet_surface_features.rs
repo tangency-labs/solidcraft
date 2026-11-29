@@ -6,7 +6,12 @@
 //! flanges meet at a corner of the panel they stand on, their surfaces meet along a line, and a
 //! rip parts them there: the corner is the sheet's like any other, its bends ending with the
 //! corner's relief. An edge split into stretches (an edge flange's segments) bends each stretch
-//! at its own angle and height, to its own side: the stretches' bends butt where they meet.
+//! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
+//! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+//! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
+//! not lie clear in the hole is refused when the sheet is built (see
+//! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
@@ -317,6 +322,20 @@ pub struct FreeEdge {
 fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     let d = (e.b - e.a).normalized().ok_or_else(|| DocError::Invalid("the edge has no length".into()))?;
     Ok((e.a, e.b, d))
+}
+
+/// The hole of `region` the straight edge from `a` to `b` runs along, if it is a hole's edge: a
+/// flange there is an internal flange, or tongue, its flat lying in the hole.
+fn edge_hole(region: &Region2, a: Vec2, b: Vec2) -> Option<&Loop2> {
+    let on = |l: &&Loop2| l.segs.iter().any(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
+    region.holes.iter().find(on)
+}
+
+/// The loop of `region` the straight edge from `a` to `b` belongs to: the hole it runs along (see
+/// [`edge_hole`]), else the outline. The edges beside it, which its flange's sides and ends
+/// follow, are that loop's.
+fn edge_loop(region: &Region2, a: Vec2, b: Vec2) -> &Loop2 {
+    edge_hole(region, a, b).unwrap_or(&region.outer)
 }
 
 /// A turn sharper than this (its sine) between two edges of an outline is a corner. The outline is
@@ -1066,12 +1085,13 @@ impl SurfaceSheet {
     /// round, how far along the edge from that end the outline, followed from the end round the
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
     /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
-    /// the rounds the blank's outline down to it, and its sides carry on square from there.
-    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
-    /// outline turns on past the line without crossing it on lines and arcs.
+    /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
+    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside a
+    /// straight edge, where the bend starts on the edge, or where the outline turns on past the
+    /// line without crossing it on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
-        let segs = &panel.region.outer.segs;
+        let segs = &edge_loop(&panel.region, a, b).segs;
         let n = segs.len();
         let k = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
         let Some(k) = k.filter(|_| start > 1e-9) else { return (None, None) };
@@ -1132,13 +1152,14 @@ impl SurfaceSheet {
 
     /// How far along the edge `a`–`b` (way `d`) of panel `i` the lines of the outline beside it
     /// run for each mm out from it, at its start and its end: 0 where they are square to it,
-    /// round, or run nearly along it. An edge inside the outline (a free stretch of a rip's edge,
-    /// where the rip's lap leaves the material) has at each end the straight edge of the outline
-    /// that runs across it there, where one does.
+    /// round, or run nearly along it. An edge of a hole has the hole's edges beside it (see
+    /// [`edge_loop`]). An edge inside the outline (a free stretch of a rip's edge, where the rip's
+    /// lap leaves the material) has at each end the straight edge of the outline that runs across
+    /// it there, where one does.
     fn edge_slants(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2)) -> (f64, f64) {
         let out = Vec2::new(d.y, -d.x);
         let Some(panel) = self.sheet.panels.get(i) else { return (0.0, 0.0) };
-        let segs = &panel.region.outer.segs;
+        let segs = &edge_loop(&panel.region, a, b).segs;
         let n = segs.len();
         let slant = |s: Option<&Seg2>| -> f64 {
             let Some(Seg2::Line { a: x, b: y }) = s.copied() else { return 0.0 };
@@ -1289,10 +1310,6 @@ impl SurfaceSheet {
             return err(crate::sheet::KNIFE_EDGE);
         }
         let (a, b, d) = straight(&edge)?;
-        let on = |l: &Loop2| l.segs.iter().any(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
-        if self.sheet.panels.get(edge.panel).is_some_and(|x| x.region.holes.iter().any(on)) {
-            return err("not supported yet: a flange on the edge of a hole");
-        }
         let t = self.sheet.thickness;
         let out = Vec2::new(d.y, -d.x);
         // The point of the edge at the fraction `s` of it, from `b`: its ends exactly.
@@ -1309,6 +1326,14 @@ impl SurfaceSheet {
         // moves its stretch of the edge cuts its corners off before the next run, or its own
         // flange, is laid on.
         let slants = self.edge_slants(edge.panel, (a, b, d));
+        // On a hole's edge the flange gives up the rule's relief width at each end of the edge (a
+        // corner of the hole), and its bend reliefs lie there, inside the hole beside it: cut
+        // beside a bend as long as the edge, they would step the hole's sides out. Under the bend,
+        // below the hole's edge, they notch the panel to their depth, as any bend relief does.
+        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
+            Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
+            _ => 0.0,
+        };
         // Each run's stretch as its bend's anchors run, from `a` to `b`: it starts at its `to`
         // (`hi`) and ends at its `from` (`lo`).
         let mut plans = Vec::with_capacity(runs.len());
@@ -1348,8 +1373,11 @@ impl SurfaceSheet {
             let (r0, r1) = self.round_ends(edge.panel, (a, b, d), start);
             let junction = (hi < WHOLE_EDGE.1, lo > WHOLE_EDGE.0);
             let (x0, x1) = (point(hi), point(lo));
-            let mut anchor = (if junction.0 { x0 + out * by } else { p }, if junction.1 { x1 + out * by } else { q });
-            let mut strip = (if junction.0 { x0 } else { a + d * r0.unwrap_or(0.0) }, if junction.1 { x1 } else { b + d * r1.unwrap_or(0.0) });
+            let mut anchor = (if junction.0 { x0 + out * by } else { p + d * inset }, if junction.1 { x1 + out * by } else { q - d * inset });
+            let mut strip = (
+                if junction.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) },
+                if junction.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) },
+            );
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
@@ -1454,6 +1482,12 @@ impl SurfaceSheet {
                 }
             }
             plans.push(FlangeRun { angle, toward, sharp, leg, by, junction: square_end, anchor, strip });
+        }
+        if inset > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
+            return err(format!(
+                "a flange on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                a.dist(b)
+            ));
         }
         for run in &plans {
             let (origin, to) = run.anchor;
@@ -3433,7 +3467,20 @@ impl SurfaceSheet {
         }
         // Over the face opposite the pick: toward the material from the sheet's surface.
         let toward = edge.far_face == flip;
-        let len = a.dist(b);
+        // On a hole's edge the hem gives up the bend relief's width at each corner of the hole, as
+        // a flange there does (see `flanges_on`): its flat lies in the hole clear of the hole's
+        // sides.
+        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
+            Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
+            _ => 0.0,
+        };
+        let len = a.dist(b) - 2.0 * inset;
+        if !(len > 1e-9) {
+            return err(format!(
+                "a hem on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                a.dist(b)
+            ));
+        }
         let bend = Bend {
             angle: std::f64::consts::PI,
             radius,
@@ -3444,7 +3491,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
         };
-        Ok(self.add_panel("hem", &edge, a, d, len, leg, bend))
+        Ok(self.add_panel("hem", &edge, a + d * inset, d, len, leg, bend))
     }
 }
 

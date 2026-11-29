@@ -2847,8 +2847,10 @@ fn plate_with_a_cut(s: &mut Session, cut: [[f64; 2]; 2]) {
 
 /// A flange picked on the edge inside a notch is on that edge (#5306): the notch's bottom (y 30,
 /// x 80 … 120) bends 90° up, inside (setback 3), its outer face on the edge (y 30 … 32), the base
-/// set back under it; the plate's outer edge beside the notch keeps no flange. An edge of a hole
-/// (a cut-out inside the plate) is refused, not taken for the outline's nearest edge.
+/// set back under it; the plate's outer edge beside the notch keeps no flange. A flange picked on
+/// an edge of a hole (a cut-out inside the plate) is on that edge too, never the outline's nearest:
+/// a tongue laid out in the hole (see `a_flange_on_a_holes_edge_is_a_tongue_laid_out_in_the_hole`),
+/// which 40 high runs 4 + π past this hole's far edge, 30 up, and is refused.
 #[test]
 fn an_edge_flange_picked_inside_a_notch_is_on_the_notchs_edge() {
     let mut s = Session::default();
@@ -2882,7 +2884,384 @@ fn an_edge_flange_picked_inside_a_notch_is_on_the_notchs_edge() {
     let mut s = Session::default();
     plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 60.0]]);
     let error = s.execute("sheet.flange", &json!({"edges": [[100, 30, 2]], "height": 40, "angle": 90})).unwrap_err().to_string();
-    assert!(error.contains("not supported yet: a flange on the edge of a hole"), "{error}");
+    assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 4.0 + PI)), "{error}");
+}
+
+/// A 200 x 100 plate (2 mm, K 0.5, R 1) with a hole cut through it, the hole's corners drawn in
+/// turn (lines between them).
+fn plate_with_a_hole(s: &mut Session, corners: &[[f64; 2]]) {
+    run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
+    base(s, 200.0, 100.0);
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    for (k, p) in corners.iter().enumerate() {
+        run(s, "sketch.line", json!({"points": [p, corners[(k + 1) % corners.len()]]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Cut", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+}
+
+/// Whether the sheet's body is one valid shell.
+fn one_valid_shell(s: &Session) -> bool {
+    let state = s.model.state();
+    state.bodies.len() == 1 && state.bodies[0].body.validity().is_empty() && state.bodies[0].body.shell_count() == 1
+}
+
+/// A flange on a hole's edge is an internal flange, or tongue: a 200 x 100 plate (2 mm, K 0.5,
+/// R 1) with a 40 x 60 hole (x 80 … 120, y 30 … 90), its bottom edge bent 90° up, 40 high, inside.
+/// It gives up the rule's relief width, 2, at each corner of the hole (x 82 … 118), and its bend
+/// reliefs lie there, inside the hole: the hole's sides stay as drawn, straight from the reliefs'
+/// notches under its corners (from 1 under the tangent line, y 26, to the hole's edge) to its far
+/// edge. Its flat lies in the hole: the plate's tangent line 3 in from the edge (y 27), the bend π
+/// wide (its line at 27 + π/2), the flange's 37 on to its tip at 64 + π, and with the hole round
+/// it the reliefs are one cut-out. Folded, it stands on the hole's edge with its outer face there
+/// (y 28 … 30: over the plate, as a flange set inside an outline's edge stands), and the hole lies
+/// open behind it.
+#[test]
+fn a_flange_on_a_holes_edge_is_a_tongue_laid_out_in_the_hole() {
+    let mut s = Session::default();
+    plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 40, "angle": 90, "position": "inside"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let f = flat(&mut s);
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    assert_eq!(bends.len(), 1, "{f}");
+    let at = |k: &str| (bends[0][k][0].as_f64().unwrap_or(f64::NAN), bends[0][k][1].as_f64().unwrap_or(f64::NAN));
+    let ((x0, y0), (x1, y1)) = (at("start"), at("end"));
+    assert!((x0.min(x1) - 82.0).abs() < 1e-9 && (x0.max(x1) - 118.0).abs() < 1e-9, "{f}");
+    assert!((y0 - (27.0 + FRAC_PI_2)).abs() < 1e-9 && (y1 - y0).abs() < 1e-12, "{f}");
+    assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{f}");
+    let cutouts = f["cutouts"].as_array().cloned().unwrap_or_default();
+    assert_eq!(cutouts.len(), 1, "{f}");
+    let corners: Vec<(f64, f64)> = cutouts[0]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|q| (q[0].as_f64().unwrap_or(f64::NAN), q[1].as_f64().unwrap_or(f64::NAN)))
+        .collect();
+    // The hole's sides run straight from the reliefs' notches (y 26) to its far edge: no step.
+    let tip = 64.0 + PI;
+    let want = [(80.0, 26.0), (82.0, 26.0), (82.0, tip), (118.0, tip), (118.0, 26.0), (120.0, 26.0), (120.0, 90.0), (80.0, 90.0)];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for w in want {
+        assert!(corners.iter().any(|c| (c.0 - w.0).abs() < 1e-6 && (c.1 - w.1).abs() < 1e-6), "{w:?} not in {corners:?}");
+    }
+    // By hand: the plate less the hole, the reliefs' notches 2 x 4 under its corners and the
+    // tangent line's 3 x 36, and the tongue, π + 37 by 36. K 0.5 keeps the solid the flat, 2 thick.
+    let area = 20_000.0 - 2_400.0 - 2.0 * 8.0 - 3.0 * 36.0 + 36.0 * (PI + 37.0);
+    assert!((flat_area(&f) - area).abs() < 1e-6, "{} vs {area}", flat_area(&f));
+    assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6, "{}", volume(&mut s));
+    for (p, inside) in [
+        // The tongue, standing on the hole's edge, 40 high from the plate's underside.
+        ([100.0, 29.0, 20.0], true),
+        ([100.0, 29.0, 39.5], true),
+        ([100.0, 29.0, 40.5], false),
+        ([100.0, 31.0, 20.0], false),
+        ([81.0, 29.0, 20.0], false),
+        // The hole, open behind it; a relief's notch under its corner; the plate round them, its
+        // sides as drawn.
+        ([100.0, 50.0, 1.0], false),
+        ([81.0, 27.0, 1.0], false),
+        ([79.0, 40.0, 1.0], true),
+        ([79.0, 27.0, 1.0], true),
+        ([100.0, 20.0, 1.0], true),
+        ([100.0, 95.0, 1.0], true),
+    ] {
+        assert_eq!(contains(&s, p), inside, "{p:?}");
+    }
+    assert!(one_valid_shell(&s));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(no_errors_or_warnings(&reopened), "{:?}", reopened.model.results);
+    assert!((volume(&mut reopened) - 2.0 * area).abs() < 1e-6);
+    assert_eq!(flat(&mut reopened), f);
+    for command in ["sheet.unfold", "sheet.refold"] {
+        run(&mut s, command, json!({}));
+        assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6, "{command}: {}", volume(&mut s));
+    }
+}
+
+/// A tongue on each edge of a hole, in each bend position, at 90°, 45° and 135° and bent down (the
+/// edge picked on the plate's underside), builds one valid shell: one bend the edge's length less
+/// the relief width, 2, at each end, the solid the flat, 2 thick (K 0.5), and the cut-out exactly
+/// as long as the hole along the edge (the reliefs inside the hole, its sides as drawn). At 90°
+/// inside, by hand: the plate less the hole, the reliefs' notches 2 x 4 under its corners and the
+/// tangent line's 3 along the tongue, and the tongue, π + 17 along it.
+#[test]
+fn tongues_build_on_every_edge_of_a_hole_in_every_position() {
+    for (edge, pick, len) in
+        [("bottom", [100.0, 30.0], 40.0), ("right", [120.0, 60.0], 60.0), ("top", [100.0, 90.0], 40.0), ("left", [80.0, 60.0], 60.0)]
+    {
+        for position in ["inside", "outside", "middle", "material_outside", "tangent"] {
+            for (angle, z) in [(90.0, 2.0), (45.0, 2.0), (135.0, 2.0), (90.0, 0.0)] {
+                let case = format!("{edge} edge, {position}, {angle}° picked at z {z}");
+                let mut s = Session::default();
+                plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+                run(&mut s, "sheet.flange", json!({"edges": [[pick[0], pick[1], z]], "height": 20, "angle": angle, "position": position}));
+                assert!(no_errors_or_warnings(&s), "{case}: {:?}", s.model.results);
+                assert!(one_valid_shell(&s), "{case}");
+                let f = flat(&mut s);
+                let bends = f["bends"].as_array().cloned().unwrap_or_default();
+                assert!(bends.len() == 1 && (bends[0]["length"].as_f64().unwrap_or(0.0) - (len - 4.0)).abs() < 1e-9, "{case}: {f}");
+                let points: Vec<(f64, f64)> = f["cutouts"][0]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|q| (q[0].as_f64().unwrap_or(f64::NAN), q[1].as_f64().unwrap_or(f64::NAN)))
+                    .collect();
+                let along = |c: fn(&(f64, f64)) -> f64| {
+                    points.iter().map(c).fold(f64::NEG_INFINITY, f64::max) - points.iter().map(c).fold(f64::INFINITY, f64::min)
+                };
+                let reach = if len == 40.0 { along(|p| p.0) } else { along(|p| p.1) };
+                assert!((reach - len).abs() < 1e-6, "{case}: the cut-out reaches {reach} along the edge, not the hole's {len}: {f}");
+                let area = flat_area(&f);
+                assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6, "{case}: {} vs {}", volume(&mut s), 2.0 * area);
+                if position == "inside" && angle == 90.0 {
+                    let want = 20_000.0 - 2_400.0 - 2.0 * 8.0 - 3.0 * (len - 4.0) + (len - 4.0) * (PI + 17.0);
+                    assert!((area - want).abs() < 1e-6, "{case}: {area} vs {want}");
+                }
+            }
+        }
+    }
+}
+
+/// A tongue whose flat does not lie clear in its hole (40 x 60, its bottom edge bent) is refused,
+/// saying why, and the document is left as it was: one that runs past the hole's far edge, or
+/// ends on it. The reliefs inside the hole leave room beside whatever bends from its edge: a hem
+/// there, or a flange on the tongue's tip, builds where it fits in the hole and is refused where it
+/// runs past. With no relief width in the rule there is no such room: a tongue as wide as the hole
+/// has no bend relief, and a hem lies along the hole's sides. A tongue on a step 20 wide in the
+/// hole's edge, its reliefs inside the step, takes a hem or a flange of its own alike.
+#[test]
+fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
+    let hole = [[80.0, 30.0], [120.0, 90.0]];
+    let refused = |s: &mut Session, command: &str, p: Value| {
+        let before = s.doc.to_json();
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before, "{error}");
+        error
+    };
+    // Too long: 70 high, its tip at 24 + π + 70, past the hole's far edge (y 90) by 4 + π.
+    let mut s = Session::default();
+    plate_with_a_cut(&mut s, hole);
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 70, "angle": 90}));
+    assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 4.0 + PI)), "{error}");
+    // As long as the hole: its tip on the far edge, where it would stay joined.
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 66.0 - PI, "angle": 90}));
+    assert!(error.contains("a flange on a hole's edge ends on the hole's edge when laid flat"), "{error}");
+    // A hem, x 82 … 118: from the edge (y 30) π·1.5 of bend and length − 2.5 of leg, inside the
+    // hole at 10 and 12.212 past its far edge at 70.
+    for (length, fits) in [(10.0, true), (70.0, false)] {
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        let p = json!({"edges": [[100, 30, 2]], "length": length, "gap": 1});
+        if fits {
+            run(&mut s, "sheet.hem", p);
+            assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+            let f = flat(&mut s);
+            assert!((volume(&mut s) - 2.0 * flat_area(&f)).abs() < 1e-6);
+        } else {
+            let error = refused(&mut s, "sheet.hem", p);
+            assert!(error.contains(&format!("a hem on a hole's edge runs {:.3} mm past the hole's edge", 30.0 + 1.5 * PI + 67.5 - 90.0)), "{error}");
+        }
+    }
+    // A flange on the tip of a tongue 20 high (its top, y 28 … 30 at z 20): the tongue's flat ends
+    // at 44 + π, the second bend's tangent line 3 under that, its π of bend and height − 3 of leg
+    // on to 38 + 2π + height, short of the hole's far edge (y 90) at 10 and 2π − 2 past it at 50.
+    for (height, fits) in [(10.0, true), (50.0, false)] {
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90}));
+        let p = json!({"edges": [[100, 30, 20]], "height": height, "angle": 90});
+        if fits {
+            run(&mut s, "sheet.flange", p);
+            assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+            let f = flat(&mut s);
+            assert_eq!(f["bends"].as_array().map(Vec::len), Some(2), "{f}");
+            assert!((volume(&mut s) - 2.0 * flat_area(&f)).abs() < 1e-6);
+        } else {
+            let error = refused(&mut s, "sheet.flange", p);
+            assert!(error.contains(&format!("a flange on a flange in a hole runs {:.3} mm past the hole's edge", 2.0 * PI - 2.0)), "{error}");
+        }
+    }
+    // No relief width in the rule: nothing parts what bends from the hole's edge from its sides.
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "relief_width": "0 mm", "active": true}),
+    );
+    base(&mut s, 200.0, 100.0);
+    rectangle_tool(&mut s, "Cut", hole[0], hole[1]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90}));
+    assert!(error.contains("a flange on a hole's edge has no bend relief"), "{error}");
+    let error = refused(&mut s, "sheet.hem", json!({"edges": [[100, 30, 2]], "length": 10, "gap": 1}));
+    assert!(error.contains("a hem on a hole's edge lies along the hole's sides when laid flat"), "{error}");
+    // A narrow tongue: the hole's bottom edge steps down 2 over its middle 20 (y 28).
+    let stepped = [[80.0, 30.0], [90.0, 30.0], [90.0, 28.0], [110.0, 28.0], [110.0, 30.0], [120.0, 30.0], [120.0, 90.0], [80.0, 90.0]];
+    for (height, fits) in [(45.0, true), (55.0, false)] {
+        let mut s = Session::default();
+        plate_with_a_hole(&mut s, &stepped);
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 28, 2]], "height": 20, "angle": 90}));
+        // On its top (y 26 … 28 at z 20): the tongue's flat ends at 42 + π, the second bend's
+        // tangent line 3 under that, its π of bend and height − 3 of leg on to 36 + 2π + height,
+        // short of the hole's far edge (y 90) at 45 and 1 + 2π past it at 55.
+        let p = json!({"edges": [[100, 28, 20]], "height": height, "angle": 90});
+        if fits {
+            run(&mut s, "sheet.flange", p);
+            assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+            let f = flat(&mut s);
+            assert_eq!(f["bends"].as_array().map(Vec::len), Some(2), "{f}");
+            assert!((volume(&mut s) - 2.0 * flat_area(&f)).abs() < 1e-6);
+        } else {
+            let error = refused(&mut s, "sheet.flange", p);
+            assert!(error.contains(&format!("a flange on a flange in a hole runs {:.3} mm past the hole's edge", 1.0 + 2.0 * PI)), "{error}");
+        }
+    }
+    for (length, fits) in [(10.0, true), (70.0, false)] {
+        let mut s = Session::default();
+        plate_with_a_hole(&mut s, &stepped);
+        let p = json!({"edges": [[100, 28, 2]], "length": length, "gap": 1});
+        if fits {
+            run(&mut s, "sheet.hem", p);
+            assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+        } else {
+            // From the edge (y 28): π·1.5 of bend and 67.5 of leg, 10.212 past the hole at 90.
+            let error = refused(&mut s, "sheet.hem", p);
+            assert!(error.contains(&format!("a hem on a hole's edge runs {:.3} mm past the hole's edge", 28.0 + 1.5 * PI + 67.5 - 90.0)), "{error}");
+        }
+    }
+}
+
+/// Tongues on a hole's opposite edges (40 x 60) are laid out in it together: 20 high each they fit;
+/// 35 high each flat reaches 29 + π into the hole from its edge (its tangent line 3 outside the
+/// hole, π of bend and 32 of leg), together 2π − 2 more than the hole's 60, and they are refused.
+/// Two at a corner of the hole run into each other there. One feature or two alike.
+#[test]
+fn tongues_on_opposite_edges_share_their_hole_and_two_at_a_corner_are_refused() {
+    let hole = [[80.0, 30.0], [120.0, 90.0]];
+    for one_feature in [true, false] {
+        let flanges = |s: &mut Session, edges: [[f64; 3]; 2], height: f64| {
+            if one_feature {
+                s.execute("sheet.flange", &json!({"edges": edges, "height": height, "angle": 90}))
+            } else {
+                run(s, "sheet.flange", json!({"edges": [edges[0]], "height": height, "angle": 90}));
+                s.execute("sheet.flange", &json!({"edges": [edges[1]], "height": height, "angle": 90}))
+            }
+        };
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        flanges(&mut s, [[100.0, 30.0, 2.0], [100.0, 90.0, 2.0]], 20.0).unwrap();
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+        let f = flat(&mut s);
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(2), "{f}");
+        // Each tongue 36 wide (the relief width given up at the hole's corners), its reliefs'
+        // notches 2 x 4 under them and its tangent line's 3 x 36 taken from the plate.
+        let area = 20_000.0 - 2_400.0 - 2.0 * (2.0 * 8.0 + 3.0 * 36.0) + 2.0 * 36.0 * (PI + 17.0);
+        assert!((flat_area(&f) - area).abs() < 1e-6 && (volume(&mut s) - 2.0 * area).abs() < 1e-6, "{}", flat_area(&f));
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        let error = flanges(&mut s, [[100.0, 30.0, 2.0], [100.0, 90.0, 2.0]], 35.0).unwrap_err().to_string();
+        let want = 2.0 * (29.0 + PI) - 60.0;
+        assert!(error.contains(&format!("two flanges on opposite edges of a hole run {want:.3} mm into each other")), "{one_feature}: {error}");
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        let error = flanges(&mut s, [[100.0, 30.0, 2.0], [80.0, 60.0, 2.0]], 20.0).unwrap_err().to_string();
+        assert!(error.contains("two flanges at a corner of a hole run into each other when laid flat"), "{one_feature}: {error}");
+    }
+}
+
+/// A hole's edge split into stretches bends each to its own side, height and angle, all laid out
+/// in the hole side by side (their bends butting at the junctions): one valid shell, the solid
+/// the flat, 2 thick (K 0.5).
+#[test]
+fn a_tongue_on_stretches_of_a_holes_edge_bends_each_its_own_way() {
+    for (case, segments) in [
+        ("down, up, down", json!([{"from": 0, "to": 0.3, "flip": true}, {"from": 0.3, "to": 0.7}, {"from": 0.7, "to": 1, "flip": true}])),
+        ("20 and 30 high", json!([{"from": 0, "to": 0.5, "height": "20 mm"}, {"from": 0.5, "to": 1, "height": "30 mm"}])),
+        ("45° and 90°", json!([{"from": 0, "to": 0.5, "angle": "45 deg"}, {"from": 0.5, "to": 1}])),
+    ] {
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [{"point": [100, 30, 2], "segments": segments}], "height": "20 mm", "angle": "90 deg"}),
+        );
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{case}: {:?}", s.model.results);
+        let f = flat(&mut s);
+        assert!((volume(&mut s) - 2.0 * flat_area(&f)).abs() < 1e-6, "{case}");
+    }
+}
+
+/// A tongue follows its hole through the history: the hole moved 30 to the left by a parameter,
+/// the tongue moves with it (its bend from x 52 … 88, the relief width inside the hole's corners),
+/// and the sheet unfolds, refolds and reopens alike. In a hole with rounded corners (r 5) it takes
+/// the straight edge between them, less the relief width at each end (x 87 … 113).
+#[test]
+fn a_tongue_follows_its_hole_and_takes_the_straight_edge_between_rounded_corners() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "HX", "expression": "80 mm"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 200.0, 100.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [80, 30], "p1": [120, 90]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 60}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "HX"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "vertical", "value": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90}));
+    let span = |s: &mut Session| {
+        let f = flat(s);
+        let x = |k: &str| f["bends"][0][k][0].as_f64().unwrap_or(f64::NAN);
+        (x("start").min(x("end")), x("start").max(x("end")))
+    };
+    assert_eq!(span(&mut s), (82.0, 118.0));
+    let r = run(&mut s, "parameters.change", json!({"name": "HX", "expression": "50 mm"}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+    assert_eq!(span(&mut s), (52.0, 88.0));
+    let area = 20_000.0 - 2_400.0 - 2.0 * 8.0 - 3.0 * 36.0 + 36.0 * (PI + 17.0);
+    assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6, "{}", volume(&mut s));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(no_errors_or_warnings(&reopened), "{:?}", reopened.model.results);
+    assert_eq!(span(&mut reopened), (52.0, 88.0));
+    for command in ["sheet.unfold", "sheet.refold"] {
+        run(&mut s, command, json!({}));
+        assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6, "{command}: {}", volume(&mut s));
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 200.0, 100.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    let h = 5.0 * (1.0 - 0.5f64.sqrt());
+    for (a, b, through) in [
+        ([85.0, 30.0], [115.0, 30.0], None),
+        ([115.0, 30.0], [120.0, 35.0], Some([120.0 - h, 30.0 + h])),
+        ([120.0, 35.0], [120.0, 85.0], None),
+        ([120.0, 85.0], [115.0, 90.0], Some([120.0 - h, 90.0 - h])),
+        ([115.0, 90.0], [85.0, 90.0], None),
+        ([85.0, 90.0], [80.0, 85.0], Some([80.0 + h, 90.0 - h])),
+        ([80.0, 85.0], [80.0, 35.0], None),
+        ([80.0, 35.0], [85.0, 30.0], Some([80.0 + h, 30.0 + h])),
+    ] {
+        match through {
+            Some(t) => run(&mut s, "sketch.arc.three_point", json!({"start": a, "end": b, "through": t})),
+            None => run(&mut s, "sketch.line", json!({"points": [a, b]})),
+        };
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    for position in ["inside", "outside", "tangent"] {
+        let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut t, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90, "position": position}));
+        assert!(no_errors_or_warnings(&t) && one_valid_shell(&t), "{position}: {:?}", t.model.results);
+        assert_eq!(span(&mut t), (87.0, 113.0), "{position}");
+    }
 }
 
 #[test]
