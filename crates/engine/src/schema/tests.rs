@@ -1420,7 +1420,7 @@ fn step_and_component_link_schema_keys_and_replies() {
     use super::{component_link::*, insert_step::InsertStepParams};
     assert_keys(
         input_schema_for::<InsertStepParams>(),
-    &[
+        &[
             "body_index",
             "envelope",
             "flatten",
