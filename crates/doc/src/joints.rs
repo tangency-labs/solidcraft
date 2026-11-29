@@ -4035,12 +4035,20 @@ pub use relations::relation_values;
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 
-/// The rest angle that turns B least as joint `j` is made, as B sits now: none or a half turn
-/// about the joint's z. Origins whose x is chosen for them (a face, a circle, a point without
-/// x) get opposite x when their z are opposite, so two faces that already meet would, at angle
-/// 0, spin B a half turn about their shared normal.
+/// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
+/// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
+/// (a face, a circle, a point without x) get opposite x when their z are opposite, so two faces
+/// that already meet would, at angle 0, spin B a half turn about their shared normal. A new joint
+/// with no angle given (0) gets none or a half turn; a joint given another side keeps the turn
+/// it was given, a half turn round only where its new origin's x would spin B (#22215).
 pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
-    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return 0.0 };
+    let pi = std::f64::consts::PI;
+    // The given turn within a half turn; one a hair under it counts as none.
+    let base = match j.angle.rem_euclid(pi) {
+        b if b.is_finite() && pi - b > 1e-9 => b,
+        _ => 0.0,
+    };
+    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return base };
     let fa = j.offset_frame_a(fa);
     let (ta, tb) = (occurrence_world(doc, j.a.occurrence), occurrence_world(doc, j.b.occurrence));
     let mut q = j.values.clone();
@@ -4050,9 +4058,9 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         let k = Joint { angle, ..j.clone() };
         through(&k, &(fa, fb), &q, true, &ta).map(|m| mismatch(&m, &tb).1)
     };
-    match (turn(0.0), turn(std::f64::consts::PI)) {
-        (Some(none), Some(half)) if half + 1e-9 < none => std::f64::consts::PI,
-        _ => 0.0,
+    match (turn(base), turn(base + pi)) {
+        (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
+        _ => base,
     }
 }
 
