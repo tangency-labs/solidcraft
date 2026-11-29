@@ -314,8 +314,9 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
         .map(array)
 }
 
-/// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points, within
-/// `sag` of a curved edge (a straight edge gives its two ends), in each loop's order: the largest
+/// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points (a
+/// straight edge gives its two ends; a curved one the kernel's points at `sag`, a sample, not a
+/// bound: an S-bend in a spline edge can stand off its chords by more), in each loop's order: the largest
 /// loop the outline, the others its holes. `None` when an edge cannot be read or no loop has
 /// three points.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region2> {
@@ -346,9 +347,9 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
     Some(Region2 { outer, holes: it.map(|h| h.ccw().reversed()).collect() })
 }
 
-/// The exact points of face `f`'s edges as its outline is read: each edge's points within `sag`
-/// of it (a straight edge's two ends), a traced intersection edge's included. `None` when an edge
-/// cannot be read.
+/// The exact points of face `f`'s edges as its outline is read: each edge's points at `sag` (a
+/// straight edge's two ends; a curved edge's a sample, as [`polygon_region`] reads them), a traced
+/// intersection edge's included. `None` when an edge cannot be read.
 fn outline_points(q: &Query, f: usize, sag: f64) -> Option<Vec<[f64; 3]>> {
     let mut points = Vec::new();
     for e in face_edges(q, f) {
@@ -826,18 +827,27 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
     checks.sort_unstable();
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
-        let note = match shared_overlap(p, r, slack, sag)? {
-            Some((area, _)) if area <= tol * tol => continue,
-            // A sliver no wider than how far the two regions' readings can stand apart is where
-            // the walls meet, not a wall both cover: its width is about twice its area over the
-            // length round it.
-            Some((area, round)) if round > 0.0 && 2.0 * area / round <= touching_slack(p, r, sag) => continue,
-            Some((area, _)) => {
-                format!("competes with the pair of faces {:?}: they share {area:.1} mm² of the same wall; choose which to build", r.faces)
+        // A sliver no wider than how far the two regions' readings can stand apart is where the
+        // walls meet, not a wall both cover: its width is about twice its area over the length
+        // round it. Each piece of the overlap is judged on its own, so a sliver along one side
+        // never hides a wall both cover elsewhere.
+        let contact = touching_slack(p, r, sag);
+        let touching = |area: f64, round: f64| area <= tol * tol || (round > 0.0 && 2.0 * area / round <= contact);
+        let other = r.faces;
+        let note = match shared_overlap(p, r, slack, sag) {
+            Ok(Some(pieces)) => {
+                let area: f64 = pieces.iter().filter(|(a, round)| !touching(*a, *round)).map(|(a, _)| a).sum();
+                if area <= 0.0 {
+                    continue;
+                }
+                format!("competes with the pair of faces {other:?}: they share {area:.1} mm² of the same wall; choose which to build")
             }
-            None => format!("could not be compared with the pair of faces {:?} (curved edges)", r.faces),
+            Ok(None) => format!("could not be compared with the pair of faces {other:?} (curved edges)"),
+            // One comparison refused (past the boolean's segment budget, say) leaves both pairs
+            // for a decision; the rest of the body is still analysed.
+            Err(e) => format!("could not be compared with the pair of faces {other:?} ({e}); choose which to build"),
         };
-        let back = note.replace(&format!("{:?}", r.faces), &format!("{:?}", p.faces));
+        let back = note.replace(&format!("{other:?}"), &format!("{:?}", p.faces));
         if let Some(slot) = rivalry.get_mut(i) {
             slot.push(note);
         }
@@ -932,15 +942,14 @@ fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
         .collect()
 }
 
-/// What two pairs' shared regions have in common: its area and the length round it (`None` when
-/// they cannot be compared). Curved edges are read within `sag`.
-fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> Result<Option<(f64, f64)>> {
+/// What two pairs' shared regions have in common, piece by piece: each piece's area and the
+/// length round it (its holes' too). `None` when they cannot be compared; the boolean's refusal,
+/// as its message, when it refuses. Curved edges are read within `sag`.
+fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> std::result::Result<Option<Vec<(f64, f64)>>, String> {
     let Some(theirs) = in_frame(q, &p.frame, sag) else { return Ok(None) };
     let Some(ours) = in_frame(p, &p.frame, sag) else { return Ok(None) };
-    let cut = planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack)
-        .map_err(|e| DocError::Invalid(format!("midsurface: overlap of pairs {:?} and {:?}: {e}", p.faces, q.faces)))?;
-    let round: f64 = cut.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).map(|s| s.length()).sum();
-    Ok(Some((cut.iter().map(|r| r.area()).sum(), round)))
+    let cut = planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack).map_err(|e| e.to_string())?;
+    Ok(Some(cut.iter().map(|r| (r.area(), r.loops().flat_map(|l| l.segs.iter()).map(|s| s.length()).sum())).collect()))
 }
 
 /// Whether a pair's shared region has a curved edge (read as chords when compared).
@@ -1181,7 +1190,10 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let frame = frame_of(&plane);
     // Both faces read on the bisector, which neither is parallel to: a round edge there is an
     // ellipse with no exact chart curve, so each face is read as polygons through its edges'
-    // exact points (a straight edge's two ends: exact), at the sag face outlines are read at.
+    // exact points (a straight edge's two ends: exact), at the sag face outlines are read at. A
+    // curved edge's points are a sample: on an arc they keep within the sag, but an S-bend in a
+    // spline edge can stand off them by more, and the region, and the thickness the wall's
+    // corners give, by as much (times the draft's tangent for the thickness).
     let (Some(ra), Some(rb)) = (polygon_region(q, faces[0], &frame, sag), polygon_region(q, faces[1], &frame, sag)) else {
         return Ok(Drafted::NoWall);
     };
@@ -1199,17 +1211,23 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let between = |p: Vec2| -> Result<std::result::Result<Option<(f64, usize)>, usize>> {
         let on = ms::from_frame(&frame, [p.x, p.y]).map_err(ops_err(&what))?;
         let half = thick(&[on])?.first().copied().unwrap_or(0.0) * 0.5;
+        // A face found either way is the answer; one that could not be tested is only when
+        // neither way finds one.
+        let mut untested = None;
         for way in [vec3(d.bisector.outward), -vec3(d.bisector.outward)] {
             // Only as far as the faces, half the wall either way.
             let hits = match q.ray(vec3(on), way, tol.max(1e-6), half) {
                 Ok(h) => h,
-                Err(f) => return Ok(Err(f)),
+                Err(f) => {
+                    untested = untested.or(Some(f));
+                    continue;
+                }
             };
             if let Some((s, f, _)) = hits.iter().find(|(s, f, _)| *s > tol && *s < half - tol && !faces.contains(f)) {
                 return Ok(Ok(Some((*s, *f))));
             }
         }
-        Ok(Ok(None))
+        Ok(untested.map_or(Ok(None), Err))
     };
     let mut notes = Vec::new();
     let outline = boolean(&[filled(&ra)], &[filled(&rb)], BoolOp::Intersect)?;
@@ -1247,11 +1265,19 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     if d.draft_degrees > MAX_DRAFT_DEGREES {
         // One wall only when nothing stands between the two faces: two plates apart, one tilted,
         // have their own faces in between, and air.
+        // When a face could not be tested, whether the two bound one wall is not known: the
+        // candidate is unchecked (the scan records it against both faces), not too steep.
         let biggest = outline.iter().max_by(|x, y| x.area().total_cmp(&y.area()));
-        if let Some(r) = biggest
-            && let Ok(Some(_)) = between(r.interior_point())?
-        {
-            return Ok(Drafted::NoWall);
+        if let Some(r) = biggest {
+            match between(r.interior_point())? {
+                Ok(Some(_)) => return Ok(Drafted::NoWall),
+                Ok(None) => {}
+                Err(f) => {
+                    return Err(DocError::Invalid(format!(
+                        "midsurface: {what}: face {f} could not be tested exactly for whether it stands between them"
+                    )));
+                }
+            }
         }
         return Ok(Drafted::Steep { draft: d.draft_degrees, gap: thinnest });
     }
@@ -2572,6 +2598,48 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_two_pairs_both_cover_is_found_beside_a_sliver_where_they_only_touch() {
+        // Two stand-in pairs on one face, drafted 5 degrees and 2 thick: where they only touch
+        // their regions may stand 2 x 5 (radians) / 2 = 0.087 apart. They share a 1 x 1 square
+        // (as wide as 2 x 1 / 4 = 0.5: a wall both cover) and, apart from it, a strip 100 x 0.01
+        // (0.01 wide: where they touch). Taken together, twice the area over the length round it
+        // is 2 x 2 / 204 = 0.02, a sliver; each piece is judged on its own, so the square is said.
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let stand_in = |faces: [usize; 2], shared: Vec<Region2>| Pair { faces, shared, draft: 5.0, thickest: 2.0, ..plate.clone() };
+        let first = stand_in(plate.faces, vec![at(0.0, 0.0, 200.0, 10.0)]);
+        let other = [plate.faces[0], 99];
+        let mut pairs = vec![first.clone(), stand_in(other, vec![at(-1.0, -1.0, 1.0, 1.0), at(50.0, 9.99, 150.0, 15.0)])];
+        rivalries(&mut pairs, 1e-6).unwrap();
+        assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
+        assert!(pairs[0].notes.iter().any(|n| n.contains("competes") && n.contains("1.0 mm²")), "{:?}", pairs[0].notes);
+        // The strip alone is where they touch: no decision.
+        let mut pairs = vec![first.clone(), stand_in(other, vec![at(50.0, 9.99, 150.0, 15.0)])];
+        rivalries(&mut pairs, 1e-6).unwrap();
+        assert!(pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{pairs:?}");
+    }
+
+    #[test]
+    fn two_pairs_the_region_boolean_cannot_compare_are_left_for_a_decision() {
+        // A stand-in pair whose region has 9000 corners, past the region boolean's 8192
+        // segments: the comparison is refused, and both pairs need a decision; the analysis goes on.
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let n = 9000;
+        let round: Vec<Vec2> = (0..n).map(|k| Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(n)) * 10.0).collect();
+        let crowded = Pair { faces: [plate.faces[0], 99], shared: vec![Region2 { outer: Loop2::polygon(&round), holes: vec![] }], ..plate.clone() };
+        let mut pairs = vec![plate, crowded];
+        rivalries(&mut pairs, 1e-6).unwrap();
+        for p in &pairs {
+            assert!(p.confidence == Confidence::Review && p.notes.iter().any(|n| n.starts_with("could not be compared")), "{p:?}");
+        }
+    }
+
+    #[test]
     fn a_suggested_limit_leaves_out_a_wall_past_the_analysis_limit() {
         // Two plates 40 x 30 apart along x, 2 and 2.5 thick, analysed up to 2.1: the 2.5 wall is
         // no pair, but a limit of 2 x 1.5 = 3 would take it. The analysis saw it 2.5 thick, so
@@ -2659,7 +2727,7 @@ mod tests {
     fn cuboid(lo: [f64; 3], hi: [f64; 3]) -> Body {
         let p = |x: f64, y: f64| Vec2::new(x, y);
         let outer = Loop2::polygon(&[p(lo[0], lo[1]), p(hi[0], lo[1]), p(hi[0], hi[1]), p(lo[0], hi[1])]);
-        extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], lo[2], hi[2] - lo[2]).unwrap().pop().unwrap()
+        extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], lo[2], hi[2]).unwrap().pop().unwrap()
     }
 
     fn union(a: &Body, b: &Body) -> Body {
@@ -3417,6 +3485,44 @@ mod tests {
         let floor_underside = face_at(&body, [20.0, 20.0, 0.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == floor_underside).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::TooThin { .. })), "{reason:?}");
+    }
+
+    #[test]
+    fn a_steep_wall_whose_probe_meets_a_face_it_cannot_test_is_unchecked_not_steep() {
+        // The 15 degree wedge (as above) with a ring-shaped void inside it (a torus, major radius
+        // 1.2, minor 0.4, round z) where the probe between the two faces passes, at the middle of
+        // what they share: x = 10, on the bisector (y = (10 + 2 / tan 15) tan 7.5 = 2.30), z = 20.
+        // The kernel cannot meet a torus exactly, so whether the two faces bound one wall is not
+        // known: both are unchecked, not too steep.
+        let ring = solidcraft_kernel::torus(Vec3::new(10.0, 2.3, 20.0), 1.2, 0.4).unwrap();
+        let body = solidcraft_kernel::boolean(&wedge(20.0, 15.0), &ring, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        assert!(a.pairs.is_empty(), "{:?}", a.pairs);
+        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().tan(), 10.0]] {
+            let f = face_at(&body, at).unwrap();
+            let reason = a.leftovers.iter().find(|l| l.face == f).map(|l| l.reason.clone());
+            assert!(matches!(&reason, Some(Reason::Unchecked { why }) if why.contains("could not be tested")), "{at:?}: {reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_blocker_on_either_side_of_a_drafted_wall_is_found_past_a_face_it_cannot_test() {
+        // A 3 degree wedge 20 long (2 to 3.05 thick); at x = 10 the bisector is at
+        // y = (10 + 2 / tan 3) tan 1.5 = 1.261 and the top face at 2 + 10 tan 3 = 2.524. On one
+        // side of the bisector a ring-shaped void (a torus, major 0.4, minor 0.1, round z: 0.08
+        // or more clear of it), which the kernel cannot meet exactly; on the other a box-shaped
+        // void, which it can. Either way round, the probe from the bisector finds the box's face
+        // inside the wall: the pair is blocked, not unchecked.
+        for (ring_y, block) in [(1.261 + 0.58, [0.3, 0.9]), (1.261 - 0.58, [1.6, 2.2])] {
+            let ring = solidcraft_kernel::torus(Vec3::new(10.0, ring_y, 20.0), 0.4, 0.1).unwrap();
+            let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+            let body = cut(&cut(&wedge(20.0, 3.0), &ring), &cuboid([9.0, block[0], 19.0], [11.0, block[1], 21.0]));
+            let a = analyze(&body, &opts(10.0)).unwrap();
+            let wall = a.pairs.iter().find(|p| (p.draft - 3.0).abs() < 1e-9);
+            let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
+            assert!(notes.iter().any(|n| n.starts_with("blocked")), "{ring_y}: {:?}", a.pairs);
+            assert!(!notes.iter().any(|n| n.starts_with("unchecked")), "{ring_y}: {notes:?}");
+        }
     }
 
     #[test]

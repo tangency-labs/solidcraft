@@ -690,6 +690,15 @@ fn a_ray_names_a_face_it_cannot_meet_exactly() {
         q.ray(Vec3::new(-20., 0., 0.5), Vec3::X, 1e-9, 10.),
         Ok(Vec::new())
     );
+    // From inside its sphere, the first ray's start, with nothing past `accept` and within
+    // `reach` (or a bound that is no number): no meeting can count, so none is answered.
+    for (accept, reach) in [(1e-3, 0.), (1e-3, 1e-3), (1e-3, f64::NAN), (f64::NAN, 1.)] {
+        assert_eq!(
+            q.ray(Vec3::new(0., 0., 0.5), Vec3::X, accept, reach),
+            Ok(Vec::new()),
+            "{accept} {reach}"
+        );
+    }
 }
 
 /// A tetrahedron seen from above: its slanted face faces the viewer, its floor faces away and its

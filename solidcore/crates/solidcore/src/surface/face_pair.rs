@@ -131,7 +131,17 @@ fn check_planes(op: &'static str, a: &OutwardPlane, b: &OutwardPlane) -> Result<
             reason: "a plane's point and normal must be finite",
         });
     }
-    Ok((a.outward.unitize()?, b.outward.unitize()?))
+    // Scaled before it is measured: a finite normal far from unit length (its squared length
+    // past the representable range, or below it) still gives its direction.
+    let unit = |n: Vec3| {
+        n.length_and_unit()
+            .map(|(_, u)| u)
+            .ok_or(SolidError::InvalidInput {
+                operation: op,
+                reason: "a plane's normal must not be of zero length",
+            })
+    };
+    Ok((unit(a.outward)?, unit(b.outward)?))
 }
 
 /// The bisector of `a` and `b` when their outward normals point apart (the angle between the
@@ -187,8 +197,9 @@ pub fn drafted_planes(
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a plane or point that is not finite, a normal of zero length,
-/// more than [`crate::surface::mid_sheet::MAX_POINTS`] points, or planes that are not drafted
-/// ([`drafted_planes`] answers `None`).
+/// more than [`crate::surface::mid_sheet::MAX_POINTS`] points, planes that are not drafted
+/// ([`drafted_planes`] answers `None`), or a thickness past the representable range (a point far
+/// from planes far from it).
 pub fn drafted_thickness(
     kernel: &Kernel,
     a: &OutwardPlane,
@@ -217,10 +228,20 @@ pub fn drafted_thickness(
     let (ua, ub) = check_planes(OP, a, b)?;
     // `cos(draft / 2)`: the bisector's normal against the first plane's, above cos 45 degrees.
     let half_cos = d.bisector.outward.dot(ua);
-    Ok(points
+    points
         .iter()
-        .map(|p| -(p.distance_along(a.point, ua) + p.distance_along(b.point, ub)) / half_cos)
-        .collect())
+        .map(|p| {
+            let t = -(p.distance_along(a.point, ua) + p.distance_along(b.point, ub)) / half_cos;
+            if t.is_finite() {
+                Ok(t)
+            } else {
+                Err(SolidError::InvalidInput {
+                    operation: OP,
+                    reason: "a point's thickness is past the representable range",
+                })
+            }
+        })
+        .collect()
 }
 
 /// `plane` moved `by` behind itself, against its outward normal (a negative `by` moves it in
@@ -492,6 +513,37 @@ mod tests {
         let top = plane([0.0, 0.0, 1e308], [0.0, 0.0, 1.0]);
         assert!(inset(&top, -1e308).is_err());
         assert!(inset(&top, 1e300).is_ok() && inset(&top, -1e300).is_ok());
+        // Both planes through (0, 0, -1e308) and a point at (0, 0, 1e308): the two distances
+        // are opposite infinities, and their sum no number: refused, not answered as NaN.
+        let low = [0.0, 0.0, -1e308];
+        let (a, b) = (plane(low, [0.0, 0.0, 1.0]), plane(low, [0.05, 0.0, -1.0]));
+        assert!(drafted_thickness(&k, &a, &b, &[Vec3::new(0.0, 0.0, 1e308)]).is_err());
+    }
+
+    #[test]
+    fn a_normal_of_any_finite_length_gives_its_direction() {
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        let want = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        // The wedge's normals scaled so that their squared length overflows, or underflows.
+        for s in [1e200, 1e-200] {
+            let big = |p: &OutwardPlane| OutwardPlane {
+                point: p.point,
+                outward: p.outward * s,
+            };
+            let d = drafted_planes(&k, &big(&top), &big(&bottom))
+                .unwrap()
+                .unwrap();
+            assert!(
+                (d.bisector.outward.length() - 1.0).abs() < 1e-12,
+                "{s:e}: {d:?}"
+            );
+            assert!(
+                (d.bisector.outward - want.bisector.outward).length() < 1e-12,
+                "{s:e}: {d:?}"
+            );
+            assert!((d.draft - want.draft).abs() < 1e-12, "{s:e}: {d:?}");
+        }
     }
 
     #[test]

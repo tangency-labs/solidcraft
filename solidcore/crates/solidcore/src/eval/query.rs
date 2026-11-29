@@ -374,10 +374,12 @@ impl Query {
     /// a torus, a spline, a revolution or a blend is not met exactly here yet, and an answer
     /// without it could miss a meeting, unless the ray passes clear of a box the whole surface
     /// lies in ([`enclosing_box`]: a spline's control points, a torus's sphere), which proves it
-    /// meets no point of the face: such a face is left out, and the answer is still exact.
+    /// meets no point of the face: such a face is left out, and the answer is still exact. A
+    /// `reach` no further than `accept` holds no meeting: the answer is empty.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly and may reach.
+    /// The first face the ray cannot meet exactly and may reach: its enclosing box (grown by
+    /// `accept`) meets the ray within `reach`, or it has none.
     pub fn ray(
         &self,
         o: Vec3,
@@ -388,6 +390,10 @@ impl Query {
         let Some(d) = d.normalized() else {
             return Ok(Vec::new());
         };
+        // No distance lies past `accept` and within `reach` (a NaN bound holds none either).
+        if reach.is_nan() || accept.is_nan() || reach <= accept {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         for (f, face) in self.record.faces.iter().enumerate() {
             let surface = face.surface.as_ref().ok_or(f)?;

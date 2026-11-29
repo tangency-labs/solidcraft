@@ -199,9 +199,14 @@ impl<'a> Query<'a> {
 
     /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
     /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first.
+    /// A face the ray cannot meet exactly (a torus, a spline, a revolution or a blend) is left out
+    /// when the ray passes clear of a box the whole surface lies in; a `reach` no further than
+    /// `accept` gives no meetings.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly (a torus, a spline, a revolution or a blend).
+    /// The first face the ray cannot meet exactly and cannot rule out: its box (a spline's control
+    /// points, a torus's sphere, grown by `accept`) meets the ray within `reach`, or it has none (a
+    /// revolution, a blend).
     pub fn ray(
         &self,
         o: Vec3,
