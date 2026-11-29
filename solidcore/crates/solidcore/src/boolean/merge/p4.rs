@@ -1861,13 +1861,19 @@ fn classify_remaining(
                         .evaluate(if reverse { 0.456789 } else { 0.45678 }),
                 )?;
                 // Upstream ignores a failed `Point3DClassify` and tries the next edge.
+                // Not upstream (#6472): the boundary solve runs first, so a point on a
+                // vertex, edge or face of `opposite` classifies to that entity, not to a
+                // region, and the next edge is tried: a point on the other B-rep's boundary
+                // says nothing about the side the face lies on, and a ray fired from it
+                // along an edge of that boundary (lying in its coplanar faces) can miss its
+                // start and report the region beyond.
                 let located = ignored(p1::classify_point_editing_disabled(
                     opposite_k,
                     &query,
                     opposite,
                     point,
                     crate::math::EFF_ZERO,
-                    false,
+                    true,
                 ))?;
                 let Some(classification) = located else {
                     continue;
