@@ -1085,6 +1085,127 @@ fn line_symmetry_keeps_the_mirrored_length_when_the_source_turns_later() {
     check(&s, u, "l.end moved");
 }
 
+/// Where a line of a line symmetry lands when it keeps its length on the support through
+/// `support.0` along `support.1`: the midpoint of its old ends `was` projected onto the support,
+/// its ends half its old length either side, in its old order.
+fn assert_on_support(s: &Session, id: &str, support: (Vec2, Vec2), was: (Vec2, Vec2), what: &str) {
+    let (origin, u) = support;
+    let (len, mid) = (was.0.dist(was.1), (was.0 + was.1) * 0.5);
+    let u = if u.dot(was.1 - was.0) < 0.0 { u * -1.0 } else { u };
+    let t = (mid - origin).dot(u);
+    let (lo, hi) = (origin + u * (t - len / 2.0), origin + u * (t + len / 2.0));
+    let (a, b) = line_ends(&sketch(s), id);
+    assert!((a.dist(b) - len).abs() <= 1e-9 * len, "{what}: {id} length {len} became {}", a.dist(b));
+    assert!(a.dist(lo) < 1e-6 && b.dist(hi) < 1e-6, "{what}: {id} at {a:?} to {b:?}, expected {lo:?} to {hi:?}");
+}
+
+/// A mirrored line tied by Equal to a free line keeps its length when the source turns later: r on
+/// its new support with length 10 and c left at 10 satisfy every constraint.
+#[test]
+fn line_symmetry_keeps_an_equal_partner_when_the_source_turns_later() {
+    for deg in [1.0f64, 30.0, 60.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "ids": ["c"]}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "r", "b": "c"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let what = format!("ang {deg}: {reply}");
+        // l from (-3, 0) along (cos t, sin t) mirrors in x = 0 to the support through (3, 0) along (-cos t, sin t).
+        let t = deg.to_radians();
+        assert_on_support(&s, "r", (Vec2::new(3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0)), &what);
+        let (a, b) = line_ends(&sketch(&s), "c");
+        assert!(a.dist(Vec2::new(10.0, 0.0)) < 1e-6 && b.dist(Vec2::new(20.0, 0.0)) < 1e-6, "{what}: c moved to {a:?} to {b:?}");
+    }
+}
+
+/// Line symmetry treats its two lines alike: when b is the one that is set (dimensioned, or fixed
+/// while the axis turns), a is the line that moves, and it keeps its length.
+#[test]
+fn line_symmetry_keeps_the_length_of_whichever_line_moves() {
+    // r is set by its fixed start, its length and its angle; l follows on r's mirror in x = 0, the
+    // support through (-3, 0) along (-cos t, sin t).
+    for deg in [1.0f64, 30.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "r.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["r"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["r"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        let what = format!("r at {deg}: {reply}");
+        assert_on_support(&s, "l", (Vec2::new(-3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)), &what);
+    }
+    // r is fixed and the axis through the origin turns to w = (cos a, sin a): l follows on r's
+    // reflection v -> 2 (v . w) w - v, through the image of (3, 0) along the image of (0, 1). (At 45
+    // degrees that image is perpendicular to l, and either order of its ends is as near.)
+    for deg in [10.0f64, 30.0, 60.0, 80.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["axis"], "construction": true}));
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["axis.start", "r"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["axis"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "axis", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let a = deg.to_radians();
+        let w = Vec2::new(a.cos(), a.sin());
+        let reflect = |v: Vec2| w * (2.0 * v.dot(w)) - v;
+        let what = format!("axis at {deg}: {reply}");
+        assert_on_support(&s, "l", (reflect(Vec2::new(3.0, 0.0)), reflect(Vec2::Y)), (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)), &what);
+    }
+}
+
+/// Turning the source a right angle turns the mirrored support across the line itself: its ends
+/// would project onto one point. r keeps its length 10 on y = 0 about its midpoint (3, 5) projected
+/// to (3, 0); its old direction (0, 1) is square to the support, so either order of its ends is as near.
+#[test]
+fn line_symmetry_turns_a_mirrored_line_a_right_angle() {
+    for deg in [0.0f64, 180.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let (a, b) = line_ends(&sketch(&s), "r");
+        let (lo, hi) = if a.x < b.x { (a, b) } else { (b, a) };
+        assert!(lo.dist(Vec2::new(-2.0, 0.0)) < 1e-6 && hi.dist(Vec2::new(8.0, 0.0)) < 1e-6, "ang {deg}: r at {a:?} to {b:?}");
+    }
+}
+
+/// A chain of mirrors: r mirrors l in x = 0 and q mirrors r in x = 10. Turning l turns both, and
+/// each keeps its own length.
+#[test]
+fn line_symmetry_keeps_lengths_along_a_chain_of_mirrors() {
+    for deg in [1.0f64, 30.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 20]], "ids": ["m"], "construction": true}));
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.line", json!({"points": [[17, 0], [17, 10]], "ids": ["q"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["m", "l.start"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "r", "b": "q", "line": "m", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        let what = format!("ang {deg}: {reply}");
+        // r's support passes (3, 0) along (-cos t, sin t); its mirror in x = 10 passes (17, 0) along (cos t, sin t).
+        assert_on_support(&s, "r", (Vec2::new(3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0)), &what);
+        assert_on_support(&s, "q", (Vec2::new(17.0, 0.0), Vec2::new(t.cos(), t.sin())), (Vec2::new(17.0, 0.0), Vec2::new(17.0, 10.0)), &what);
+    }
+}
+
 #[test]
 fn line_symmetry_moves_a_free_axis_between_fixed_supporting_lines() {
     let mut s = new_sketch();

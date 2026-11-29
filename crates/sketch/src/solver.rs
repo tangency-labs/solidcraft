@@ -23,6 +23,7 @@ use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
 use crate::profiling::{self, Decision, Phase, StopReason};
 use crate::sparse::{Normal, Pattern};
+use crate::symmetry_seed::{line_on_support, mirror_target};
 use crate::union_find::{find, union};
 
 #[path = "cursor.rs"]
@@ -2837,104 +2838,8 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     (blocks, reads_constant)
 }
 
-/// Where a solve keeps the length of the second line of a line symmetry. The constraint's rows
-/// are only the distances of that line's ends from the mirrored support, so the solver's smallest
-/// step slides the ends by projection and the line keeps `len * cos(turn)` when the support
-/// turns (a parameter change, a moved end of the source line). The line has a length of its
-/// own: after a solve it is put back to the length it had, about its midpoint or about an end
-/// that stays, wherever every constraint still holds with it so.
-fn solve_from(
-    sk: &mut Sketch,
-    hold: &Hold,
-    reference: Option<&[Vec2]>,
-    analysis: Analysis,
-    old_values: Option<&[Option<f64>]>,
-    budget: &mut Budget,
-) -> SolveReport {
-    let lengths = mirrored_line_lengths(sk);
-    let report = solve_from_seeded(sk, hold, reference, analysis, old_values, budget);
-    if report.ok() && !lengths.is_empty() {
-        keep_mirrored_lengths(sk, hold, &lengths);
-    }
-    report
-}
-
-/// The ends and length of each line that takes the place of a mirror image (`b` of a line
-/// symmetry) before a solve.
-fn mirrored_line_lengths(sk: &Sketch) -> Vec<MirroredLine> {
-    let mut out: Vec<MirroredLine> = Vec::new();
-    for c in sk.constraints.iter().filter(|c| !c.driven) {
-        if let ConstraintKind::SymmetricLines { a, b, l } = c.kind
-            && let Some(CurveKind::Line { a: p, b: q }) = sk.curves.get(b).map(|c| &c.kind)
-            && let Some(len) = sk.point(*p).zip(sk.point(*q)).map(|(x, y)| x.dist(y))
-            && len > 0.0
-            && !out.iter().any(|m| (m.p, m.q) == (*p, *q))
-        {
-            out.push(MirroredLine { p: *p, q: *q, len, source: a, axis: l });
-        }
-    }
-    out
-}
-
-/// The ends of a line that takes the place of a mirror image, its length before the solve, and
-/// the source line and the axis it mirrors.
-struct MirroredLine {
-    p: usize,
-    q: usize,
-    len: f64,
-    source: usize,
-    axis: usize,
-}
-
-fn keep_mirrored_lengths(sk: &mut Sketch, hold: &Hold, lengths: &[MirroredLine]) {
-    let held = held_points(sk, hold);
-    for &MirroredLine { p, q, len, source, axis } in lengths {
-        let Some((p0, q0)) = sk.point(p).zip(sk.point(q)) else { continue };
-        // Along the mirrored support itself: the solved line has only its perpendicular offset
-        // to the support, so its own direction is only as exact as that offset over its length.
-        let line = |i: usize| match sk.curves.get(i).map(|c| &c.kind) {
-            Some(CurveKind::Line { a, b }) => sk.point(*a).zip(sk.point(*b)),
-            _ => None,
-        };
-        let mirrored = line(source).zip(line(axis)).and_then(|((a0, a1), (o, e))| {
-            let axis = (e - o).normalized()?;
-            (axis * (2.0 * (a1 - a0).dot(axis)) - (a1 - a0)).normalized()
-        });
-        let Some(direction) = mirrored.map(|d| if d.dot(q0 - p0) < 0.0 { d * -1.0 } else { d }).or_else(|| (q0 - p0).normalized()) else { continue };
-        if (p0.dist(q0) - len).abs() <= 1e-9 * len || held.get(p).copied().unwrap_or(false) && held.get(q).copied().unwrap_or(false) {
-            continue;
-        }
-        let mid = (p0 + q0) * 0.5;
-        let (p_held, q_held) = (held.get(p).copied().unwrap_or(false), held.get(q).copied().unwrap_or(false));
-        let candidates = [
-            (!p_held && !q_held).then(|| (mid - direction * (len * 0.5), mid + direction * (len * 0.5))),
-            (!q_held).then(|| (p0, p0 + direction * len)),
-            (!p_held).then(|| (q0 - direction * len, q0)),
-        ];
-        let slack = 1e-9 * len;
-        let before: Vec<Option<f64>> = (0..sk.constraints.len()).map(|ci| constraint_residual(sk, ci)).collect();
-        for (np, nq) in candidates.into_iter().flatten() {
-            let mut trial = sk.clone();
-            if let Some(x) = trial.points.get_mut(p) {
-                x.pos = np;
-            }
-            if let Some(x) = trial.points.get_mut(q) {
-                x.pos = nq;
-            }
-            let holds = before.iter().enumerate().all(|(ci, was)| match (was, constraint_residual(&trial, ci)) {
-                (Some(was), Some(now)) => now <= was + slack,
-                _ => true,
-            });
-            if holds {
-                *sk = trial;
-                break;
-            }
-        }
-    }
-}
-
 #[cfg(not(test))]
-fn solve_from_seeded(
+fn solve_from(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -2952,7 +2857,7 @@ fn solve_from_seeded(
 /// one solves. Which constraints a failed solve leaves violated depends on where the iteration
 /// stopped; the seed may only narrow it.
 #[cfg(test)]
-fn solve_from_seeded(
+fn solve_from(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -4100,6 +4005,107 @@ fn solve_sensed(
     report
 }
 
+/// A line symmetry sets only where each of its lines lies: the infinite line through it. Its
+/// rows hold the ends of one line on the mirror of the other's support, so the smallest step of
+/// a solve slides those ends across by projection, and a line whose support turns comes out
+/// shortened to its length times the cosine of the turn. Each line's length is its own: after a
+/// component is solved, every line of a symmetry whose support turned and whose length changed
+/// is put on its new support with the length it had (its old midpoint projected onto the
+/// support, or about an end that cannot move), and the component is solved again from there
+/// with those lengths held. That solution replaces the first when it solves and turns over no
+/// orientation of `edit` that the first kept; where another constraint sets the length the
+/// lengths cannot be held and the first stands. Returns the iterations, and the residual of the
+/// solution that replaced the component's variables in `x`.
+fn keep_symmetry_lengths(
+    sk: &Sketch,
+    lay: &Layout,
+    sub: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut Vec<f64>,
+    x0: &[f64],
+    col: &[usize],
+    edit: Option<&ValueEdit>,
+    budget: &mut Budget,
+    give_up: bool,
+) -> (usize, Option<f64>) {
+    // Each line of the component's symmetries, with the line it mirrors and the axis.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    for (block, _) in sub {
+        if let Block::User(_, ConstraintKind::SymmetricLines { a, b, l }) = block {
+            lines.extend([(*a, *b, *l), (*b, *a, *l)]);
+        }
+    }
+    if lines.is_empty() {
+        return (0, None);
+    }
+    lines.sort_by_key(|(line, ..)| *line);
+    lines.dedup_by_key(|(line, ..)| *line);
+    let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+    // A point's variables when they are this component's.
+    let free = |p: usize| lay.pvar.get(p).copied().flatten().filter(|v| col.get(*v).is_some_and(|c| *c != usize::MAX));
+    let mut moves: Vec<(usize, Vec2)> = Vec::new();
+    let mut held: Vec<ConstraintKind> = Vec::new();
+    {
+        let (before, now) = (State { sk, lay, x: x0 }, State { sk, lay, x });
+        for (line, other, axis) in lines {
+            let Some(&CurveKind::Line { a: p, b: q }) = sk.curves.get(line).map(|c| &c.kind) else { continue };
+            if !(is_line(other) && is_line(axis)) {
+                continue;
+            }
+            let (s0, s1) = before.line(line);
+            let (n0, n1) = now.line(line);
+            let len = s0.dist(s1);
+            if !(len.is_finite() && len > 0.0) {
+                continue;
+            }
+            if (n0.dist(n1) - len).abs() <= 1e-12 * len {
+                continue;
+            }
+            // The support: the mirror of the other line, or the line's own where that has no
+            // direction. A line shortened to almost nothing keeps no direction of its support.
+            let ((m0, m1), (o, e)) = (now.line(other), now.line(axis));
+            let support = mirror_target(m0, m1, o, e).map(|t| (t.anchor, t.direction)).or_else(|| (n1 - n0).normalized().map(|d| (n0, d)));
+            let Some((anchor, direction)) = support else { continue };
+            // A support that only moved across keeps the line's length by itself.
+            if direction.cross((s1 - s0) * (1.0 / len)).abs() <= 1e-12 {
+                continue;
+            }
+            let (vp, vq) = (free(p), free(q));
+            let Some((np, nq)) = line_on_support(s0, s1, (vp.is_some(), vq.is_some()), anchor, direction) else { continue };
+            moves.extend(vp.zip(np));
+            moves.extend(vq.zip(nq));
+            held.push(ConstraintKind::Length { l: line, value: len });
+        }
+    }
+    if held.is_empty() {
+        return (0, None);
+    }
+    let first: Vec<f64> = vars.iter().map(|v| x.get(*v).copied().unwrap_or(f64::NAN)).collect();
+    let kept_flips: Vec<usize> = edit.map(|e| e.flipped(&State { sk, lay, x }).copied().collect()).unwrap_or_default();
+    for (v, at) in moves {
+        set_point(x, v, at);
+    }
+    // The held lengths read only this component's points: their blocks are not constraints of
+    // the sketch, so they take an index past its constraints.
+    let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
+    for kind in &held {
+        let block = Block::User(sk.constraints.len(), kind);
+        let (bv, _) = block_vars(sk, lay, &block);
+        blocks.push((block, bv));
+    }
+    let (its, r) = lm_in(sk, lay, &blocks, vars, x, col, budget, give_up);
+    let keeps = |e: &ValueEdit| e.flipped(&State { sk, lay, x }).all(|ci| kept_flips.contains(ci));
+    if r < ACCEPT && edit.is_none_or(keeps) {
+        return (its, Some(r));
+    }
+    for (v, s) in vars.iter().zip(first) {
+        if let Some(slot) = x.get_mut(*v) {
+            *slot = s;
+        }
+    }
+    (its, None)
+}
+
 fn solve_inner(
     sk: &mut Sketch,
     hold: &Hold,
@@ -4341,8 +4347,9 @@ fn solve_inner(
         // left unsolved, or turned over (an orientation of that state flipped), is solved by
         // continuation from there. Its result replaces the one-jump result only when it solves
         // and keeps every orientation; a solved result that still flips one is refused.
-        if let Some(old) = old_values
-            && let Some(edit) = ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old)
+        let edit = old_values.and_then(|old| ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old));
+        let mut report_flips = false;
+        if let Some(edit) = &edit
             && !edit.holds(residual, &State { sk, lay: &lay, x: &x })
             && edit.starts_solved(&State { sk, lay: &lay, x: &x0 }, &sub)
         {
@@ -4356,7 +4363,7 @@ fn solve_inner(
                         *s = *s0;
                     }
                 }
-                let (its, mut done) = continue_values(sk, &lay, &sub, vars, &col, &mut from, &edit, budget);
+                let (its, mut done) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget);
                 iterations += its;
                 if !done {
                     // The last sub-step's solution, solved for the new values in one jump.
@@ -4369,14 +4376,23 @@ fn solve_inner(
                     residual = 0.0;
                 }
             }
-            if residual < ACCEPT {
-                let now = State { sk, lay: &lay, x: &x };
-                for ci in edit.flipped(&now) {
-                    if let Some(c) = sk.constraints.get(*ci)
-                        && !folded.contains(&c.id)
-                    {
-                        folded.push(c.id.clone());
-                    }
+            report_flips = true;
+        }
+        let (its, kept) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut x, &x0, &col, edit.as_ref(), budget, give_up);
+        iterations += its;
+        if let Some(r) = kept {
+            residual = r;
+        }
+        if report_flips
+            && residual < ACCEPT
+            && let Some(edit) = &edit
+        {
+            let now = State { sk, lay: &lay, x: &x };
+            for ci in edit.flipped(&now) {
+                if let Some(c) = sk.constraints.get(*ci)
+                    && !folded.contains(&c.id)
+                {
+                    folded.push(c.id.clone());
                 }
             }
         }

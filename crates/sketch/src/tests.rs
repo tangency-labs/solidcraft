@@ -1456,6 +1456,57 @@ fn large_sketch_solves_fast() {
     eprintln!("large sketch: {ms} ms");
 }
 
+/// `n` line symmetries in one fixed axis, each source line fixed at its start, dimensioned to
+/// 10 and turned from vertical to 60 degrees; returns the time of that solve.
+fn turn_mirrored_lines(n: usize) -> std::time::Duration {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let axis = sk.add_line(v(0.0, 0.0), v(0.0, 1.0), None, None, None).unwrap();
+    let (a0, a1) = sk.curves[axis].kind.ends().unwrap();
+    sk.add_constraint(Fix { p: a0 }, None).unwrap();
+    sk.add_constraint(Fix { p: a1 }, None).unwrap();
+    for i in 0..n {
+        let y = 20.0 * i as f64;
+        let a = sk.add_line(v(-3.0, y), v(-3.0, y + 10.0), None, None, None).unwrap();
+        let b = sk.add_line(v(3.0, y), v(3.0, y + 10.0), None, None, None).unwrap();
+        let (s, _) = sk.curves[a].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: s }, None).unwrap();
+        sk.add_constraint(Length { l: a, value: 10.0 }, None).unwrap();
+        sk.add_constraint(LineAngle { l: a, value: FRAC_PI_2 }, None).unwrap();
+        sk.add_constraint(SymmetricLines { a, b, l: axis }, None).unwrap();
+    }
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    for c in &mut sk.constraints {
+        if let LineAngle { value, .. } = &mut c.kind {
+            *value = 60f64.to_radians();
+        }
+    }
+    let t = std::time::Instant::now();
+    let rep = solve_after_value_edit(&mut sk, &old);
+    let took = t.elapsed();
+    assert!(rep.ok(), "{rep:?}");
+    for c in &sk.constraints {
+        if let SymmetricLines { b, .. } = c.kind {
+            let (p, q) = sk.curves[b].kind.ends().unwrap();
+            let len = sk.points[p].pos.dist(sk.points[q].pos);
+            assert!((len - 10.0).abs() < 1e-9, "mirrored line length {len}");
+        }
+    }
+    took
+}
+
+/// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
+/// times the symmetries take well under 32 times as long.
+#[test]
+fn many_line_symmetries_solve_in_linear_time() {
+    let best = |n: usize| (0..3).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
+    let small = best(40).max(std::time::Duration::from_millis(1));
+    let large = best(320);
+    eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");
+    assert!(large < small * 32, "40 symmetries in {small:?}, 320 in {large:?}");
+}
+
 #[test]
 fn long_connected_chain_solves() {
     let mut sk = Sketch::new();
