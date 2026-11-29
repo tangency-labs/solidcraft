@@ -148,15 +148,22 @@ fn symbolize_at(index: &Index, base: usize) -> Option<Vec<String>> {
         // Every frame but the innermost holds a return address: the call's own instruction is the
         // byte before it, so a call that ends a function still names that function instead of the
         // one that starts where it returned.
-        let at = if depth == 0 { offset } else { offset.saturating_sub(1) };
-        if at >= index.text_end {
-            continue;
-        }
-        if let Some(name) = index.at(at).or_else(|| index.at(offset)) {
+        if let Some(name) = name_at(index, offset, depth > 0) {
             out.push(shown(name));
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The function an address names. A return address (`return_address`) names the call's own
+/// instruction, the byte before it, so a call that ends a function still names that function. An
+/// address at or past the text section's end belongs to another image and names nothing.
+fn name_at(index: &Index, offset: u64, return_address: bool) -> Option<&str> {
+    let at = if return_address { offset.saturating_sub(1) } else { offset };
+    if at >= index.text_end {
+        return None;
+    }
+    index.at(at).or_else(|| index.at(offset))
 }
 
 /// A name as a report shows it: demangled, without the compiler's `.llvm.NNN` duplicate suffix.
@@ -208,6 +215,24 @@ mod tests {
         assert!(Index::parse(b"not gzip".as_slice()).err().is_some());
         let unsorted = format!("solidcraft-symbols 1\narch {}\nanchor 0x0\ntext 0x0\n20 _ZN3x3b\n10 _ZN3x3a\n", std::env::consts::ARCH);
         assert!(Index::parse(gzipped(&unsorted).as_slice()).err().expect("refused").contains("sorted"));
+    }
+
+    #[test]
+    fn the_text_range_and_return_addresses_name_the_right_function() {
+        let text = format!(
+            "solidcraft-symbols 1\narch {}\nanchor 0x0\ntext 0x1100\n0000000000001000 _ZN3x4first\n00000000000010f0 _ZN3x4last\n",
+            std::env::consts::ARCH
+        );
+        let index = Index::parse(gzipped(&text).as_slice()).expect("parses");
+        // The section start is inside the range, its end is not.
+        assert_eq!(name_at(&index, 0x1000, false), Some("_ZN3x4first"));
+        assert_eq!(name_at(&index, 0x10ff, false), Some("_ZN3x4last"));
+        assert_eq!(name_at(&index, 0x1100, false), None);
+        // A return address names the call's own function: at the end of the section that is the
+        // last function, and at the next function's first address it is its predecessor.
+        assert_eq!(name_at(&index, 0x1100, true), Some("_ZN3x4last"));
+        assert_eq!(name_at(&index, 0x10f0, true), Some("_ZN3x4first"));
+        assert_eq!(name_at(&index, 0x10f1, false), Some("_ZN3x4last"));
     }
 
     #[test]
