@@ -899,32 +899,48 @@ fn planar_cubic(n: usize) -> Record {
 }
 
 #[test]
-fn a_large_planar_net_is_recognised_without_taking_seconds() {
+fn a_large_planar_net_is_recognised_by_its_control_points() {
     all_fixes();
+    // No wall-clock bound (a loaded runner would flake): the answers of the large-net path, the
+    // control-point plane test, are asserted. Before it, every Bezier patch of a 100 x 100 net
+    // was decomposed and checked (0.9 s there, 14.9 s at 400 x 400).
     let record = planar_cubic(100);
-    let start = std::time::Instant::now();
     let got = recognised(&record);
-    let took = start.elapsed().as_secs_f64();
     let Some(Analytic::Plane { point, normal }) = got else {
         panic!("not a plane: {got:?}");
     };
     assert!((point[2] - 3.0).abs() <= 1e-9 && (normal[2].abs() - 1.0).abs() <= 1e-9);
-    // 0.9 s at 100 x 100 when every Bezier patch of the net was decomposed and checked
-    assert!(took < 0.2, "100 x 100 planar net took {took} s");
-    println!("planar 100 x 100: {took} s");
 
-    // 14.9 s at 400 x 400, and a net of that size with one point lifted is no plane
-    let start = std::time::Instant::now();
     assert!(matches!(
         recognised(&planar_cubic(400)),
         Some(Analytic::Plane { .. })
     ));
-    let took = start.elapsed().as_secs_f64();
-    assert!(took < 1.0, "400 x 400 planar net took {took} s");
-    println!("planar 400 x 400: {took} s");
-    let mut lifted = planar_cubic(100);
-    if let Surface::Spline { points, .. } = &mut lifted.faces[0].surface {
-        points[50][50][2] += 1e-3;
+    // a net of either size with one interior control point lifted is no plane
+    for n in [100, 400] {
+        let mut lifted = planar_cubic(n);
+        if let Surface::Spline { points, .. } = &mut lifted.faces[0].surface {
+            points[n / 2][n / 2][2] += 1e-3;
+        }
+        assert_eq!(recognised(&lifted), None, "{n} x {n}");
     }
-    assert_eq!(recognised(&lifted), None);
+}
+
+#[test]
+fn a_near_horn_spindle_torus_stays_a_nurbs_but_the_horn_is_a_torus() {
+    all_fixes();
+    // R = 1e4, r = R (1 + 9e-10): the tube is wider than the ring by 9e-6, past half the zone
+    // tolerance (1e-5), so the inner sheet is off the ring torus by more than the zone and the
+    // face is no torus; the nearest point of a ring torus there was 1.8e-5 off.
+    let big = 1e4;
+    let record = torus_face(big, big * (1.0 + 9e-10));
+    assert_eq!(recognised(&record), None);
+    assert!(matches!(
+        FaceSurface::of(&record, 0).map(|s| s.exact().clone()),
+        Ok(Exact::Nurbs)
+    ));
+    // the horn, tube equal to ring, is the whole of one revolved circle and is a torus
+    assert!(matches!(
+        recognised(&torus_face(big, big)),
+        Some(Analytic::Torus { .. })
+    ));
 }

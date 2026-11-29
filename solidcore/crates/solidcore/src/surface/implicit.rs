@@ -3105,8 +3105,10 @@ pub fn recognised_implicit(k: &Kernel, form: &BSplineSurface) -> Option<Implicit
         // (a torus with a tube wider than its ring, a spindle, is two sheets about the axis: its
         // inner one is a face the ring torus's parameters, normal and nearest point do not
         // describe, so a net on it is no torus; a horn, tube equal to ring, is the whole of
-        // one revolved circle and is)
-        Implicit::Torus { major, minor, .. } if *major < *minor * (1.0 - 1e-9) => false,
+        // one revolved circle and is; "wider" is by more than half the zone tolerance, an
+        // absolute margin, since the inner sheet of a near-horn spindle is off the ring torus
+        // by that excess, of any radius)
+        Implicit::Torus { major, minor, .. } if *minor - *major > 0.5 * tol => false,
         Implicit::Sphere { .. } | Implicit::Torus { .. } => lies_on(form, a).unwrap_or(false),
     };
     for candidate in candidates {
