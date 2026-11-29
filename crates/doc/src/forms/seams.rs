@@ -4,7 +4,8 @@
 //! The numbers are solidcore's ([`crate::kernel::Body::seam_extremes`]); this module only sorts
 //! the seams. The kinds come from the body's topology and the cage, never from geometry: a star
 //! point is a vertex where other than four seams meet (more than three on an open boundary,
-//! where three is the regular count), and a crease is a seam on a creased cage edge.
+//! where three is the regular count), and a crease is a seam on a creased cage edge. A sharp cage
+//! point (a vertex crease) is not told apart: its seams keep the kind their vertices give.
 use super::Definition;
 use crate::{DocError, Result};
 use solidcore_record::brep::Brep;
@@ -40,14 +41,16 @@ pub struct SeamKindContinuity {
     pub max_normal_angle_deg: f64,
     /// The largest curvature jump over those seams, 1/mm.
     pub max_curvature_jump_per_mm: f64,
-    /// Seams past either of [`thresholds`]; always 0 for creases.
+    /// Seams past [`thresholds`]: at a station, or proved by the kernel to kink past the angle
+    /// somewhere along the seam. Always 0 for creases.
     pub over_threshold: usize,
     /// Seams of this kind of which no station measured.
     pub unmeasured: usize,
 }
 
 /// The normal angle (degrees) and curvature jump (1/mm) past which a seam is flagged: Inspect
-/// Continuity's defaults, one degree and 1/100 mm.
+/// Continuity's defaults, one degree and 1/100 mm, which [`crate::kernel::Body::seam_extremes`]
+/// judges the seams against.
 pub fn thresholds() -> (f64, f64) {
     let defaults = crate::kernel::ContinuityTolerances::default();
     (defaults.angle_deg, defaults.curvature_per_mm)
@@ -59,7 +62,6 @@ pub fn thresholds() -> (f64, f64) {
 pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patch_roots: Option<&[usize]>) -> Result<Vec<SeamKindContinuity>> {
     let kinds = seam_kinds(definition, body.record(), patch_roots)?;
     let measured = body.seam_extremes(STATIONS)?;
-    let (angle, jump) = thresholds();
     let mut rows: Vec<SeamKindContinuity> = SeamKind::ALL
         .into_iter()
         .map(|kind| SeamKindContinuity {
@@ -77,8 +79,8 @@ pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patc
         row.seams += 1;
         row.max_normal_angle_deg = row.max_normal_angle_deg.max(seam.normal_angle_deg);
         row.max_curvature_jump_per_mm = row.max_curvature_jump_per_mm.max(seam.curvature_jump_per_mm);
-        // A value that is not a number is past its threshold too.
-        if row.kind != SeamKind::Crease && !(seam.normal_angle_deg <= angle && seam.curvature_jump_per_mm <= jump) {
+        // solidcore's verdicts at the thresholds: a value that is not a number fails them too.
+        if row.kind != SeamKind::Crease && (!seam.g2_at_stations || seam.kink_proved) {
             row.over_threshold += 1;
         }
     }
@@ -158,11 +160,20 @@ fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) ->
     }
     let layout = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
     let cage_faces = layout.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
-    // Each creased cage edge to the faces that hold it.
+    // A hierarchical layout's edge runs along a path of cage edges; it is creased where one is.
+    let mut creased: BTreeSet<(usize, usize)> = creases.clone();
+    if let Some(layout) = &layout {
+        for ([a, b], path) in &layout.paths {
+            if path.windows(2).any(|step| matches!(step, &[x, y] if creases.contains(&key(x, y)))) {
+                creased.insert(key(*a, *b));
+            }
+        }
+    }
+    // Each creased edge of the faces to the faces that hold it.
     let mut holders: std::collections::BTreeMap<(usize, usize), Vec<usize>> = std::collections::BTreeMap::new();
     for (index, face) in cage_faces.iter().enumerate() {
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
-            if creases.contains(&key(a, b)) {
+            if creased.contains(&key(a, b)) {
                 holders.entry(key(a, b)).or_default().push(index);
             }
         }

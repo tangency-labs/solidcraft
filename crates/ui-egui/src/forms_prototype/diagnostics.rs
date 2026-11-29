@@ -579,8 +579,8 @@ fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
                 "forms.diagnostics.seams_flagged",
                 &[
                     ("count", &row.over_threshold.to_string()),
-                    ("angle", &number(seams.angle_threshold_deg)),
-                    ("jump", &number(seams.curvature_threshold_per_mm)),
+                    ("angle", &seams.angle_threshold_deg.to_string()),
+                    ("jump", &seams.curvature_threshold_per_mm.to_string()),
                 ],
             );
             crate::ui_kit::status_line(ui, &text, StatusTone::Warning);

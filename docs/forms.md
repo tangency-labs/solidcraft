@@ -195,13 +195,15 @@ when their source or settings change. Conversion errors and fit summaries stay
 visible above the scrolling tool settings.
 
 The report also shows how smoothly the fitted patches meet. Each seam between
-two patches has a kind: regular, beside a *star point* (a cage point where
-other than four edges meet, or more than three on an open boundary), ending at
-a star point, or a crease (on a creased cage edge). Each kind gets one row with
+two patches has a kind: regular, beside a *star point* (a point where other
+than four patches meet, or more than three on an open boundary), ending at a
+star point, or a crease (on a creased cage edge). Each kind gets one row with
 its largest normal angle (G1) and curvature jump (G2), which the kernel measures
 at 33 stations along every seam, its ends included. Seams past 1° or 0.01 1/mm,
-Inspect Continuity's defaults, are counted under their row. Creases are sharp
-by design and are not counted.
+Inspect Continuity's defaults, are counted under their row, as are seams the
+kernel proves to kink past 1° between the stations. Creases are sharp by design
+and are not counted; a sharp cage point (a vertex crease) is not told apart yet,
+so its seams count by their kind.
 
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement

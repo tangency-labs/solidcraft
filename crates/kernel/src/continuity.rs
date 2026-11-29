@@ -31,7 +31,7 @@ use crate::continuity_order::Continuity;
 use crate::{KernelError, Result};
 
 /// Bodies with more edges than this are refused rather than sampled for minutes.
-const MAX_EDGES: usize = 4096;
+pub(crate) const MAX_EDGES: usize = 4096;
 /// Most faces a body may have and still be analysed.
 const MAX_FACES: usize = 50_000;
 /// Stations one call may take over all its edges; edges past the budget are left out and
@@ -524,6 +524,23 @@ mod tests {
             assert_eq!(seam.samples, 33);
             assert!((seam.length - 10.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn a_box_edges_extremes_through_solidcore_are_right_angles_with_no_curvature_jump() {
+        // Two planes square to each other: 90° all along, no curvature on either side.
+        let extremes = box_body().seam_extremes(33).unwrap();
+        assert_eq!(extremes.seams.len(), 12, "a box has twelve edges");
+        assert!(extremes.unmeasured.is_empty());
+        let mut edges: Vec<usize> = extremes.seams.iter().map(|s| s.edge).collect();
+        edges.dedup();
+        assert_eq!(edges, (0..12).collect::<Vec<_>>(), "each record edge once, in record order");
+        for seam in &extremes.seams {
+            assert!((seam.normal_angle_deg - 90.0).abs() < 1e-9, "{seam:?}");
+            assert!(seam.curvature_jump_per_mm < 1e-9, "{seam:?}");
+            assert!(!seam.g2_at_stations && seam.kink_proved, "{seam:?}");
+        }
+        assert!(box_body().seam_extremes(2).is_err(), "fewer stations than the two ends and the middle");
     }
 
     #[test]

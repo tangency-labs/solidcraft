@@ -950,7 +950,7 @@ flange slope.
 
 ### star point
 
-A point of a Form's cage where more or fewer than four edges meet, or more than three on its open
+A point of a Form where more or fewer than four patches meet, or more than three on its open
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
