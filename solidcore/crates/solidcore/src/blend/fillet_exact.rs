@@ -623,9 +623,10 @@ impl BlendQuadric {
             return Ok(Self::default());
         }
 
-        // the offset there, along the base's normal
-        let (p, n) = point_and_normal(k, base, uv)?;
+        // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
+        // periodic seam, the base at `uv` wrapped as the offset wraps it)
         let q = surface.evaluate_point(k, uv)?;
+        let (p, n) = offset.with_evaluated_base(k, uv, |s, at| point_and_normal(k, s, at))??;
         Ok(base_q.offset((q - p).dot(n), tol))
     }
 
@@ -1676,14 +1677,18 @@ pub fn classify_exact_blend(
             return Ok(blend);
         }
         let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
-        // A station past the face's edge is read where its offset was: on the extension
-        // just made, which a base surface does not reach (its point there clamps to the
-        // edge, and `q - p` is no offset).
-        let base = slot.surface.base_surface();
+        // A station past the face's edge is read where its offset was: at its foot, on the
+        // surface and at the point the offset evaluated (the extension just made, which a
+        // base surface does not reach: its point there clamps to the edge, and `q - p` is
+        // no offset). Not the fork (SolidCraft #19679): past a periodic seam (a sphere's or
+        // cone's section beside its seam) that foot is the base at `uv` wrapped across the
+        // seam, where the base read at `uv` itself clamps to the seam and `q - p` was the
+        // offset only to 1.7e-8 (a 0.22 round 0.0036 of a turn past it): the class built
+        // from it put its spine that far off the face's offset and the section's arc failed.
         let (p, n) = slot
             .surface
             .surface
-            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), uv))?;
+            .with_evaluated_base(k, uv, |s, at| point_and_normal(k, s, at))??;
         if let (Some(f), Some(u), Some(o)) = (faces.get_mut(i), uvs.get_mut(i), offs.get_mut(i)) {
             *f = face;
             *u = uv;
