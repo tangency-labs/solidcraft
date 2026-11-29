@@ -186,18 +186,19 @@ pub(crate) fn edge_walk(
     })
 }
 
-/// Which of the edges `edges` (indices into `list`, the body's edges in record order) a
-/// blend of them all reaches only by turning over: each concave one that a convex one of
-/// them meets tangentially at a shared vertex, folding back on it (the two leave the vertex
-/// in the same direction, within `angle`, so the face between them narrows to a point
-/// there), convex on one side of the vertex and concave on the other, as the kernel's
-/// [`solidcore::query::edge_turn::convex_at`] decides at that vertex with `angle` as its
-/// smooth angle; then each concave one of them that runs on from one of those within `angle`
-/// at a vertex, concave there too, and so on. A slot's convex top rim and the concave foot of a post standing on the
-/// slot's rounded end, coaxial with it, meet so where the rim reaches the post: the top face
-/// between them ends in a point. One flag per edge of `edges`; `None` for an index past
-/// `list` or an edge the body does not have. The edges' faces are given the UV trims they
-/// lack ([`give_trims`]), so the caller runs this on a copy.
+/// Which of the edges `edges` (indices into `list`, the body's edges in record order) a blend of
+/// them all reaches only by turning over: each concave one that a convex one of them meets
+/// tangentially at a shared vertex, folding back on it (the one turns more than `folded`, which the
+/// caller sets to pi less `angle`, from running straight on into the other: the two leave the
+/// vertex in one direction, so the face between them narrows to a point there), convex on one side
+/// of the vertex and concave on the other, as the kernel's
+/// [`solidcore::query::edge_turn::convex_at`] decides at that vertex with `angle` as its smooth
+/// angle; then each concave one of them that runs on from one of those within `angle` at a vertex,
+/// concave there too, and so on. A slot's convex top rim and the concave foot of a post standing on
+/// the slot's rounded end, coaxial with it, meet so where the rim reaches the post: the top face
+/// between them ends in a point. One flag per edge of `edges`; `None` for an index past `list` or
+/// an edge the body does not have. The edges' faces are given the UV trims they lack
+/// ([`give_trims`]), so the caller runs this on a copy.
 ///
 /// # Errors
 /// The kernel's, from the measures and the trims it builds.
@@ -207,6 +208,7 @@ pub(crate) fn turned_over(
     list: &[EdgeId],
     edges: &[usize],
     angle: f64,
+    folded: f64,
 ) -> solidcore::Result<Option<Vec<bool>>> {
     let mut picked: Vec<EdgeId> = Vec::with_capacity(edges.len());
     for &i in edges {
@@ -225,17 +227,12 @@ pub(crate) fn turned_over(
         at.dedup();
         ends.push(at);
     }
-    // whether `f` meets `e` at `v` as `pair` asks: folding back on it (the two leave `v` in
-    // one direction, within the angle), `e` convex there and `f` concave, when `pair` is true;
+    // whether `f` meets `e` at `v` as `pair` asks: folding back on it (turning more than
+    // `folded`), `e` convex there and `f` concave, when `pair` is true;
     // running on from it (within the angle), both concave there, when it is false
     let meets = |b: &mut Brep, e: EdgeId, f: EdgeId, v: VertexId, pair: bool| {
-        let tangent = turn_at(k, b, e, f, v)?.is_some_and(|t| {
-            if pair {
-                t > std::f64::consts::PI - angle
-            } else {
-                t < angle
-            }
-        });
+        let tangent =
+            turn_at(k, b, e, f, v)?.is_some_and(|t| if pair { t > folded } else { t < angle });
         if e == f || !tangent {
             return Ok::<_, SolidError>(false);
         }

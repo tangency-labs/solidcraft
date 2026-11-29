@@ -2254,6 +2254,10 @@ fn native_places(
 /// from the other) for [`turned_over_in_turns`]: SolidCraft's tangent chain's, 2 degrees.
 const TURN_OVER_ANGLE: f64 = 0.034_906_585_039_886_59;
 
+/// The turn past which two picked edges fold back on each other at a vertex for
+/// [`turned_over_in_turns`]: pi less [`TURN_OVER_ANGLE`].
+const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
+
 /// (#24060) The chamfers of `asked` built in two turns where some of their edges turn over
 /// ([`crate::tangent::turned_over`]): a convex edge and a concave one meet tangentially at a
 /// shared vertex, folding back on each other (within [`TURN_OVER_ANGLE`]), so the face between
@@ -2284,12 +2288,19 @@ fn turned_over_in_turns(
     let classified = match order {
         Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
             with_body("chamfer_turns", &copy, |k, b| {
-                crate::tangent::turned_over(k, b, &mapped.edges, edges, TURN_OVER_ANGLE)
+                crate::tangent::turned_over(
+                    k,
+                    b,
+                    &mapped.edges,
+                    edges,
+                    TURN_OVER_ANGLE,
+                    TURN_OVER_FOLDED,
+                )
             })
         }),
         None => measure_body("chamfer_turns", body, |k, b| {
             let list = b.edge_list().to_vec();
-            crate::tangent::turned_over(k, b, &list, edges, TURN_OVER_ANGLE)
+            crate::tangent::turned_over(k, b, &list, edges, TURN_OVER_ANGLE, TURN_OVER_FOLDED)
         }),
     };
     let second = match classified {
