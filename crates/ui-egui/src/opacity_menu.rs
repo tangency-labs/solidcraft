@@ -124,7 +124,7 @@ pub fn ask_for_selection(app: &mut SolveApp) {
     }
     let targets = Targets { bodies, paths };
     if targets.is_empty() {
-        app.set_status(solidcraft_ui_text::tr("opacity.select_first"), true);
+        app.set_status(tr!("opacity.select_first"), true);
         return;
     }
     open(app, targets);
@@ -166,7 +166,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     prompt.text.truncate(end);
                 }
                 if typed(&prompt.text).is_none() {
-                    ui_kit::text(ui, solidcraft_ui_text::tr("opacity.out_of_range"), ui_kit::Text::Report("opacity_error", true));
+                    ui_kit::text(ui, tr!("opacity.out_of_range"), ui_kit::Text::Report("opacity_error", true));
                 }
             });
     if !prompt.selected

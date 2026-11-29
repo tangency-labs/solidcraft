@@ -29,6 +29,7 @@ mod system;
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
 
 pub use integrate::simulate;
 pub use math::Mat3;
@@ -104,6 +105,17 @@ pub struct JointResult {
     pub force: Vec3,
     /// The torque the joint puts on `b`'s side about its frame's origin (world, mN·mm).
     pub torque: Vec3,
+}
+
+impl JointResult {
+    /// The size of the reaction force (mN).
+    pub fn force_size(&self) -> f64 {
+        self.force.len()
+    }
+    /// The size of the reaction torque (mN·mm).
+    pub fn torque_size(&self) -> f64 {
+        self.torque.len()
+    }
 }
 
 /// Energies at one time (kg·mm²/s² = µJ).
