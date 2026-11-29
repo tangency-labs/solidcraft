@@ -332,15 +332,19 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "surface_boundary",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
+        FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
         FeatureKind::Fillet { .. } => "fillet",
         FeatureKind::Chamfer { .. } => "chamfer",
+        FeatureKind::Dogbone { .. } => "dogbone",
         FeatureKind::Box { .. } => "box",
         FeatureKind::Cylinder { .. } => "cylinder",
+        FeatureKind::Form { .. } => "surface_patch",
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
         FeatureKind::Combine { .. } => "combine",
+        FeatureKind::FingerJoint { .. } => "finger_joint",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. }, .. } => "pattern_rect",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { .. }, .. } => "pattern_path",
         FeatureKind::Pattern { .. } => "pattern_circ",
@@ -362,6 +366,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::AlongPath { .. } => "point_along_path",
             PointDef::Average { .. } => "c_midpoint",
         },
+        FeatureKind::Hole { hardware: Some(_), .. } => "press_in_hardware",
         FeatureKind::Hole { .. } => "hole",
         FeatureKind::Loft { .. } => "loft",
         FeatureKind::Sweep { .. } => "sweep",
@@ -369,7 +374,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Dome { .. } => "dome",
         FeatureKind::Draft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
-        FeatureKind::Move { .. } => "move",
+        FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
         FeatureKind::MeshReduce { .. } => "mesh_reduce",
@@ -385,6 +390,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",
+        FeatureKind::FrameCope { .. } => "frame_cope",
         FeatureKind::FrameMemberTurn { .. } => "rotate_member",
         FeatureKind::FrameTrim { .. } => "frame_trim",
         FeatureKind::FramePlate { .. } => "frame_plate",
@@ -394,13 +400,17 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Coil { .. } => "coil",
         FeatureKind::SheetPerforate { .. } => "perforate",
         FeatureKind::CellGrid { .. } => "perforate",
+        FeatureKind::ShaftSpline { .. } => "shaft_spline",
         FeatureKind::SheetBead { .. } => "rib",
+        // Borrowed until tab_slot.svg is drawn (A7).
+        FeatureKind::TabSlot { .. } => "tab_slot",
         FeatureKind::BoundaryFill { .. } => "boundary_fill",
         FeatureKind::Patch { .. } => "surface_patch",
         FeatureKind::Stitch { .. } => "surface_stitch",
         FeatureKind::Thicken { .. } => "surface_thicken",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
         FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }
 }
@@ -568,17 +578,6 @@ impl MenuRule {
     pub(crate) fn one(&self, item: Item) -> Item {
         item.off_because(self.one_off.clone())
     }
-
-    /// The same entry as a row of the vertical History's menu: `row` draws it, enabled or not
-    /// as it is told, and the reason goes on its hover.
-    pub(crate) fn one_row(&self, row: impl FnOnce(bool) -> egui::Response) -> egui::Response {
-        use crate::ui_kit::BackingTooltipExt as _;
-        let row = row(self.one_off.is_none());
-        match &self.one_off {
-            Some(why) => row.backing_on_hover_text(why.as_str()),
-            None => row,
-        }
-    }
 }
 
 /// Delete's label in a feature's menu: how many features it deletes when that is more than one.
@@ -586,16 +585,6 @@ pub(crate) fn delete_label(count: usize) -> String {
     match count {
         1 => solidcraft_ui_text::tr_label("Delete").to_string(),
         n => solidcraft_ui_text::format("timeline.delete_many", &[("count", &n.to_string())]),
-    }
-}
-
-/// Delete in a feature's menu, in both timelines: the selected features when the right-clicked
-/// one is among them, labelled with how many, else that feature alone (#5005).
-pub(crate) fn delete_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    let targets = menu_targets(app, id);
-    if crate::ui_kit::menu::button(ui, &delete_label(targets.len()), "delete").clicked() {
-        delete_features(app, targets);
-        ui.close();
     }
 }
 
@@ -628,27 +617,25 @@ fn features_from(app: &SolveApp, from: usize, shown: Option<&[usize]>) -> Vec<u6
 /// ones when the timeline is filtered to a component, with the entry's label, for one delete
 /// through [`delete_features`] so the confirmation still lists what would fail. Not offered
 /// before the marker, nor when the menu acts on several selected features: an entry that acts
-/// partly on the selection and partly beyond it is hard to read.
+/// partly on the selection and partly beyond it is hard to read. Nor when the feature itself is
+/// all it would delete: Delete beside it does the same (#23191).
 fn after_marker(app: &SolveApp, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) -> Option<(String, Vec<u64>)> {
     if index < marker || menu_targets(app, id).len() > 1 {
         return None;
     }
     let ids = features_from(app, marker, shown);
     // A feature the bar's filter leaves out has nothing shown after the marker to delete.
-    if ids.is_empty() {
+    if ids.is_empty() || ids == [id] {
         return None;
     }
     let key = if ids.len() == 1 { "timeline.delete_after_marker_one" } else { "timeline.delete_after_marker_other" };
     Some((solidcraft_ui_text::format(key, &[("count", &ids.len().to_string())]), ids))
 }
 
-/// The [`after_marker`] entry as a button.
-pub(crate) fn delete_after_marker_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) {
-    let Some((label, ids)) = after_marker(app, id, index, marker, shown) else { return };
-    if crate::ui_kit::menu::button(ui, &label, "delete").clicked() {
-        delete_features(app, ids);
-        ui.close();
-    }
+/// The optional delete-after-marker entry as menu data.
+pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) -> Option<Item> {
+    after_marker(app, id, index, marker, shown)
+        .map(|(label, ids)| Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({"features":ids})))
 }
 
 /// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, roll back,
@@ -656,9 +643,13 @@ pub(crate) fn delete_after_marker_button(app: &mut SolveApp, ui: &mut egui::Ui, 
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
-    let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
     let rule = menu_rule(app, id);
-    let mut v = vec![rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id })))];
+    let refined_weld = matches!(&feature.kind, FeatureKind::Stitch { form_seam: Some(_), .. });
+    let mut v = Vec::new();
+    if !refined_weld {
+        let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
+        v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
+    }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         let redefine =
             crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
@@ -706,7 +697,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
     v.push(Item::sep());
-    v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    if refined_weld && targets.as_slice() == [id] {
+        v.push(Item::action("form.refined_weld.remove", app.tr("cmd.form.refined_weld.remove"), "delete").with(json!({ "feature": id })));
+    } else {
+        v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    }
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The features the bar shows (`timeline_scope`), as it draws them.
     let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
@@ -721,19 +716,6 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// The timeline anchor of a feature: the last one clicked, where a Shift+click range starts.
 pub(crate) fn anchor_key(id: u64) -> String {
     format!("f:{id}")
-}
-
-/// Copy and Paste in a feature's timeline menu. Paste puts the copies at the history marker.
-pub(crate) fn clipboard_buttons(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label("Copy"), "copy").clicked() {
-        let features = menu_targets(app, id);
-        let _ = app.run("timeline.copy", json!({ "features": features }));
-        ui.close();
-    }
-    if crate::ui_kit::menu::button_enabled(ui, solidcraft_ui_text::tr_label("Paste"), "paste", !app.session.clipboard.is_empty()).clicked() {
-        let _ = app.run("timeline.paste", json!({}));
-        ui.close();
-    }
 }
 
 /// A feature tooltip's (and its copied message's) name, type, error and warning: an import's
@@ -984,44 +966,6 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     out.join(" ")
 }
 
-/// Copy Error Message (or Copy Warning Message) in the menu of a feature that has one. It is
-/// one feature's message, so the [`MenuRule`] leaves it out for several selected features.
-pub(crate) fn message_button(app: &SolveApp, ui: &mut egui::Ui, id: u64) {
-    if menu_rule(app, id).many {
-        return;
-    }
-    let Some(text) = feature_message(app, id) else { return };
-    let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
-    let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
-    if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label(label), "copy").clicked() {
-        ui.ctx().copy_text(text);
-        ui.close();
-    }
-}
-
-/// Reuse the Browser action so both History layouts edit the same sketch attachment.
-pub(crate) fn sketch_plane_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    if !matches!(app.session.doc.feature(id).map(|feature| &feature.kind), Some(FeatureKind::Sketch { .. })) {
-        return;
-    }
-    let Some(item) =
-        crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().find(|item| item.id == "ui.redefineSketch")
-    else {
-        return;
-    };
-    use crate::ui_kit::BackingTooltipExt as _;
-    // The item says why it is off: it takes one sketch, so it is off for several selected features.
-    let response = crate::ui_kit::menu::button_enabled(ui, &item.label, &item.icon, item.enabled);
-    let response = match &item.tip {
-        Some(tip) => response.backing_on_hover_text(tip.as_str()),
-        None => response,
-    };
-    if response.clicked() {
-        crate::context_menu::run_item(app, &item, response.rect.center());
-        ui.close();
-    }
-}
-
 /// Shift+click on a feature: select the features from the anchor (the last feature clicked, or
 /// the last selected one) to this one. `order` is the timeline as drawn this frame, taken from
 /// the list it was drawn from so the range never mixes two orders. Ctrl as well adds the range to
@@ -1217,16 +1161,20 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them.
-pub(crate) fn edit_holes_item(app: &mut SolveApp, ui: &mut egui::Ui, folder: u64) {
-    if crate::hole_folder::holes(app, folder).is_none() {
-        return;
+pub(crate) fn edit_holes_item(app: &SolveApp, folder: u64) -> Option<Item> {
+    crate::hole_folder::holes(app, folder).map(|_| Item::action("ui.history.editHoles", "Edit Holes", "hole").with(json!({"folder":folder})))
+}
+
+pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
+    if item.id != "ui.history.editHoles" {
+        return false;
     }
-    if crate::ui_kit::menu::button(ui, "Edit Holes", "hole").clicked() {
-        if let Err(why) = crate::hole_folder::open(app, folder) {
-            app.set_status(why, true);
-        }
-        ui.close();
+    if let Some(folder) = item.params.as_ref().and_then(|p| p.get("folder")).and_then(Value::as_u64)
+        && let Err(why) = crate::hole_folder::open(app, folder)
+    {
+        app.set_status(why, true);
     }
+    true
 }
 
 /// Where the bottom History strip publishes its marker and feature chips.
@@ -1420,7 +1368,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     // edited or picked component's features, after the path to it (`timeline_scope`).
     let strip = crate::timeline_fold::Strip { marker, from_view, floating, accent };
     crate::timeline_scope::follow(app);
-    let history = crate::timeline_fold::history(app, &strip);
+    let history = crate::timeline_fold::cached(app, ui, &strip);
     // The edited component's last feature, scrolled into view once (`timeline_scope`): the
     // folded chip holding it, its component's own chip, or the feature itself. Read before the
     // path, whose click asks for it in what the next frame shows.
@@ -2081,6 +2029,7 @@ mod tests {
             ("surface.fair", json!({"type":"surface_fair", "body":"A", "tolerance":"0.001"})),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
+            ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),
         ];
         for (id, definition) in cases {
             let feature: solidcraft_engine::doc::FeatureKind = serde_json::from_value(definition).unwrap();
@@ -2093,14 +2042,18 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            body_name_template: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
             components: Vec::new(),
             occurrences: Vec::new(),
+            join: false,
             pattern: PatternKind::Path {
                 path_sketch: solidcraft_engine::doc::SketchId(0),
                 path: Vec::new(),
+                path_body: None,
+                path_edges: Vec::new(),
                 count: "2".into(),
                 spacing: "10".into(),
                 extent: false,
