@@ -217,6 +217,35 @@ impl Palette {
         self
     }
 
+    /// An entry of its own for `rgba`: a colour that already has an entry gets another one, so
+    /// two bodies of the same colour with different finishes do not share one. The palette looks
+    /// its entries up by colour, so this entry is not found by one: a colour interned later gets
+    /// an entry of its own.
+    ///
+    /// `None` at [`MAX_PALETTE`]: the palette is full, so no entry is given and none is written.
+    /// The caller then draws the colour with the entry it already has, as [`Palette::intern`]
+    /// does, and leaves every entry's finish as it is.
+    pub fn own_entry(&mut self, rgba: [u8; 4]) -> Option<PaletteIndex> {
+        if self.entries.len() >= MAX_PALETTE {
+            return None;
+        }
+        let i = u32::try_from(self.entries.len()).unwrap_or(0);
+        self.entries.push(rgba);
+        Some(PaletteIndex(i))
+    }
+
+    /// An entry's PBR finish (`Material::default()`: none). The list grows to reach the entry, so
+    /// the entries before it have none.
+    pub fn set_material(&mut self, i: PaletteIndex, material: Material) {
+        let at = i.0 as usize;
+        if self.materials.len() <= at {
+            self.materials.resize(at + 1, Material::default());
+        }
+        if let Some(slot) = self.materials.get_mut(at) {
+            *slot = material;
+        }
+    }
+
     /// The PBR materials by palette index.
     pub fn materials(&self) -> &[Material] {
         &self.materials
@@ -6701,6 +6730,31 @@ mod tests {
             assert_eq!(palette.intern_moved(rgba, slot).0, want);
         }
         assert_eq!(palette.entries(), entries.as_slice());
+    }
+
+    /// A palette at its cap gives no entry of its own: the colour is drawn with the entry it
+    /// already has, and no other entry's finish is written.
+    #[test]
+    fn a_full_palette_gives_no_entry_of_its_own() {
+        use super::*;
+        let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
+        // The finish entry 0 already has: the face's own finish is another one.
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        palette.set_material(PaletteIndex(0), held);
+        let before = palette.materials()[0];
+        assert_ne!(before, finish, "the test writes another finish");
+        // Every entry is taken: the palette is at its cap.
+        palette.entries = vec![[0, 0, 0, 255]; MAX_PALETTE];
+        let rgba = [200, 100, 50, 255];
+        // What the capture does with a colour and a finish.
+        let got = palette.own_entry(rgba);
+        if let Some(i) = got {
+            palette.set_material(i, finish);
+        }
+        assert!(got.is_none(), "a full palette gives no entry of its own");
+        assert_eq!(palette.len(), MAX_PALETTE, "the palette did not grow");
+        assert_eq!(palette.materials()[0], before, "entry 0 keeps the finish it had");
     }
 
     #[test]
