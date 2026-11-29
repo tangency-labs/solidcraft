@@ -3204,7 +3204,8 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
         s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
         let cradle = volume(&s, "Body1");
         assert!(close(volume(&s, "Body2"), boxed), "the box alone: {}", volume(&s, "Body2"));
-        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation})).unwrap_or_else(|e| panic!("{operation}: {e}"));
+        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
         let state = s.model.state();
         let mut total = 0.0;
         for b in &state.bodies {
