@@ -12974,11 +12974,18 @@ struct HoleTool {
 }
 
 /// The saved drill size, or, for a hole whose drill was left to its thread, the thread service's
-/// drill for the size its thread comes to now (a text parameter or expression, evaluated).
+/// drill for the size its thread comes to now (a text parameter or expression, evaluated). An
+/// older design's hole keeps the drill it was saved with while its thread comes to the size that
+/// drill was saved for (`saved_drill_for`, `format/pending/thread-series.rs`); another size takes
+/// the service's drill, as a hole made now does.
 fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, saved: &crate::Expr) -> Result<crate::Expr> {
-    if let FeatureKind::Hole { thread: Some(source), auto_thread_diameter: true, .. } = &f.kind {
+    if let FeatureKind::Hole { thread: Some(source), auto_thread_diameter: true, saved_drill_for, .. } = &f.kind {
         let text = doc.eval_thread_designation(source, vals);
-        let drill = crate::read_thread(&text).and_then(|t| t.tap_drill()).map_err(DocError::Invalid)?;
+        let thread = crate::read_thread(&text).map_err(DocError::Invalid)?;
+        if saved_drill_for.as_deref() == Some(thread.designation.as_str()) {
+            return Ok(saved.clone());
+        }
+        let drill = thread.tap_drill().map_err(DocError::Invalid)?;
         return Ok(crate::Expr::new(format!("{drill} mm")));
     }
     Ok(saved.clone())

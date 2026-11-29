@@ -4175,6 +4175,100 @@ fn an_older_designs_designation_expressions_take_their_series_on_each_rebuild_un
     assert!(refused.contains("Tr20x4") && built(&reopened, size).is_none(), "{refused}");
 }
 
+/// A design saved by 0.52.0 (format 75) keeps the drills its tapped holes were saved with. That
+/// release drilled 1/4-28 UNF 5.45 mm from its own table; the thread service drills it 5.4102 mm,
+/// the handbook's #3, and with no class takes no drill over that. A hole tapped `1/4-28 UNF` and
+/// one tapped `Size`, a text parameter at 1/4-28 UNF, whose drill was left to the thread, both saved
+/// at 5.45 mm, open with bores 5.45 mm across. With Size at 5/16-24 UNF the second takes the
+/// service's drill for that size, as a newly picked size does, and back at 1/4-28 UNF its saved
+/// 5.45 mm again. An edit that keeps the size and gives the saved drill, as the Hole window sends
+/// it, keeps the drill and the mark, as does an edit of another field; an edit that gives another
+/// drill, picks another size or gives no drill is drilled as the command decides and drops the
+/// mark. A design made now carries none, and a hole made now is refused 5.45 mm.
+#[test]
+fn a_0_52_designs_tapped_holes_keep_the_drills_they_were_saved_with() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Size", "expression": "1/4-28 UNF", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Driven", "operation": "new"}));
+    let tapped = json!({"position": [10, 10, 10], "direction": [0, 0, -1], "thread": "1/4-28 UNF", "targets": ["Plate"]});
+    let literal = run(&mut s, "solid.hole", tapped.clone())["feature"].as_u64().unwrap();
+    let by_size = json!({"position": [50, 10, 10], "direction": [0, 0, -1], "thread": "Size", "targets": ["Driven"]});
+    let driven = run(&mut s, "solid.hole", by_size.clone())["feature"].as_u64().unwrap();
+    assert!(!s.doc.to_json().contains("saved_drill_for"), "a design made now carries no mark");
+    // What 0.52.0, format 75, wrote: no pending changes, and its own table's drill for 1/4-28 UNF.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/75");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "hole") {
+        f["diameter"] = json!("5.45 mm");
+    }
+    let open = || Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let mut reopened = open();
+    let errors: Vec<&String> = reopened.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mark = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Hole { saved_drill_for, .. } => saved_drill_for.clone(),
+        kind => panic!("{kind:?}"),
+    };
+    let drill = |size: &str| solidcraft_doc::read_thread(size).unwrap().tap_drill().unwrap();
+    let drilled = |s: &Session, body: &str, want: f64| {
+        let bore = across_crests(s, body);
+        assert!((bore - want).abs() < 1e-6, "{body}: a bore {bore} mm across, not {want} mm");
+    };
+    assert_eq!((mark(&reopened, literal).as_deref(), mark(&reopened, driven).as_deref()), (Some("1/4-28 UNF"), Some("1/4-28 UNF")));
+    drilled(&reopened, "Plate", 5.45);
+    drilled(&reopened, "Driven", 5.45);
+    // Another size through the parameter takes the service's drill for it; back at the size it was
+    // saved for, the hole takes its saved drill again. A parameter change is no edit of the hole.
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "5/16-24 UNF"}));
+    drilled(&reopened, "Driven", drill("5/16-24 UNF"));
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "1/4-28 UNF"}));
+    drilled(&reopened, "Driven", 5.45);
+    assert_eq!(mark(&reopened, driven).as_deref(), Some("1/4-28 UNF"));
+    // Edited at their size and given the saved drill, as the Hole window sends it, and deeper: both
+    // keep 5.45 mm and their marks, and the second goes on following its parameter.
+    for (id, params) in [(literal, &tapped), (driven, &by_size)] {
+        let mut params = params.clone();
+        params["diameter"] = json!("5.45 mm");
+        params["depth"] = json!(8);
+        run(&mut reopened, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+        assert_eq!(mark(&reopened, id).as_deref(), Some("1/4-28 UNF"));
+    }
+    drilled(&reopened, "Plate", 5.45);
+    drilled(&reopened, "Driven", 5.45);
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "5/16-24 UNF"}));
+    drilled(&reopened, "Driven", drill("5/16-24 UNF"));
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "1/4-28 UNF"}));
+    // A hole made now is drilled as the thread service accepts: 5.45 mm is refused.
+    let new_hole = json!({"position": [4, 4, 10], "direction": [0, 0, -1], "thread": "1/4-28 UNF", "diameter": "5.45 mm", "targets": ["Plate"]});
+    let refused = reopened.execute("solid.hole", &new_hole).unwrap_err().to_string();
+    assert!(refused.contains("from 5.368 to 5.41 mm"), "{refused}");
+    // An edit of another field keeps the mark; one of the drill drops it, and the drill left to
+    // the thread is the service's.
+    run(&mut reopened, "timeline.edit", json!({"feature": driven, "set": {"depth": "9"}}));
+    assert_eq!(mark(&reopened, driven).as_deref(), Some("1/4-28 UNF"));
+    drilled(&reopened, "Driven", 5.45);
+    run(&mut reopened, "timeline.edit", json!({"feature": driven, "set": {"diameter": "5.4 mm"}}));
+    assert_eq!(mark(&reopened, driven), None);
+    drilled(&reopened, "Driven", drill("1/4-28 UNF"));
+    // Made at another size, with no drill as the Hole window sends a new size, the hole takes that
+    // size's drill and drops its mark.
+    let mut unc = tapped.clone();
+    unc["thread"] = json!("1/4-20 UNC");
+    run(&mut reopened, "timeline.redefine", json!({"feature": literal, "command": "solid.hole", "params": unc}));
+    assert_eq!(mark(&reopened, literal), None);
+    drilled(&reopened, "Plate", drill("1/4-20 UNC"));
+    let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
+    assert!(saved["features"].as_array().unwrap().iter().all(|f| f.get("saved_drill_for").is_none()), "no mark is left");
+    // Made again at its own size with no drill, the hole is drilled as one made now.
+    let mut again = open();
+    run(&mut again, "timeline.redefine", json!({"feature": literal, "command": "solid.hole", "params": tapped}));
+    assert_eq!(mark(&again, literal), None);
+    drilled(&again, "Plate", drill("1/4-28 UNF"));
+    drilled(&again, "Driven", 5.45);
+}
+
 /// A cosmetic thread's chamfered ends are cut as a modelled thread's are, the thread itself only
 /// listed: on a d10 x 20 shaft an M10 with `tip: both` loses the ISO 4753 ring at each free end, the
 /// material outside a 45 degree cone down to the root diameter d3 = d - 17H/12 (ISO 724, H = √3/2

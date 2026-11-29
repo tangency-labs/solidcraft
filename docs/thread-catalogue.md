@@ -53,7 +53,9 @@ no class, from the basic minor diameter D1 to the standard's tap drill (M8: 6.64
 and ISO 2306); for a taper thread, from its drill, the minor diameter at its small end, to its minor
 diameter at the gauge plane (Rc 1/2: 17.806 to 18.631 mm, ISO 7-1). A smaller drill would leave the
 tap cutting inside the thread's minor diameter; a larger one leaves the thread out of its limits. The
-field's tooltip gives the minor diameter and the range. A new size takes its own drill again.
+field's tooltip gives the minor diameter and the range. A new size takes its own drill again. A
+tapped hole of a design saved before these drills keeps the drill it was saved with while it keeps
+its size, even one outside this range ([Threads](threads.md), Drills).
 
 Tapped holes create the physical pilot bore and the thread, listed (cosmetic) or, with `modeled`,
 cut into the wall as the Thread command cuts a modelled thread: the wall is first set to the

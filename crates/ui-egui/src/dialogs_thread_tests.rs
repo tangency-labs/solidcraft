@@ -508,6 +508,48 @@ fn an_older_designs_thread_reopens_in_the_series_its_designation_comes_to() {
     assert!(m20(&h), "{:?}", h.app.session.model.state().threads);
 }
 
+/// A tapped hole of a design saved by 0.52.0 reopens in the Hole window with the drill it was saved
+/// with, 1/4-28 UNF at that release's 5.45 mm, which the thread service would not take for the size
+/// with no class (its drill is 5.4102 mm), whether its thread is written as the size or given by
+/// the text parameter `Size`: the drill field shows 5.45 mm, OK without changes sends it, and the
+/// hole keeps it, drilled 5.45 mm across and saved with its mark.
+#[test]
+fn an_older_designs_tapped_hole_keeps_its_drill_through_ok() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"Size","expression":"1/4-28 UNF","unit":"text"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[40,0,0],"length":20,"width":20,"height":10,"body_name":"Driven","operation":"new"})).unwrap();
+    let literal = json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"1/4-28 UNF","targets":["Plate"]});
+    let literal = h.app.run("solid.hole", literal).unwrap()["feature"].as_u64().unwrap();
+    let driven = json!({"position":[50,10,10],"direction":[0,0,-1],"thread":"Size","targets":["Driven"]});
+    let driven = h.app.run("solid.hole", driven).unwrap()["feature"].as_u64().unwrap();
+    // What 0.52.0, format 75, wrote: no pending changes, and its own table's drill for 1/4-28 UNF.
+    let mut old: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/75");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "hole") {
+        f["diameter"] = json!("5.45 mm");
+    }
+    *h.app = crate::SolveApp::new(Session::new(Document::from_json(&old.to_string()).unwrap()), crate::Services::default());
+    for (id, body, x) in [(literal, "Plate", 10.0), (driven, "Driven", 50.0)] {
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        let Kind::Hole { opts, .. } = &d.kind else { panic!("expected Hole") };
+        assert_eq!(opts.drill.as_deref(), Some("5.45 mm"), "{body}: the drill field shows the saved drill");
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["params"]["diameter"], json!("5.45 mm"), "{body}: OK sends it");
+        for (cmd, p) in commands {
+            h.app.run(&cmd, p).unwrap();
+        }
+        let FeatureKind::Hole { diameter, saved_drill_for, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!("Hole") };
+        assert_eq!((diameter.as_str(), saved_drill_for.as_deref()), ("5.45 mm", Some("1/4-28 UNF")), "{body}");
+        // Measured: the bore's wall is the cylinder 5.45 mm across.
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let drilled = &state.bodies.iter().find(|b| b.name == body).unwrap().body;
+        let wall = solidcraft_engine::kernel::cylinder_face_at(drilled, Vec3::new(x + 5.45 / 2.0, 10.0, 5.0)).unwrap();
+        assert!(wall.internal && (2.0 * wall.radius - 5.45).abs() < 1e-8, "{body}: {} mm across", 2.0 * wall.radius);
+    }
+}
+
 /// Four separate cylindrical faces on an extruded boss and its circular-pattern copies.
 fn patterned_shafts() -> (Harness, Vec<Sel>) {
     let mut h = Harness::new();

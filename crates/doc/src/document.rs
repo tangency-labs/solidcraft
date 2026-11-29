@@ -1524,6 +1524,15 @@ pub enum FeatureKind {
         /// Follow the evaluated thread's tap drill instead of the saved initial diameter.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_thread_diameter: bool,
+        /// The size an older design's tapped hole was saved at, whose drill is its `diameter`: an
+        /// older release's (its drill table's, or one typed that it accepted), which the thread
+        /// service's drill and range may not be. The hole keeps that drill while its thread comes to
+        /// this size; a drill left to the thread (`auto_thread_diameter`) is the service's for any
+        /// other size. Only the format note sets it (`format/pending/thread-series.rs`); an edit that
+        /// keeps the size and the drill keeps it (`timeline.redefine`, `timeline.edit`), one that
+        /// gives another size or drill, or none, drops it, and a hole made now never has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_drill_for: Option<String>,
         /// Threaded depth from the cylindrical wall's entry; `None` = its full useful length.
         /// Independent of the drill depth and excluding the drill point and entry recess.
         #[serde(default, skip_serializing_if = "Option::is_none")]

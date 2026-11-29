@@ -243,6 +243,18 @@ basic minor diameter to the standard's drill (M8: 6.647 to 6.8 mm, ISO 724 and I
 thread's from its drill to its minor diameter at the gauge plane (Rc 1/2: 17.806 to 18.631 mm,
 ISO 7-1). A Thread in a hole that does not fit says which size of the series the hole takes.
 
+A design saved before the drills came from the thread service keeps the drills its tapped holes
+were saved with, even one the service's range would not take (the last release drilled 1/4-28 UNF
+5.45 mm, from its own table; the service drills it 5.4102 mm): as it opens, each tapped hole with a
+drill is marked `saved_drill_for`, the size its thread comes to then
+(`crates/doc/src/format/pending/thread-series.rs`), and is drilled with its saved drill while its
+thread comes to that size. A hole whose drill was left to a thread given by a text parameter or
+expression is marked where its saved drill is that size's (not one saved for a size the parameter
+had before), and takes the service's drill when its thread comes to another size, as a newly
+picked size does. The Hole window shows the saved drill and OK keeps it, as does an edit of the
+hole's other fields; an edit that picks another size or drill drops the mark, and a hole made now
+never has it.
+
 **A tolerance class in the designation.** A designation may end in its tolerance class after a
 hyphen, as its standard writes it: `M8-6g`, `M8x1-6H`, `M10x1.25-5g6g`, `1/4-20 UNC-2A`. The
 classes a thread takes are the ones the thread service gives that thread on that side, from the

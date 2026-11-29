@@ -1887,6 +1887,26 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         *series_from_designation = false;
     }
+    // A tapped hole of an older design keeps the drill it was saved with (`saved_drill_for`) while
+    // it keeps its size and that drill: an edit of another of its fields keeps the mark, one that
+    // gives it another drill, another size or another way of drilling (`auto_thread_diameter`)
+    // drops it, and no edit sets it.
+    if let FeatureKind::Hole { saved_drill_for, diameter, thread, auto_thread_diameter, .. } = &mut nf.kind {
+        let keeps = match &f.kind {
+            FeatureKind::Hole { saved_drill_for: Some(size), diameter: drill, thread: tapped, auto_thread_diameter: follows, .. } => {
+                let vals = s.doc.param_values().0;
+                let read = |t: &str| super::threads::tapped_thread(&s.doc.eval_thread_designation(t.trim(), &vals)).ok();
+                saved_drill_for.as_ref() == Some(size)
+                    && *diameter == *drill
+                    && *auto_thread_diameter == *follows
+                    && (*thread == *tapped || thread.as_deref().and_then(read).is_some_and(|t| t.designation == *size))
+            }
+            _ => false,
+        };
+        if !keeps {
+            *saved_drill_for = None;
+        }
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -3512,6 +3532,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.insert("thread_class".into(), json!(class));
     }
+    // A tapped hole of an older design keeps the drill it was saved with (`saved_drill_for`: an
+    // older release's, which the thread service's range may not hold) through an edit that keeps
+    // its size and gives that drill, as its window sends it: the command is run without the drill,
+    // and the hole is given it back below with its mark and, while its thread is written as it
+    // was, whether its drill follows the thread. An edit that picks another size, or gives another
+    // drill or none, is the command's to drill and check, and drops the mark.
+    let saved_drill = match &old.kind {
+        FeatureKind::Hole { saved_drill_for: Some(size), diameter, thread, auto_thread_diameter, .. } if cid == "solid.hole" => {
+            let vals = s.doc.param_values().0;
+            let read = |t: &str| super::threads::tapped_thread(&s.doc.eval_thread_designation(t, &vals)).ok();
+            let length = solidcraft_doc::expr::Kind::Length;
+            let mm = |e: &str| s.doc.eval(&s.doc.with_design_unit(e, length), length).ok();
+            let given = params.get("thread").and_then(Value::as_str).map(str::trim);
+            let same_size = given.and_then(read).is_some_and(|t| t.designation == *size);
+            let given_mm = crate::params::expr(&params, "diameter").and_then(|e| mm(e.as_str()));
+            let same_drill = given_mm.zip(mm(diameter.as_str())).is_some_and(|(a, b)| (a - b).abs() <= 1e-9);
+            let clearance = params.get("clearance").is_some_and(|c| !c.is_null());
+            let follows = given == thread.as_deref().map(str::trim) && *auto_thread_diameter;
+            (same_size && same_drill && !clearance).then(|| (diameter.clone(), size.clone(), follows))
+        }
+        _ => None,
+    };
+    if saved_drill.is_some()
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.remove("diameter");
+    }
     // Members keep their names through an edit, unless it gives them another name. A copy names
     // its members by position: they are pinned to their members first, so a member taken out
     // doesn't hand its name to the next. Pair ids are never reused, so `next_pair` never goes
@@ -3664,6 +3711,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // The older design's drill the edit keeps (above), with its mark.
+    if let Some((drill, size, follows)) = saved_drill
+        && let FeatureKind::Hole { diameter, saved_drill_for, auto_thread_diameter, .. } = &mut new.kind
+    {
+        *diameter = drill;
+        *saved_drill_for = Some(size);
+        *auto_thread_diameter = follows;
     }
     if matches!(new.kind, FeatureKind::CapturePosition { .. }) {
         trial.last_capture_state = trial.doc.replay_occurrence_transforms().ok();

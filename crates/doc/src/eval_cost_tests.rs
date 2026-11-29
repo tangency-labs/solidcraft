@@ -2815,6 +2815,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         hole: HoleKind::default(),
         points: None,
         auto_thread_diameter: false,
+        saved_drill_for: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -3376,6 +3377,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         references: Vec::new(),
         old_surface_start: false,
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3523,6 +3525,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         references: Vec::new(),
         old_surface_start: false,
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -9272,6 +9275,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 points: None,
                 thread: None,
                 auto_thread_diameter: false,
+                saved_drill_for: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,

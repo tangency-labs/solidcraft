@@ -496,6 +496,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             points,
             thread: _,
             auto_thread_diameter: _,
+            saved_drill_for: _,
             thread_depth: _,
             hand: _,
             thread_class: _,

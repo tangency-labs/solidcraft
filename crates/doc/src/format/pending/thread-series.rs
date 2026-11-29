@@ -7,11 +7,11 @@
 //! same service: any size of any series with an internal side, drilled with the service's drill
 //! unless its `diameter` says otherwise. Every size, drill, class, limit of size and groove is the
 //! service's, worked out from the standards' rules, so a thread may build with other numbers than
-//! an older design had (an older drill table's, an older groove's), and a size or class the
-//! service doesn't give fails until it is chosen again. The series key `custom` is a thread off
-//! the standards' lists that its designation alone makes (`Custom 10x1.5x60`, `Custom Tr20x2.5`:
-//! its profile, diameter and pitch), so a Thread of it always saves its designation (and a tapped Hole takes
-//! one as its `thread`).
+//! an older design had (an older groove's; an older design's tapped holes keep their drills,
+//! below), and a size or class the service doesn't give fails until it is chosen again. The
+//! series key `custom` is a thread off the standards' lists that its designation alone makes
+//! (`Custom 10x1.5x60`, `Custom Tr20x2.5`: its profile, diameter and pitch), so a Thread of it
+//! always saves its designation (and a tapped Hole takes one as its `thread`).
 //!
 //! A modelled thread (a Thread or a tapped Hole with `modeled`) now sets the cylindrical face it is
 //! cut on to the thread's own size before it cuts the groove: a shaft's face to the thread's major
@@ -25,6 +25,31 @@
 //! a tapped hole cut from its drill) until it is edited, which drops the mark. A design made now
 //! never carries it. The last release keeps the mark as a field it doesn't know and cuts the thread
 //! into its face as drawn, as it always did.
+//!
+//! A tapped hole made now is drilled with the service's drill for its size, which is not always
+//! the drill the last release's tables gave (1/4-28 UNF: the handbook's #3, 5.4102 mm, where the
+//! last release drilled 5.45 mm), and a drill given instead must be one the service accepts for
+//! the size. A design from before this change keeps the drills it was saved with: `step` sets
+//! `saved_drill_for` on each Hole with a tapped `thread` and a `diameter` to the size its thread
+//! comes to as the design opens (from the design's text parameters as saved), and the hole is
+//! drilled with its saved `diameter` while its thread comes to that size. A thread written as a
+//! size is always marked: its drill is the last release's table's, or one typed. A drill left to a
+//! thread given by a text parameter or expression (`auto_thread_diameter`), which the last release
+//! worked out again from its own table on every rebuild, was saved for the size the thread came
+//! to when the hole was made, and is marked only where it is a drill of the size the thread comes
+//! to as the design opens: that size is the one of its series whose drill lies nearest it, and it
+//! lies within the size's classes' limits of the minor diameter where the size has classes. One
+//! saved for another size (its parameter changed since), or whose words show a number parameter,
+//! whose value only the evaluation has, is not marked, and is drilled as a hole made now is. A
+//! marked hole whose thread comes to another size (its parameter changed, a configuration chosen)
+//! takes the service's drill for that size, as a newly picked size does, and its saved drill again
+//! back at its own size. An edit that keeps the size and the saved drill keeps both, the drill and
+//! the mark: OK in the Hole window, whose drill field shows the saved drill and sends it (the
+//! command is run without the drill, which the service's range may refuse, and the hole given it
+//! back), or an edit of another of its fields; an edit that picks another size, or gives another
+//! drill or none, is drilled as the command decides and drops the mark. A design made now never
+//! carries it. The last release keeps the mark as a field it doesn't know and drills the hole as
+//! it always did: with its saved `diameter`, or from its own table for a drill left to the thread.
 //!
 //! Older designs are read into series as they open (`step`, a reading of what they saved, not a
 //! second way of making threads). A Thread's `form` and designation become the series of the
@@ -74,7 +99,10 @@ use serde_json::{Map, Value};
 
 use crate::DocError;
 use crate::text_params::Show;
-use crate::thread_forms::{ThreadItem, UNIFIED_FORM_SERIES, default_series, formless_series, is_default_series, read_thread, series_key, series_of};
+use crate::thread_forms::{
+    FitRule, ScrewThread, ThreadItem, UNIFIED_FORM_SERIES, default_series, fit, formless_series, is_default_series, read_thread, series_key,
+    series_of, tapped_thread,
+};
 
 /// The series an old thread form's name meant, by the last release's forms (history): the series
 /// of the designation's thread when the form held it (`metric` with `M10x1`: ISO metric fine;
@@ -118,6 +146,9 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         if modelled_thread(f) {
             f.insert("face_as_drawn".into(), Value::Bool(true));
         }
+        if let Some(size) = saved_drill_size(f, &texts) {
+            f.insert("saved_drill_for".into(), Value::String(size));
+        }
         if let Some(Value::Array(bodies)) = f.get_mut("link_threads") {
             for records in bodies.iter_mut() {
                 let Value::Array(records) = records else { continue };
@@ -139,6 +170,51 @@ fn modelled_thread(f: &Map<String, Value>) -> bool {
         Some("hole") => modeled && f.get("thread").and_then(Value::as_str).is_some(),
         _ => false,
     }
+}
+
+/// The size an older design's tapped Hole `f` keeps the drill it was saved with for, its
+/// `diameter`: the size its `thread` comes to from the design's text parameters `texts` as saved
+/// ([`words_of`]), as the thread service reads a tapped hole's ([`tapped_thread`]). A thread
+/// written as a size keeps its drill, whatever it is; a drill left to a thread given by a text
+/// parameter or expression (`auto_thread_diameter`) only where it is a length written out that is
+/// a drill of that size ([`literal_mm`], [`is_drill_of`]). None for any other feature, a hole
+/// with no thread or no drill, a thread the service reads no tapped hole's thread in, and a
+/// designation whose words show a number parameter, whose value only the evaluation has.
+fn saved_drill_size(f: &Map<String, Value>, texts: &BTreeMap<String, String>) -> Option<String> {
+    if f.get("type").and_then(Value::as_str) != Some("hole") {
+        return None;
+    }
+    let drill = f.get("diameter").and_then(Value::as_str)?;
+    let thread = tapped_thread(&words_of(f.get("thread").and_then(Value::as_str)?.trim(), texts)?).ok()?;
+    let left_to_thread = f.get("auto_thread_diameter").and_then(Value::as_bool) == Some(true);
+    if left_to_thread && !literal_mm(drill).is_some_and(|mm| is_drill_of(&thread, mm)) {
+        return None;
+    }
+    Some(thread.designation)
+}
+
+/// A drill written out as a length with its unit (`5.45 mm`, as the last release saved a drill
+/// left to the thread), in millimetres. None for an expression of parameters, a bare number (in
+/// the design's unit) and anything that is no length above zero.
+fn literal_mm(text: &str) -> Option<f64> {
+    if !crate::expr::is_literal(text) || crate::expr::is_bare_number(text) {
+        return None;
+    }
+    let value = crate::expr::eval_with(text, &|name| Err(DocError::Expr(format!("`{name}` is no parameter here")))).ok()?;
+    let mm = value.to_kind(crate::expr::Kind::Length).ok()?;
+    (mm.is_finite() && mm > 0.0).then_some(mm)
+}
+
+/// Whether `mm` is a drill of the tapped hole `thread`: the size of its series whose drill lies
+/// nearest it is that size, as the thread service matches a drilled hole to a size by its drill
+/// alone ([`fit`], `FitRule::DrillOnly`), and where the service gives the size internal classes it
+/// lies within one of their limits of the minor diameter, the drilled hole being that diameter. A
+/// drill saved for another size of the series (M5's 4.2 mm, for M6) or for a size of another
+/// series (1/4-28 UNF's 5.45 mm, for 1/4-20 UNC) is no drill of this size.
+fn is_drill_of(thread: &ScrewThread, mm: f64) -> bool {
+    let nearest = fit(thread.series, mm, true, FitRule::DrillOnly).is_some_and(|t| t.designation == thread.designation);
+    let bands: Vec<(f64, f64)> = thread.classes_on(true).iter().filter_map(|class| thread.class_minor_band(class)).collect();
+    nearest && (bands.is_empty() || bands.iter().any(|&(low, high)| (low - 1e-9..=high + 1e-9).contains(&mm)))
 }
 
 /// Whether Thread `f` of an older design takes its series from its designation on each rebuild, as
@@ -471,5 +547,59 @@ mod tests {
         saved.as_object_mut().unwrap().remove("format_pending");
         saved["features"][0].as_object_mut().unwrap().remove("series");
         assert_eq!(takes(&saved.to_string()), [true]);
+    }
+
+    /// An older design's tapped holes keep the drills they were saved with: the step marks each Hole
+    /// with a tapped thread and a drill `saved_drill_for`, the size its thread comes to as the
+    /// design opens. A thread written as a size is marked whatever its drill (1/4-28 UNF at the last
+    /// release's 5.45 mm, over the thread service's 5.4102 mm; M8 at 6.9 mm), and one given by a
+    /// text parameter where its drill, left to the thread, is that size's (`Fine` at 1/4-28 UNF,
+    /// 5.45 mm). Nothing else is: a drill left to the thread that was saved for another size, the
+    /// parameter changed since (M5's 4.2 mm with `Metric` at M6, nearer M5's drill than M6's;
+    /// 1/4-28 UNF's 5.45 mm with `Coarse` at 1/4-20 UNC, over 1/4-20 UNC's classes' minor
+    /// diameters), one that is no length written out, a designation that shows a number parameter,
+    /// a hole with no drill or no thread, a Thread. A design this build saves names the change, so
+    /// the step never runs on it: read back, its tapped hole carries no mark, and the same design
+    /// as the last release saved it is marked.
+    #[test]
+    fn only_an_older_designs_tapped_holes_keep_the_drills_they_were_saved_with() {
+        let mut v = json!({
+            "text_params": [{"name": "Fine", "text": "1/4-28 UNF"}, {"name": "Metric", "text": "M6"}, {"name": "Coarse", "text": "1/4-20 UNC"}],
+            "features": [
+                {"type": "hole", "thread": "1/4-28 UNF", "diameter": "5.45 mm"},
+                {"type": "hole", "thread": "M8", "diameter": "6.9 mm"},
+                {"type": "hole", "thread": "Fine", "auto_thread_diameter": true, "diameter": "5.45 mm"},
+                {"type": "hole", "thread": "Metric", "auto_thread_diameter": true, "diameter": "4.2 mm"},
+                {"type": "hole", "thread": "Coarse", "auto_thread_diameter": true, "diameter": "5.45 mm"},
+                {"type": "hole", "thread": "Fine", "auto_thread_diameter": true, "diameter": "Drill"},
+                {"type": "hole", "thread": "'M' + number(D)", "auto_thread_diameter": true, "diameter": "5 mm"},
+                {"type": "hole", "thread": "M8"},
+                {"type": "hole", "diameter": "8"},
+                {"type": "thread", "designation": "M8", "diameter": "8"}
+            ]
+        });
+        super::step(&mut v).unwrap();
+        let features = v["features"].as_array().unwrap();
+        let marks: Vec<Option<&str>> = features.iter().map(|f| f.get("saved_drill_for").and_then(|s| s.as_str())).collect();
+        assert_eq!(marks, [Some("1/4-28 UNF"), Some("M8"), Some("1/4-28 UNF"), None, None, None, None, None, None, None]);
+        // A hole tapped 1/4-28 UNF at the last release's 5.45 mm, in a design as this build saves it.
+        let mut saved: serde_json::Value = serde_json::from_str(&crate::Document::default().to_json()).unwrap();
+        saved["features"] = json!([
+            {"id": 1, "name": "Hole1", "type": "hole", "position": [10, 10, 10], "direction": [0, 0, -1],
+             "diameter": "5.45 mm", "thread": "1/4-28 UNF"}
+        ]);
+        saved["next_id"] = json!(2);
+        let kept_for = |text: &str| {
+            let doc = crate::Document::from_json(text).unwrap();
+            match doc.features.first().map(|f| &f.kind) {
+                Some(crate::FeatureKind::Hole { saved_drill_for, .. }) => saved_drill_for.clone(),
+                _ => None,
+            }
+        };
+        assert_eq!(kept_for(&saved.to_string()), None);
+        // The same design as the last release, format 75, saved it: no change named.
+        saved["format"] = json!(crate::format::format_string(75));
+        saved.as_object_mut().unwrap().remove("format_pending");
+        assert_eq!(kept_for(&saved.to_string()).as_deref(), Some("1/4-28 UNF"));
     }
 }

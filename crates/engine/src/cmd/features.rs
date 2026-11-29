@@ -5683,6 +5683,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             references,
             old_surface_start,
             auto_thread_diameter,
+            // Never given: a hole made now is drilled as the command decides. Only the format note
+            // marks an older design's drill, and `timeline.redefine` keeps it through an edit that
+            // keeps the hole's size and gives that drill.
+            saved_drill_for: None,
             hardware,
         },
     )
