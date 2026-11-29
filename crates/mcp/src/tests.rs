@@ -560,6 +560,10 @@ fn handshake_and_tools_list() {
         "quit_app",
         "preferences",
         "agent_cursor",
+        "assistant_list",
+        "assistant_read",
+        "assistant_send",
+        "assistant_stop",
     ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
@@ -741,6 +745,31 @@ fn export_tool_passes_the_mesh_quality_and_chord() {
     assert_eq!(batch, direct, "a batch step takes the chord too");
     assert!(fine > standard, "fine {fine}, standard {standard}");
     let r = raw_tool(&mut s, "export", json!({"path": at("both.urdf"), "chord": 0.05, "quality": "fine"}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `export` passes `lay_on_print_faces` to `file.export`, called directly and as a batch step
+/// (#23642): an agent had to use `execute` to export a part laid on its print face.
+#[test]
+fn export_tool_lays_bodies_on_their_print_faces() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5, "body_name": "Block"}}));
+    tool(&mut s, "execute", json!({"command": "body.print_face", "params": {"body": "Block", "point": [20, 5, 2.5]}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-print-face-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let r = tool(&mut s, "export", json!({"path": at("laid.stl"), "lay_on_print_faces": true}));
+    assert_eq!(r["print_faces"], json!(["Block"]), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // Without it the body is written as it lies, as before.
+    let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
+    assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
+    // file.export refuses it for a format that isn't printed.
+    let r = raw_tool(&mut s, "export", json!({"path": at("part.step"), "lay_on_print_faces": true}));
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3850,6 +3879,7 @@ fn bridged_rollback_batch_refuses_commands_that_can_switch_design_tabs() {
         (json!({"command": "open", "params": {"path": "another.sc", "new_tab": true}}), "doc.open"),
         (json!({"id": "file.import", "params": {"path": "another.part"}}), "file.import"),
         (json!({"command": "document.activate", "params": {"document_id": "another"}}), "document.activate"),
+        (json!({"command": "document.close", "params": {"document_id": "current"}}), "document.close"),
         (json!({"id": "file.new", "params": {"new_tab": true}}), "file.new"),
         (json!({"command": "new_design", "params": {"new_tab": true}}), "file.new"),
     ] {
@@ -5312,6 +5342,10 @@ impl crate::backend::Backend for AppTools {
             "app.quit" => Ok(json!({"quitting": true})),
             "ui.prefs" => Ok(json!({"default_units": "mm", "theme": "dark", "plugin_grants": {"gears": ["/data"]}, "graphics_backend": "gl"})),
             "ui.agent_cursor" => Ok(json!({"show": true, "speed": 2.0, "follow_camera": false})),
+            "assistant.list" => Ok(json!({"tabs": [], "shared_session": false})),
+            "assistant.read" => Ok(json!({"items": []})),
+            "assistant.send" => Ok(json!({"status": "started"})),
+            "assistant.stop" => Ok(json!({"stopped": false})),
             other => Err(format!("unknown method `{other}`")),
         }
     }
@@ -5474,6 +5508,168 @@ fn app_tools_are_not_batch_steps_and_check_arguments() {
     let r = raw_tool(&mut s, "preferences", json!({"any_preference": 1}));
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("needs the desktop app"), "{r}");
+}
+
+/// #23624: the Assistant tools are the desktop app's own, so headless says so at once, naming the
+/// tool.
+#[test]
+fn assistant_tools_need_the_desktop_app() {
+    let mut s = server();
+    for (name, args) in [
+        ("assistant_list", json!({})),
+        ("assistant_read", json!({})),
+        ("assistant_send", json!({"prompt": "Add a 5 mm hole"})),
+        ("assistant_stop", json!({})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(name) && text.contains("needs the desktop app"), "{name}: {text}");
+    }
+}
+
+/// #23624: each tool asks its control method, with only the arguments it names; a prompt that is
+/// empty is refused before the app is asked.
+#[test]
+fn assistant_tools_bridge_to_the_assistant_methods() {
+    let (b, r, is_err) = app_tool("assistant_list", json!({}));
+    assert!(!is_err, "{r}");
+    assert_eq!((app_methods(&b), &b.calls[0].1), (["assistant.list"].to_vec(), &json!({})));
+
+    let (b, r, is_err) = app_tool("assistant_read", json!({"document": "Bracket", "since": 4, "limit": 20}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.read"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "since": 4, "limit": 20}));
+    let (b, _r, is_err) = app_tool("assistant_read", json!({}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({}));
+    // A tab by its number too.
+    let (b, _r, is_err) = app_tool("assistant_read", json!({"document": 3}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({"document": 3}));
+
+    let (b, r, is_err) = app_tool("assistant_send", json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.send"]);
+    assert_eq!(b.calls[0].1, json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    let (b, _r, is_err) = app_tool("assistant_send", json!({"prompt": "go"}));
+    assert!(!is_err);
+    assert_eq!(b.calls[0].1, json!({"prompt": "go"}));
+    for prompt in ["", "  \n "] {
+        let (b, r, is_err) = app_tool("assistant_send", json!({"prompt": prompt}));
+        assert!(is_err && b.calls.is_empty(), "an empty prompt is not sent: {r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("non-empty"), "{r}");
+    }
+
+    let (b, r, is_err) = app_tool("assistant_stop", json!({"document": "Bracket"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.stop"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket"}));
+}
+
+/// #23624: the schemas say what each tool does to the design and what it takes, and there is no
+/// tool that answers a question the Assistant asked the person.
+#[test]
+fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
+    let tools = crate::tools::tool_definitions();
+    let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is a tool"));
+    for (name, read_only) in [("assistant_list", true), ("assistant_read", true), ("assistant_send", false), ("assistant_stop", false)] {
+        let t = find(name);
+        let a = &t["annotations"];
+        assert_eq!(
+            (&a["readOnlyHint"], &a["destructiveHint"], &a["openWorldHint"]),
+            (&json!(read_only), &json!(false), &json!(false)),
+            "{name}: {a}"
+        );
+        assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
+        assert!(t["description"].as_str().unwrap().contains("not available in the in-app Assistant"), "{name}");
+    }
+    assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
+    assert_eq!(find("assistant_list")["inputSchema"]["properties"], json!({}));
+    for name in ["assistant_read", "assistant_send", "assistant_stop"] {
+        assert!(find(name)["inputSchema"]["properties"]["document"]["anyOf"].is_array(), "{name}");
+    }
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with("assistant_") || ["assistant_list", "assistant_read", "assistant_send", "assistant_stop"].contains(n)),
+        "{names:?}"
+    );
+    let mut s = server();
+    // Unknown arguments, a missing prompt and a wrong type are schema errors.
+    for (name, args) in [
+        ("assistant_list", json!({"bogus": 1})),
+        ("assistant_read", json!({"limit": "ten"})),
+        ("assistant_send", json!({})),
+        ("assistant_send", json!({"prompt": "x", "approve": true})),
+        ("assistant_stop", json!({"all": true})),
+    ] {
+        assert_eq!(raw_tool(&mut s, name, args.clone())["error"]["code"], -32602, "{name} {args}");
+    }
+}
+
+/// #23624: the Assistant tools are not engine commands, so a batch step or `execute` naming one
+/// says it is a tool.
+#[test]
+fn assistant_tools_are_not_batch_steps() {
+    for name in ["assistant_list", "assistant_read", "assistant_send", "assistant_stop"] {
+        let mut s = server();
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": name}]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(&format!("`{name}` is a tool")), "{name}: {r}");
+        let r = raw_tool(&mut s, "execute", json!({"command": name}));
+        assert_eq!(r["result"]["isError"], json!(true), "execute {name}: {r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(&format!("`{name}` is an MCP tool, not an engine command id")), "{r}");
+    }
+}
+
+/// #23624: a reply to `assistant.send` lost on the way never makes the server send the prompt
+/// again (the Assistant would run it twice); a lost `assistant.stop` is sent once more, as any
+/// other call is.
+#[test]
+fn a_lost_assistant_send_is_not_sent_twice() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::backend::Backend;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let app = {
+        let (seen, done) = (seen.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream);
+                        if reader.read_line(&mut line).is_ok_and(|n| n > 0)
+                            && let Ok(req) = serde_json::from_str::<Value>(&line)
+                        {
+                            seen.lock().unwrap().push(req["method"].as_str().unwrap_or_default().to_string());
+                        }
+                        // Closed without a reply only once the request is counted: the client
+                        // sees the lost answer after `seen` has it, so its count is never behind.
+                        drop(reader);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+    };
+    let count = |method: &str| seen.lock().unwrap().iter().filter(|m| m.as_str() == method).count();
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    assert!(remote.call("assistant.send", json!({"prompt": "Fillet the top edges"})).is_err());
+    assert_eq!(count("assistant.send"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.stop", json!({})).is_err());
+    assert_eq!(count("assistant.stop"), 2, "{:?}", seen.lock().unwrap());
+    done.store(true, Ordering::SeqCst);
+    app.join().unwrap();
 }
 
 /// A screw's counterbore through MCP alone (#12321): `describe_command` lists `head` and
@@ -6740,6 +6936,89 @@ fn structured_results_keep_notes_and_existing_keys() {
     let mut image = json!({"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}, {"type": "text", "text": "{\"width\": 4}"}]});
     crate::server::structure(&mut image);
     assert_eq!(image["structuredContent"], json!({"result": {"width": 4}}), "an image's text block is its reply");
+}
+
+fn core_server() -> Server {
+    Server::new(Box::new(Headless::default())).with_options(crate::Options { core_tools: true, ..Default::default() })
+}
+
+/// The core listing has the command search and call pair and the session tools, nothing else;
+/// every other tool still answers by name, and the full listing has the pair too.
+#[test]
+fn core_listing_is_short_and_reaches_every_tool() {
+    let mut s = core_server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, crate::CORE_TOOLS, "in the order the full list has them");
+    let all = tool_definitions();
+    let size = |t: &[Value]| serde_json::to_string(t).unwrap().len();
+    assert!(size(tools) * 3 < size(&all), "core {} bytes, all {}", size(tools), size(&all));
+    for name in crate::CORE_TOOLS {
+        assert!(all.iter().any(|t| t["name"] == *name), "`{name}` is in the full listing too");
+    }
+    // A tool left out of the listing answers as before.
+    tool(&mut s, "new_design", json!({}));
+    assert!(tool(&mut s, "list_commands", json!({"filter": "solid.box", "compact": true})).as_array().is_some_and(|c| !c.is_empty()));
+
+    let init = call(&mut s, 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let text = init["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("find_commands") && !text.contains("list_commands"), "{text}");
+    let init = call(&mut server(), 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
+}
+
+/// The core instructions name only tools the core listing has (or batch steps), and real commands.
+#[test]
+fn core_instructions_name_only_listed_tools() {
+    let mut s = core_server();
+    let init = call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let text = init["result"]["instructions"].as_str().unwrap().to_owned();
+    let ident = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+    let named: Vec<&str> =
+        text.split('`').skip(1).step_by(2).map(|span| span.split_once(" {").map_or(span, |(head, _)| head)).filter(|w| ident(w)).collect();
+    for must in ["find_commands", "call_command", "batch", "measure", "skill_reference", "solid.box"] {
+        assert!(named.contains(&must), "{named:?}");
+    }
+    // `save` and `set_parameter` are named as batch steps, which they can be.
+    for name in named {
+        let known = if name.contains('.') {
+            solidcraft_engine::find_command(name).is_some()
+        } else {
+            crate::CORE_TOOLS.contains(&name) || ["save", "set_parameter"].contains(&name)
+        };
+        assert!(known, "the core instructions name `{name}`, which the core listing doesn't have");
+    }
+}
+
+/// `call_command` runs a command once its params fit the schema, refuses them naming the field
+/// otherwise (nothing runs), and works as a batch step; `find_commands` finds what it runs.
+#[test]
+fn call_command_checks_params_then_runs() {
+    let mut s = core_server();
+    let found = tool(&mut s, "find_commands", json!({"query": "box", "limit": 3}));
+    assert_eq!(found["matches"][0]["id"], "solid.box", "{found}");
+    assert!(found["matches"][0]["input"].as_str().unwrap().contains("length: LengthExpr"), "{found}");
+
+    let made = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
+    assert_eq!(made["created_bodies"], json!(["Body1"]), "{made}");
+    let typo = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"lenght": 10, "width": 20, "height": 30}}));
+    assert_eq!(typo["result"]["isError"], true, "{typo}");
+    let why = typo["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(why.contains("lenght") && why.contains("find_commands"), "{why}");
+    let unknown = raw_tool(&mut s, "call_command", json!({"id": "solid.boxx", "params": {}}));
+    assert_eq!(unknown["result"]["isError"], true, "{unknown}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1, "the refused calls ran nothing");
+
+    let stepped = tool(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "call_command", "params": {"id": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}}}]}),
+    );
+    assert!(stepped["error"].is_null(), "{stepped}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
+    let refused = raw_tool(&mut s, "batch", json!({"commands": [{"command": "find_commands", "params": {"query": "box"}}]}));
+    assert!(refused.to_string().contains("call it on its own"), "{refused}");
 }
 
 #[test]

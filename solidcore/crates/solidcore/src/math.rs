@@ -175,12 +175,12 @@ pub fn compose_turn(first: Vec3, radians: f64, world: Vec3, turn: f64) -> Option
         return Some((b, turn));
     }
     // Quaternion product: the new world turn acts last, hence multiplies on the left.
-    let (s, c) = (radians * 0.5).sin_cos();
-    let (t, d) = (turn * 0.5).sin_cos();
+    let (s, c) = det::sin_cos(radians * 0.5);
+    let (t, d) = det::sin_cos(turn * 0.5);
     let (u, v) = (a * s, b * t);
     let vector = u * d + v * c + v.cross(u);
     Some(match vector.length_and_unit() {
-        Some((len, axis)) => (axis, 2.0 * len.atan2(c * d - v.dot(u))),
+        Some((len, axis)) => (axis, 2.0 * det::atan2(len, c * d - v.dot(u))),
         None => (b, 0.0),
     })
 }
@@ -224,6 +224,21 @@ impl Transform {
         let mut t = Self::IDENTITY;
         t.m[3] = [d.x, d.y, d.z, 1.0];
         t
+    }
+
+    /// The translation that brings `from` to `to`, if the displacement is finite.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if the displacement has a non-finite component.
+    pub fn translation_between(from: Point3, to: Point3) -> Result<Self, crate::SolidError> {
+        let displacement = to - from;
+        if !displacement.to_array().into_iter().all(f64::is_finite) {
+            return Err(crate::SolidError::invalid_input(
+                "math::Transform::translation_between",
+                "non-finite displacement",
+            ));
+        }
+        Ok(Self::translation(displacement))
     }
 
     /// Builds a transform from the images of the axes and the origin
@@ -1485,6 +1500,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn translation_between_brings_the_first_point_to_the_second() {
+        let from = Vec3::new(4.0, 5.0, -10.0);
+        let to = Vec3::new(5.0, -1.0, 20.0);
+        let translation = Transform::translation_between(from, to).unwrap();
+        let mut points = [from.to_array()];
+        translation.transform_points(&mut points);
+        assert_eq!(points, [to.to_array()]);
+        assert!(
+            Transform::translation_between(Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_err()
+        );
+    }
+
+    #[test]
     fn transform_face_turn_composition_respects_world_order_and_winding() {
         let (axis, angle) = compose_turn(Vec3::X, HALF_PI, Vec3::Y, HALF_PI).unwrap();
         let combined = Transform::rotation(Point3::ZERO, axis, angle).unwrap();
@@ -1821,7 +1849,7 @@ mod tests {
     #[test]
     fn a_plane_brought_onto_a_line_tilts_the_least_and_holds_it() {
         let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-12;
-        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (c, s) = (det::cos(30f64.to_radians()), det::sin(30f64.to_radians()));
         let (at, dir) = (Point3::new(1.0, 2.0, 3.0), Vec3::new(0.0, c, s));
         let (o, x, y) = plane_onto_line(Point3::ZERO, Vec3::X, Vec3::Y, at, dir).unwrap();
         let n = x.cross(y);
