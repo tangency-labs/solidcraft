@@ -1367,6 +1367,97 @@ pub fn side_edgeuse_across_rolled_edge(
     Ok(None)
 }
 
+/// Not the fork's (#23834): the side edge of `eu` continued across its end `at` where the end
+/// face runs on tangentially past it ([`end_face_runs_on_past_side_edge`]'s vertex): `eu`'s
+/// edge E lies between the rail's face F (`eu`'s face) and the end face G, the edge N at `at`
+/// between F and a face H, and the third edge between G and H, whose faces meet tangentially at
+/// `at`. G and H are one smooth surface there, so a rail that runs past E's end along F ends on
+/// N, as a rail continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]) or
+/// across a rolled-over edge ([`side_edgeuse_across_rolled_edge`]): a rib's top round whose
+/// rail passes the ends of the fillets at the rib's foot ends on those fillets' rims on the
+/// top. Returns N's edge use on `eu`'s faceuse (on F). `None` otherwise, and for a closed
+/// edge or an `at` that is not E's end.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+pub fn side_edgeuse_across_end_face_run_on(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    ang_tol_deg: f64,
+) -> Result<Option<EdgeuseId>> {
+    let Some(radial) = eu1::radial(target, eu)? else {
+        return Ok(None);
+    };
+    let Some(e) = eu1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    if edge::is_closed(target, e)?
+        || (edge::start_vertex(target, e)? != Some(at) && edge::end_vertex(target, e)? != Some(at))
+    {
+        return Ok(None);
+    }
+    let (Some(f), Some(g)) = (eu1::face(target, eu)?, eu1::face(target, radial)?) else {
+        return Ok(None);
+    };
+    if f == g {
+        return Ok(None);
+    }
+    let edges = vertex::edges(target, at, None)?;
+    if edges.len() != 3 {
+        return Ok(None);
+    }
+    // N between F and H, the third edge between G and the same H
+    let (mut on_f, mut on_g) = (None, None);
+    for &x in &edges {
+        if x == e {
+            continue;
+        }
+        let faces = edge::faces(target, x, None)?;
+        let [a, b] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let other = |of: FaceId| {
+            if *a == of {
+                Some(*b)
+            } else if *b == of {
+                Some(*a)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = other(f).filter(|&h| h != g) {
+            on_f = Some((x, h));
+        } else if let Some(h) = other(g).filter(|&h| h != f) {
+            on_g = Some((x, h));
+        }
+    }
+    let (Some((n, h)), Some((t, h_g))) = (on_f, on_g) else {
+        return Ok(None);
+    };
+    if h != h_g || h == f || h == g || edge::is_closed(target, n)? {
+        return Ok(None);
+    }
+    let t_eu = eu1::primary_edgeuse(target, t)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, ang_tol_deg)? {
+        return Ok(None);
+    }
+    let faceuse = eu1::faceuse(target, eu)?;
+    for x in edge::edgeuses(target, n, None, None)? {
+        if eu1::faceuse(target, x)? != faceuse {
+            continue;
+        }
+        if let Some(r) = eu1::radial(target, x)? {
+            if eu1::face(target, r)? == Some(h) {
+                return Ok(Some(x));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The fork's `SmBlendCorner::SideEdgeChainTo` (63c7962): the side edge at the corner's
 /// vertex continued across seams' vertices ([`side_edgeuse_across_seam_vertex`]) up to
 /// `last`, the side edge use the rail's end was last looked for on: its edge uses in order

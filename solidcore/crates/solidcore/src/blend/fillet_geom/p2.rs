@@ -3476,7 +3476,10 @@ impl FilletBrep {
             // end away from the corner's vertex) is not on the side edge: it is looked for
             // across the cliff's tangent seam there (below). One found behind the corner's
             // vertex stays as any pass takes it.
-            if found && corners.corner(corner)?.roll_over {
+            // Not upstream (#23834): nor is one found there where the end face runs on
+            // tangentially past that far end into a face H (a rib's side into the fillet at its
+            // foot): it is looked for on the edge between the rail's face and H (below).
+            if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
                 let past_far = if far_is_max {
@@ -3485,7 +3488,25 @@ impl FilletBrep {
                     edgeuse_parameter < ivl.min() - slack
                 };
                 if past_far {
-                    found = false;
+                    let far = if far_is_max {
+                        edge::end_vertex(target, side_edge)?
+                    } else {
+                        edge::start_vertex(target, side_edge)?
+                    };
+                    let tol_deg =
+                        crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                    let runs_on = match far {
+                        Some(far) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, tol_deg,
+                            )?
+                            .is_some()
+                        }
+                        None => false,
+                    };
+                    if corners.corner(corner)?.roll_over || runs_on {
+                        found = false;
+                    }
                 }
             }
 
@@ -3532,6 +3553,19 @@ impl FilletBrep {
                             eu1::radial(target, b)?
                         };
                     }
+                }
+                // Not upstream (#23834): where the end face runs on tangentially past the side
+                // edge's far end into a face H (a rib's side into the fillet at its foot), the
+                // rail that runs past that end ends on the edge between the rail's face and H
+                if next.is_none() {
+                    next = match far {
+                        Some(far) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, tol_deg,
+                            )?
+                        }
+                        None => None,
+                    };
                 }
                 if let (Some(next), Some(far)) = (next, far) {
                     if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
