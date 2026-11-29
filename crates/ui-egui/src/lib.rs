@@ -60,6 +60,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
@@ -85,6 +86,7 @@ pub mod dialogs_shaft_spline;
 pub mod dialogs_sheet;
 pub mod dialogs_surface;
 pub mod dialogs_sweep;
+pub mod dialogs_tab_slot;
 mod dialogs_thread;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
@@ -175,6 +177,8 @@ pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
 mod pattern_arrow_tests;
+#[cfg(test)]
+mod perf_big_tests;
 #[cfg(test)]
 mod prompt_cards_tests;
 #[cfg(test)]
@@ -715,19 +719,19 @@ impl SketchLastViews {
         }
     }
 
-    fn closed(&mut self, sketch: u64, cam: Camera, finished: bool) {
+    pub(crate) fn closed(&mut self, sketch: u64, cam: Camera, finished: bool) {
         self.last.insert(sketch, cam);
         if finished {
             self.finished.insert(sketch, cam);
         }
     }
 
-    fn forget(&mut self, sketch: u64) {
+    pub(crate) fn forget(&mut self, sketch: u64) {
         self.last.remove(&sketch);
         self.finished.remove(&sketch);
     }
 
-    fn retain_existing(&mut self, exists: impl Fn(u64) -> bool) {
+    pub(crate) fn retain_existing(&mut self, exists: impl Fn(u64) -> bool) {
         self.last.retain(|id, _| exists(*id));
         self.finished.retain(|id, _| exists(*id));
     }
@@ -1104,7 +1108,10 @@ pub struct SolveApp {
     /// the GPU path tracer stay off whatever the saved settings say, and the view says so in one
     /// line with a Try full graphics button ([`safe_graphics`]).
     pub safe_graphics: bool,
-    /// The safe graphics line was closed for this launch.
+    /// The desktop host's graphics start-up test failed (now or as kept), so this launch draws on
+    /// the software renderer; the view says so with Try again ([`safe_graphics`]).
+    pub graphics_probe_failed: bool,
+    /// The safe graphics line (or the start-up test's) was closed for this launch.
     pub safe_graphics_dismissed: bool,
     /// Try full graphics was clicked: the next start uses full graphics (the line offers a restart).
     pub safe_graphics_full_next: bool,
@@ -1142,6 +1149,9 @@ pub struct SolveApp {
     agent_replies: Vec<(std::sync::mpsc::Receiver<serde_json::Value>, std::sync::mpsc::Sender<serde_json::Value>)>,
     /// Agent exports computing on copies of the design.
     control_answering: Vec<control_job::ControlJob>,
+    /// Per-tab Assistant tool queue and off-thread jobs; swapped with [`documents::DocSlot`]
+    /// on tab switch so per-tab chats keep running independently in the background.
+    pub(crate) chat_jobs: deferred::ChatJobs,
     /// Native Form CAD reads awaiting an immutable input or a bounded answer slot.
     #[cfg(not(target_arch = "wasm32"))]
     control_form_validation: std::collections::VecDeque<control_job::FormValidationRequest>,
@@ -1424,6 +1434,7 @@ impl SolveApp {
             header: toolbar::HeaderLayout::DESKTOP,
             cpu_meshing: false,
             safe_graphics: false,
+            graphics_probe_failed: false,
             safe_graphics_dismissed: false,
             safe_graphics_full_next: false,
             safe_graphics_next: false,
@@ -1448,6 +1459,7 @@ impl SolveApp {
             control_joint_drive: Default::default(),
             agent_replies: Vec::new(),
             control_answering: Vec::new(),
+            chat_jobs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             control_form_validation: Default::default(),
             plugins: Default::default(),
@@ -5490,9 +5502,11 @@ impl SolveApp {
         const MAX_HELD: usize = 256;
 
         control_joint_drive::poll(self, ctx);
+        let has_background_chat =
+            !self.preferences.agent_shared_session && self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
-        if self.control_rx.is_none() && self.control_held.is_empty() {
+        if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
             return;
         }
         let rx = self.control_rx.take();
@@ -5503,8 +5517,12 @@ impl SolveApp {
             // window, inspection and screenshots still answer, #1989). `engine.script` runs
             // directly, past `SolveApp::run`'s guard, so without the save here it changed the
             // design the save was taken up for (#6003).
-            let waits =
-                self.file_load.busy() || self.file_picker.is_some() || self.saving.is_some() || self.control_job.is_some() || self.agent.busy();
+            let waits = self.file_load.busy()
+                || self.file_picker.is_some()
+                || self.saving.is_some()
+                || self.control_job.is_some()
+                || self.chat_jobs.job.is_some()
+                || self.agent.busy();
             // A screenshot waiting for an opened design to be meshed holds what came after it.
             let shot_waits = open_meshing::active(self) && self.control_held.front().is_some_and(|r| r.method == "ui.screenshot");
             // Held requests go first, in order, once nothing makes them wait.
@@ -5566,6 +5584,62 @@ impl SolveApp {
             control::post_request_open_close(self);
         }
         self.control_rx = rx;
+        // Foreground per-tab Assistant requests: run through the full foreground path while
+        // storing their off-thread jobs in `self.chat_jobs` so switching tabs moves them with
+        // their own design tab.
+        for _ in 0..PER_FRAME {
+            while self.chat_jobs.held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
+                if let Some(req) = self.chat_jobs.held.pop_front() {
+                    req.refuse_cancelled_chat();
+                }
+            }
+            let waits = self.file_load.busy()
+                || self.file_picker.is_some()
+                || self.saving.is_some()
+                || self.control_job.is_some()
+                || self.chat_jobs.job.is_some()
+                || self.agent.busy();
+            let shot_waits = open_meshing::active(self) && self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot");
+            if waits || shot_waits {
+                break;
+            }
+            let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
+            if req.refuse_cancelled_chat() {
+                continue;
+            }
+            if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
+                let _ = req.reply.send(json!({"ok":false,"error":error}));
+                continue;
+            }
+            if (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
+                || (open_meshing::active(self) && req.method == "ui.screenshot")
+            {
+                self.chat_jobs.held.push_front(req);
+                break;
+            }
+            if !req.ticket.take() {
+                let _ = req.reply.send(control_job::cancelled_reply(&req.method));
+                continue;
+            }
+            req.started.store(true, std::sync::atomic::Ordering::Relaxed);
+            let Some(req) = file_load::control(self, req) else {
+                ctx.request_repaint();
+                continue;
+            };
+            if agent_cursor::intercept(self, &req) {
+                ctx.request_repaint();
+                continue;
+            }
+            let Some(req) = self.offload_control_into(ctx, req, control_job::JobTarget::Chat) else {
+                ctx.request_repaint();
+                continue;
+            };
+            self.run_control(ctx, req);
+            control::post_request_open_close(self);
+        }
+        if !self.preferences.agent_shared_session {
+            self.drain_background_chat_jobs(ctx);
+        }
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).

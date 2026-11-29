@@ -17,6 +17,7 @@ pub mod certified;
 pub mod check_memo;
 pub mod content;
 pub mod context;
+pub mod curve_sweep;
 pub(crate) mod expansion;
 pub mod extended_levels;
 pub mod extent1d;
