@@ -231,6 +231,12 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             });
         });
+        let arcball = setting::arcball_orbit(app, ui).backing_on_hover_text(solidcraft_ui_text::tr("nav.arcball_orbit.help"));
+        crate::scenario::publish_target("prefs:arcball_orbit", arcball.rect);
+        ui.add_enabled_ui(app.preferences.arcball_orbit, |ui| {
+            let response = setting::arcball_sensitivity(app, ui);
+            crate::scenario::publish_target("prefs:arcball_sensitivity", response.rect);
+        });
         ui.add_enabled_ui(app.preferences.free_orbit, |ui| {
             let response = setting::free_orbit_upright(app, ui).backing_on_hover_text(tr!("nav.free_orbit_upright.help"));
             crate::scenario::publish_target("prefs:free_orbit_upright", response.rect);
