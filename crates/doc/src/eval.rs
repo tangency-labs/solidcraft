@@ -12608,8 +12608,8 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     let Some(unit) = crate::unit_direction(dir) else { return FreeStart::On };
     let mut inside = false;
     let mut best: Option<Vec3> = None;
-    let (mut edge, mut grazed) = (false, false);
-    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| in_hole_scope(scope, b)) {
+    let (mut edge, mut grazed) = (None, false);
+    for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
         if !line_meets_box(p, dir, &bounds.inflated(size * 8e-6)) {
             continue;
@@ -12629,12 +12629,22 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
         for _ in 0..8 {
             let Ok(Some(hit)) = b.body.fire_ray(from, dir) else { break };
             let q = hit.point;
-            let on_faces = faces_near(st, q, HOLE_EDGE_BAND, scope)
-                .into_iter()
-                .filter(|(_, bi, face, _)| *bi == i && matches!(b.body.point_lies_on_face(*face as usize, q, HOLE_EDGE_BAND), Ok(Some(_))))
-                .count();
-            if on_faces > 1 {
-                edge = true;
+            // On an edge: within the band of more than one of the body's exact faces. What the
+            // axis does past it, a little further along, says which: it enters the material there
+            // (an entry, as a pick on that point is), runs on along the edge, runs on along one of
+            // the faces (a touch), or leaves the body again (it met it at one point).
+            if faces_at(&b.body, q) > 1 {
+                let further = q + unit * (b.body.size() * 1e-3).max(10.0 * HOLE_EDGE_BAND);
+                match faces_at(&b.body, further) {
+                    0 if matches!(b.body.classify_point(further), Ok(kernel::PointClass::Inside)) => {
+                        if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
+                            best = Some(q);
+                        }
+                    }
+                    0 => edge = Some(edge.unwrap_or(false)),
+                    1 => grazed = true,
+                    _ => edge = Some(true),
+                }
                 break;
             }
             // Exact: the axis enters the material where the face's outward normal turns against
@@ -12657,10 +12667,101 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     }
     match best {
         Some(q) => FreeStart::Snapped(q),
-        None if edge => FreeStart::Stays("the hole's axis runs along an edge of the body: it starts where it was placed"),
+        None if edge == Some(true) => FreeStart::Stays("the hole's axis runs along an edge of the body: it starts where it was placed"),
+        None if edge == Some(false) => {
+            FreeStart::Stays("the hole's axis meets the body only at one point, on an edge or a corner: it starts where it was placed")
+        }
         None if grazed => FreeStart::Stays("the hole's axis only touches the body's surface: it starts where it was placed"),
         None => FreeStart::Stays("the hole's axis meets no face of the body: it starts where it was placed"),
     }
+}
+
+/// How many of the body's exact trimmed faces lie within [`HOLE_EDGE_BAND`] of `q` (more than one
+/// on an edge or a corner), measured by solidcore, no mesh; none where the kernel cannot tell.
+fn faces_at(body: &Body, q: Vec3) -> usize {
+    body.faces_within(q, HOLE_EDGE_BAND).map_or(0, |faces| faces.len())
+}
+
+/// Whether `p` lies on a face of a body, for a hole placed there, decided on the bodies' exact
+/// faces (no display mesh): on a planar face within the body's modelling tolerance, on a curved
+/// face within the display sag a pick on its facets can have (the body's chord tolerance, and
+/// never more than the face's own radius of curvature, the furthest a chord can lie from it), or
+/// in the plane of a planar face inside the outline of its exact edges (over an opening in it,
+/// the mouth of a bore a counterbore is centred on). Neither the sag nor anything else is scaled
+/// by the size of the part: a point 6 mm over the top of a 2 m plate is off it, as over a 40 mm one.
+pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
+    if !p.is_finite() {
+        return false;
+    }
+    st.bodies.iter().any(|b| {
+        if b.body.is_mesh() {
+            return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
+        }
+        let sag = b.display_tol();
+        let tol = b.body.record().tolerance.max(1e-9);
+        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(sag + tol).contains(p)) {
+            return false;
+        }
+        if matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary)) {
+            return true;
+        }
+        let near = b.body.faces_within(p, sag).unwrap_or_default();
+        let on_curved = near.iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
+            Some(kernel::FaceSurface::Plane { .. }) => d <= tol,
+            Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius.min(sag),
+            Some(kernel::FaceSurface::Torus { major, minor, .. }) => d <= (major + minor).min(sag),
+            // The radius round the axis at the point, over the cosine of the half-angle.
+            Some(kernel::FaceSurface::Cone { apex, axis, half_angle }) => {
+                let off = p - apex;
+                let round = (off - axis.vec() * off.dot(axis.vec())).len() + d;
+                d <= (round / half_angle.cos().max(1e-9)).min(sag)
+            }
+            None if b.body.planar_face(face).is_some() => d <= tol,
+            None => d <= sag,
+        });
+        on_curved || in_a_planar_face_outline(&b.body, p, tol)
+    })
+}
+
+/// Whether `p` lies in the plane of a planar face of `body` (within `tol`) and inside the hull of
+/// that face's exact edges, so over its openings too but not past its edge.
+fn in_a_planar_face_outline(body: &Body, p: Vec3, tol: f64) -> bool {
+    (0..body.face_count()).any(|face| {
+        let Some(plane) = body.planar_face(face) else { return false };
+        if plane.normal().dot(p - plane.origin).abs() > tol {
+            return false;
+        }
+        let flat = |q: Vec3| {
+            let v = q - plane.origin;
+            (v.dot(plane.x), v.dot(plane.y))
+        };
+        let mut corners: Vec<(f64, f64)> = body.face_edge_polylines(face).into_iter().flatten().map(flat).collect();
+        corners.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        corners.dedup();
+        inside_hull(&corners, flat(p))
+    })
+}
+
+/// Whether `q` is inside (or on) the convex hull of `sorted` points (sorted by x, then y).
+fn inside_hull(sorted: &[(f64, f64)], q: (f64, f64)) -> bool {
+    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let chain = |points: &mut dyn Iterator<Item = &(f64, f64)>| {
+        let mut h: Vec<(f64, f64)> = Vec::new();
+        for &pt in points {
+            while let [.., a, b] = *h.as_slice() {
+                if cross(a, b, pt) > 0.0 {
+                    break;
+                }
+                h.pop();
+            }
+            h.push(pt);
+        }
+        h.pop();
+        h
+    };
+    let mut hull = chain(&mut sorted.iter());
+    hull.extend(chain(&mut sorted.iter().rev()));
+    hull.len() >= 3 && hull.iter().zip(hull.iter().cycle().skip(1)).all(|(&a, &b)| cross(a, b, q) >= -1e-9)
 }
 
 /// The surface start and whether it was moved to a face ahead of the given point. A correction
@@ -13115,8 +13216,11 @@ fn hole_feature_tools(
     if spots.is_empty() || spots.len() > 10_000 {
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
-    // A free start inside a body stays there (no run-on above it, which would cut the material over it).
+    // A free start inside a body stays there, and its tools start there too: no run-on above it,
+    // which would cut the material over it.
     let kept_inside = !hole_from_inside(doc, f) || report.problem.is_some();
+    let starts_inside = report.problem.as_deref() == Some(START_INSIDE);
+    let shallow = val(vals, &diameter, Kind::Length)? / 2.0 * 1e-6;
     let mesh_scope = hole_mesh_scope(st, hole_drill_scope(f));
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
@@ -13128,9 +13232,10 @@ fn hole_feature_tools(
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
         let prefix = spot.point.map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
-        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, kept_inside, mesh_scope, free)?;
-        // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the face.
-        if depth.is_some() && reach.bottom.abs() <= reach.size * 1e-6 {
+        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, kept_inside, mesh_scope, free, starts_inside)?;
+        // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
+        // face: judged on the hole itself (its radius), never on the size of the bodies about it.
+        if depth.is_some() && reach.bottom.abs() <= shallow {
             report.shallow += 1;
         }
         tools.extend(hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, &reach)?.into_iter().map(|(tool, prism)| HoleTool {
@@ -13327,7 +13432,8 @@ impl HoleReach {
 /// The [`HoleReach`] of a hole at `position`, drilling along `dir`; `kept_inside` when the spot
 /// may stay inside the part (a sketch on a plane through it, #11538), which then starts there.
 /// `from_position` (`Some`) when the tools start at `position` itself, with no run-on above it:
-/// a through hole then reaches past the bodies it names, the given ones.
+/// a through hole then reaches past the bodies it names, the given ones. `starts_inside` when a
+/// free start stays inside a body: its tools start there too, with no run-on above it.
 #[allow(clippy::too_many_arguments)]
 fn hole_reach(
     vals: &BTreeMap<String, Value>,
@@ -13340,6 +13446,7 @@ fn hole_reach(
     kept_inside: bool,
     mesh_scope: &[String],
     from_position: Option<&[String]>,
+    starts_inside: bool,
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
@@ -13368,7 +13475,7 @@ fn hole_reach(
     // The entry face may slant across the axis: it then rises above the entry point within the
     // tools' reach, and the tools must start clear of all of it, or a wedge of it is left over the
     // low side (#20045).
-    let (column_top, top, above) = if from_position.is_some() {
+    let (column_top, top, above) = if from_position.is_some() || starts_inside {
         (0.0, 0.0, Vec::new())
     } else {
         let column_top = top + entry_face_rise(st, position, &plane, wide);
@@ -18725,7 +18832,7 @@ fn replay(
                     let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
                     let depth = hole_depth_to(st, &at, d, &to, depth)?;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, !from_inside, mesh_scope, None)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, !from_inside, mesh_scope, None, false)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);

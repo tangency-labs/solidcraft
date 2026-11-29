@@ -1729,7 +1729,7 @@ fn a_position_hole_reports_how_far_it_moved_to_the_first_face() {
             }
         }
         // Either position cuts a radius-2 bore 3 mm deep from the plate top.
-        near(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
     }
 }
 
@@ -1804,7 +1804,7 @@ fn a_position_hole_reports_the_distance_when_its_named_face_moves() {
     let note = timeline["note"].as_str().expect("the snap distance is reported after the face moves");
     assert!(note.contains("6 mm") && note.contains("first face"), "{note}");
     // Following the face still places the radius-2 bore between z = 10 and z = 7.
-    near(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
     assert!(!solid_at(&s, 20.0, 20.0, 8.0) && solid_at(&s, 20.0, 20.0, 6.0));
 }
 
@@ -1826,11 +1826,11 @@ fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_i
     // Edited inside the part, the start stays at z = 5 (a 5 mm bore down to the bottom) and the
     // feature says it is inside, as the failed creation above says.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
-    near(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 5.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 5.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
     // Edited beside the part, where the axis reaches no face, it stays there, cuts nothing and says so.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [60, 20, 16]}}));
-    near(16_000.0 - volume(&mut s), 0.0);
+    exactly(16_000.0 - volume(&mut s), 0.0);
     assert!(said(&s, "H").contains("meets no face"), "{}", said(&s, "H"));
 }
 
@@ -1866,7 +1866,7 @@ fn a_hole_whose_axis_only_touches_a_cylinder_is_not_a_snap_to_a_face() {
     assert!(e.contains("is not on a face of a body"), "{e}");
 }
 
-/// #1494: whether the axis enters a body at its first hit is decided on that body, not on a
+/// Whether the axis enters a body at its first hit is decided on that body, not on a
 /// probe scaled by the largest body of the model: a 0.5 mm sheet snaps to its top face and loses
 /// pi * 2^2 * 0.3 = 3.7699 mm^3 whether or not a 200 m body lies elsewhere in the design.
 #[test]
@@ -1885,12 +1885,12 @@ fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
         let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": 0.3, "diameter": 4, "name": "H"}));
         let note = r["note"].as_str().unwrap_or_default();
         assert!(note.contains("9.5 mm") && note.contains("first face"), "far={far}: {r}");
-        near(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.powi(2) * 0.3);
+        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.powi(2) * 0.3);
         assert!(!said(&s, "H").contains("not on a face"), "far={far}: {}", said(&s, "H"));
     }
 }
 
-/// #1495: `from_position` with a start inside the material cuts a sealed void; it says so, with
+/// `from_position` with a start inside the material cuts a sealed void; it says so, with
 /// the words the `position_in_component` path uses, and still cuts pi * 2^2 * 3 = 37.699 mm^3.
 #[test]
 fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
@@ -1901,7 +1901,7 @@ fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
         "solid.hole",
         json!({"position": [20, 20, 5], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "from_position": true, "name": "H"}),
     );
-    near(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}: {r}", said(&s, "H"));
     // From the air it is silent: the start is where it was asked to be.
     let mut s = Session::default();
@@ -1952,6 +1952,114 @@ fn a_depth_that_cannot_be_read_is_refused_never_taken_as_through_all() {
             assert!(s.execute("solid.hole", &snap_drill(json!([20, 20, z]), depth.clone())).is_err(), "z={z} depth={depth}");
         }
     }
+}
+
+/// A volume to the measure's own accuracy: a hole that cuts a few micrometres too far (0.07 mm^3
+/// for a radius-2 bore) fails here, where [`near`] passes it.
+fn exactly(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+}
+
+/// Whether a start is on a face, in the air or inside is decided on the exact faces, not within a
+/// tolerance scaled by the part: a start 6 mm over the top of a 2 m plate is in the air, as it is
+/// over a 40 mm one. Covered by a taller plate, it then stays at z = 16 and says so, a sealed bore
+/// to z = 13 (pi * 2^2 * 3 = 37.699112 mm^3), never moving 4 mm up to the new top.
+#[test]
+fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
+    for len in [40.0, 2000.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": "h", "corner": [0, 0, 0], "body_name": "Plate"}));
+        let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 16], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "name": "H"}));
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("6 mm")), "len={len}: {r}");
+        let plate = len * 40.0 * 20.0;
+        change(&mut s, "h", "20 mm");
+        assert!(said(&s, "H").contains("the hole's start is inside the body"), "len={len}: {}", said(&s, "H"));
+        exactly(plate - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        assert!(solid_at(&s, 20.0, 20.0, 17.0), "len={len}: material over the start stays");
+        assert!(!solid_at(&s, 20.0, 20.0, 15.9) && !solid_at(&s, 20.0, 20.0, 13.1), "len={len}: the bore runs from z = 16");
+        assert!(solid_at(&s, 20.0, 20.0, 12.9), "len={len}: the bore ends at z = 13");
+    }
+    // Half a millimetre over a 40 mm plate is in the air too: the start moves 0.5 mm to the top.
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    let r = run(&mut s, "solid.hole", snap_drill(json!([20, 20, 10.5]), json!(3)));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("0.5 mm")), "{r}");
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+}
+
+/// The same on a 20 m plate with a radius-1 rod joined along its top: the axis x = 101 only
+/// touches the rod, so the start 10 mm over the plate moves to the plate's top, as on a 200 mm
+/// plate, and drills pi * 1^2 * 3 = 9.424778 mm^3 from there, not from the rod's tangent line.
+#[test]
+fn an_axis_touching_a_rod_on_a_long_plate_starts_on_the_plate_like_on_a_short_one() {
+    for len in [200.0, 20000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [100, 0, 10.5], "axis": "Y", "operation": "join"}));
+        let before = volume(&mut s);
+        let r = run(&mut s, "solid.hole", json!({"position": [101, 20, 20], "direction": [0, 0, -1], "depth": 3, "diameter": 2, "name": "H"}));
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("10 mm")), "len={len}: {r}");
+        exactly(before - volume(&mut s), pi() * 3.0);
+        assert!(!solid_at(&s, 101.0, 20.0, 7.1) && solid_at(&s, 101.0, 20.0, 6.9), "len={len}: the bore ends at z = 7");
+    }
+}
+
+/// A free start inside the body stays where it was put, and the bore starts there: no run-on
+/// above it cuts the material over it. From z = 5, 3 deep: pi * 2^2 * 3 = 37.699112 mm^3.
+#[test]
+fn a_free_start_inside_the_body_has_no_run_on() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
+    assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    assert!(solid_at(&s, 20.0, 20.0, 5.000_1), "material just above the start stays");
+    assert!(!solid_at(&s, 20.0, 20.0, 4.999_9), "the bore starts at the start");
+}
+
+/// Whether a hole is too shallow to cut is judged on the hole, not on the largest body its axis
+/// meets: 0.01 deep in a 20 m plate removes pi * 2^2 * 0.01 = 0.125664 mm^3, and 0.1 deep in a
+/// 200 m one 1.256637 mm^3, and neither says it removes nothing.
+#[test]
+fn a_shallow_hole_in_a_long_plate_does_not_say_it_removes_nothing() {
+    for (len, depth) in [(20000.0, 0.01), (200000.0, 0.1)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": depth, "diameter": 4, "name": "H"}));
+        let removed = before - volume(&mut s);
+        assert!((removed - pi() * 4.0 * depth).abs() < 1e-4, "len={len}: {removed}");
+        assert!(!said(&s, "H").contains("removes no material"), "len={len}: {}", said(&s, "H"));
+    }
+}
+
+/// An axis that meets an edge without running along it is not said to run along that edge. Down
+/// the plate's side x = 40, square across its top edge, it runs on in the side face: it only
+/// touches the body. Through the corner (40, 40, 10) from outside to outside it meets the body at
+/// that one point. Along the top edge x = 40, z = 10 it does run along an edge. Into the plate
+/// across that edge, (-1, 0, -1) from (50, 20, 20), it enters there: the start moves the
+/// 10 * sqrt(2) = 14.142136 mm to the edge, as a pick on that point starts.
+#[test]
+fn an_axis_crossing_an_edge_is_not_said_to_run_along_it() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
+    let edit = |s: &mut Session, position: Value, direction: Value| {
+        run(s, "timeline.edit", json!({"feature": "H", "set": {"position": position, "direction": direction}}));
+        said(s, "H")
+    };
+    let down_the_side = edit(&mut s, json!([40, 20, 16]), json!([0, 0, -1]));
+    assert!(down_the_side.contains("only touches the body's surface") && !down_the_side.contains("edge"), "{down_the_side}");
+    let corner = edit(&mut s, json!([50, 30, 20]), json!([-1, 1, -1]));
+    assert!(corner.contains("meets the body only at one point") && !corner.contains("runs along"), "{corner}");
+    let along = edit(&mut s, json!([40, 50, 10]), json!([0, -1, 0]));
+    assert!(along.contains("runs along an edge"), "{along}");
+    let into = edit(&mut s, json!([50, 20, 20]), json!([-1, 0, -1]));
+    assert!(!into.contains("edge") && !into.contains("removes no material"), "{into}");
+    let note = run(&mut s, "timeline.inspect", json!({"feature": "H"}))["note"].as_str().unwrap_or_default().to_owned();
+    assert!(note.contains("14.142136 mm"), "{note}");
 }
 
 /// #20424: a hole drilled from a tube's axis out through its wall starts on the bore itself, not
