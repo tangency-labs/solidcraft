@@ -1,0 +1,24 @@
+[package]
+name = "solidcraft-agent-chat"
+description = "The agent chat's backends without a window: the ACP client, the API client, agent processes and discovery, agent configuration and Markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The control channel's requests, which an agent's tool calls become.
+solidcraft-control = { workspace = true }
+# SolidCraft's control channel identity (the MCP bridge's token folder) and plugin ids.
+solidcraft-engine = { workspace = true }
+solidcraft-ui-text = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Ends an agent's process group with the system call (MIT; already in the tree through zip).
+# Tests also check that an agent's process has ended.
+nix = { workspace = true }

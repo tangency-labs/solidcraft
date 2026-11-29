@@ -6052,6 +6052,19 @@ name = "solidcraft-3dx-client"
 version = "0.51.2"
 
 [[package]]
+name = "solidcraft-agent-chat"
+version = "0.51.2"
+dependencies = [
+ "log",
+ "nix 0.31.3",
+ "serde",
+ "serde_json",
+ "solidcraft-control",
+ "solidcraft-engine",
+ "solidcraft-ui-text",
+]
+
+[[package]]
 name = "solidcraft-cli"
 version = "0.51.2"
 dependencies = [
@@ -6510,6 +6523,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-agent-chat",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",

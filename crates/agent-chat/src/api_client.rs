@@ -3547,7 +3547,7 @@ mod tests {
     /// id that could not be sent back is left out, and the list stays within its caps.
     #[test]
     fn a_listing_keeps_the_names_and_stays_within_its_caps() {
-        crate::i18n::install();
+        crate::test_support::install_catalog();
         let mut data = vec![
             json!({"id": "openai/gpt-x", "name": "OpenAI: GPT X", "description": "Long text", "supported_parameters": ["tools"]}),
             json!({"id": "same", "name": "same", "display_name": "Same One"}),
@@ -3583,8 +3583,8 @@ mod tests {
     /// gives the picker the 3 chat models, once each, in the order they are first listed.
     #[test]
     fn a_listing_with_api_types_keeps_only_chat_models_once() {
-        crate::i18n::install();
-        let body = include_bytes!("../../tests/fixtures/aimlapi-models.json").to_vec();
+        crate::test_support::install_catalog();
+        let body = include_bytes!("../tests/fixtures/aimlapi-models.json").to_vec();
         let rows: Value = serde_json::from_slice(&body).unwrap();
         let rows = rows["data"].as_array().unwrap();
         let ids: std::collections::HashSet<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
@@ -3603,7 +3603,7 @@ mod tests {
     /// listed as before: every row, in its order.
     #[test]
     fn a_listing_without_api_types_is_unchanged() {
-        crate::i18n::install();
+        crate::test_support::install_catalog();
         for rows in [
             json!([{"id": "gpt-x"}, {"id": "text-embedding-x"}, {"id": "image-x", "name": "Image X"}]),
             json!([{"id": "gpt-x", "type": "model"}, {"id": "text-embedding-x", "type": "model"}, {"id": "image-x", "type": "model", "name": "Image X"}]),
@@ -4289,7 +4289,7 @@ mod tests {
 
     #[test]
     fn the_anthropic_test_sends_one_small_message_and_checks_the_key_rule() {
-        crate::i18n::install();
+        crate::test_support::install_catalog();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<HttpRequest>::new()));
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {

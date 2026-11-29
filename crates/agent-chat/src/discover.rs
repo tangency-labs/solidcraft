@@ -302,7 +302,7 @@ pub fn runnable_sibling(program: &Path) -> Option<PathBuf> {
 /// Only the child's environment changes. An explicitly selected Node also takes precedence for
 /// its descendants; otherwise inherited absolute PATH entries keep precedence. No probes here:
 /// starting a session calls this on the UI thread.
-pub(super) fn command_for(program: &Path) -> Command {
+pub(crate) fn command_for(program: &Path) -> Command {
     // Older saved Windows commands may name npm's bare Unix script rather than its .cmd shim.
     let shim = if cfg!(windows) { runnable_sibling(program) } else { None };
     let program = shim.as_deref().unwrap_or(program);
@@ -539,7 +539,7 @@ fn api_origin(base_url: &str) -> Option<String> {
 
 /// Blocking, best-effort Ollama probe. Call only on a background thread, without API keys.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn ollama_tools(http: &super::backend::HttpFn, base_url: &str, model: &str, known_ollama: bool) -> Option<bool> {
+pub fn ollama_tools(http: &super::backend::HttpFn, base_url: &str, model: &str, known_ollama: bool) -> Option<bool> {
     use super::backend::HttpRequest;
     let origin = api_origin(base_url)?;
     let request = |method, path: &str, body| {
@@ -566,7 +566,7 @@ pub(super) fn ollama_tools(http: &super::backend::HttpFn, base_url: &str, model:
 
 /// Tool support is unknown unless Ollama returns a capabilities list of strings.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn tools_capability(value: &serde_json::Value) -> Option<bool> {
+fn tools_capability(value: &serde_json::Value) -> Option<bool> {
     let capabilities = value.get("capabilities")?.as_array()?;
     if capabilities.iter().any(|capability| !capability.is_string()) {
         return None;
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_node_adapter_recovers_from_an_incompatible_desktop_runtime() {
-        crate::i18n::install();
+        crate::test_support::install_catalog();
         use super::super::process::{AgentProcess, FromAgent};
         use std::os::unix::fs::PermissionsExt;
 
@@ -646,7 +646,7 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "agent_chat::discover::tests::a_node_adapter_recovers_from_an_incompatible_desktop_runtime", "--nocapture"])
+            .args(["--exact", "discover::tests::a_node_adapter_recovers_from_an_incompatible_desktop_runtime", "--nocapture"])
             .env(CHILD, &root)
             .env("PATH", std::env::join_paths([old, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap())
             .env("NPM_CONFIG_PREFIX", root.join("modern"))
@@ -1066,7 +1066,7 @@ mod tests {
         }
         // Change only a child process's environment: no global mutation or unsafe set_var.
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "agent_chat::discover::tests::desktop_path_can_start_an_agent_and_its_runtime", "--nocapture"])
+            .args(["--exact", "discover::tests::desktop_path_can_start_an_agent_and_its_runtime", "--nocapture"])
             .env(CHILD, &root)
             .env("HOME", &root)
             .env("PATH", "/usr/bin:/bin")

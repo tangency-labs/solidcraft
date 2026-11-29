@@ -41,6 +41,8 @@ solidcraft-engine = { path = "crates/engine" }
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
+# The agent chat's backends without a window (ACP and API clients, processes, discovery)
+solidcraft-agent-chat = { path = "crates/agent-chat" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
 solidcraft-look = { path = "crates/look" }

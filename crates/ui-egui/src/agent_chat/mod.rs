@@ -17,32 +17,29 @@
 // The web build shows only a note: the process side is desktop only.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
-pub mod acp;
-#[cfg(not(target_arch = "wasm32"))]
-mod acp_client;
 pub mod agents;
-#[cfg(not(target_arch = "wasm32"))]
-mod api_client;
 pub mod attach;
-pub mod backend;
 pub mod context;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod discover;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
-mod markdown;
 mod markdown_view;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
 mod pills;
-#[cfg(not(target_arch = "wasm32"))]
-mod process;
 mod select_all;
 pub mod settings;
 pub mod summary;
 mod times;
+
+// The backends without a window live in `solidcraft-agent-chat`; they keep their paths here.
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_agent_chat::discover;
+use solidcraft_agent_chat::markdown;
+pub use solidcraft_agent_chat::{acp, backend};
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_agent_chat::{acp_client, api_client};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -3306,17 +3303,10 @@ pub fn models_shown(app: &SolveApp) -> bool {
 
 /// Longest provider name kept from an agent's model list.
 const PROVIDER_NAME_CAP: usize = 128;
-/// Most models kept for a picker, whether listed or typed.
-const MODEL_LIST_CAP: usize = 2000;
-/// Longest model id kept from a listing or sent to an agent.
-pub const MODEL_ID_CAP: usize = 256;
+pub use solidcraft_agent_chat::MODEL_ID_CAP;
+use solidcraft_agent_chat::{MODEL_LIST_CAP, model_id_valid};
 /// Longest note about a listing that failed or a model the agent refused.
 const MODELS_NOTE_CAP: usize = 1024;
-
-/// Whether a model id can go to an agent: not empty, not too long, no control characters.
-fn model_id_valid(id: &str) -> bool {
-    !id.is_empty() && id.chars().count() <= MODEL_ID_CAP && !id.chars().any(char::is_control)
-}
 
 /// A model's provider and its name at that provider, when the agent says which provider serves it:
 /// a name `Provider · model` (Hermes, OpenCode), a description `Provider: …` (up to a ` • `), or

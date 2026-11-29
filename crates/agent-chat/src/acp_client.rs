@@ -524,7 +524,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::agent_chat::backend::StartContext;
+    use crate::backend::StartContext;
 
     fn alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]

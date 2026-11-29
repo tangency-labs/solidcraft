@@ -1,6 +1,6 @@
 //! The seam between the chat panel and whatever answers it. The panel (conversation, sign-in,
 //! approvals, turns, undo, the tool gate) only talks to a [`ChatBackend`]; the first backend is
-//! [`crate::agent_chat::acp_client::AcpBackend`], which drives an agent the user already has over
+//! [`crate::acp_client::AcpBackend`], which drives an agent the user already has over
 //! the Agent Client Protocol. Another backend (one that calls a model API itself, say) slots in
 //! by implementing the trait and sending its tool calls into [`StartContext::tools`]: they then
 //! pass the same gate, count against the same per-turn limit and undo as one step, exactly like
@@ -144,7 +144,7 @@ pub struct StartContext {
     /// endpoint), for backends that start MCP servers; `None` when it could not be set up.
     pub bridge: Option<super::acp::McpBridge>,
     /// Where tool calls run in process go, for backends that run their own tool loop.
-    pub tools: Option<std::sync::mpsc::Sender<crate::ControlRequest>>,
+    pub tools: Option<std::sync::mpsc::Sender<solidcraft_control::ControlRequest>>,
     /// Wakes the window when something arrives.
     pub wake: Box<dyn Fn() + Send + Sync>,
 }
