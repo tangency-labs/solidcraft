@@ -1862,6 +1862,19 @@ fn equal_makes_two_ellipses_the_same_size() {
     }
 }
 
+/// #24228: two selected ellipses take Equal from the selection, as two lines or two circles do;
+/// an ellipse with a circle doesn't.
+#[test]
+fn two_selected_ellipses_take_equal_from_the_selection() {
+    let mut s = equal_kinds_sketch();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    s.selection = vec![curve("e1"), curve("e2")];
+    assert_eq!(equal.for_selection(&s), Some(json!({"a": "e1", "b": "e2"})));
+    s.selection = vec![curve("e1"), curve("c1")];
+    assert_eq!(equal.for_selection(&s), None);
+}
+
 /// #24228: Equal refuses two curves it can't compare, and leaves the sketch as it was. It read an
 /// ellipse's or a spline's radius as 0: with a circle it shrank the circle ("that would shrink c1
 /// to a point"), and two splines it accepted and left as they were.

@@ -5621,6 +5621,27 @@ fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
     assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
 }
 
+/// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
+/// copies came one per curve but were paired with the list by position, so with `e1` twice the
+/// circle's copy was made equal to the ellipse.
+#[test]
+fn a_curve_listed_twice_is_mirrored_once_and_each_copy_follows_its_own_source() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [20, 10], "major": [30, 10], "minor_radius": 4, "axes": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 30], "radius": 3, "id": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let out = run(&mut s, "sketch.mirror", json!({"entities": ["e1", "e1", "c1"], "line": "ax"}));
+    let copies = ids(&out["curves"]);
+    assert_eq!(copies.len(), 2, "one copy each: {out}");
+    let sk = sketch(&s);
+    let curve = |id: &str| sk.curve_index(id).unwrap();
+    let equal = |a: usize, b: usize| sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { a: x, b: y } if (x, y) == (a, b)));
+    assert!(equal(curve("e1"), curve(&copies[0])), "the ellipse's copy: {:?}", sk.constraints);
+    assert!(equal(curve("c1"), curve(&copies[1])), "the circle's copy: {:?}", sk.constraints);
+    assert!(!equal(curve("e1"), curve(&copies[1])), "the ellipse and the circle's copy aren't tied");
+    assert!((sk.radius(curve(&copies[1])).unwrap() - 3.0).abs() < 1e-6, "the circle's copy keeps its radius");
+}
+
 #[test]
 fn mirror_origin_axis_in_rotated_plane_reuses_projection_and_rejects_invalid_lines() {
     let mut s = Session::default();

@@ -131,7 +131,9 @@ enum Kind {
     Line,
     /// A circle or an arc.
     Round,
-    /// Any other curve (spline, ellipse, conic).
+    /// An ellipse: Equal takes two (#24228).
+    Ellipse,
+    /// Any other curve (spline, conic).
     Curve,
 }
 
@@ -145,6 +147,7 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
         Sel::SketchCurve { id, .. } => Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
+            CurveKind::Ellipse { .. } => Kind::Ellipse,
             _ => Kind::Curve,
         }),
         _ => None,
@@ -152,7 +155,7 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 }
 
 /// Whether the kinds of the selected entities suit `command`: Parallel, Perpendicular and
-/// Collinear take two lines; Equal lines or circles and arcs; Tangent two curves that are not
+/// Collinear take two lines; Equal lines, circles and arcs, or ellipses; Tangent two curves that are not
 /// both lines; Concentric circles or arcs (or one and a point); Curvature a pair with a free-form
 /// curve; MidPoint and Polygon lines where they take curves; Coincident two points, lines or
 /// round curves, or a point with any curve; Horizontal/Vertical a
@@ -160,10 +163,12 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
     let Some(kinds) = selection.iter().map(|s| kind(sketch, s)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
-    let (n, p, l, r, c) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Curve));
+    let (n, p, l, r, e) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse));
+    // Free-form curves, the ellipses among them.
+    let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l == 2,
-        "equal" => n >= 2 && (l == n || r == n),
+        "equal" => n >= 2 && (l == n || r == n || e == n),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r == 2 || (r == 1 && p == 1)),
         "curvature" => n == 2 && p == 0 && c >= 1,
