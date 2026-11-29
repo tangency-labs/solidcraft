@@ -17,7 +17,7 @@ mod package_inputs;
 
 fn main() {
     if let Err(error) = package_inputs::prepare() {
-        eprintln!("package inputs: {error}");
+        println!("cargo::warning=package inputs: {error}");
         std::process::exit(1);
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

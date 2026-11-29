@@ -323,7 +323,7 @@ def build():
             physical_path(target).parent.mkdir(parents=True, exist_ok=True)
             raw = png_bytes(array)
             physical_path(target).write_bytes(raw)
-            record["maps"][role] = {"path": target.relative_to(ROOT).as_posix(),
+            record["maps"][role] = {"path": physical_path(target).relative_to(ROOT).as_posix(),
                 "sha256": digest(raw), "decoded_sha256": digest(array.astype(array.dtype.newbyteorder("<")).tobytes()),
                 "size_bytes": len(raw), "width": data["resolution"], "height": data["resolution"],
                 "channels": 3 if array.ndim == 3 else 1, "bit_depth": ROLES[role][1],
@@ -390,7 +390,7 @@ def validate(reproduce=False):
             if not isinstance(spec, dict):
                 raise ValueError("map metadata must be an object")
             path = EXPORTS / rid / f"{role}.png"
-            if spec.get("path") != path.relative_to(ROOT).as_posix():
+            if spec.get("path") != physical_path(path).relative_to(ROOT).as_posix():
                 raise ValueError(f"{rid}: unexpected map path")
             raw = physical_path(path).read_bytes()
             if len(raw) > 16 * 1024 * 1024 or digest(raw) != spec["sha256"] or len(raw) != spec["size_bytes"]:

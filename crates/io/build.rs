@@ -327,7 +327,7 @@ mod package_inputs;
 
 fn main() {
     if let Err(error) = package_inputs::prepare() {
-        eprintln!("package inputs: {error}");
+        println!("cargo::warning=package inputs: {error}");
         std::process::exit(1);
     }
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());

@@ -873,7 +873,7 @@ mod tests {
                 assert_eq!(preset.revision, 1);
                 assert_eq!(preset.provenance.license, "MIT OR Apache-2.0");
                 assert!(!preset.provenance.author.is_empty());
-                assert_eq!(preset.provenance.source, "assets/appearances/starter_pack.rs");
+                assert_eq!(preset.provenance.source, "crates/doc/embedded/assets/appearances/starter_pack.rs");
                 assert_eq!(find(preset.id), Some(preset));
                 assert_eq!(find(preset.name), Some(preset));
             }

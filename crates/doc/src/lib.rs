@@ -487,8 +487,8 @@ mod tolerance_tests;
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;
 
-/// Shared compile-time input: `assets/render/starter/materials/exports/SURF-027/base_color.png`.
+/// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
 pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
-/// Path for file-based readers of `assets/render/starter/materials/exports/SURF-027/base_color.png`.
+/// Path for file-based readers of `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
 pub const SURF_027_BASE_COLOR_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");

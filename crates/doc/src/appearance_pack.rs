@@ -47,7 +47,7 @@ pub struct Provenance {
 pub const ORIGINAL: Provenance = Provenance {
     author: "SolidCraft contributors",
     license: "MIT OR Apache-2.0",
-    source: "assets/appearances/starter_pack.rs",
+    source: "crates/doc/embedded/assets/appearances/starter_pack.rs",
     kind: "original illustrative optical authoring; not measured material data",
 };
 

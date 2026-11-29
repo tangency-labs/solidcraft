@@ -67,22 +67,22 @@ pub use silhouette::SilhouetteEdge;
 pub use silhouette::SilhouetteView;
 pub use visual_style::VisualStyle;
 
-/// Shared compile-time input: `assets/render/starter/materials/exports/SURF-001/base_color.png`.
+/// Shared compile-time input: `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png`.
 pub const SURF_001_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/base_color.png");
-/// Path for file-based readers of `assets/render/starter/materials/exports/SURF-001/base_color.png`.
+/// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png`.
 pub const SURF_001_BASE_COLOR_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png");
-/// Shared compile-time input: `assets/render/starter/materials/exports/SURF-001/normal_open_gl.png`.
+/// Shared compile-time input: `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png`.
 pub const SURF_001_NORMAL_OPEN_GL: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png");
-/// Path for file-based readers of `assets/render/starter/materials/exports/SURF-001/normal_open_gl.png`.
+/// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png`.
 pub const SURF_001_NORMAL_OPEN_GL_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png");
-/// Shared compile-time input: `assets/render/starter/materials/exports/SURF-001/roughness.png`.
+/// Shared compile-time input: `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/roughness.png`.
 pub const SURF_001_ROUGHNESS: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/roughness.png");
-/// Path for file-based readers of `assets/render/starter/materials/exports/SURF-001/roughness.png`.
+/// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/roughness.png`.
 pub const SURF_001_ROUGHNESS_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/roughness.png");
-/// Shared compile-time input: `assets/render/starter/materials/exports/SURF-001/metallic.png`.
+/// Shared compile-time input: `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png`.
 pub const SURF_001_METALLIC: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");
-/// Path for file-based readers of `assets/render/starter/materials/exports/SURF-001/metallic.png`.
+/// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png`.
 pub const SURF_001_METALLIC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");

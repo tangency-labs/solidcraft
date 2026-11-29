@@ -3,7 +3,7 @@
   "generator_version": "1.0.0",
   "source_path": "assets/render/starter/materials/source/recipes.json",
   "source_sha256": "9cf322cf59852d5928194b76202de70456898dcb16b4120ff5f331cd0655bc8a",
-  "generator_sha256": "40b6cbe6b6c692b31adc398620740eb44fac116e89d73e16a2056ec536464f64",
+  "generator_sha256": "dd722fe3f2c6427da41fd1db5cf151097dcd7f12ff18de161fb295c8da6a27de",
   "license": "MIT OR Apache-2.0",
   "author": "Original SolidCraft contributor work",
   "source_inputs": "Original numerical fields; no external imagery, material library, or commercial-product output.",
@@ -48,7 +48,7 @@
       "source_boundary_max_error": 2.6201263381153694e-14,
       "maps": {
         "base_color": {
-          "path": "assets/render/starter/materials/exports/SURF-001/base_color.png",
+          "path": "crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png",
           "sha256": "a67822d67efa9598d6ce0d9db84c73d232c3219476d8ef7f4da07aadcced2c02",
           "decoded_sha256": "1bb78ced1cf94273a7b90c071b2f50f1d76f6ec3a11784ef92dcea613352cca6",
           "size_bytes": 40829,
@@ -62,7 +62,7 @@
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },
         "normal_open_gl": {
-          "path": "assets/render/starter/materials/exports/SURF-001/normal_open_gl.png",
+          "path": "crates/render/inputs/assets/render/starter/materials/exports/SURF-001/normal_open_gl.png",
           "sha256": "cb863cef7524b29fae44decf97e0b403e2da7dd365f94c37011ea7bf3b494d69",
           "decoded_sha256": "0a102701265f9dbf2c0bda1a1c4cd77a0b907c372abb48477925b1f1444e97a5",
           "size_bytes": 39057,
@@ -76,7 +76,7 @@
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },
         "roughness": {
-          "path": "assets/render/starter/materials/exports/SURF-001/roughness.png",
+          "path": "crates/render/inputs/assets/render/starter/materials/exports/SURF-001/roughness.png",
           "sha256": "3ce8cb1d6623fef855f783e4d79f9d57980632457c1686e8d650ae4099c48aa7",
           "decoded_sha256": "bbf58d821e9fd1c0c562223bce96fd713e8a2bc30ae5c0a945994fadd49cfbfb",
           "size_bytes": 37826,
@@ -90,7 +90,7 @@
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },
         "metallic": {
-          "path": "assets/render/starter/materials/exports/SURF-001/metallic.png",
+          "path": "crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png",
           "sha256": "bcd735b2fd94028e2f7b9109c5d6a2180c7128ecaf1a8ccf2e0b08788fda9493",
           "decoded_sha256": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b",
           "size_bytes": 919,
@@ -2926,7 +2926,7 @@
       "source_boundary_max_error": 1.1879386363489175e-14,
       "maps": {
         "base_color": {
-          "path": "assets/render/starter/materials/exports/SURF-027/base_color.png",
+          "path": "crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png",
           "sha256": "326be0488f641a4e8bcdaa7b8d9563d6edd63a9d145462b60e7dd50c2266d3db",
           "decoded_sha256": "bd1d8e43ad9a6253a52d252cfccd73c49b9fe14a959f6abd0f1a21fe53b5d25c",
           "size_bytes": 136447,
