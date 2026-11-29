@@ -120,15 +120,28 @@ foreach ($case in $cases) {
     } catch {
         $why = $_.Exception.Message
     } finally {
-        if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+        # The whole tree: an app that started a successor (a restart after a lost device) leaves it
+        # holding the output pipes, which would keep the reads below waiting for ever.
+        if (-not $p.HasExited) { $p.Kill($true); $p.WaitForExit() }
+        foreach ($left in @(Get-CimInstance Win32_Process -Filter "Name = 'solidcraft.exe'" -ErrorAction SilentlyContinue)) {
+            Stop-Process -Id $left.ProcessId -Force -ErrorAction SilentlyContinue
+            if ($ok) { $ok = $false; $why = 'a second app process was still running' }
+        }
     }
-    $err = $stderr.Result
+    $err = if ($stderr.Wait(30000)) { $stderr.Result } else { '(the app output never ended)' }
     Write-Host $err
     if ($ok -and -not $err.Contains($case.Expect)) { $ok = $false; $why = "stderr does not say '$($case.Expect)'" }
     $reports = @(Get-ChildItem -Recurse -Filter report.json $crashes -ErrorAction SilentlyContinue)
     if ($reports.Count -gt 0) {
         foreach ($r in $reports) { Get-Content $r.FullName | Write-Host }
         if ($ok) { $ok = $false; $why = 'a crash report was written' }
+    }
+    if (-not $ok) {
+        # The app's own log says more than its output (each graphics step it took).
+        foreach ($log in @(Get-ChildItem -Recurse -Filter *.log $local -ErrorAction SilentlyContinue)) {
+            Write-Host "--- $($log.FullName)"
+            Get-Content $log.FullName -Tail 80 | Write-Host
+        }
     }
     if ($ok) { Write-Host "PASS: $($case.Name)" } else { Write-Host "FAIL: $($case.Name): $why"; $failed += $case.Name }
 }

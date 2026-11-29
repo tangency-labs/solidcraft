@@ -9,11 +9,10 @@
 //! after [`SOFTWARE_AFTER`] losses in one session asks for the software renderer instead
 //! ([`after_loss`]), which doesn't depend on the graphics driver.
 //!
-//! The old device's objects are leaked, never dropped (a few megabytes, a few times a session at
-//! most), except the window surfaces: a window takes one swap chain at a time. On a lost NVIDIA
-//! device dropping a swap chain busy-waits in the driver and never returns (#9044), so they are
-//! dropped on a thread of their own and waited for [`SURFACE_RELEASE`]; when that runs out, the
-//! app closes and starts again as it did before.
+//! The old device and everything made on it, the window surfaces first (a window takes one swap
+//! chain at a time), are dropped on a thread of their own: on a lost NVIDIA device dropping a swap
+//! chain busy-waits in the driver and never returns (#9044). They are waited for
+//! [`SURFACE_RELEASE`]; when that runs out, the app closes and starts again as it did before.
 
 use std::sync::{Arc, Mutex};
 

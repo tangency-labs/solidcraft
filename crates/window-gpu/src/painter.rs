@@ -710,29 +710,31 @@ impl Painter {
     /// [`Self::set_window`] makes a new device (with `config` when given: the software
     /// renderer's), and the next paint gives it egui's textures again. The windows stay open.
     ///
-    /// The old device and what was made on it are leaked, never dropped. The surfaces have to go
-    /// (a window takes one swap chain at a time), but on a lost NVIDIA device dropping a swap
-    /// chain busy-waits in the driver and never returns (#9044): they are dropped on a thread of
-    /// their own, waited for [`crate::recovery::SURFACE_RELEASE`]. `false` when they were not
-    /// released in that time; no new surface can be made for those windows then.
+    /// The old device and what was made on it are dropped on a thread of their own: on a lost
+    /// NVIDIA device dropping a swap chain busy-waits in the driver and never returns (#9044).
+    /// They are waited for [`crate::recovery::SURFACE_RELEASE`]; `false` when they were not
+    /// released in that time, and no new surface can be made for those windows then.
     pub fn reset_device(&mut self, config: Option<WgpuConfiguration>) -> bool {
-        // What the app kept in the renderer (the 3D view's scene buffers, the blur) is dropped
-        // with the surfaces, off this thread; the device itself is leaked.
-        let resources = self.render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
-        std::mem::forget(self.render_state.take());
-        std::mem::forget(std::mem::take(&mut self.depth_texture_view));
-        std::mem::forget(std::mem::take(&mut self.msaa_texture_view));
-        std::mem::forget(self.screen_capture_state.take());
+        // Everything made on the lost device goes, off this thread: the surfaces first (a window
+        // takes one swap chain at a time, and a swap chain a leaked device still refers to keeps
+        // the window from getting a new one on Direct3D 12), then what was drawn with and the
+        // device itself. The app still holds clones of the old render state until it is handed
+        // the new one; those are only references to the device.
         let surfaces = std::mem::take(&mut self.surfaces);
-        let released = surfaces.is_empty() || {
-            let (done, finished) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("lost device surfaces".into()).spawn(move || {
-                drop(surfaces);
-                drop(resources);
-                let _ = done.send(());
-            });
-            spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok()
-        };
+        let views = (std::mem::take(&mut self.depth_texture_view), std::mem::take(&mut self.msaa_texture_view));
+        let capture = self.screen_capture_state.take();
+        let render_state = self.render_state.take();
+        let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
+            drop(surfaces);
+            drop(views);
+            drop(capture);
+            drop(resources);
+            drop(render_state);
+            let _ = done.send(());
+        });
+        let released = spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok();
         if let Some(config) = config {
             let instance = pollster::block_on(config.wgpu_setup.new_instance());
             std::mem::forget(std::mem::replace(&mut self.instance, instance));

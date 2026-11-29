@@ -824,6 +824,7 @@ impl App {
     pub(crate) fn device_recreated(&mut self, render_state: Option<&eframe::egui_wgpu::RenderState>) {
         let Some(rs) = render_state else {
             log::error!("graphics: no new device could be made; closing to start again");
+            solidcraft_engine::note!("SolidCraft graphics: no new device could be made; starting again");
             if let Some(lost) = self.recovery.lost.take() {
                 lost.lost.mark("no new device could be made");
                 self.gpu = Some(lost);
