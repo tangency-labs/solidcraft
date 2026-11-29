@@ -57,16 +57,51 @@
 //!   field is `σ` times today's (to the shift that closes a crossing's gap, which is not
 //!   scaled). Every `σ` in `(0, 3]` keeps the placement increasing for any network (Fritsch and
 //!   Carlson's square), so the field and the crossing curves always agree and no strength in
-//!   range is clamped or refused at a crossing. G2 uses the same `a` and `c`: the normal part of
-//!   the second derivative is `II(σ d, σ d) = σ² II(d, d)`, so the normal curvature
+//!   range is clamped or refused at a crossing; the one exception is a crossing curve between
+//!   exactly two conditioned curves both at 3, which stands still at its middle and is refused
+//!   ([`NetworkSurfaceRefusal::StrengthFolds`]). G2 uses the same `a` and `c`: the normal part
+//!   of the second derivative is `II(σ d, σ d) = σ² II(d, d)`, so the normal curvature
 //!   `II(d, d) / |d|²` across the curve is the face's at any `σ`. A crossing curve's normal
 //!   curvature `d₂·n / |d₁|²` is unchanged by its new speed where it lies in the face; where it
 //!   leans out of the face by `θ` (within 1°) its new acceleration along itself adds
-//!   `sin θ s'' / s'²`, which the G2 check sees. Where conditions sit both ways, the strength on
-//!   a u-curve scales `S_v` along it, which at a corner is the v-curve's end speed, and the
-//!   other way round: the twists the two fields ask for there differ by `(σ_u − σ_v) X` even
-//!   where the faces agree, and the Gregory-weighted residuals take that as they take faces
-//!   that bend differently. A strength of exactly 1 takes the path without it.
+//!   `sin θ s'' / s'²`. The G2 check therefore reads each crossing curve on its strength-1
+//!   placement ([`Placement::ders_at_one`]): the same curve, so what it accepts does not depend
+//!   on the strength, and at strength 1 it is the check as it was.
+//! - Where conditions sit both ways, each family's strength speeds the other family's
+//!   placements where they leave its curve: `σ_u` the v-curves at the u-curve, `σ_v` the
+//!   u-curves at the v-curve. The twist each field asks for at a corner (its derivative along
+//!   its own curve) is its strength times the derivative of the step to its neighbour, taken
+//!   along curves that the other family's strength speeds there: both twists scale by
+//!   `σ_u σ_v` (to the share of the corrections), not by one strength each. Between crossings
+//!   a field is `σ`
+//!   times its strength-1 value only where the other family's strength is 1: its natural part
+//!   is the step between curves of its own family, whose placements the other strength speeds
+//!   near the corners (at `[2, 2]` the field is 2.000 to 2.010 times strength 1's, its direction
+//!   off by up to 3e-3 rad). The Gregory-weighted residuals take what that leaves as they take
+//!   faces that bend differently. A strength of exactly 1 takes the path without it.
+//! - A strength above 1 can fold the surface (#24168 review). Across two curves with one
+//!   condition the section is `p + σ T v + (D − σ T) v²`. Its derivative along the step `D` is
+//!   `|D| (α + 2 (1 − α) v)` with `α = σ T·D / |D|²`, which reaches 0 at the neighbour when
+//!   `α = 2`: with `T` the natural tangent and the step square to the curve (`T` along the
+//!   face's outward direction, as long as the step, at the angle `φ` to it), at
+//!   `σ = 2 / cos φ`. Two conditions give the cubic Hermite of end slopes `α` and `β` (along
+//!   the step, in steps): it stops inside only past Fritsch and Carlson's square, which
+//!   `α, β ≤ 3` reach only at its corner `α = β = 3`. More curves give the operator's end
+//!   segment, a cubic through the inner curves as well. With crossing curves the surface is not
+//!   the operator: at each crossing it is the crossing curve, whose placement increases, and
+//!   between crossings the operator carries only the field's part that the crossings do not
+//!   (a Coons patch whose crossing lines run along the step does not fold at 3). So the check
+//!   ([`check_folds`]) reads the built surface: along each conditioned curve whose strength is
+//!   above 1, at the samples where the face's direction is checked
+//!   ([`NetworkSurfaceRefusal::TangentTurnsBack`]), the derivative across along the step on the
+//!   end segment, exactly per polynomial piece. A strength is refused where that derivative
+//!   comes within the field's fitting tolerance of 0 and strength 1 would not. The largest
+//!   strength that fits is found by scaling the strength's part of the section (the field's
+//!   residual over its crossings, through the operator: exact for a loft) by `λ` and its second
+//!   derivative by `λ²`. Strengths up to 1 are not checked: the strength's part of the section
+//!   is then at most strength 1's, which is the construction as it was, and in a loft of two
+//!   curves the natural tangent gives `α = (|D| D·b + (D·t)²) / |D|² ≤ 5/4` at strength 1 (the
+//!   largest of `x + 1 − x²` over `x = D·b / |D|`), so no strength below `8/5` folds it.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -174,10 +209,16 @@ const TANGENT_TOL: f64 = 0.0175;
 const CURVATURE_TOL: f64 = 0.02;
 /// The largest tangent strength ([`Condition::strength`]): the largest factor on a crossing
 /// curve's end speed that keeps its placement increasing for any network
-/// ([`MAX_END_FACTOR`], Fritsch and Carlson's square). Past it the largest strength that fits
-/// would depend on the slope beside the end, so a strength would build on one network and be
-/// refused on the next.
+/// ([`MAX_END_FACTOR`], Fritsch and Carlson's square), except a crossing curve between exactly
+/// two conditioned curves both at this strength, which stops at its middle and is refused. Past
+/// it the largest strength that fits would depend on the slope beside the end, so a strength
+/// would build on one network and be refused on the next. It bounds the placements only: the
+/// section across a conditioned curve can fold at a lower strength (`2 / cos φ` across two
+/// curves), which is checked per network ([`NetworkSurfaceRefusal::StrengthFolds`]).
 pub const MAX_STRENGTH: f64 = MAX_END_FACTOR;
+/// How many equal steps the checks of a cross-boundary field take along its curve
+/// ([`EndCondition::scale`], [`check_folds`]).
+const FIELD_STEPS: u32 = 32;
 /// The smallest tangent strength ([`Condition::strength`]). The construction holds for every
 /// strength above 0 (at 0 the crossing curves stand still at the face and the surface has no
 /// tangent there); this bound is a choice of how sharp a turn the edge may take. Across two
@@ -522,6 +563,10 @@ pub enum NetworkSurfaceRefusal {
         boundary: CurveId,
         /// The angle between its tangent and the face's tangent plane (degrees).
         degrees: f64,
+        /// The conditioned curve's tangent strength ([`Condition::strength`]). The slope error
+        /// is the lean times the crossing curve's speed there, which the strength scales: above
+        /// 1 a lean that builds at strength 1 can be refused.
+        strength: f64,
     },
     /// A crossing curve that turns back over the face of the conditioned curve.
     TurnsBack {
@@ -545,6 +590,19 @@ pub enum NetworkSurfaceRefusal {
     TangentTurnsBack {
         /// The conditioned curve.
         curve: CurveId,
+    },
+    /// A tangent strength above 1 that would fold the surface: across the conditioned curve the
+    /// surface would stop or turn back before it reaches the neighbouring curve
+    /// ([`check_folds`]), or a crossing curve would stop between two conditioned curves at
+    /// [`MAX_STRENGTH`] ([`Monotone::with_end_factors`]).
+    StrengthFolds {
+        /// The conditioned curve.
+        curve: CurveId,
+        /// The strength it was given.
+        strength: f64,
+        /// The least upper bound of the strengths that fit there, the others as given: every
+        /// strength below it builds, it does not.
+        largest: f64,
     },
     /// The face along the conditioned curve cannot be evaluated at `at`.
     FaceNotEvaluated {
@@ -1197,12 +1255,13 @@ struct Target<'f> {
 /// How a curve's tangent leans out of a conditioned face where it crosses it: the conditioned
 /// curve, the tangent's part along the face's normal (`|d1| sin θ`, per unit of the network
 /// parameter: the slope error of the curve's fit there, which takes the face's tangent as end
-/// derivative) and the angle `θ` (degrees).
+/// derivative), the angle `θ` (degrees) and the conditioned curve's tangent strength.
 #[derive(Clone, Copy, Debug)]
 struct Lean {
     boundary: CurveId,
     slope: f64,
     degrees: f64,
+    strength: f64,
 }
 
 /// The worst fit so far: how far past its tolerance, what, how far off, the joint to name, and
@@ -1364,6 +1423,7 @@ fn fit_direction(
                         curve,
                         boundary: l.boundary,
                         degrees: l.degrees,
+                        strength: l.strength,
                     });
                 }
                 // A joint is named only when it turns: pieces that meet tangent are no corner.
@@ -1408,6 +1468,9 @@ fn lerp_between<T: Linear>(xs: &[f64], values: &[T], x: f64) -> T {
 /// `x`, and the shift that puts it through the crossing points exactly.
 struct Placement {
     map: Monotone,
+    /// The map at strength 1 where an end of `map` is scaled by a tangent strength
+    /// ([`Placement::ders_at_one`]).
+    at_one: Option<Monotone>,
     /// The network parameters of the crossings and each crossing's shift.
     at: Vec<f64>,
     shift: Vec<Vec3>,
@@ -1435,7 +1498,18 @@ impl Placement {
 
     /// The first two derivatives by the network parameter at `x`.
     fn ders(&self, track: &mut Track, x: f64) -> Step<(Vec3, Vec3)> {
-        let [s, ds, dds] = self.map.eval(x);
+        self.ders_on(&self.map, track, x)
+    }
+
+    /// [`Placement::ders`] on the placement at strength 1: the same curve, run at the speed it
+    /// has where no tangent strength scales its ends. The G2 check reads the curve here
+    /// ([`end_conditions`]), so that what it accepts does not depend on the strength.
+    fn ders_at_one(&self, track: &mut Track, x: f64) -> Step<(Vec3, Vec3)> {
+        self.ders_on(self.at_one.as_ref().unwrap_or(&self.map), track, x)
+    }
+
+    fn ders_on(&self, map: &Monotone, track: &mut Track, x: f64) -> Step<(Vec3, Vec3)> {
+        let [s, ds, dds] = map.eval(x);
         let (p1, p2) = track.ders(s)?;
         // The shift is linear between crossings: its slope on the span at x.
         let slope = match self.at.len() {
@@ -1478,19 +1552,31 @@ fn placement(
         nodes.iter().map(|n| n.0).collect(),
         nodes.iter().map(|n| n.1).collect(),
     );
-    let map = if ends == [1.0, 1.0] {
-        Monotone::new(xs, ys)
+    let curve = track.id;
+    let out_of_order = move |_: SolidError| {
+        Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve })
+    };
+    let (map, at_one) = if ends == [1.0, 1.0] {
+        (Monotone::new(xs, ys).map_err(out_of_order)?, None)
     } else {
-        Monotone::with_end_factors(xs, ys, ends)
-    }
-    .map_err(|_| Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve: track.id }))?;
+        let one = Monotone::new(xs.clone(), ys.clone()).map_err(out_of_order)?;
+        (
+            Monotone::with_end_factors(xs, ys, ends).map_err(out_of_order)?,
+            Some(one),
+        )
+    };
     let mut at = Vec::new();
     let mut shift = Vec::new();
     for &(x, s, q) in crossings {
         at.push(x);
         shift.push(q - track.point(s)?);
     }
-    Ok(Placement { map, at, shift })
+    Ok(Placement {
+        map,
+        at_one,
+        at,
+        shift,
+    })
 }
 
 /// The frame of the face along conditioned curve `e`, with the tangent and outward directions
@@ -1867,6 +1953,20 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         ]
     };
     let (ends_u, ends_v) = (ends_on(&vs), ends_on(&us));
+    // The one placement a strength in range stops ([`Monotone::with_end_factors`]): a curve
+    // between exactly two conditioned curves, both at the largest strength, stands still at
+    // its middle, and the surface along it is singular there.
+    for (ends, ts, n, crossed) in [(ends_v, &us, nu, nv), (ends_u, &vs, nv, nu)] {
+        if n == 2 && crossed >= 1 && ends.iter().all(|f| *f >= MAX_STRENGTH) {
+            if let Some(t) = ts.first() {
+                return refuse(NetworkSurfaceRefusal::StrengthFolds {
+                    curve: t.id,
+                    strength: t.strength(),
+                    largest: MAX_STRENGTH,
+                });
+            }
+        }
+    }
     let mut up = Vec::new();
     for (i, t) in us.iter_mut().enumerate() {
         let cross: Vec<(f64, f64, Vec3)> = (0..nv)
@@ -1972,8 +2072,10 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             }
         }
     }
-    // The fitting tolerance of each field (first cross derivative): 1e-4 of its size.
+    // The fitting tolerance of each field (first cross derivative): 1e-4 of its size; and per
+    // conditioned end of each family, for the fold check.
     let mut field_tols: Vec<f64> = Vec::new();
+    let (mut tol_u, mut tol_v) = ([0.0f64; 2], [0.0f64; 2]);
     // How each curve leans out of the faces of the conditioned curves it crosses, at its ends.
     let (u_ids, v_ids): (Vec<CurveId>, Vec<CurveId>) = (
         us.iter().map(|t| t.id).collect(),
@@ -1987,6 +2089,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 boundary: *ids.get(c.curve)?,
                 slope,
                 degrees,
+                strength: c.strength,
             })
         })
     };
@@ -2048,6 +2151,9 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 let tolerance = scale.get(order - 1).copied().unwrap_or(1e-9) * 1e-4;
                 if order == 1 {
                     field_tols.push(tolerance);
+                    if let Some(slot) = tol_u.get_mut(cond.end) {
+                        *slot = tolerance;
+                    }
                 }
                 targets.push(Target {
                     what: Fitted::CrossTangent(cid),
@@ -2090,11 +2196,40 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             }
         }
     }
+    // The u-conditions whose strength is above 1, for the fold check on the built surface.
+    let mut folds: Vec<FoldCheck> = Vec::new();
+    for cond in ends.iter().flatten() {
+        let fields: Vec<usize> = (1..=cond.order.min(2))
+            .filter_map(|o| der_index.get(cond.end)?.get(o - 1).copied().flatten())
+            .collect();
+        let check = fold_check(
+            cond,
+            &mut us,
+            &vbar,
+            &across_v,
+            &u_space,
+            &fields,
+            &u_ctrl,
+            plain_u.as_ref(),
+            |j, order| {
+                cross_ders
+                    .get(j)
+                    .and_then(|cd| cd.get(cond.end))
+                    .and_then(|e| e.get(order - 1))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)
+            },
+            tol_u.get(cond.end).copied().unwrap_or(0.0),
+            true,
+        )?;
+        folds.extend(check);
+    }
     let nu_ctrl = u_space.count();
     let v_op_space = across_v.space().clone();
     let Some(across_u) = across_u else {
         // Curves in one direction only: the skinned surface.
         let pu = skinned(&across_v, &u_ctrl, &der_index, &[None, None], nu_ctrl)?;
+        check_folds(&u_space, &v_op_space, &pu, &folds)?;
         return surface(&u_space, &v_op_space, &pu);
     };
 
@@ -2148,6 +2283,9 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             let av = plain_v.as_ref();
             let tolerance = scale.first().copied().unwrap_or(1e-9) * 1e-4;
             field_tols.push(tolerance);
+            if let Some(slot) = tol_v.get_mut(cond.end) {
+                *slot = tolerance;
+            }
             targets.push(Target {
                 what: Fitted::CrossTangent(cid),
                 value: Box::new(move |t| {
@@ -2168,6 +2306,29 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         if let Some(slot) = der_index_v.get_mut(cond.end) {
             *slot = Some(nv + k);
         }
+    }
+    for cond in ends_v.iter().flatten() {
+        let fields: Vec<usize> = der_index_v.get(cond.end).copied().flatten().into_iter().collect();
+        let check = fold_check(
+            cond,
+            &mut vs,
+            &ubar,
+            &across_u,
+            &v_space,
+            &fields,
+            &v_ctrl,
+            plain_v.as_ref(),
+            |i, _| {
+                cross_ders_v
+                    .get(i)
+                    .and_then(|cd| cd.get(cond.end))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)
+            },
+            tol_v.get(cond.end).copied().unwrap_or(0.0),
+            false,
+        )?;
+        folds.extend(check);
     }
     // The twist at each corner where conditioned curves of both directions meet
     // (`twist[eu][ev]`, #23840): the mean of the two fitted fields' derivatives there, exact from
@@ -2351,6 +2512,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         net.push(col);
     }
     if !both {
+        check_folds(&u_space, &v_space, &net, &folds)?;
         return surface(&u_space, &v_space, &net);
     }
 
@@ -2455,7 +2617,76 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             *p += *w;
         }
     }
+    check_folds(&fu, &fv, &net, &folds)?;
     surface(&fu, &fv, &net)
+}
+
+/// The fold check of a conditioned end of the curves `ts` (at `own` across them), when its
+/// strength is above 1 and it has a neighbour ([`check_folds`]): `across` is the operator
+/// across `ts`, `fields` the indices in `ctrl` (over `space`) of its fitted first and second
+/// derivative fields, `plain` the operator along the curve through the crossings, and
+/// `crossing(j, order)` the field's value at crossing `j`.
+#[allow(clippy::too_many_arguments)]
+fn fold_check(
+    cond: &EndCondition,
+    ts: &mut [Track],
+    own: &[f64],
+    across: &Across,
+    space: &Space,
+    fields: &[usize],
+    ctrl: &[Vec<Vec3>],
+    plain: Option<&Across>,
+    crossing: impl Fn(usize, usize) -> Vec3,
+    tol: f64,
+    along_u: bool,
+) -> Step<Option<FoldCheck>> {
+    let Some((k, _)) = cond.neighbour else {
+        return Ok(None);
+    };
+    if cond.strength <= 1.0 {
+        return Ok(None);
+    }
+    let (a, b) = (param(own, cond.curve)?, param(own, k)?);
+    let mut beta = [None, None];
+    let mut residual = [None, None];
+    for (o, &f) in fields.iter().enumerate() {
+        let order = o + 1;
+        let datum = Datum::Der {
+            end: cond.end,
+            order,
+        };
+        if let Some(slot) = beta.get_mut(o) {
+            *slot = Some(across.fit(|d| Ok(if d == datum { 1.0 } else { 0.0 }))?);
+        }
+        let field = ctrl.get(f).ok_or_else(|| internal("a fitted field"))?;
+        let res: Vec<Vec3> = match plain {
+            Some(p) => {
+                let c = p.fit(|d| {
+                    Ok(match d {
+                        Datum::Curve(j) => crossing(j, order),
+                        _ => Vec3::ZERO,
+                    })
+                })?;
+                let carried = embed(p.space(), &c, space)?;
+                field.iter().zip(&carried).map(|(f, c)| *f - *c).collect()
+            }
+            None => field.clone(),
+        };
+        if let Some(slot) = residual.get_mut(o) {
+            *slot = Some((space.clone(), res));
+        }
+    }
+    Ok(Some(FoldCheck {
+        curve: track(ts, cond.curve)?.id,
+        strength: cond.strength,
+        along_u,
+        end: cond.end,
+        segment: [a.min(b), a.max(b)],
+        op: across.space().clone(),
+        beta,
+        residual,
+        tol,
+    }))
 }
 
 /// `P_u`: across v, column by column of the `count` u-direction control points. A field's data
@@ -2564,7 +2795,9 @@ fn end_conditions(
             if order >= 2 {
                 let tproj = frame.b * a + frame.t * c;
                 let want = frame.second(a, c) / tproj.length_squared();
-                let got = d2.dot(frame.n) / d1.length_squared();
+                // the curve read on its strength-1 placement (the same at strength 1)
+                let (e1, e2) = place.ders_at_one(vt, param(own, i)?)?;
+                let got = e2.dot(frame.n) / e1.length_squared();
                 let scale = want.abs().max(1.0 / size.max(1e-9));
                 if (got - want).abs() > CURVATURE_TOL * scale {
                     return refuse(NetworkSurfaceRefusal::CurvatureOff {
@@ -3159,8 +3392,8 @@ impl EndCondition {
         across_u: Option<&Across>,
     ) -> Step<[f64; 2]> {
         let mut big = [0.0f64; 2];
-        for k in 0..=32 {
-            let x = f64::from(k) / 32.0;
+        for k in 0..=FIELD_STEPS {
+            let x = f64::from(k) / f64::from(FIELD_STEPS);
             let (d1, d2, frame) = self.derivatives_framed(us, up, across_u, x)?;
             let out = d1.dot(frame.b) * if self.end == 0 { 1.0 } else { -1.0 };
             if !gt(out, 0.0) {
@@ -3202,6 +3435,204 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
         b,
         form: f.form,
     })
+}
+
+/// A conditioned end whose tangent strength is above 1, checked on the built surface for a
+/// fold ([`check_folds`]).
+struct FoldCheck {
+    curve: CurveId,
+    strength: f64,
+    /// The conditioned curve runs along u and the sections across it along v; else the other
+    /// way round.
+    along_u: bool,
+    end: usize,
+    /// The end segment across, increasing: the conditioned curve is at its first parameter at
+    /// end 0, at its last at end 1, and its neighbour at the other.
+    segment: [f64; 2],
+    /// The across operator's space and its basis for the field's first and second derivative.
+    op: Space,
+    beta: [Option<Vec<f64>>; 2],
+    /// The parts of the first and second derivative fields the strength scales, along the
+    /// conditioned curve: each field less its values at the crossings carried along by the
+    /// plain operator (all of it with no crossing curves).
+    residual: [Option<(Space, Vec<Vec3>)>; 2],
+    /// The field's fitting tolerance: a derivative across within it of 0 is 0 to the
+    /// construction.
+    tol: f64,
+}
+
+/// `Σ n_k ctrl[first + k]` for `n = (first, n_k)` as [`Space::basis`] returns it.
+fn weigh(ctrl: &[f64], n: &(usize, Vec<f64>)) -> f64 {
+    n.1.iter()
+        .enumerate()
+        .map(|(k, w)| w * ctrl.get(n.0 + k).copied().unwrap_or(0.0))
+        .sum()
+}
+
+/// A tangent strength above 1 that folds the built surface (`net` over `su × sv`) is refused
+/// ([`NetworkSurfaceRefusal::StrengthFolds`]), naming the curve and the largest strength that
+/// fits there. See the module documentation for the derivation.
+///
+/// Along each checked curve, at [`FIELD_STEPS`] equal steps, the section across the curve has
+/// the derivative `f(t) = S_t·D̂` along the step `D` between the curve and its neighbour. On
+/// each polynomial piece of the end segment (between the knots of the surface's and the
+/// operator's spaces, both at most cubic) `f` is at most quadratic, so its least value is at a
+/// piece's end or where `f'` changes sign, from `f` and `f'` at the piece's ends: exact, no
+/// sampling across. At the conditioned curve itself `f` is the field's part along the step,
+/// whose sign the strength does not change, so it counts only when it is negative (a field
+/// square to the step, beside a wall, gives 0 there). A section folds where `f` comes within
+/// the field's tolerance of 0. Strength `λσ` is modelled by adding `(λ − 1) β₁' r₁ + (λ² − 1)
+/// β₂' r₂`, with `β` the operator's bases for the field's derivatives and `r` the field's
+/// residual over its crossings (exact for a loft of G1 curves, where it is the whole section's
+/// strength part). A sample refuses when the requested strength folds and the model at
+/// strength 1 (`λ = 1/σ`) does not: a fold strength 1 has too is not the strength's.
+fn check_folds(su: &Space, sv: &Space, net: &[Vec<Vec3>], checks: &[FoldCheck]) -> Step<()> {
+    for ch in checks {
+        let mut largest = f64::INFINITY;
+        for k in 0..=FIELD_STEPS {
+            let x = f64::from(k) / f64::from(FIELD_STEPS);
+            if let Some(l) = fold_at(su, sv, net, ch, x)? {
+                largest = largest.min(l);
+            }
+        }
+        if largest.is_finite() {
+            return refuse(NetworkSurfaceRefusal::StrengthFolds {
+                curve: ch.curve,
+                strength: ch.strength,
+                largest,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// [`check_folds`] at `x` along the curve: the least upper bound of the strengths that fit
+/// there, when the requested one folds the section and strength 1 does not.
+fn fold_at(
+    su: &Space,
+    sv: &Space,
+    net: &[Vec<Vec3>],
+    ch: &FoldCheck,
+    x: f64,
+) -> Step<Option<f64>> {
+    let across = if ch.along_u { sv } else { su };
+    if across.degree() > 3 || ch.op.degree() > 3 {
+        return Err(internal("a section above cubic"));
+    }
+    let along = if ch.along_u {
+        su.basis(x, 0)?
+    } else {
+        sv.basis(x, 0)?
+    };
+    let at = |c: &(usize, Vec<f64>)| {
+        if ch.along_u {
+            contract(net, &along, c)
+        } else {
+            contract(net, c, &along)
+        }
+    };
+    let [lo, hi] = ch.segment;
+    let step = at(&across.basis(hi, 0)?) - at(&across.basis(lo, 0)?);
+    let Some(dir) = unit(step) else {
+        return Ok(None);
+    };
+    let mut r = [0.0; 2];
+    for (slot, res) in r.iter_mut().zip(&ch.residual) {
+        if let Some((space, ctrl)) = res {
+            *slot = space.eval(ctrl, x, 0)?.dot(dir);
+        }
+    }
+    let mut breaks = vec![lo, hi];
+    breaks.extend(
+        across
+            .knots()
+            .iter()
+            .chain(ch.op.knots())
+            .copied()
+            .filter(|k| *k > lo && *k < hi),
+    );
+    let breaks = sorted_breaks(breaks);
+    // Per piece and term (the surface; the strength's first and second derivative parts):
+    // [f(l), f'(l), f(r), f'(r)], each side from inside the piece.
+    let mut pieces: Vec<[[f64; 4]; 3]> = Vec::new();
+    for w in breaks.windows(2) {
+        let [l, rr] = [w.first().copied().unwrap_or(lo), w.last().copied().unwrap_or(hi)];
+        let mut terms = [[0.0; 4]; 3];
+        for (slot, (t, der, left)) in [(l, 1, false), (l, 2, false), (rr, 1, true), (rr, 2, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = if left {
+                across.basis_left(t, der)?
+            } else {
+                across.basis(t, der)?
+            };
+            if let Some(v) = terms.get_mut(0).and_then(|row| row.get_mut(slot)) {
+                *v = at(&b).dot(dir);
+            }
+            let ob = if left {
+                ch.op.basis_left(t, der)?
+            } else {
+                ch.op.basis(t, der)?
+            };
+            for (k, beta) in ch.beta.iter().enumerate() {
+                if let (Some(beta), Some(v)) =
+                    (beta, terms.get_mut(k + 1).and_then(|row| row.get_mut(slot)))
+                {
+                    *v = weigh(beta, &ob) * r.get(k).copied().unwrap_or(0.0);
+                }
+            }
+        }
+        pieces.push(terms);
+    }
+    let fits = |lambda: f64| -> bool {
+        let (a1, a2) = (lambda - 1.0, lambda * lambda - 1.0);
+        let model = |p: &[[f64; 4]; 3]| -> [f64; 4] {
+            let [s, f1, f2] = p;
+            [0, 1, 2, 3].map(|i| {
+                s.get(i).copied().unwrap_or(0.0)
+                    + a1 * f1.get(i).copied().unwrap_or(0.0)
+                    + a2 * f2.get(i).copied().unwrap_or(0.0)
+            })
+        };
+        let mut least = f64::INFINITY;
+        let mut at_curve = 0.0;
+        let n = pieces.len();
+        for (k, p) in pieces.iter().enumerate() {
+            let [fl, dl, fr, dr] = model(p);
+            // the end away from the conditioned curve; the curve's own end apart
+            least = least.min(if ch.end == 0 { fr } else { fl });
+            if ch.end == 0 && k == 0 {
+                at_curve = fl;
+            }
+            if ch.end == 1 && k + 1 == n {
+                at_curve = fr;
+            }
+            if dl < 0.0 && dr > 0.0 {
+                // f' runs linearly from dl to dr: f is least where it is 0
+                let (l, rr) = (
+                    breaks.get(k).copied().unwrap_or(lo),
+                    breaks.get(k + 1).copied().unwrap_or(hi),
+                );
+                let t = (rr - l) * dl / (dl - dr);
+                least = least.min(fl + dl * t / 2.0);
+            }
+        }
+        least > ch.tol && at_curve > -ch.tol
+    };
+    if fits(1.0) || !fits(1.0 / ch.strength) {
+        return Ok(None);
+    }
+    let (mut good, mut bad) = (1.0 / ch.strength, 1.0);
+    for _ in 0..60 {
+        let mid = (good + bad) / 2.0;
+        if fits(mid) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Ok(Some(ch.strength * bad))
 }
 
 /// `true` when `xs` increase strictly, `false` when they decrease strictly, `None` otherwise.
@@ -4094,6 +4525,14 @@ mod tests {
     /// field is constant along the straight edge, in the fitting space, and the crossing
     /// curves' end derivatives are the fits' end conditions, so the curvature is the face's to
     /// rounding (1e-6 of 1/r).
+    ///
+    /// The loft folds at 2 (#24168 review): its section is the cubic with the edge's value,
+    /// tangent and second derivative and the far line's value. Along the step `D = (0, −7, 12)`,
+    /// in steps, its slope at the edge is `α = 12 σ / √193` and its second derivative `κ =
+    /// 0.7 σ²` (the face's `σ² |D|² / r` toward the axis, against `D`), so its slope at the far
+    /// line is `3 − 2α − κ/2`: 0 at `σ = 1.3612`. The loft is built at 0.5 and 1.3 and refused at
+    /// 2 with that largest value (less the tolerance); the Coons patch, whose crossing arcs hold
+    /// the sections, builds at 2.
     #[test]
     fn g2_with_a_tangent_strength_keeps_the_face_curvature() {
         let r = 10.0;
@@ -4116,11 +4555,13 @@ mod tests {
             })
         };
         let (sn, cs) = det::sin_cos(1.2);
-        for sigma in [0.5, 2.0] {
-            let loft = built(
-                vec![edge(sigma), line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0))],
-                vec![],
-            );
+        let a1 = 12.0 / 193.0_f64.sqrt();
+        let fold = (-2.0 * a1 + (4.0 * a1 * a1 + 4.2).sqrt()) / 0.7;
+        let far = || line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0));
+        let (_, largest) = folds(refused(vec![edge(2.0), far()], vec![]), u_id(0));
+        eprintln!("G2 loft, σ = 2: the largest that fits {largest} (bound {fold})");
+        assert!(largest < fold && largest > fold - 2e-3, "{largest} vs {fold}");
+        for sigma in [0.5, 1.3, 2.0] {
             let coons = built(
                 vec![
                     edge(sigma),
@@ -4128,7 +4569,11 @@ mod tests {
                 ],
                 vec![arc(0.0), arc(10.0)],
             );
-            for (name, s) in [("loft", &loft), ("coons", &coons)] {
+            let mut made = vec![("coons", coons)];
+            if sigma < fold {
+                made.push(("loft", built(vec![edge(sigma), far()], vec![])));
+            }
+            for (name, s) in made.iter().map(|(n, s)| (*n, s)) {
                 let (du, dv) = domain(s);
                 let mut worst = 0.0f64;
                 for k in 0..=8 {
@@ -4297,8 +4742,14 @@ mod tests {
                 "{sigma}: {r:?}"
             );
         }
+        // The bounds build where the section fits them: the far line at (y, z) = (10, 20),
+        // where `α = σ 10 / √500` stays below 2 up to 3 (at (10, 5) it is `3 · 10 / √125 =
+        // 2.68`, a fold, [`a_strength_on_the_far_curve`]).
         for sigma in [MIN_STRENGTH, MAX_STRENGTH] {
-            built(vec![edge(sigma), far()], vec![]);
+            built(
+                vec![edge(sigma), line(v(0.0, 10.0, 20.0), v(10.0, 10.0, 20.0))],
+                vec![],
+            );
         }
     }
 
@@ -5291,7 +5742,7 @@ mod tests {
         let (us, vs, _) = net(0.5);
         let r = refused(us, vs);
         assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees }
+            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, .. }
                 if curve == u_id(0) && boundary == v_id(0) && (degrees - 0.5).abs() < 1e-6),
             "{r:?}"
         );
@@ -5336,8 +5787,9 @@ mod tests {
         let (us, vs) = net(0.5, 0.0);
         let r = refused(us, vs);
         assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees }
-                if curve == v_id(0) && boundary == u_id(0) && (degrees - 0.5).abs() < 1e-3),
+            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, strength }
+                if curve == v_id(0) && boundary == u_id(0) && (degrees - 0.5).abs() < 1e-3
+                    && strength == 1.0),
             "{r:?}"
         );
         let (us, vs) = net(0.0, 6.0);
@@ -5447,5 +5899,382 @@ mod tests {
             },
         );
         assert!(bad_tol.is_err());
+    }
+
+    /// The G2 check does not depend on the tangent strength (#24168 review). A Coons patch whose
+    /// crossing curves are straight lines leaning `θ` out of the plane z = 0, at a G2 edge on that
+    /// plane: their normal curvature is 0 and so is the plane's, so the network builds at
+    /// strength 1. At strength `σ` their placement's end slope is `σ` secants and its second
+    /// derivative at the end is `4 (1 − σ)` secants per unit, so the curve's acceleration along
+    /// itself is no longer 0, and its part along the plane's normal, `sin θ s'' / s'²` per
+    /// length, read as normal curvature, reached `4 sin θ (1 − σ) / (σ² L)`: 0.0063 per mm at
+    /// θ = 0.01°, σ = 0.1, past the check's 0.02 / 14.2 mm. The check reads the curve on its
+    /// strength-1 placement, so every lean that builds at strength 1 builds at every strength.
+    #[test]
+    fn the_g2_check_does_not_depend_on_the_strength() {
+        for theta in [0.01, 0.05, 0.1] {
+            let h = 10.0 * det::tan(f64::to_radians(theta));
+            for sigma in [1.0, 0.5, 0.25, 0.1] {
+                let edge = strong(
+                    NetworkCurve {
+                        curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                        condition: Some(Condition::new(
+                            Continuity::G2,
+                            Box::new(Plane) as Box<dyn CrossFace>,
+                        )),
+                    },
+                    sigma,
+                );
+                let r = network_surface(
+                    vec![edge, line(v(0.0, 10.0, h), v(10.0, 10.0, h))],
+                    vec![
+                        line(v(0.0, 0.0, 0.0), v(0.0, 10.0, h)),
+                        line(v(10.0, 0.0, 0.0), v(10.0, 10.0, h)),
+                    ],
+                    TOL,
+                )
+                .unwrap();
+                assert!(r.is_ok(), "θ = {theta}°, σ = {sigma}: {r:?}");
+            }
+        }
+    }
+
+    /// A G1 edge on the plane z = 0 at `y` (the face on the side away from `toward`, outward
+    /// toward it along y), at the tangent strength `strength` (#24168).
+    fn plane_edge<'a>(y: f64, toward: f64, strength: f64) -> NetworkCurve<'a> {
+        let out = if toward > y { 1.0 } else { -1.0 };
+        strong(
+            NetworkCurve {
+                curve: Box::new(F(move |t: f64| v(10.0 * t, y, 0.0))),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(Given(move |_: Vec3| FaceFrame {
+                        normal: v(0.0, 0.0, 1.0),
+                        outward: v(0.0, out, 0.0),
+                        form: [0.0; 3],
+                    })) as Box<dyn CrossFace>,
+                )),
+            },
+            strength,
+        )
+    }
+
+    /// The least of `S_v·D̂` over a grid (21 along, 801 across), `D` the step from `v = 0` to
+    /// `v = 1` at each `u`, from the surface's exact derivatives.
+    fn least_along_step(s: &Surface) -> f64 {
+        let (du, dv) = domain(s);
+        let mut least = f64::INFINITY;
+        for i in 0..=20 {
+            let u = du[0] + (du[1] - du[0]) * f64::from(i) / 20.0;
+            let step = unit(eval(s, u, dv[1]) - eval(s, u, dv[0])).unwrap();
+            for j in 0..=800 {
+                let w = dv[0] + (dv[1] - dv[0]) * f64::from(j) / 800.0;
+                least = least.min(partials_v(s, u, w).1.dot(step));
+            }
+        }
+        least
+    }
+
+    /// The strength and the largest that fits of a fold refusal on `curve`.
+    fn folds(r: NetworkSurfaceRefusal, curve: CurveId) -> (f64, f64) {
+        match r {
+            NetworkSurfaceRefusal::StrengthFolds {
+                curve: c,
+                strength,
+                largest,
+            } if c == curve => (strength, largest),
+            other => panic!("not a fold of {curve:?}: {other:?}"),
+        }
+    }
+
+    /// A strength that would fold a loft is refused (#24168 review). The edge on the plane
+    /// z = 0 at y = 0 and the far line at y = 10 in that plane: the natural tangent is the step
+    /// `D = (0, 10, 0)` itself, so the section is `y(v) = 10 (σ v + (1 − σ) v²)` with
+    /// `y'(v) = 10 (σ + 2 (1 − σ) v)`, least at the far line, `10 (2 − σ)`. At 1.9 it is 1:
+    /// the loft builds and `S_v·D̂` is at least 1 (lines and a constant field are exact in the
+    /// fit: to 1e-6). At 2 it is 0 (the far edge singular) and at 3 it is −10 (the surface
+    /// runs 1.25 mm past the line and back): both are refused, and the largest strength that
+    /// fits is 2, less the field's tolerance (1e-4 of `σ |D|` in `y'`, so within 2e-3 below 2).
+    #[test]
+    fn a_strength_that_would_fold_a_loft_is_refused() {
+        let loft = |sigma: f64| {
+            (
+                vec![
+                    plane_edge(0.0, 10.0, sigma),
+                    line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+                ],
+                vec![],
+            )
+        };
+        let (us, vs) = loft(1.9);
+        let least = least_along_step(&built(us, vs));
+        eprintln!("σ = 1.9: S_v·D̂ at least {least}");
+        assert!((least - 1.0).abs() < 1e-6, "{least}");
+        for sigma in [2.0, 3.0] {
+            let (us, vs) = loft(sigma);
+            let (strength, largest) = folds(refused(us, vs), u_id(0));
+            eprintln!("σ = {sigma}: refused, the largest that fits {largest}");
+            assert!(strength == sigma && largest < 2.0 && largest > 2.0 - 2e-3, "{largest}");
+        }
+    }
+
+    /// The largest strength follows the angle between the face and the step (#24168 review):
+    /// the far line 5° above the plane, at `(y, z) = (10, 10 tan 5°)`. The natural tangent is
+    /// `|D|` along +y, so `α = σ cos 5°` and the section reaches the far line at a standstill at
+    /// `σ = 2 / cos 5° = 2.0076`: 2 builds, with `S_v·D̂ = |D| (2 − 2 cos 5°)` at least
+    /// (0.0767 mm per unit), and 2.1 is refused with that largest value (less the tolerance, as
+    /// in [`a_strength_that_would_fold_a_loft_is_refused`]).
+    #[test]
+    fn the_largest_strength_follows_the_angle_to_the_step() {
+        let h = 10.0 * det::tan(f64::to_radians(5.0));
+        let len = (100.0 + h * h).sqrt();
+        let cos = 10.0 / len;
+        let loft = |sigma: f64| {
+            (
+                vec![
+                    plane_edge(0.0, 10.0, sigma),
+                    line(v(0.0, 10.0, h), v(10.0, 10.0, h)),
+                ],
+                vec![],
+            )
+        };
+        let (us, vs) = loft(2.0);
+        let least = least_along_step(&built(us, vs));
+        let want = len * (2.0 - 2.0 * cos);
+        eprintln!("5°, σ = 2: S_v·D̂ at least {least} (want {want})");
+        assert!((least - want).abs() < 1e-6, "{least} vs {want}");
+        let (us, vs) = loft(2.1);
+        let (_, largest) = folds(refused(us, vs), u_id(0));
+        eprintln!("5°, σ = 2.1: the largest that fits {largest} (bound {})", 2.0 / cos);
+        assert!(largest < 2.0 / cos && largest > 2.0 / cos - 2e-3, "{largest}");
+    }
+
+    /// Two conditioned ends and three curves (#24168 review), all in the plane z = 0 with the
+    /// natural tangents along the steps. Both ends: the section is the cubic Hermite with end
+    /// slopes `σ₀` and `σ₁` steps, increasing for both in `[0, 3]` but `3` and `3`, where its
+    /// slope is `30 (1 − 2v)²`, 0 at the midline: refused, the largest strength that fits on
+    /// the first curve just below 3 with the other at 3; 3 with 2.9 builds. Three curves at
+    /// y = 0, 5, 10: the operator is the cubic through the three with slope `10 σ` at the edge,
+    /// `y(v) = 10 v + 20 (σ − 1) v (v − ½)(v − 1)`, whose slope `10 − 5 (σ − 1)` at the inner
+    /// curve (the end segment's other end) is 0 at 3: refused, largest just below 3; 2.9 builds
+    /// with the slope at least 0.5 mm per unit there.
+    #[test]
+    fn both_ends_and_three_curves_fold_at_three() {
+        let both = |a: f64, b: f64| {
+            vec![plane_edge(0.0, 10.0, a), plane_edge(10.0, 0.0, b)]
+        };
+        let (_, largest) = folds(refused(both(3.0, 3.0), vec![]), u_id(0));
+        eprintln!("both ends at 3: the largest that fits {largest}");
+        assert!(largest < 3.0 && largest > 3.0 - 3e-3, "{largest}");
+        let least = least_along_step(&built(both(3.0, 2.9), vec![]));
+        assert!(least > 0.0, "3 and 2.9: {least}");
+        let three = |sigma: f64| {
+            vec![
+                plane_edge(0.0, 10.0, sigma),
+                line(v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0)),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ]
+        };
+        let (_, largest) = folds(refused(three(3.0), vec![]), u_id(0));
+        eprintln!("three curves at 3: the largest that fits {largest}");
+        assert!(largest < 3.0 && largest > 3.0 - 3e-3, "{largest}");
+        let least = least_along_step(&built(three(2.9), vec![]));
+        eprintln!("three curves at 2.9: S_v·D̂ at least {least}");
+        assert!((least - 0.5).abs() < 1e-6, "{least}");
+    }
+
+    /// With crossing curves the surface is not the operator (#24168 review): a Coons patch
+    /// whose crossing lines run along the step, in the plane z = 0, at strength 3. The field is
+    /// constant, so between crossings the operator carries nothing the crossings do not, and
+    /// every section is the crossing lines' placement, the Hermite map of end slopes 3 and 1:
+    /// slope `10 (3 − 8v + 6v²)`, least `10/3` at `v = 2/3`. It builds. Two conditioned edges
+    /// at 3 put both ends of each crossing line's map at 3: it stands still at the middle
+    /// ([`Monotone::with_end_factors`]), refused naming the first edge, every strength below 3
+    /// fitting.
+    #[test]
+    fn crossing_curves_carry_the_section_past_the_operator() {
+        let sides = || {
+            vec![
+                line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0)),
+                line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)),
+            ]
+        };
+        let s = built(
+            vec![
+                plane_edge(0.0, 10.0, 3.0),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ],
+            sides(),
+        );
+        let least = least_along_step(&s);
+        eprintln!("coons at 3: S_v·D̂ at least {least} (want {})", 10.0 / 3.0);
+        assert!((least - 10.0 / 3.0).abs() < 1e-3, "{least}");
+        let r = refused(
+            vec![plane_edge(0.0, 10.0, 3.0), plane_edge(10.0, 0.0, 3.0)],
+            sides(),
+        );
+        assert_eq!(folds(r, u_id(0)), (3.0, MAX_STRENGTH));
+    }
+
+    /// A strength on the far curve (#24168 review): the near line at `(y, z) = (0, 5)` and the
+    /// G1 edge at y = 10 on the plane z = 0, its face beyond (outward −y). At the far end the
+    /// natural tangent runs into the face, `|D|` along +y with `D = (0, 10, −5)`, so `S_v` along
+    /// the edge is `σ √125` along +y, exact (lines and a constant field). Along the step
+    /// `α = σ 10 / √125`: 2 builds; 3 folds, refused naming the far curve, the largest that
+    /// fits `2 √125 / 10 = √5` (less the tolerance).
+    #[test]
+    fn a_strength_on_the_far_curve() {
+        let loft = |sigma: f64| {
+            vec![
+                line(v(0.0, 0.0, 5.0), v(10.0, 0.0, 5.0)),
+                plane_edge(10.0, 0.0, sigma),
+            ]
+        };
+        for sigma in [0.5, 2.0] {
+            let s = built(loft(sigma), vec![]);
+            let (du, dv) = domain(&s);
+            for k in 0..=10 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 10.0;
+                let d = partials_v(&s, u, dv[1]).1;
+                let want = v(0.0, sigma * 125.0_f64.sqrt(), 0.0);
+                assert!(d.distance(want) < 1e-9, "σ = {sigma}, u = {u}: {d:?}");
+            }
+        }
+        let (_, largest) = folds(refused(loft(3.0), vec![]), u_id(1));
+        eprintln!("far curve at 3: the largest that fits {largest}");
+        assert!(largest < 5.0_f64.sqrt() && largest > 5.0_f64.sqrt() - 2e-3, "{largest}");
+    }
+
+    /// One conditioned curve, crossed at the start of each crossing curve (#24168 review): the
+    /// edge on the plane z = 0, the crossing lines in that plane, one along +y and one leaning
+    /// 2 mm along x over its 10 mm (tangent to the face, so the field changes along the edge). With no
+    /// neighbouring curve the natural tangent is 0, so the field is the crossing lines'
+    /// derivatives carried along the edge, and each is `σ` times its strength-1 value (its
+    /// placement's end slope is `σ` secants): the field is `σ` times strength 1's, at the
+    /// crossings and between them (to 1e-9 of its size).
+    #[test]
+    fn a_strength_on_a_single_conditioned_curve() {
+        let net = |sigma: f64| {
+            built(
+                vec![plane_edge(0.0, 10.0, sigma)],
+                vec![
+                    line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0)),
+                    line(v(10.0, 0.0, 0.0), v(12.0, 10.0, 0.0)),
+                ],
+            )
+        };
+        let one = net(1.0);
+        let (du, dv) = domain(&one);
+        for sigma in [0.5, 2.0, 3.0] {
+            let s = net(sigma);
+            let mut worst = 0.0f64;
+            for k in 0..=20 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 20.0;
+                let (d, d1) = (partials_v(&s, u, dv[0]).1, partials_v(&one, u, dv[0]).1);
+                worst = worst.max(d.distance(d1 * sigma) / (sigma * d1.length()));
+            }
+            eprintln!("single curve, σ = {sigma}: off σ times strength 1's by {worst:e}");
+            assert!(worst < 1e-9, "σ = {sigma}: {worst:e}");
+        }
+    }
+
+    /// G2 with three nodes on each crossing curve and a strength (#24168 review): the cylinder
+    /// of radius 10 of [`g2_with_a_tangent_strength_keeps_the_face_curvature`], three u-curves
+    /// (the G2 edge, a line at 0.6 rad and the far line at 1.2 rad) and two arcs of the cylinder
+    /// through them. The strength changes only the end interval's slope of each arc's
+    /// placement. The arcs lie in the face, so their normal curvature is the face's at any speed,
+    /// and the surface's normal curvature across the edge is `−1/r` at strengths 0.75 and 1.25,
+    /// within 1e-6 relative (measured 5e-9).
+    ///
+    /// Further from 1 the arcs are not fitted (open, #24168 review): through three nodes the
+    /// placement's end interval has the end slope `σ` secants and the inner slope 1, so its
+    /// second derivative at the inner node is `4 (σ − 1)` per unit where the next interval's is
+    /// 0. The arc (12 mm) then jumps by `48 |σ − 1|` mm per unit² in its second derivative,
+    /// which a cubic spline with simple knots misses by about a jump times `h² / 8`: 1.15e-5 mm
+    /// at `|σ − 1| = 0.5` with 512 spans, past the 1e-5 mm tolerance.
+    #[test]
+    fn g2_with_three_nodes_and_a_strength() {
+        let r = 10.0;
+        let at = |a: f64, x: f64| {
+            let (sn, cs) = det::sin_cos(a);
+            v(x, r * cs, r * sn)
+        };
+        let arc = |x: f64| curve(move |t: f64| {
+            let (sn, cs) = det::sin_cos(1.2 * t);
+            v(x, r * cs, r * sn)
+        });
+        for sigma in [0.75, 1.25] {
+            let edge = strong(
+                NetworkCurve {
+                    curve: Box::new(F(move |t: f64| v(10.0 * t, r, 0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G2,
+                        Box::new(Cylinder(r)) as Box<dyn CrossFace>,
+                    )),
+                },
+                sigma,
+            );
+            let made = network_surface(
+                vec![
+                    edge,
+                    line(at(0.6, 0.0), at(0.6, 10.0)),
+                    line(at(1.2, 0.0), at(1.2, 10.0)),
+                ],
+                vec![arc(0.0), arc(10.0)],
+                TOL,
+            )
+            .unwrap();
+            let s = made.unwrap().nurb.as_ref().unwrap().clone();
+            let (du, dv) = domain(&s);
+            let mut worst = 0.0f64;
+            for k in 0..=8 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 8.0;
+                let (su, d1, d2) = partials_v(&s, u, dv[0]);
+                let n = unit(su.cross(d1)).unwrap();
+                worst = worst.max((d2.dot(n).abs() / d1.length_squared() - 1.0 / r).abs() * r);
+            }
+            eprintln!("G2, three nodes, σ = {sigma}: |κ − 1/r| r at most {worst:e}");
+            assert!(worst < 1e-6, "σ = {sigma}: {worst:e}");
+        }
+    }
+
+    /// A lean that builds at strength 1 can be refused above 1 (#24168 review): the slope error
+    /// of the leaning curve's fit is its speed at the crossing times `sin θ`, and the strength
+    /// scales that speed. The refusal carries the strength, so the message can offer lowering
+    /// it. [`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s network at 0.15°.
+    #[test]
+    fn a_lean_refused_above_strength_one_carries_the_strength() {
+        let net = |sigma: f64| {
+            let theta: f64 = 0.15;
+            let rise = 10.0 * det::tan(theta.to_radians());
+            let u0 = strong(
+                NetworkCurve {
+                    curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G1,
+                        Box::new(Plane) as Box<dyn CrossFace>,
+                    )),
+                },
+                sigma,
+            );
+            (
+                vec![u0, line(v(0.0, 10.0, rise), v(10.0, 10.0, 0.0))],
+                vec![
+                    curve(move |t: f64| v(0.0, 10.0 * t, rise * t)),
+                    line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)),
+                ],
+            )
+        };
+        for sigma in [0.5, 1.0] {
+            let (us, vs) = net(sigma);
+            built(us, vs);
+        }
+        let (us, vs) = net(2.0);
+        let r = refused(us, vs);
+        assert!(
+            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, strength, .. }
+                if curve == v_id(0) && boundary == u_id(0) && strength == 2.0),
+            "{r:?}"
+        );
     }
 }

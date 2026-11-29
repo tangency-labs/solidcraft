@@ -780,6 +780,17 @@ impl Monotone {
     /// at `β = 1`), so the largest factor would depend on the data. A factor of 0 stops the
     /// function at that end.
     ///
+    /// In `(0, 3]²` the slope is positive everywhere but at one corner. On an interval the slope
+    /// is `Δ q(t)` with `q(t) = α + (6 − 4α − 2β) t + 3 (α + β − 2) t²`. Where `α + β > 2` its
+    /// least value on `[0, 1]` is at `t* = (2α + β − 3) / (3 (α + β − 2))` when that lies inside,
+    /// and it is `α − (2α + β − 3)² / (3 (α + β − 2))`. Fritsch and Carlson's ellipse is where
+    /// that value is 0; it meets the square's sides `α = 3` and `β = 3` only at their ends: at
+    /// `α = 3` the value is `β (3 − β) / (3 (β + 1))`, 0 only for `β = 0` or `β = 3`. Factors are
+    /// above 0 and inner slopes are positive, so the one point left is `α = β = 3`, where
+    /// `q(t) = 3 (1 − 2t)²` touches 0 at the midpoint. An end next to an inner slope has
+    /// `β < 3`. So the function stops only between two ends that both have the factor
+    /// [`MAX_END_FACTOR`]: through two points.
+    ///
     /// # Errors
     ///
     /// As [`Monotone::new`]; [`NurbsFailure::Input`] for a factor that is not a number in
@@ -1132,10 +1143,12 @@ mod tests {
         (a - b).abs() < 1e-10
     }
 
-    /// End factors (#24168): each end slope is the factor times the end secant, the cubic stays
-    /// increasing for every factor in `(0, 3]` (Fritsch and Carlson's square, with the inner
-    /// slope below 3 secants), factor 1 is [`Monotone::new`] itself, and a factor out of range or
-    /// not a number is refused.
+    /// End factors (#24168): each end slope is the factor times the end secant, the slope stays
+    /// positive for every factor in `(0, 3]` (Fritsch and Carlson's square, with the inner slope
+    /// below 3 secants), factor 1 is [`Monotone::new`] itself, and a factor out of range or not
+    /// a number is refused. Through two points both ends are ends: the slope is positive for
+    /// any two factors in range but 3 and 3, where it is `3 (1 − 2t)²` secants, 0 at the
+    /// midpoint ([`Monotone::with_end_factors`]).
     #[test]
     fn monotone_end_factors_scale_the_end_slopes_and_keep_it_increasing() {
         // uneven data: a steep middle makes the slope beside each end large against its secant
@@ -1150,15 +1163,24 @@ mod tests {
                 }
                 for k in 0..=2000 {
                     let d = m.eval(f64::from(k) / 2000.0)[1];
-                    assert!(d >= 0.0, "factors {a}, {b}: slope {d} at {k}");
+                    assert!(d > 0.0, "factors {a}, {b}: slope {d} at {k}");
                 }
             }
-            // two points: both ends are ends, the square holds for any two factors in range
+            // two points: both ends are ends; positive but at the corner of the square
             let two = Monotone::with_end_factors(vec![0.0, 1.0], vec![0.0, 1.0], [a, 3.0]).unwrap();
-            assert!(
-                (0..=200).all(|k| two.eval(f64::from(k) / 200.0)[1] >= 0.0),
-                "{a}"
-            );
+            for k in 0..=200 {
+                let t = f64::from(k) / 200.0;
+                let d = two.eval(t)[1];
+                if a < 3.0 || k != 100 {
+                    assert!(d > 0.0, "{a}: slope {d} at {t}");
+                } else {
+                    assert!(d.abs() < 1e-12, "3 and 3: slope {d} at the midpoint");
+                }
+                if a == 3.0 {
+                    let want = 3.0 * (1.0 - 2.0 * t) * (1.0 - 2.0 * t);
+                    assert!((d - want).abs() < 1e-12, "3 and 3: {d} vs {want} at {t}");
+                }
+            }
         }
         let plain = Monotone::new(x.clone(), y.clone()).unwrap();
         assert_eq!(
