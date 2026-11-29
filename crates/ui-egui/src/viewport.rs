@@ -7352,6 +7352,12 @@ fn hidden_face_outline(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, fac
 }
 
 pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32) {
+    profile_fill_through(sc, app, sketch, index, fill, edge, false);
+}
+
+/// [`profile_fill`], or with `through` drawn over the model where a body hides it (an x-ray fill
+/// and an outline on top), for a profile picked through the model.
+fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32, through: bool) {
     let st = crate::open_meshing::shown_world(app);
     let Some(ss) = st.sketch(sketch) else { return };
     let Some(p) = ss.profiles.get(index) else { return };
@@ -7368,12 +7374,17 @@ pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index
     // In the translucent pass (after the grid and edges) so it covers them.
     let proj = display_proj(app);
     let display = crate::sketch_display::profile_region(app, sketch, index, &plane, &proj);
+    let normal = plane.normal().to_f32();
     for [a, b, c] in display.as_ref().as_ref().map_or_else(Vec::new, |region| crate::sketch_display::fill_triangles(region, &mut 65_536)) {
-        sc.trans_tri(w(a), [0.0; 3], col);
-        sc.trans_tri(w(b), [0.0; 3], col);
-        sc.trans_tri(w(c), [0.0; 3], col);
+        for q in [a, b, c] {
+            if through {
+                sc.xray_tri(w(q), normal, col);
+            } else {
+                sc.trans_tri(w(q), [0.0; 3], col);
+            }
+        }
     }
-    profile_outline(sc, app, &p.region, &plane, lift, edge, false);
+    profile_outline(sc, app, &p.region, &plane, lift, edge, through);
 }
 
 /// A profile's outline: its outer loop and its holes, `on_top` of everything else or not.
@@ -7636,6 +7647,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.hover_bodies.hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
+    crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
     app.preferences.browser_hover_shows_origin.hash(&mut h);
@@ -8457,6 +8469,10 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     {
         let fill = sc.color(c4(t.hover_profile));
         mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+    }
+    // So must a sketch profile Select Other lists behind a body (#24280).
+    if let Some((sketch, index)) = crate::select_other::hovered_profile(app) {
+        profile_fill_through(&mut sc, app, sketch, index, t.hover_profile, t.hover_profile_edge, true);
     }
     // Reference widgets follow zoom; the often much larger world-space feedback does not.
     let hover_sketch = app
