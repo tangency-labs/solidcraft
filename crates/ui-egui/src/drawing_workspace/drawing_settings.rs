@@ -88,10 +88,6 @@ impl Settings {
     }
 }
 
-fn tr(id: &str) -> &str {
-    solidcraft_ui_text::tr(id)
-}
-
 /// Whether the open window is still looking up its font's note: background work that
 /// `Harness::settle` waits for, as it waits for a file loading.
 pub(crate) fn looking(app: &SolveApp) -> bool {
@@ -118,7 +114,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let note = settings.note(ctx, &drawing.font);
     let mut change = None;
-    let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr("cmd.drawing_set")).show_body(ctx, |ui| {
+    let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).show_body(ctx, |ui| {
         change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
     });
     if let Some((key, value)) = change {
@@ -148,11 +144,11 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
 fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Option<&str>) -> Option<(&'static str, Value)> {
     let mut change = None;
     let projections = [(Projection::First, "ui.first_angle", "first"), (Projection::Third, "ui.third_angle", "third")];
-    if let Some(projection) = segments(ui, tr("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
+    if let Some(projection) = segments(ui, tr!("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
         change = Some(("projection", json!(projection)));
     }
 
-    let label = tr("ui.drawing_settings.line_group");
+    let label = tr!("ui.drawing_settings.line_group");
     let saved = serde_json::to_value(drawing.line_group).ok();
     let selected = LineGroup::NAMES.iter().position(|name| saved.as_ref().and_then(Value::as_str) == Some(*name));
     let current = selected.and_then(|index| LineGroup::NAMES.get(index)).map(|name| format!("{name} mm")).unwrap_or_default();
@@ -168,7 +164,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
         change = Some(("font", json!(font)));
     }
 
-    let label = tr("ui.drawing_settings.language");
+    let label = tr!("ui.drawing_settings.language");
     let tag = drawing.language.as_str();
     let locales = crate::i18n::LOCALES;
     let selected = locales.iter().position(|locale| locale.id == tag);
@@ -182,7 +178,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     }
     help(ui, label, "ui.drawing_settings.language_help");
 
-    let label = tr("ui.drawing_settings.updates");
+    let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];
     if let Some(updates) = segments(ui, label, "updates", drawing.updates, &updates) {
         change = Some(("updates", json!(updates)));
@@ -192,7 +188,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     }
 
     ui.separator();
-    ui_kit::text(ui, tr("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
+    ui_kit::text(ui, tr!("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
     change
 }
 
@@ -200,7 +196,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
 /// isn't the drawing's already. Each segment's handle is `drawing:drawing_settings:{key}:{suffix}`.
 fn segments<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, key: &str, current: T, choices: &[(T, &str, &str)]) -> Option<T> {
     let mut selected = choices.iter().position(|(value, _, _)| *value == current).unwrap_or(choices.len());
-    let labels: Vec<&str> = choices.iter().map(|(_, id, _)| tr(id)).collect();
+    let labels: Vec<&str> = choices.iter().map(|(_, id, _)| solidcraft_ui_text::tr_by_id(id)).collect();
     let targets: Vec<String> = choices.iter().map(|(_, _, suffix)| format!("drawing:drawing_settings:{key}:{suffix}")).collect();
     let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
     let clicked = ui_kit::row(ui, label, |ui| {
@@ -239,15 +235,15 @@ fn pick(
 /// why the drawing's text is set in the built-in font, when it is. The family picked, when it
 /// isn't the drawing's already.
 fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Option<&str>) -> Option<String> {
-    let label = tr("ui.drawing_settings.font");
-    let builtin = solidcraft_ui_text::format("sketch_text.builtin_font", &[("family", solidcraft_engine::sketch::DEFAULT_FONT_FAMILY)]);
+    let label = tr!("ui.drawing_settings.font");
+    let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
     let current = if drawing.font.trim().is_empty() { builtin.clone() } else { drawing.font.clone() };
     let families = crate::sketch_text::families(ui.ctx());
     let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some(FONT_BUILT_IN) }];
     if let Some(list) = &families {
         options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
     }
-    let loading = families.is_none().then(|| tr("sketch_text.loading_fonts"));
+    let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
     let chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, "drawing_settings_font", &current, filter, &options, None, loading));
     if let Some(note) = note {
         let note = crate::i18n::tr_diagnostic(note);
@@ -263,6 +259,6 @@ fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Opt
 /// A dim help line under the row labelled `label`.
 fn help(ui: &mut egui::Ui, label: &str, id: &'static str) {
     ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
-        ui_kit::text(ui, tr(id), ui_kit::Text::Note(id));
+        ui_kit::text(ui, solidcraft_ui_text::tr_by_id(id), ui_kit::Text::Note(id));
     });
 }
