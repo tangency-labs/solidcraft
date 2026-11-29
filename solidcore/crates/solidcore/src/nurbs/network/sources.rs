@@ -28,6 +28,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
@@ -547,7 +548,18 @@ impl CrossFace for EdgeFaces<'_> {
         };
         let uv = drop(side.hint).or_else(|| drop(None))?;
         side.hint = Some(uv);
-        let [_, su, sv, suv, suu, svv] = s.evaluate_2nd_derivatives(k, uv, false, false).ok()?;
+        // The surface's own derivatives: where a first one vanishes (a pole, a cone's apex) the
+        // face has no normal from them, and the frame is refused there, as the SolidCraft copy
+        // refused it. (`Surface::evaluate_2nd_derivatives` would put short stand-ins there.)
+        let flags = EvaluateFlags {
+            u_side: Side::Right,
+            v_side: Side::Right,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(k, uv, 2, 2, flags).ok()?;
+        let at = |i: usize, j: usize| d.get(i).and_then(|r| r.get(j)).copied();
+        let (su, sv, suv, suu, svv) = (at(1, 0)?, at(0, 1)?, at(1, 1)?, at(2, 0)?, at(0, 2)?);
         let normal = unit(su.cross(sv))?;
         // The face's loop runs counter-clockwise about its surface's normal, so the face lies to
         // the left of it: outward is the loop's direction × the normal.
@@ -586,7 +598,7 @@ impl CrossFace for EdgeFaces<'_> {
 mod tests {
     use super::*;
     use crate::eval::Frame;
-    use core::f64::consts::FRAC_PI_2;
+    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
@@ -772,5 +784,46 @@ mod tests {
             assert!(tt.abs() < 1e-9 && tb.abs() < 1e-9, "{:?}", frame.form);
             assert!((bb + 0.1).abs() < 1e-9, "{:?}", frame.form);
         }
+    }
+
+    /// A sphere's face (its NURBS form, as a body holds it) along a meridian that ends at the
+    /// pole: the frame is the sphere's partway, and refused at the pole, where the surface's
+    /// first derivative along the longitude vanishes and it has no normal from them.
+    #[test]
+    fn the_frame_of_a_sphere_is_refused_at_its_pole() {
+        let k = Kernel::default();
+        let sphere = SurfaceRecord::Sphere {
+            frame: Frame {
+                origin: [0.0; 3],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let (form, domain) =
+            crate::eval::form::surface(&sphere, [[0.0, FRAC_PI_2], [0.0, FRAC_PI_2]]).unwrap();
+        let meridian = CurveRecord::Circle {
+            frame: Frame {
+                origin: [0.0; 3],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 0.0, 1.0],
+            },
+            radius: 10.0,
+        };
+        let edge = Piece::of_record(&k, &meridian, [0.0, FRAC_PI_2])
+            .unwrap()
+            .unwrap();
+        let mut f = faces(&k, edge, &form, domain, false);
+        let (s, c) = (
+            crate::math::det::sin(FRAC_PI_4),
+            crate::math::det::cos(FRAC_PI_4),
+        );
+        let mid = v(10.0 * c, 0.0, 10.0 * s);
+        let frame = f.frame(mid, v(-s, 0.0, c)).unwrap();
+        assert!(
+            (frame.normal.dot(mid / 10.0).abs() - 1.0).abs() < 1e-9,
+            "{frame:?}"
+        );
+        assert!(f.frame(v(0.0, 0.0, 10.0), v(-1.0, 0.0, 0.0)).is_none());
     }
 }
