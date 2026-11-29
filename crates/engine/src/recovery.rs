@@ -289,6 +289,113 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
+/// process id and when it started and ended (seconds since 1970). Process ids repeat (every
+/// Flatpak start may get the same one), so what a run left is told apart by both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub pid: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl Run {
+    /// A moment (seconds since 1970) within the run: from the second it started (`from` is taken
+    /// before the start, rounded down) to the second after it ended, for the rounding.
+    pub fn covers(&self, secs: u64) -> bool {
+        secs >= self.from && secs <= self.to.saturating_add(1)
+    }
+
+    /// Whether entry `id` (`<time>-<pid>-<seq>`, [`Autosaver::new`]) was written by this run.
+    pub fn wrote(&self, id: &str) -> bool {
+        let mut parts = id.split('-');
+        let (Some(time), Some(pid), Some(_seq), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+        pid.parse() == Ok(self.pid) && time.parse().is_ok_and(|t| self.covers(t))
+    }
+}
+
+/// When this process started recording its open designs: part of its record's name, so two runs
+/// with the same process id never share one.
+fn record_stamp() -> u128 {
+    static STAMP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *STAMP.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))
+}
+
+/// What a running app records of its open designs ([`record_open_designs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDesigns {
+    /// The design files open, in tab order.
+    pub files: Vec<String>,
+    /// Designs with unsaved changes their recovery copy doesn't hold yet (being written, or
+    /// failed): what a crash now would lose.
+    pub behind: usize,
+    /// Read back ([`open_designs_of`]): recorded files that are no longer there.
+    #[serde(skip)]
+    pub missing: usize,
+}
+
+/// The record of the design files a running app has open, which a restart after a crash reopens
+/// (`apps/solidcraft/src/watchdog.rs`). Unsaved changes are in that app's own entries.
+fn open_designs_file(dir: &Path) -> PathBuf {
+    dir.join(format!("open-designs-{}-{}.json", std::process::id(), record_stamp()))
+}
+
+/// Record the design files this app has open and how many copies are behind, replacing its last
+/// record. Small; the caller writes it only when it changes.
+pub fn record_open_designs(dir: &Path, open: &OpenDesigns) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(open).map_err(std::io::Error::other)?;
+    fs::create_dir_all(dir)?;
+    solidcraft_io::write_atomic(&open_designs_file(dir), &bytes, false)
+}
+
+/// The app is closing normally: its record goes.
+pub fn forget_open_designs(dir: &Path) {
+    let _ = fs::remove_file(open_designs_file(dir));
+}
+
+/// What `run` recorded of its open designs when it died, if it recorded anything: only files that
+/// still exist, at most 64. The record stays (a restart that dies too is restored from it again);
+/// [`prune_open_designs`] removes it in time.
+pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
+    let prefix = format!("open-designs-{}-", run.pid);
+    // Should more than one match, the newest is the run's.
+    let mut found: Option<(u128, OpenDesigns)> = None;
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let Some(stamp) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(nanos) = stamp.parse::<u128>() else { continue };
+        if !run.covers(u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)) || found.as_ref().is_some_and(|(n, _)| *n >= nanos) {
+            continue;
+        }
+        let read = fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64).and_then(|_| fs::read(&p).ok());
+        let Some(mut open) = read.and_then(|b| serde_json::from_slice::<OpenDesigns>(&b).ok()) else { continue };
+        let recorded = open.files.len();
+        open.files.retain(|f| f.len() <= 4096 && Path::new(f).is_file());
+        open.missing = recorded - open.files.len();
+        open.files.truncate(64);
+        found = Some((nanos, open));
+    }
+    found.map(|(_, open)| open)
+}
+
+/// Records of apps that ended without closing (killed, crashed) more than a week ago. A running
+/// app rewrites its record at least daily, so a live one is never this old.
+pub fn prune_open_designs(dir: &Path) {
+    let week = Duration::from_secs(7 * 86_400);
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with("open-designs-")
+            && name.ends_with(".json")
+            && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week)
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// #5064: marker file in the recovery folder listing the designs a launch is reopening.
 const REOPEN_MARKER: &str = "reopening.json";
 

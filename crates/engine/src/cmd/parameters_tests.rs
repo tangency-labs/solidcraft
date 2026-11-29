@@ -1763,12 +1763,29 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
 
-    // Direct self-reference in the same sketch is rejected.
+    // Another dimension of the same sketch may use it when it doesn't move what `diag` measures
+    // (#11138): a line apart from the rectangle takes its 50 mm diagonal.
     let extra = run(&mut s, "sketch.line", json!({"points": [[80, 0], [100, 0]]}));
     let extra_line = extra["curve"].as_str().unwrap_or("l5").to_string();
-    let self_err = err(&mut s, "sketch.dimension", json!({"entities": [extra_line], "value": "diag"}));
-    assert!(self_err.contains("circular reference"), "{self_err}");
+    let span = run(&mut s, "sketch.dimension", json!({"entities": [extra_line], "value": "diag"}))["param"].as_str().unwrap().to_string();
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - 50.0).abs() < 1e-6, "{list}");
+    // One that moves it is refused: the rectangle's height would depend on itself.
+    let height = run(&mut s, "parameters.list", json!({}))["parameters"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["expression"] == "h"))
+        .and_then(|r| r["name"].as_str())
+        .map(str::to_string)
+        .expect("the height's dimension parameter");
+    let loop_err = err(&mut s, "parameters.change", json!({"name": height, "expression": "diag * 0.8"}));
+    assert!(loop_err.contains("circular reference"), "{loop_err}");
     run(&mut s, "sketch.finish", json!({}));
+    // `w` follows: 60 makes the diagonal 72.11, and the line takes it in the same rebuild.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    let diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - diag).abs() < 1e-6, "{list}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 
     // Indirect self-reference via an upstream driving parameter is rejected.
     let cycle_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "diag"}));

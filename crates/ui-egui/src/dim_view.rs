@@ -38,6 +38,8 @@ pub(crate) mod window;
 struct Drawn {
     id: String,
     param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    driven: Option<String>,
     text: Rect,
     segs: Vec<[Pos2; 2]>,
     /// Text centre in sketch coordinates.
@@ -604,6 +606,8 @@ pub(crate) struct ModelDim {
     pub sketch: u64,
     pub id: String,
     pub param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    pub driven: Option<String>,
     pub text: Rect,
 }
 
@@ -1328,7 +1332,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 }
             });
         } else if !is_draft {
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), text: r, segs, at: lay.text });
+            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
         }
     }
     DRAWN.with(|d| *d.borrow_mut() = drawn);
@@ -1457,10 +1462,10 @@ pub(super) enum Hit {
 pub(super) fn hit_while_editing_active(pos: Pos2, active_param: &str, sketch: bool) -> Option<Hit> {
     let (param, model, id) = if sketch {
         let d = model_hit(pos)?;
-        (d.param.clone(), Some(d), None)
+        (d.param.clone().or_else(|| d.driven.clone()), Some(d), None)
     } else {
         let id = hit(pos)?;
-        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone()));
+        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone().or_else(|| d.driven.clone())));
         (param, None, Some(id))
     };
     if param.as_deref() == Some(active_param) { Some(Hit::Own) } else { Some(Hit::Other { param, model, id }) }
@@ -1506,7 +1511,8 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
     EDIT.with(|editor| {
         let mut editor = editor.borrow_mut();
         let Some(edit) = editor.as_mut() else { return };
-        // Driven dimensions have no parameter to name.
+        // A driven dimension gives its read-only name when it has one (#9913); without one it has
+        // nothing to insert.
         if let Some(name) = param {
             let selection = edit
                 .caret
