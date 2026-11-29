@@ -13726,8 +13726,10 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     }
 }
 
-/// The most shells one tool of profiles apart holds: a body's record takes no more, so a sketch
-/// of 1369 separate squares, joined into one tool, failed with "shell count" (#20398).
+/// The most shells one tool of profiles apart holds: a sketch of 1369 separate squares, joined
+/// into one tool, failed with "shell count" (#20398). That cap now guards records that come from
+/// outside the kernel, not one the kernel builds (#23997); this limit stays, so one boolean never
+/// carries more than that many shells.
 const MAX_JOINED_SHELLS: usize = solidcore_record::brep::MAX_SHELLS;
 
 #[cfg(test)]
