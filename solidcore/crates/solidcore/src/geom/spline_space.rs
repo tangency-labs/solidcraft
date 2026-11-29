@@ -702,15 +702,24 @@ fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
         .collect()
 }
 
+/// The largest factor on a [`Monotone`]'s end slope that keeps it increasing for any data: the
+/// side of Fritsch and Carlson's square, which bounds the function through two points. Through
+/// three points or more any factor below 5 would do (both derived at
+/// [`Monotone::with_end_factors`]).
+pub const MAX_END_FACTOR: f64 = 3.0;
+
 /// A monotone piecewise cubic Hermite function through `(x_k, y_k)`, both strictly increasing
 /// (Fritsch and Carlson): slopes are the weighted harmonic means of the neighbouring secants
 /// (Fritsch and Butland), the secant at the ends. Its slope is positive everywhere, and through
-/// two points it is the straight line.
+/// two points it is the straight line. With end factors ([`Monotone::with_end_factors`]) an end
+/// interval through three points or more is its cubic run at another speed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monotone {
     x: Vec<f64>,
     y: Vec<f64>,
     m: Vec<f64>,
+    /// The factor on each end slope that the end interval's change of speed carries (1: none).
+    ends: [f64; 2],
 }
 
 impl Monotone {
@@ -761,7 +770,109 @@ impl Monotone {
         if !h.iter().chain(&d).chain(&m).all(|c| c.is_finite()) {
             return refuse(NurbsFailure::Numerical);
         }
-        Ok(Monotone { x, y, m })
+        Ok(Monotone {
+            x,
+            y,
+            m,
+            ends: [1.0, 1.0],
+        })
+    }
+
+    /// [`Monotone::new`] with the slope at each end made `factors` times that end's secant (a
+    /// factor of exactly 1 leaves the end as it is). The values at the points are unchanged, and
+    /// so is everything but the end intervals.
+    ///
+    /// Through two points both ends are ends: the cubic's end slopes are scaled. Any factors in
+    /// `(0, MAX_END_FACTOR]` keep it increasing. Write `α` and `β` for the end slopes in secants.
+    /// Fritsch and Carlson (1980) show the cubic is monotone when `α` and `β` both lie in
+    /// `[0, 3]`. Past 3 it is monotone only for some `β` (their region reaches `α = 4` at
+    /// `β = 1`), so the largest factor would depend on the data. A factor of 0 stops the
+    /// function at that end.
+    ///
+    /// In `(0, 3]²` the slope is positive everywhere but at one corner. On an interval the slope
+    /// is `Δ q(t)` with `q(t) = α + (6 − 4α − 2β) t + 3 (α + β − 2) t²`. Where `α + β > 2` its
+    /// least value on `[0, 1]` is at `t* = (2α + β − 3) / (3 (α + β − 2))` when that lies inside,
+    /// and it is `α − (2α + β − 3)² / (3 (α + β − 2))`. Fritsch and Carlson's ellipse is where
+    /// that value is 0; it meets the square's sides `α = 3` and `β = 3` only at their ends: at
+    /// `α = 3` the value is `β (3 − β) / (3 (β + 1))`, 0 only for `β = 0` or `β = 3`. Factors are
+    /// above 0, so the one point left is `α = β = 3`, where `q(t) = 3 (1 − 2t)²` touches 0 at
+    /// the midpoint. So the function stops only where both factors are [`MAX_END_FACTOR`].
+    ///
+    /// Through three points or more an end interval keeps its strength-1 cubic `c` and runs it
+    /// at another speed (#24168 review). Scaling the cubic's end slope instead would move its
+    /// second derivative at the inner node: a cubic Hermite's there is `(2 m₀ + 4 m₁ − 6 Δ) / h`,
+    /// so `m₀ → σ m₀` adds `2 (σ − 1) m₀ / h` on one side only. The function would then be C1
+    /// there with a jump the strength-1 function does not have, and a cubic spline with a
+    /// simple knot there misses a curve placed by it by about that jump times `h² / 8`. On the
+    /// first interval, with `s = (x − x₀) / h`, the function is `c(x₀ + h τ(s))` with the
+    /// quartic `τ(s) = s + (σ − 1) s (1 − s)³`: the polynomial of least degree with `τ(0) = 0`,
+    /// `τ(1) = 1`, `τ'(0) = σ`, `τ'(1) = 1` and `τ''(1) = 0`. Its slope at `x₀` is `σ c'(x₀)`,
+    /// `σ` secants. At the inner node `τ' = 1` and `τ'' = 0`, so the value, slope and second
+    /// derivative (`c'' τ'² + c' τ'' / h`) are `c`'s: the function is as smooth there as at
+    /// strength 1. The last interval takes the mirror image, `1 − τ(1 − s)`.
+    ///
+    /// It increases for any factor in `(0, 5)`, whatever the data. Its slope is `c' τ'`, and
+    /// `c' > 0`. `τ'(s) = 1 + (σ − 1) g(s)` with `g(s) = (1 − s)² (1 − 4s)`; `g' = (1 − s)
+    /// (12 s − 6)` is 0 inside only at `s = ½`, so `g` runs from `g(½) = −¼` to `g(0) = 1`. So
+    /// `τ' ≥ σ` for `σ < 1` and `τ' ≥ (5 − σ) / 4` for `σ > 1`. `τ` maps `[0, 1]` onto itself,
+    /// so `c` is read on its own interval only.
+    ///
+    /// At factor 1 the function is C1 at its nodes as well: Fritsch and Butland's slopes do not
+    /// match second derivatives. That jump comes from the data, not from a factor. It is 0
+    /// where the points lie on a line. Through three evenly spaced points with the middle value
+    /// `e` off the line it is `64 e²` (secants `1 ± 2e`, inner slope `1 − 4e²`); with uneven
+    /// spacing it is first order in `e`. The change of speed leaves it as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Monotone::new`]; [`NurbsFailure::Input`] for a factor that is not a number in
+    /// `(0, MAX_END_FACTOR]`.
+    pub fn with_end_factors(x: Vec<f64>, y: Vec<f64>, factors: [f64; 2]) -> Result<Monotone> {
+        if !factors.iter().all(|f| *f > 0.0 && *f <= MAX_END_FACTOR) {
+            return refuse(NurbsFailure::Input);
+        }
+        let mut f = Monotone::new(x, y)?;
+        if f.m.len() > 2 {
+            f.ends = factors;
+            return Ok(f);
+        }
+        let last = f.m.len().saturating_sub(1);
+        let [first_factor, last_factor] = factors;
+        for (k, factor) in [(0, first_factor), (last, last_factor)] {
+            if factor != 1.0 {
+                if let Some(slot) = f.m.get_mut(k) {
+                    *slot *= factor;
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// The change of speed on interval `k` ([`Monotone::with_end_factors`]): `τ(s)`, `τ'(s)`
+    /// and `τ''(s)` at `s` in `[0, 1]`, or `None` where the interval keeps its speed.
+    fn speed(&self, k: usize, s: f64) -> Option<[f64; 3]> {
+        let n = self.x.len();
+        let [first, last] = self.ends;
+        // τ(s) = s + (σ − 1) s (1 − s)³ and its derivatives
+        let quartic = |sigma: f64, s: f64| {
+            let (a, r) = (sigma - 1.0, 1.0 - s);
+            [
+                s + a * s * r * r * r,
+                1.0 + a * r * r * (1.0 - 4.0 * s),
+                a * r * (12.0 * s - 6.0),
+            ]
+        };
+        if n < 3 {
+            None
+        } else if k == 0 && first != 1.0 {
+            Some(quartic(first, s))
+        } else if k + 2 == n && last != 1.0 {
+            // the mirror image 1 − τ(1 − s)
+            let [t, d1, d2] = quartic(last, 1.0 - s);
+            Some([1.0 - t, d1, -d2])
+        } else {
+            None
+        }
     }
 
     /// The value and the first two derivatives at `t` (clamped to the points' range).
@@ -795,6 +906,8 @@ impl Monotone {
         );
         let h = x1 - x0;
         let s = (t - x0) / h;
+        let speed = self.speed(k, s);
+        let s = speed.map_or(s, |[tau, ..]| tau);
         let (s2, s3) = (s * s, s * s * s);
         let value = (2.0 * s3 - 3.0 * s2 + 1.0) * y0
             + (s3 - 2.0 * s2 + s) * h * m0
@@ -810,7 +923,11 @@ impl Monotone {
             + (-12.0 * s + 6.0) * y1
             + (6.0 * s - 2.0) * h * m1)
             / (h * h);
-        [value, d1, d2]
+        match speed {
+            // the cubic at x₀ + h τ(s): the chain rule
+            Some([_, ds, dds]) => [value, d1 * ds, d2 * ds * ds + d1 * dds / h],
+            None => [value, d1, d2],
+        }
     }
 }
 
@@ -1093,6 +1210,88 @@ mod tests {
 
     fn close_to(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-10
+    }
+
+    /// End factors (#24168): each end slope is the factor times the end secant, the slope stays
+    /// positive for every factor in `(0, 3]` (through four points the end intervals' change of
+    /// speed, positive for factors below 5), factor 1 is [`Monotone::new`] itself, and a factor
+    /// out of range or not a number is refused. Through two points both ends are ends: the
+    /// slope is positive for any two factors in range but 3 and 3, where it is `3 (1 − 2t)²`
+    /// secants, 0 at the midpoint ([`Monotone::with_end_factors`]).
+    #[test]
+    fn monotone_end_factors_scale_the_end_slopes_and_keep_it_increasing() {
+        // uneven data: a steep middle makes the slope beside each end large against its secant
+        let (x, y) = (vec![0.0, 0.1, 0.5, 1.0], vec![0.0, 0.02, 0.95, 1.0]);
+        let (d0, d2) = (0.02 / 0.1, 0.05 / 0.5);
+        for a in [0.1, 0.25, 0.5, 1.0, 2.0, 3.0] {
+            for b in [0.1, 1.0, 3.0] {
+                let m = Monotone::with_end_factors(x.clone(), y.clone(), [a, b]).unwrap();
+                assert!(close_to(m.eval(0.0)[1], a * d0) && close_to(m.eval(1.0)[1], b * d2));
+                for (xk, yk) in x.iter().zip(&y) {
+                    assert!(close_to(m.eval(*xk)[0], *yk));
+                }
+                for k in 0..=2000 {
+                    let d = m.eval(f64::from(k) / 2000.0)[1];
+                    assert!(d > 0.0, "factors {a}, {b}: slope {d} at {k}");
+                }
+            }
+            // two points: both ends are ends; positive but at the corner of the square
+            let two = Monotone::with_end_factors(vec![0.0, 1.0], vec![0.0, 1.0], [a, 3.0]).unwrap();
+            for k in 0..=200 {
+                let t = f64::from(k) / 200.0;
+                let d = two.eval(t)[1];
+                if a < 3.0 || k != 100 {
+                    assert!(d > 0.0, "{a}: slope {d} at {t}");
+                } else {
+                    assert!(d.abs() < 1e-12, "3 and 3: slope {d} at the midpoint");
+                }
+                if a == 3.0 {
+                    let want = 3.0 * (1.0 - 2.0 * t) * (1.0 - 2.0 * t);
+                    assert!((d - want).abs() < 1e-12, "3 and 3: {d} vs {want} at {t}");
+                }
+            }
+        }
+        let plain = Monotone::new(x.clone(), y.clone()).unwrap();
+        assert_eq!(
+            Monotone::with_end_factors(x.clone(), y.clone(), [1.0, 1.0]).unwrap(),
+            plain
+        );
+        for bad in [0.0, -1.0, 3.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [bad, 1.0]).is_err());
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [1.0, bad]).is_err());
+        }
+    }
+
+    /// End factors through four points (#24168 review): the end intervals change speed, so
+    /// beside each inner node next to an end the value, slope and second derivative are the
+    /// strength-1 function's (`τ(1) = 1`, `τ'(1) = 1`, `τ''(1) = 0`), and the interval between
+    /// the inner nodes is the strength-1 cubic itself. Read at `ε = 1e-9` inside the end
+    /// interval, where `τ − s`, `τ' − 1` and `τ''` are of order `(ε/h)³`, `(ε/h)²` and `ε/h`
+    /// (`h = 0.1` and `0.5`): the second derivatives agree within 1e-5 per unit², where scaling
+    /// the end slope alone moves the one beside `x₁` by `2 (σ − 1) m₀ / h₀`, 8 at `σ = 3`.
+    #[test]
+    fn monotone_end_factors_keep_the_inner_nodes_as_smooth_as_strength_one() {
+        let (x, y) = (vec![0.0, 0.1, 0.5, 1.0], vec![0.0, 0.02, 0.95, 1.0]);
+        let one = Monotone::new(x.clone(), y.clone()).unwrap();
+        let eps = 1e-9;
+        for a in [0.1, 0.5, 2.0, 3.0] {
+            for b in [0.1, 1.0, 3.0] {
+                let m = Monotone::with_end_factors(x.clone(), y.clone(), [a, b]).unwrap();
+                for t in [0.1 - eps, 0.5 + eps] {
+                    let (f, g) = (m.eval(t), one.eval(t));
+                    assert!(
+                        (f[0] - g[0]).abs() < 1e-12
+                            && (f[1] - g[1]).abs() < 1e-9
+                            && (f[2] - g[2]).abs() < 1e-5,
+                        "factors {a}, {b} at {t}: {f:?} vs {g:?}"
+                    );
+                }
+                for k in 0..=100 {
+                    let t = 0.1 + 0.4 * f64::from(k) / 100.0;
+                    assert_eq!(m.eval(t), one.eval(t), "factors {a}, {b} at {t}");
+                }
+            }
+        }
     }
 
     #[test]

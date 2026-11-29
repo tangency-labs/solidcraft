@@ -423,8 +423,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !matches!(operation, crate::Operation::NewBody | crate::Operation::Join) {
                 return Err(DocError::Invalid("a boundary surface is a new body or joins the body of its edges".into()));
             }
-            let us = network_sources(doc, st, f, u, "U")?;
-            let vs = network_sources(doc, st, f, v, "V")?;
+            let us = network_sources(doc, vals, st, f, u, "U")?;
+            let vs = network_sources(doc, vals, st, f, v, "V")?;
             let made = kernel::boundary_surface(&network_curves(&us), &network_curves(&vs))?;
             if *operation == crate::Operation::Join {
                 // Into the body of the first curve picked on a body's edges.
@@ -1211,6 +1211,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
             label: format!("curve `{id}`"),
             source: kernel::CurveSource::Sketch { plane: ss.plane, segs: segs.clone() },
             continuity: kernel::Continuity::G0,
+            strength: 1.0,
         })
     };
     match curves.len() {
@@ -1234,6 +1235,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
                 label: "the corner opposite the first curve".into(),
                 source: kernel::CurveSource::Point(ss.plane.to_world(best.1)),
                 continuity: kernel::Continuity::G0,
+                strength: 1.0,
             };
             Ok(kernel::boundary_surface(&[side(0)?, apex], &[side(1)?, side(2)?])?)
         }
@@ -1249,15 +1251,20 @@ enum NetSource {
     Point(Vec3),
 }
 
+/// A network curve resolved: its label, its source, its continuity and its tangent strength.
+type Resolved = (String, NetSource, kernel::Continuity, f64);
+
 /// The curves of one direction of a network, resolved: each one sketch chain, 3D sketch chain,
-/// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages.
+/// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages, with its
+/// continuity and its tangent strength (1 where none is given).
 fn network_sources(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     list: &[crate::NetworkCurve],
     dir: &str,
-) -> Result<Vec<(String, NetSource, kernel::Continuity)>> {
+) -> Result<Vec<Resolved>> {
     if list.len() > MAX_NETWORK_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_NETWORK_CURVES} curves each way")));
     }
@@ -1296,16 +1303,20 @@ fn network_sources(
                 }
             }
         };
-        out.push((label, source, c.continuity));
+        let strength = match &c.strength {
+            Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
+            None => 1.0,
+        };
+        out.push((label, source, c.continuity, strength));
     }
     Ok(out)
 }
 
 /// The kernel's curves over resolved sources (borrowing their bodies).
-fn network_curves(sources: &[(String, NetSource, kernel::Continuity)]) -> Vec<kernel::BoundaryCurve<'_>> {
+fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources
         .iter()
-        .map(|(label, src, g)| kernel::BoundaryCurve {
+        .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
@@ -1314,6 +1325,7 @@ fn network_curves(sources: &[(String, NetSource, kernel::Continuity)]) -> Vec<ke
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },
             continuity: *g,
+            strength: *strength,
         })
         .collect()
 }

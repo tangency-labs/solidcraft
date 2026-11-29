@@ -65,6 +65,12 @@ fn strict_keeps_todays_errors() {
         json!({"u": [{"curves": [a], "continuity": "g1"}, b]}),
         json!({"u": [{"body": "Box", "edges": [point], "continuity": "g3"}, a]}),
         json!({"u": [{"body": "Box", "edges": [point], "continuity": "g9"}, a]}),
+        json!({"u": [{"curves": [a], "strength": 0.5}, b]}),
+        json!({"u": [{"body": "Box", "edges": [point], "strength": 0.5}, a]}),
+        json!({"u": [{"body": "Box", "edges": [point], "continuity": "g1", "strength": 5}, a]}),
+        json!({"u": [{"body": "Box", "edges": [point], "continuity": "g2", "strength": 0.05}, a]}),
+        json!({"u": [{"body": "Box", "edges": [point], "continuity": "g1", "strength": true}, a]}),
+        json!({"u": [{"body": "Box", "edges": [point], "continuity": "g1", "strength": "nope"}, a]}),
         json!({"u": many}),
         json!({"u": [a, b], "v": "x"}),
     ] {
