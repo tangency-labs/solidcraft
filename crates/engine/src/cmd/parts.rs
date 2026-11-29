@@ -57,7 +57,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point); material?: physical material (default \"Steel\"); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point); material?: physical material (default \"Steel\"; \"Stainless Steel\" with an A2-70 or A4-80 property_class); \
+         property_class?: screws and bolts 4.6 | 4.8 | 5.6 | 5.8 | 6.8 | 8.8 | 9.8 | 10.9 | 12.9 (ISO 898-1), nuts 5 | 6 | 8 | 10 | 12 (ISO 898-2), both A2-70 | A4-80 (ISO 3506); \
+         kept as the component's property_class property and in its part number; \
+         finish?, supplier?, catalog_part_number?: text of at most 200 characters, kept on the component (the finish is its BOM finish; the others are BOM properties); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), joint?, directions (each placement's head direction in the world, the one \
          chosen), and with at: occurrences, joints (one per pick, in pick order)",
@@ -1312,6 +1315,140 @@ fn length_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
     }
 }
 
+/// The property classes `parts.insert` takes (#24215): ISO 898-1 for carbon steel screws and bolts,
+/// ISO 898-2 for nuts, and ISO 3506 for the stainless A2-70 and A4-80 of both.
+const ISO_898_1: &[&str] = &["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9"];
+const ISO_898_2: &[&str] = &["5", "6", "8", "10", "12"];
+const ISO_3506: &[&str] = &["A2-70", "A4-80"];
+/// The longest `finish`, `supplier` or `catalog_part_number`, in characters.
+const MAX_CATALOG_TEXT: usize = 200;
+
+/// What `parts.insert` records about where a fastener comes from (#24215), all optional: its
+/// `property_class`, `finish`, `supplier` and `catalog_part_number`. The finish is the component's
+/// `finish` part property (a column of the bill of materials); the other three are free
+/// properties of the component under their own names (the bill lists them in its properties).
+#[derive(Default)]
+struct Catalog {
+    class: Option<&'static str>,
+    finish: Option<String>,
+    supplier: Option<String>,
+    catalog_part_number: Option<String>,
+}
+
+impl Catalog {
+    fn read(p: &Value, family: &str, cmd: &str) -> Result<Catalog> {
+        let class = match Self::text(p, "property_class", cmd)? {
+            None => None,
+            Some(text) => {
+                // Screws and bolts have ISO 898-1 classes, nuts ISO 898-2; either may be stainless.
+                let (carbon, standard) = match family {
+                    "socket_head_cap_screw"
+                    | "button_head_cap_screw"
+                    | "countersunk_socket_screw"
+                    | "hex_bolt"
+                    | "hex_bolt_gost"
+                    | "socket_head_cap_screw_gost" => (ISO_898_1, "ISO 898-1"),
+                    "hex_nut" | "hex_nut_gost" | "hex_nut_thin_gost" => (ISO_898_2, "ISO 898-2"),
+                    _ => {
+                        // An inch or SAE/USS part is named by its family too: its metric namesake
+                        // (a hex nut) may take one.
+                        let inch = family.ends_with("_inch") || family == "washer_sae" || family == "washer_uss";
+                        let what = if inch { format!("{} (`{family}`)", label(family).to_lowercase()) } else { label(family).to_lowercase() };
+                        return Err(bad(cmd, format!("a {what} has no `property_class` (give material \"Stainless Steel\")")));
+                    }
+                };
+                let shown: String = text.chars().take(40).collect();
+                let found = carbon.iter().chain(ISO_3506).copied().find(|c| c.eq_ignore_ascii_case(&text));
+                Some(found.ok_or_else(|| {
+                    bad(cmd, format!("unknown `property_class` `{shown}` ({standard}: {}; ISO 3506: {})", carbon.join(", "), ISO_3506.join(", ")))
+                })?)
+            }
+        };
+        let finish = Self::text(p, "finish", cmd)?;
+        let supplier = Self::text(p, "supplier", cmd)?;
+        let catalog_part_number = Self::text(p, "catalog_part_number", cmd)?;
+        Ok(Catalog { class, finish, supplier, catalog_part_number })
+    }
+
+    /// An optional text: left out or `null` is none; else text with something in it, one line, at most
+    /// [`MAX_CATALOG_TEXT`] characters, kept trimmed.
+    fn text(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+        let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+        let text = v.as_str().map(str::trim).ok_or_else(|| bad(cmd, format!("`{key}` must be text")))?;
+        if text.is_empty() {
+            return Err(bad(cmd, format!("`{key}` must not be empty")));
+        }
+        if text.chars().count() > MAX_CATALOG_TEXT {
+            return Err(bad(cmd, format!("`{key}` is longer than {MAX_CATALOG_TEXT} characters")));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(bad(cmd, format!("`{key}` must be one line of text")));
+        }
+        Ok(Some(text.to_string()))
+    }
+
+    /// The material of a part given no `material`: stainless steel for a stainless class (a
+    /// material of the library), else the default, steel.
+    fn material(&self) -> &'static str {
+        if self.class.is_some_and(|c| c.starts_with('A')) { "Stainless Steel" } else { "Steel" }
+    }
+
+    /// A material given that contradicts the class (steel with a stainless class, stainless steel
+    /// with a carbon steel one): kept as given, and said.
+    fn warnings(&self, material: &str) -> Vec<String> {
+        match self.class {
+            Some(class) if class.starts_with('A') && material == "Steel" => vec![format!("material Steel with the stainless property_class {class}")],
+            Some(class) if !class.starts_with('A') && material == "Stainless Steel" => {
+                vec![format!("material Stainless Steel with the carbon steel property_class {class}")]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A part's part number and description with its property class, so that two classes of one size
+/// are two rows of the bill of materials: `ISO 4017 M8x30 - A2-70`, `Hex Bolt M8x30 A2-70`.
+fn classed(identity: (String, String), class: Option<&str>) -> (String, String) {
+    match class {
+        Some(class) => (format!("{} - {class}", identity.0), format!("{} {class}", identity.1)),
+        None => identity,
+    }
+}
+
+/// A resized part is no longer the catalog part its number named: drop `catalog_part_number` and say so.
+fn drop_catalog_number(s: &mut Session, comp: u64) -> Vec<String> {
+    let has = s.doc.components.iter().find(|c| c.id == comp).is_some_and(|c| c.properties.contains_key("catalog_part_number"));
+    if !has {
+        return Vec::new();
+    }
+    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
+        c.properties.remove("catalog_part_number");
+    }
+    vec!["catalog_part_number removed: it named the old size".to_string()]
+}
+
+/// Write what the insert was given on the new component; nothing given, nothing written.
+fn set_catalog(s: &mut Session, comp: u64, catalog: &Catalog) {
+    use solidcraft_doc::metadata::{FINISH, Owner};
+    if catalog.class.is_none() && catalog.finish.is_none() && catalog.supplier.is_none() && catalog.catalog_part_number.is_none() {
+        return;
+    }
+    let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) else { return };
+    if let Some(finish) = &catalog.finish {
+        let _ = c.metadata.set(Owner::Component, FINISH, Value::String(finish.clone()));
+    }
+    let free = [
+        ("property_class", catalog.class),
+        ("supplier", catalog.supplier.as_deref()),
+        ("catalog_part_number", catalog.catalog_part_number.as_deref()),
+    ];
+    for (name, value) in free {
+        if let Some(value) = value {
+            c.properties.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
 /// Building the part and seating it runs many feature and joint commands: as in
 /// [`resize_atomic`], they run on a scratch session and the insert is one undo step.
 fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1334,6 +1471,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let size = str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?.to_string();
     let sh = shape(&family, &size, length_param(p, cmd)?).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
+    let catalog = Catalog::read(p, &family, cmd)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
@@ -1353,7 +1491,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let c = run(s, "component.create", json!({"name": name, "grounded": false}))?;
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
     build(s, &family, &sh, mode, None)?;
-    let material_name = str_(p, "material").unwrap_or("Steel");
+    let material_name = str_(p, "material").unwrap_or(catalog.material());
     let canonical = s.doc.material_name(material_name).ok_or_else(|| bad(cmd, format!("unknown material `{material_name}` (see material.list)")))?;
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
@@ -1366,7 +1504,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
-    set_identity(s, comp, identity(&family, &size, &sh, mode), None);
+    set_identity(s, comp, classed(identity(&family, &size, &sh, mode), catalog.class), None);
+    set_catalog(s, comp, &catalog);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
         component: comp,
@@ -1379,6 +1518,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         directions: Vec::new(),
         param_warnings: Vec::new(),
     };
+    out.param_warnings = catalog.warnings(&canonical);
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
     let part_z = if flip { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
     if !seats.is_empty() {
@@ -1786,8 +1926,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         marker.saturating_add(active)
     });
     let name = part_name(&part.family, &size, &sh);
-    let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
-    set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
+    // A property class is part of the part number and description (see `classed`).
+    let class = s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.properties.get("property_class").cloned());
+    let was = shape(&part.family, &part.size, part.length)
+        .ok()
+        .map(|old| classed(identity(&part.family, &part.size, &old, ThreadMode::of(&part)), class.as_deref()));
+    set_identity(s, comp, classed(identity(&part.family, &size, &sh, mode), class.as_deref()), was);
+    let warnings = if size != part.size || shape_len(&sh) != part.length { drop_catalog_number(s, comp) } else { Vec::new() };
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
@@ -1800,7 +1945,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     let thread = threaded(&part.family).then(|| mode.id().to_string());
-    reply(cmd, ResizedPart { component: comp, name, size, length: shape_len(&sh), thread, param_warnings: Vec::new() })
+    reply(cmd, ResizedPart { component: comp, name, size, length: shape_len(&sh), thread, param_warnings: warnings })
 }
 
 #[cfg(test)]
@@ -3018,3 +3163,7 @@ mod tests {
         assert!(s.execute("parts.insert", &json!({"family":"hex_nut","size":"M6","material":"Vibranium"})).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "parts_catalog_tests.rs"]
+mod catalog_tests;

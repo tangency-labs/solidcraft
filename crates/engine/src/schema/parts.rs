@@ -54,9 +54,28 @@ pub struct PartsInsertParams {
     /// out of the face; with `point`, its +Z against `direction` (default false).
     #[serde(default)]
     pub flip: Option<bool>,
-    /// Physical material for the generated solid (default: "Steel").
+    /// Physical material for the generated solid (default: "Steel"; "Stainless Steel" with a
+    /// stainless `property_class`).
     #[serde(default)]
     pub material: Option<String>,
+    /// The strength class. Screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`,
+    /// `12.9` (ISO 898-1); nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless `A2-70`,
+    /// `A4-80` (ISO 3506). Other families refuse it. Kept as the component's `property_class`
+    /// property and added to its part number and description.
+    #[serde(default)]
+    pub property_class: Option<String>,
+    /// The coating, such as "zinc", "black oxide" or "passivated": at most 200 characters, kept as
+    /// the component's `finish` (the bill of materials' finish).
+    #[serde(default)]
+    pub finish: Option<String>,
+    /// Who sells it: at most 200 characters, kept as the component's `supplier` property.
+    #[serde(default)]
+    pub supplier: Option<String>,
+    /// The supplier's part number: at most 200 characters, kept as the component's
+    /// `catalog_part_number` property (dropped, with a warning, when `parts.resize` changes the
+    /// part's size or length).
+    #[serde(default)]
+    pub catalog_part_number: Option<String>,
     /// For a part with a metric thread: `cosmetic` (default: recorded on the face, the body
     /// unchanged) or `modeled` (cut into the body over the standard's thread length from the tip,
     /// the start chamfered; slower, and refused past 80 turns).

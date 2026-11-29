@@ -23,7 +23,22 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PartsLibraryParams>(), &["family"]);
     assert_keys(
         input_schema_for::<PartsInsertParams>(),
-        &["at", "direction", "family", "flip", "length", "material", "name", "point", "size", "thread"],
+        &[
+            "at",
+            "catalog_part_number",
+            "direction",
+            "family",
+            "finish",
+            "flip",
+            "length",
+            "material",
+            "name",
+            "point",
+            "property_class",
+            "size",
+            "supplier",
+            "thread",
+        ],
     );
     assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size", "thread"]);
 }
