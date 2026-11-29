@@ -1023,6 +1023,69 @@ fn emboss_past_the_edge_of_the_sketch_face_keeps_no_target_face_and_builds() {
     assert!((volume(&h) - before - 100.0).abs() < 1e-6, "{}", volume(&h) - before);
 }
 
+/// A 40 x 40 x 20 Block, a sketch on its top with a 5 x 5 square inside it and a 20 x 5 one
+/// running 10 past its edge, and the sketch's index of each (inside, past).
+fn block_with_marks(h: &mut crate::scenario::Harness) -> (u64, usize, usize) {
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})).unwrap();
+    let plane = json!({"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [15, 15]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 25], "p1": [50, 30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let profiles = &st.sketch(sketch).unwrap().profiles;
+    let inside = profiles.iter().position(|p| p.region.interior_point().x < 20.0).unwrap();
+    (sketch, inside, 1 - inside)
+}
+
+fn target_items(h: &crate::scenario::Harness) -> Vec<Sel> {
+    h.app.dialog.as_ref().unwrap().inputs[1].items.clone()
+}
+
+/// #21423 review (a): a profile added after the face was filled in that runs past its edge drops
+/// the face; (b) so does an offset that moves the profile off it; (c) so does a profile of
+/// another sketch taking the first one's place.
+#[test]
+fn emboss_drops_the_filled_in_face_when_the_profiles_no_longer_fit_it() {
+    let filled = |items: &[Sel]| matches!(items, [Sel::Face { body, .. }] if body == "Block");
+    // (a)
+    let mut h = crate::scenario::Harness::new();
+    let (sketch, inside, past) = block_with_marks(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: inside }];
+    h.app.start("solid.emboss");
+    h.frames(2);
+    assert!(filled(&target_items(&h)), "{:?}", target_items(&h));
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Profile { sketch, index: past });
+    h.frames(2);
+    assert!(target_items(&h).is_empty(), "(a) {:?}", target_items(&h));
+    // (b)
+    let mut h = crate::scenario::Harness::new();
+    let (sketch, inside, _) = block_with_marks(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: inside }];
+    h.app.start("solid.emboss");
+    h.frames(2);
+    assert!(filled(&target_items(&h)));
+    if let Some(Kind::Emboss { offset_x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *offset_x = "30 mm".into();
+    }
+    h.frames(2);
+    assert!(target_items(&h).is_empty(), "(b) {:?}", target_items(&h));
+    // (c)
+    let mut h = crate::scenario::Harness::new();
+    let (sketch, inside, _) = block_with_marks(&mut h);
+    let plane = json!({"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let above = h.app.run("sketch.create", json!({"plane": plane, "name": "Above"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [15, 15]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection = vec![Sel::Profile { sketch, index: inside }];
+    h.app.start("solid.emboss");
+    h.frames(2);
+    assert!(filled(&target_items(&h)));
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: above, index: 0 }];
+    h.frames(2);
+    assert!(target_items(&h).is_empty(), "(c) {:?}", target_items(&h));
+}
+
 #[test]
 fn cylinder_emboss_empty_target_face_applies_automatic_wrap_and_deboss() {
     for deboss in [false, true] {

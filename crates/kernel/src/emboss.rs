@@ -187,6 +187,32 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
 /// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
+/// Where each region's inner point lies on `plane`: where a dialog looks for the face a sketch's
+/// profiles lie on (#21423).
+pub fn emboss_inner_points(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
+    regions
+        .iter()
+        .map(|r| {
+            let p = r.interior_point();
+            plane.origin + plane.x * p.x + plane.y * p.y
+        })
+        .collect()
+}
+
+/// Whether two points are one, within the kernel's point tolerance.
+pub fn same_point(a: Vec3, b: Vec3) -> bool {
+    (a - b).len() <= 1e-9 * (1.0 + a.len())
+}
+
+/// Whether `regions` on `plane` lie wholly on the planar face `face` of `body` (picked at `at`),
+/// with the face in the sketch's plane: the projected emboss's own fit test, none past the edge.
+pub fn emboss_fits_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2]) -> bool {
+    let Some(on) = body.planar_face(face) else { return false };
+    let (n, m) = (on.normal(), plane.normal());
+    let parallel = (n - m).len().min((n + m).len()) < 1e-6;
+    parallel && emboss_project_face(body, face, at, plane, regions, 0.1).is_ok()
+}
+
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
