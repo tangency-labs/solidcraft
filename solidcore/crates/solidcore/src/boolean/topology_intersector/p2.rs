@@ -1819,16 +1819,21 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         }
                     }
                 }
-                // Not upstream: two planar faces that already share a pre-mated coincident line
-                // edge pair (`coincident_line_edges`) check plane coincidence at the same
-                // threshold that mated their edges, so parallel faces within `[tol, edge_tol]`
-                // imprint their remaining edges rather than disagreeing with their mated edges.
+                // Not upstream: two parallel planar faces that already share a pre-mated
+                // coincident line edge pair (`coincident_line_edges`) check plane coincidence at
+                // the same threshold that mated their edges, so parallel faces within
+                // `[tol, edge_tol]` imprint their remaining edges rather than disagreeing with
+                // their mated edges. Guarding on parallel normals keeps `Plane::coincidence_check`
+                // from widening its angular tolerance on tilted planar faces.
                 let coinc_tol = match (
                     coincident_face_pairs.get(&(f1, f2)).copied(),
                     brep.surface(surf1).and_then(plane_of),
                     brep.surface(surf2).and_then(plane_of),
                 ) {
-                    (Some(edge_tol), Some(_), Some(_)) if edge_tol.is_finite() => {
+                    (Some(edge_tol), Some(p1), Some(p2))
+                        if edge_tol.is_finite()
+                            && p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO =>
+                    {
                         max2(tol, edge_tol)
                     }
                     _ => tol,
