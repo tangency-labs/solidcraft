@@ -1136,6 +1136,45 @@ mod tests {
         }
     }
 
+    /// The weld panel reads its words by their ids. Many of their English texts are also the
+    /// labels of commands and dialogs ("Fillet", "Arc", "Hole"), and as the later ids they took
+    /// those labels' place: the Japanese Fillet command read 「すみ肉」, the fillet weld (#24054),
+    /// and the German Arc tool "Lichtbogen", a welding arc. In every language a label shared
+    /// with the weld panel reads as one of its other entries.
+    #[test]
+    fn weld_panel_words_do_not_replace_the_labels_they_share() {
+        install();
+        let english = ENGLISH.messages();
+        let is_weld = |id: &str| id.starts_with("ui.weld.");
+        let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
+        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+            if !others.is_empty() {
+                shared.entry(text.as_str()).or_insert((id.as_str(), others));
+            }
+        }
+        assert!(shared.len() > 40, "{}", shared.len());
+        for catalog in LOCALES {
+            let locale = Locale::new(catalog);
+            for (text, (weld_id, others)) in &shared {
+                let label = locale.label(text);
+                assert!(
+                    others.iter().any(|other| locale.text(other) == label),
+                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
+                    catalog.id
+                );
+            }
+        }
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Fillet"), "フィレット");
+        assert_eq!(japanese.command("solid.fillet", "Fillet"), "フィレット");
+        let german = Locale::for_language("de");
+        assert_eq!(german.label("Arc"), german.text("ui.arc"));
+        assert_ne!(german.label("Arc"), german.text("ui.weld.process.group.arc"));
+        // the weld panel itself still reads its own words
+        assert_eq!(japanese.text("ui.weld.type.fillet"), "すみ肉");
+    }
+
     /// "Quantity" is the number of instances in the pattern dialogs and the plotted value in the
     /// motion study (#6538): each meaning has its own entry, and the label is the count.
     #[test]
