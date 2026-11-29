@@ -12,7 +12,7 @@
 //! | Rust                 | Upstream |
 //! |----------------------|----------|
 //! | [`network_surface`]  | none     |
-//! | [`NetCurve`], [`PointCurve`], [`CrossFace`], [`FaceFrame`] | none |
+//! | [`NetCurve`], [`PointCurve`], [`CrossFace`], [`FaceFrame`], [`Condition`] | none |
 //! | [`NetworkSurfaceRefusal`]   | none     |
 //!
 //! Method:
@@ -45,6 +45,28 @@
 //!   such a boundary is part of the surface, so it must already leave the face tangent to it
 //!   (G1) and with its curvature (G2), within tolerance; otherwise the network is refused,
 //!   naming the curve.
+//! - A condition carries a tangent strength `σ` ([`Condition::strength`], #24168): a factor on
+//!   the length of the first cross derivative, `T_σ = σ T`. Tangency fixes the direction in
+//!   which the surface leaves the face, not how far it runs that way before it turns; that
+//!   length is `σ` times the step to the neighbouring curve. Between crossings the natural
+//!   tangent's components `a` (outward) and `c` (along the curve) are both scaled, so the
+//!   tangent keeps its direction. At a crossing the field is the crossing curve's derivative
+//!   (the surface contains the curve), so that curve's speed where it ends on the conditioned
+//!   curve is scaled too: its placement's end slope is `σ` times the end secant
+//!   ([`Monotone::with_end_factors`]). The corrections are then `σ` times today's, and the whole
+//!   field is `σ` times today's (to the shift that closes a crossing's gap, which is not
+//!   scaled). Every `σ` in `(0, 3]` keeps the placement increasing for any network (Fritsch and
+//!   Carlson's square), so the field and the crossing curves always agree and no strength in
+//!   range is clamped or refused at a crossing. G2 uses the same `a` and `c`: the normal part of
+//!   the second derivative is `II(σ d, σ d) = σ² II(d, d)`, so the normal curvature
+//!   `II(d, d) / |d|²` across the curve is the face's at any `σ`. A crossing curve's normal
+//!   curvature `d₂·n / |d₁|²` is unchanged by its new speed where it lies in the face; where it
+//!   leans out of the face by `θ` (within 1°) its new acceleration along itself adds
+//!   `sin θ s'' / s'²`, which the G2 check sees. Where conditions sit both ways, the strength on
+//!   a u-curve scales `S_v` along it, which at a corner is the v-curve's end speed, and the
+//!   other way round: the twists the two fields ask for there differ by `(σ_u − σ_v) X` even
+//!   where the faces agree, and the Gregory-weighted residuals take that as they take faces
+//!   that bend differently. A strength of exactly 1 takes the path without it.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -81,7 +103,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::geom::spline_space::{
-    contract, embed, tensor_fit, Cond, Interpolant, Linear, Monotone, Space,
+    contract, embed, tensor_fit, Cond, Interpolant, Linear, Monotone, Space, MAX_END_FACTOR,
 };
 use crate::hlr::vec::clamp_to;
 use crate::math::{det, Vec3};
@@ -150,6 +172,21 @@ const TANGENT_TOL: f64 = 0.0175;
 /// its direction there, relative to that curvature (or to one over the network's size, when
 /// larger).
 const CURVATURE_TOL: f64 = 0.02;
+/// The largest tangent strength ([`Condition::strength`]): the largest factor on a crossing
+/// curve's end speed that keeps its placement increasing for any network
+/// ([`MAX_END_FACTOR`], Fritsch and Carlson's square). Past it the largest strength that fits
+/// would depend on the slope beside the end, so a strength would build on one network and be
+/// refused on the next.
+pub const MAX_STRENGTH: f64 = MAX_END_FACTOR;
+/// The smallest tangent strength ([`Condition::strength`]). The construction holds for every
+/// strength above 0 (at 0 the crossing curves stand still at the face and the surface has no
+/// tangent there); this bound is a choice of how sharp a turn the edge may take. Across two
+/// curves the section is the quadratic `p + σ T v + (D − σ T) v²`, whose curvature at the edge
+/// is `2 |T × D| / (σ² |T|³)`: it grows as `1 / σ²`. At 0.1 the surface turns 100 times as
+/// sharply at the edge as at strength 1, a crease to the eye, while the length that leaves no
+/// overshoot past a neighbour, the step's part along the face `D·b` (strength `cos φ`, `φ` the
+/// angle between the face and the step), stays within reach for faces up to 84° to the step.
+pub const MIN_STRENGTH: f64 = 0.1;
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -241,12 +278,36 @@ impl Continuity {
     }
 }
 
+/// A boundary curve's continuity with the face beside it.
+pub struct Condition<'a> {
+    /// How smoothly the surface meets the face.
+    pub continuity: Continuity,
+    /// The face.
+    pub face: Box<dyn CrossFace + 'a>,
+    /// The tangent strength (G1 and G2): a factor on the length of the surface's tangent across
+    /// the curve, 1 for the step to the neighbouring curve. Less than 1 turns sooner after the
+    /// edge, more than 1 follows the face further. From [`MIN_STRENGTH`] to [`MAX_STRENGTH`];
+    /// the module documentation derives what it scales.
+    pub strength: f64,
+}
+
+impl<'a> Condition<'a> {
+    /// The condition with `continuity` against `face`, at strength 1.
+    pub fn new(continuity: Continuity, face: Box<dyn CrossFace + 'a>) -> Condition<'a> {
+        Condition {
+            continuity,
+            face,
+            strength: 1.0,
+        }
+    }
+}
+
 /// One curve of a network: the curve, and its continuity with a face.
 pub struct NetworkCurve<'a> {
     /// The curve.
     pub curve: Box<dyn NetCurve + 'a>,
-    /// Its continuity with the face beside it, and that face.
-    pub condition: Option<(Continuity, Box<dyn CrossFace + 'a>)>,
+    /// Its continuity with the face beside it, that face and the tangent strength.
+    pub condition: Option<Condition<'a>>,
 }
 
 /// The two directions of a network, as the caller gave them.
@@ -308,6 +369,14 @@ pub enum NetworkSurfaceRefusal {
     PointConditioned {
         /// The point.
         curve: CurveId,
+    },
+    /// A condition whose tangent strength is not a number from [`MIN_STRENGTH`] to
+    /// [`MAX_STRENGTH`].
+    StrengthOutOfRange {
+        /// The conditioned curve.
+        curve: CurveId,
+        /// The strength it was given.
+        strength: f64,
     },
     /// A curve of no length.
     NoLength {
@@ -603,7 +672,7 @@ struct Track<'a> {
     step: f64,
     /// The curve's sharpest joint ([`NetCurve::sharpest_joint`]).
     joint: Option<(Vec3, f64)>,
-    condition: Option<(Continuity, Box<dyn CrossFace + 'a>)>,
+    condition: Option<Condition<'a>>,
 }
 
 /// One piece of a curve, between two of its joints or ends: a cubic spline from normalised arc
@@ -667,6 +736,14 @@ impl<'a> Track<'a> {
             mut curve,
             condition,
         } = c;
+        if let Some(c) = &condition {
+            if !(MIN_STRENGTH..=MAX_STRENGTH).contains(&c.strength) {
+                return refuse(NetworkSurfaceRefusal::StrengthOutOfRange {
+                    curve: id,
+                    strength: c.strength,
+                });
+            }
+        }
         let mut joints = curve.joints();
         if joints.len() > MAX_JOINTS {
             return refuse(NetworkSurfaceRefusal::TooManyPieces { curve: id });
@@ -708,7 +785,7 @@ impl<'a> Track<'a> {
             }
             if condition
                 .as_ref()
-                .is_some_and(|(g, _)| *g != Continuity::G0)
+                .is_some_and(|c| c.continuity != Continuity::G0)
             {
                 return refuse(NetworkSurfaceRefusal::PointConditioned { curve: id });
             }
@@ -771,7 +848,7 @@ impl<'a> Track<'a> {
             .filter(|(_, j)| !**j)
             .map(|(x, _)| *x)
             .collect();
-        let condition = condition.filter(|(g, _)| *g != Continuity::G0);
+        let condition = condition.filter(|c| c.continuity != Continuity::G0);
         let step = step(&even);
         let joint = curve.sharpest_joint();
         Ok(Track {
@@ -791,7 +868,14 @@ impl<'a> Track<'a> {
     }
 
     fn continuity(&self) -> Continuity {
-        self.condition.as_ref().map_or(Continuity::G0, |(g, _)| *g)
+        self.condition
+            .as_ref()
+            .map_or(Continuity::G0, |c| c.continuity)
+    }
+
+    /// The tangent strength of its condition (1 without one).
+    fn strength(&self) -> f64 {
+        self.condition.as_ref().map_or(1.0, |c| c.strength)
     }
 
     /// The point at normalised arc length `s` (clamped to `[0, 1]`).
@@ -1380,16 +1464,25 @@ impl Placement {
 }
 
 /// A placement through `nodes` (network parameter, arc-length position), with the shifts that
-/// take the curve onto `targets` at the crossings `(x, s)` it was measured at.
+/// take the curve onto `targets` at the crossings `(x, s)` it was measured at. `ends` scales the
+/// curve's speed at its first and last node: the tangent strength of the conditioned curve it
+/// ends on there, 1 elsewhere ([`Monotone::with_end_factors`]; the strengths are in range, so
+/// the map increases).
 fn placement(
     track: &mut Track,
     nodes: &[(f64, f64)],
     crossings: &[(f64, f64, Vec3)],
+    ends: [f64; 2],
 ) -> Step<Placement> {
-    let map = Monotone::new(
+    let (xs, ys) = (
         nodes.iter().map(|n| n.0).collect(),
         nodes.iter().map(|n| n.1).collect(),
-    )
+    );
+    let map = if ends == [1.0, 1.0] {
+        Monotone::new(xs, ys)
+    } else {
+        Monotone::with_end_factors(xs, ys, ends)
+    }
     .map_err(|_| Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve: track.id }))?;
     let mut at = Vec::new();
     let mut shift = Vec::new();
@@ -1757,7 +1850,23 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         }
     }
 
-    // Placements: each curve through its crossings at the network parameters.
+    // Placements: each curve through its crossings at the network parameters, its speed where
+    // it ends on a conditioned curve of the other direction scaled by that curve's tangent
+    // strength. Conditions sit only on first and last curves: a curve's first node is its
+    // crossing with the first curve across (network parameter 0), its last node its crossing
+    // with the last one (1) where there are two or more ([`place_nodes`]).
+    let ends_on = |ts: &[Track]| {
+        let n = ts.len();
+        [
+            ts.first().map_or(1.0, Track::strength),
+            if n >= 2 {
+                ts.last().map_or(1.0, Track::strength)
+            } else {
+                1.0
+            },
+        ]
+    };
+    let (ends_u, ends_v) = (ends_on(&vs), ends_on(&us));
     let mut up = Vec::new();
     for (i, t) in us.iter_mut().enumerate() {
         let cross: Vec<(f64, f64, Vec3)> = (0..nv)
@@ -1767,7 +1876,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             })
             .collect::<Step<_>>()?;
         let nodes = place_nodes(&cross, nv);
-        up.push(placement(t, &nodes, &cross)?);
+        up.push(placement(t, &nodes, &cross, ends_u)?);
     }
     let mut vp = Vec::new();
     for (j, t) in vs.iter_mut().enumerate() {
@@ -1778,7 +1887,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             })
             .collect::<Step<_>>()?;
         let nodes = place_nodes(&cross, nu);
-        vp.push(placement(t, &nodes, &cross)?);
+        vp.push(placement(t, &nodes, &cross, ends_v)?);
     }
 
     // The operators across: Π_v over the u-curves and Π_u over the v-curves, each with the end
@@ -2410,6 +2519,7 @@ fn end_conditions(
             end,
             curve: i,
             order,
+            strength: track(ts, i)?.strength(),
             neighbour: None,
             at: Vec::new(),
             corr: [None, None, None, None],
@@ -2972,6 +3082,8 @@ struct EndCondition {
     end: usize,
     curve: usize,
     order: usize,
+    /// The curve's tangent strength: a factor on the natural tangent ([`Condition::strength`]).
+    strength: f64,
     neighbour: Option<(usize, f64)>,
     at: Vec<[f64; 4]>,
     corr: [Option<Vec<f64>>; 4],
@@ -2981,8 +3093,8 @@ struct EndCondition {
 
 impl EndCondition {
     /// The natural `[a, c, kb, kt]` at `x`: the tangent as long as the step to the neighbouring
-    /// curve, outward from the face (into it at the far end), sheared along the curve as that
-    /// step is; no tangential second derivative.
+    /// curve times the strength, outward from the face (into it at the far end), sheared along
+    /// the curve as that step is; no tangential second derivative.
     fn natural(&self, us: &mut [Track], up: &[Placement], frame: &Frame, x: f64) -> Step<[f64; 4]> {
         let Some((k, gap)) = self.neighbour else {
             return Ok([0.0; 4]);
@@ -2992,8 +3104,14 @@ impl EndCondition {
         let q = place(k)?.point(track(us, k)?, x)?;
         let step = if self.end == 0 { q - p } else { p - q };
         let gap = gap.max(1e-12);
-        let a = step.length() / gap * if self.end == 0 { 1.0 } else { -1.0 };
-        Ok([a, step.dot(frame.t) / gap, 0.0, 0.0])
+        let mut a = step.length() / gap * if self.end == 0 { 1.0 } else { -1.0 };
+        let mut c = step.dot(frame.t) / gap;
+        // the whole tangent scaled, so it keeps its direction (strength 1 left as it was)
+        if self.strength != 1.0 {
+            a *= self.strength;
+            c *= self.strength;
+        }
+        Ok([a, c, 0.0, 0.0])
     }
 
     /// The first and second v-derivatives of the surface along this boundary at `x`.
@@ -3065,7 +3183,7 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
     let face = t
         .condition
         .as_mut()
-        .map(|(_, f)| f)
+        .map(|c| &mut c.face)
         .ok_or_else(|| internal("a conditioned curve without its face"))?;
     let f = face.frame(p, d1).ok_or_else(|| {
         Stop::Refused(NetworkSurfaceRefusal::FaceNotEvaluated {
@@ -3523,7 +3641,7 @@ mod tests {
         );
         let with_g1 = NetworkCurve {
             curve: Box::new(PointCurve(c)),
-            condition: Some((Continuity::G1, Box::new(Plane))),
+            condition: Some(Condition::new(Continuity::G1, Box::new(Plane))),
         };
         assert_eq!(
             refused(vec![line(a, b), with_g1], vec![]),
@@ -3699,7 +3817,10 @@ mod tests {
         }
         let faint = NetworkCurve {
             curve: Box::new(F(|t: f64| lerp(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), t))),
-            condition: Some((Continuity::G1, Box::new(Faint) as Box<dyn CrossFace>)),
+            condition: Some(Condition::new(
+                Continuity::G1,
+                Box::new(Faint) as Box<dyn CrossFace>,
+            )),
         };
         let r = refused(
             vec![faint, line(v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0))],
@@ -3740,7 +3861,7 @@ mod tests {
     fn g1_and_g2_conditions_meet_the_face() {
         let edge = |c: Box<dyn CrossFace>, g| NetworkCurve {
             curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((g, c)),
+            condition: Some(Condition::new(g, c)),
         };
         let s = built(
             vec![
@@ -3762,7 +3883,10 @@ mod tests {
         let cyl = |g| {
             let edge = NetworkCurve {
                 curve: Box::new(F(move |t: f64| v(10.0 * t, r, 0.0))),
-                condition: Some((g, Box::new(Cylinder(r)) as Box<dyn CrossFace>)),
+                condition: Some(Condition::new(
+                    g,
+                    Box::new(Cylinder(r)) as Box<dyn CrossFace>,
+                )),
             };
             built(
                 vec![edge, line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0))],
@@ -3797,7 +3921,10 @@ mod tests {
     fn crossing_curves_must_agree_with_a_g1_face() {
         let edge = || NetworkCurve {
             curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+            condition: Some(Condition::new(
+                Continuity::G1,
+                Box::new(Plane) as Box<dyn CrossFace>,
+            )),
         };
         // Arcs in x = const from (y, z) = (0, 0), tangent to +y, to (10, 5): centre (0, 12.5).
         let side = |x: f64| {
@@ -3820,6 +3947,359 @@ mod tests {
             matches!(err, NetworkSurfaceRefusal::LeavesFace { v, u, .. } if v == v_id(0) && u == u_id(0)),
             "{err:?}"
         );
+    }
+
+    /// `c` with its condition at the tangent strength `strength` (#24168).
+    fn strong(mut c: NetworkCurve<'_>, strength: f64) -> NetworkCurve<'_> {
+        if let Some(k) = c.condition.as_mut() {
+            k.strength = strength;
+        }
+        c
+    }
+
+    /// `S_u`, `S_v` and `S_vv` at `(u, w)`, exact from the surface's spline.
+    fn partials_v(s: &Surface, u: f64, w: f64) -> (Vec3, Vec3, Vec3) {
+        let d = s.derivs(u, w, Side::Left, Side::Left, false, 1, 2).unwrap();
+        (d[1][0], d[0][1], d[0][2])
+    }
+
+    /// A Coons patch with a G1 edge at the tangent strength `strength` (#24168): the edge along
+    /// x on the plane z = 0 (outward +y), the far curve `(10 t, 10, 5 + 2 t²)` rising along it,
+    /// and arcs in x = 0 and x = 10 leaving the plane tangent to it (+y) up to the far curve's
+    /// ends. An arc tangent to +y at the origin through `(y, z) = (10, h)` has its centre at
+    /// `(0, R)`, `R = (100 + h²) / (2 h)`, and turns from −90° to `atan2(h − R, 10)`. The step to
+    /// the far curve changes along the edge, so the field is not in the fitting space.
+    fn arcs_patch(strength: f64) -> Surface {
+        let edge = strong(
+            NetworkCurve {
+                curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(Plane) as Box<dyn CrossFace>,
+                )),
+            },
+            strength,
+        );
+        let side = |x: f64, h: f64| {
+            let r = (100.0 + h * h) / (2.0 * h);
+            let start = -std::f64::consts::FRAC_PI_2;
+            let sweep = det::atan2(h - r, 10.0) - start;
+            curve(move |t: f64| {
+                let (sn, cs) = det::sin_cos(start + t * sweep);
+                v(x, r * cs, r + r * sn)
+            })
+        };
+        let far = curve(|t: f64| v(10.0 * t, 10.0, 5.0 + 2.0 * t * t));
+        built(vec![edge, far], vec![side(0.0, 5.0), side(10.0, 7.0)])
+    }
+
+    /// Tangent strength on one direction (#24168), on [`arcs_patch`]: the surface leaves the
+    /// plane tangent to it at strengths 0.25, 0.5, 2 and 3, within 0.01° (the field is fitted
+    /// within 1e-4 of its size, about 0.006°, as at strength 1). Its cross derivative along the
+    /// edge is the strength times the one at strength 1, at the crossings (the edge's ends) and
+    /// between them. The field's data are `σ` times strength 1's: the natural tangent scaled,
+    /// the crossing curves' end speeds scaled, so the corrections too (the crossings' shifts
+    /// are rounding here: the arcs meet the curves exactly). The fit is linear in its data and
+    /// its tolerance scales with the field, so it refines alike and the fitted field is `σ`
+    /// times strength 1's everywhere, to rounding (1e-9 of the field), in its breaks (every
+    /// eighth of the edge) and between them.
+    #[test]
+    fn tangent_strength_scales_the_cross_derivative_one_way() {
+        let one = arcs_patch(1.0);
+        let (du, dv) = domain(&one);
+        for sigma in [0.25, 0.5, 2.0, 3.0] {
+            let s = arcs_patch(sigma);
+            assert_eq!(domain(&s), (du, dv));
+            let size = (0..=40)
+                .map(|k| partials_v(&one, du[0] + (du[1] - du[0]) * f64::from(k) / 40.0, dv[0]).1)
+                .fold(0.0f64, |m, d| m.max(d.length()));
+            let mut worst = [0.0f64; 2];
+            let mut steepest = 0.0f64;
+            for k in 0..=40 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 40.0;
+                let (_, d, _) = partials_v(&s, u, dv[0]);
+                let angle = det::asin(d.z.abs() / d.length()).to_degrees();
+                steepest = steepest.max(angle);
+                assert!(angle < 0.01 && d.y > 0.0, "σ = {sigma}, u = {u}: {angle}°");
+                let (_, d1, _) = partials_v(&one, u, dv[0]);
+                let off = d.distance(d1 * sigma) / (sigma * size);
+                let at_break = k % 5 == 0;
+                let slot = usize::from(!at_break);
+                worst[slot] = worst[slot].max(off);
+            }
+            eprintln!(
+                "σ = {sigma}: {steepest:.2e}° off the plane; |S_v − σ S_v(1)| / σ|S_v(1)| at breaks {:e}, between {:e}",
+                worst[0], worst[1]
+            );
+            assert!(worst[0] < 1e-9 && worst[1] < 1e-9, "σ = {sigma}: {worst:?}");
+        }
+    }
+
+    /// A wall (#24168): the edge along x at the foot of the vertical face y = 0 (the surface
+    /// leaves it straight up, +z), the neighbouring curve 10 mm to the side at the same height.
+    /// Across two curves the section is the quadratic with the edge's value and tangent and the
+    /// neighbour's value: the tangent is `σ` times the step's length up, `T = (0, 0, 10 σ)`, the
+    /// step `D = (0, 10, 0)`, so `z(v) = 10 σ v (1 − v)`. It rises `σ |D| / 4 = 2.5 σ` mm above
+    /// the neighbour at mid-section, falling with the strength. The edge and the neighbour are
+    /// lines and the field is constant, all in the fitting space, so the fits are exact and the
+    /// overshoot is that to rounding (1e-9 mm).
+    #[test]
+    fn a_weaker_tangent_rises_less_above_a_neighbour_beside_a_wall() {
+        let wall = || {
+            Given(|_: Vec3| FaceFrame {
+                normal: v(0.0, 1.0, 0.0),
+                outward: v(0.0, 0.0, 1.0),
+                form: [0.0; 3],
+            })
+        };
+        let mut last = f64::INFINITY;
+        for sigma in [3.0, 2.0, 1.0, 0.5, 0.25, 0.1] {
+            let edge = strong(
+                NetworkCurve {
+                    curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G1,
+                        Box::new(wall()) as Box<dyn CrossFace>,
+                    )),
+                },
+                sigma,
+            );
+            let s = built(
+                vec![edge, line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0))],
+                vec![],
+            );
+            let (du, dv) = domain(&s);
+            let top = (0..=200)
+                .map(|k| {
+                    let w = dv[0] + (dv[1] - dv[0]) * f64::from(k) / 200.0;
+                    eval(&s, (du[0] + du[1]) / 2.0, w).z
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            eprintln!(
+                "wall: strength {sigma}, {top} mm above the neighbour (want {})",
+                2.5 * sigma
+            );
+            assert!((top - 2.5 * sigma).abs() < 1e-9, "σ = {sigma}: {top}");
+            assert!(top < last, "σ = {sigma}: {top} not below {last}");
+            last = top;
+        }
+    }
+
+    /// G2 with a tangent strength (#24168), against the cylinder of radius r = 10 of
+    /// [`g1_and_g2_conditions_meet_the_face`]. The normal part of the second cross derivative is
+    /// `II(σ d, σ d) = σ² II(d, d)` and the tangent `σ d`, so the normal curvature across the
+    /// edge, `S_vv·N / |S_v|²`, is the face's `−1/r` at any strength. A loft (the field alone)
+    /// and a Coons patch whose crossing curves are arcs of the cylinder (they follow its
+    /// curvature, and their new end speed adds an acceleration along themselves only). Each
+    /// field is constant along the straight edge, in the fitting space, and the crossing
+    /// curves' end derivatives are the fits' end conditions, so the curvature is the face's to
+    /// rounding (1e-6 of 1/r).
+    #[test]
+    fn g2_with_a_tangent_strength_keeps_the_face_curvature() {
+        let r = 10.0;
+        let edge = |sigma: f64| {
+            strong(
+                NetworkCurve {
+                    curve: Box::new(F(move |t: f64| v(10.0 * t, r, 0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G2,
+                        Box::new(Cylinder(r)) as Box<dyn CrossFace>,
+                    )),
+                },
+                sigma,
+            )
+        };
+        let arc = |x: f64| {
+            curve(move |t: f64| {
+                let (sn, cs) = det::sin_cos(1.2 * t);
+                v(x, r * cs, r * sn)
+            })
+        };
+        let (sn, cs) = det::sin_cos(1.2);
+        for sigma in [0.5, 2.0] {
+            let loft = built(
+                vec![edge(sigma), line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0))],
+                vec![],
+            );
+            let coons = built(
+                vec![
+                    edge(sigma),
+                    line(v(0.0, r * cs, r * sn), v(10.0, r * cs, r * sn)),
+                ],
+                vec![arc(0.0), arc(10.0)],
+            );
+            for (name, s) in [("loft", &loft), ("coons", &coons)] {
+                let (du, dv) = domain(s);
+                let mut worst = 0.0f64;
+                for k in 0..=8 {
+                    let u = du[0] + (du[1] - du[0]) * f64::from(k) / 8.0;
+                    let (su, d1, d2) = partials_v(s, u, dv[0]);
+                    let n = unit(su.cross(d1)).unwrap();
+                    let kappa = d2.dot(n) / d1.length_squared();
+                    worst = worst.max((kappa.abs() - 1.0 / r).abs() * r);
+                    assert!(
+                        (kappa.abs() - 1.0 / r).abs() < 1e-6 / r,
+                        "{name}, σ = {sigma}, u = {u}: normal curvature {kappa} vs {}",
+                        1.0 / r
+                    );
+                }
+                eprintln!("G2 {name}, σ = {sigma}: |κ − 1/r| r at most {worst:e}");
+            }
+        }
+    }
+
+    /// Tangent strength on curves of both directions (#24168), on [`both_ways_strong`] (the
+    /// plane, and the saddle that bends differently at the corner): at strengths 0.25, 0.5, 2
+    /// and 3 on the first u-curve, on the first v-curve and on both, and 0.5 on one with 2 on
+    /// the other, the surface leaves both faces tangent along both edges within 0.01°, as at
+    /// strength 1. The cross derivative where the first u-curve meets the last v-curve is that
+    /// v-curve's end speed, scaled by the u-curve's strength alone: `σ_u` times strength 1's
+    /// there, to rounding (the corner of two plain curves is a crossing, a break of every fit).
+    #[test]
+    fn tangent_strength_both_ways_leaves_both_faces_tangent() {
+        let mut cases: Vec<[f64; 2]> = Vec::new();
+        for s in [0.25, 0.5, 2.0, 3.0] {
+            cases.extend([[s, 1.0], [1.0, s], [s, s]]);
+        }
+        cases.extend([[0.5, 2.0], [2.0, 0.5]]);
+        for c in [0.0, 0.01] {
+            let one = both_ways(c);
+            let (du, dv) = domain(&one);
+            let (_, far1, _) = partials_v(&one, du[1], dv[0]);
+            for strengths in &cases {
+                let s = both_ways_strong(c, *strengths);
+                assert_eq!(domain(&s), (du, dv));
+                let mut worst = [0.0f64; 2];
+                for k in 0..=40 {
+                    let f = f64::from(k) / 40.0;
+                    let (u, w) = (du[0] + (du[1] - du[0]) * f, dv[0] + (dv[1] - dv[0]) * f);
+                    let off_u = normal_off(&s, u, dv[0], v(0.0, 0.0, 1.0));
+                    let q = eval(&s, du[0], w);
+                    let off_v = normal_off(&s, du[0], w, v(-c * q.y, 0.0, 1.0));
+                    worst = [worst[0].max(off_u), worst[1].max(off_v)];
+                    assert!(
+                        off_u < 0.01 && off_v < 0.01,
+                        "c = {c}, {strengths:?}: {off_u}° off the plane, {off_v}° off the saddle at {f}"
+                    );
+                }
+                let (_, far, _) = partials_v(&s, du[1], dv[0]);
+                let off = far.distance(far1 * strengths[0]) / (strengths[0] * far1.length());
+                eprintln!(
+                    "both ways c = {c}, {strengths:?}: {:.2e}° off the plane, {:.2e}° off the saddle, S_v at the crossing off σ_u times by {off:.1e}",
+                    worst[0], worst[1]
+                );
+                assert!(
+                    off < 1e-9,
+                    "c = {c}, {strengths:?}: {far:?} vs {far1:?}: {off:e}"
+                );
+            }
+        }
+    }
+
+    /// The corners of the known surfaces (#24168, [`conditions_both_ways_on_known_surfaces`])
+    /// with tangent strengths 0.5 and 2 on the curve, on the cross curve and on both: the
+    /// surface stays tangent to the known surface along both conditioned edges within 0.01°
+    /// (the fields' tolerance). Away from the edges it is not the known surface: a strength
+    /// other than 1 asks for another tangent length.
+    #[test]
+    fn tangent_strength_at_known_corners_stays_tangent() {
+        let g1 = [true, false, true, false];
+        for (name, kn) in [
+            ("bilinear", bilinear(0.0)),
+            ("sphere cap", sphere_cap()),
+            ("torus patch", torus_patch()),
+        ] {
+            for strengths in [
+                [0.5, 1.0],
+                [1.0, 0.5],
+                [0.5, 0.5],
+                [2.0, 1.0],
+                [1.0, 2.0],
+                [2.0, 2.0],
+            ] {
+                let (us, vs) = known_curves(&kn, &[0.0, 1.0], &[0.0, 1.0], g1, even);
+                let us = us.into_iter().map(|c| strong(c, strengths[0])).collect();
+                let vs = vs.into_iter().map(|c| strong(c, strengths[1])).collect();
+                let s = built(us, vs);
+                let (angles, _) = known_report(&s, &kn, g1);
+                eprintln!(
+                    "{name}, {strengths:?}: {:.2e}° off along the edges",
+                    angles[0]
+                );
+                assert!(angles[0] < 0.01, "{name}, {strengths:?}: {angles:?}");
+            }
+        }
+    }
+
+    /// Strength 1 is the construction without a strength (#24168): it takes the path that
+    /// scales nothing. A strength one part in 2^40 above 1 takes the scaled path (end factors on
+    /// the placements, the natural tangent multiplied) and gives the same surface to within
+    /// 1e-9 mm, one way ([`arcs_patch`]) and both ways ([`both_ways_strong`]): the scaled path
+    /// meets the plain one at 1.
+    #[test]
+    fn strength_one_is_the_construction_without_it() {
+        let near = 1.0 + det::powi(2.0, -40);
+        let gap = |a: &Surface, b: &Surface| {
+            grid(a, 20)
+                .iter()
+                .zip(grid(b, 20))
+                .map(|(p, q)| p.distance(q))
+                .fold(0.0, f64::max)
+        };
+        let one_way = gap(&arcs_patch(1.0), &arcs_patch(near));
+        let both = gap(
+            &both_ways_strong(0.01, [1.0, 1.0]),
+            &both_ways_strong(0.01, [near, near]),
+        );
+        eprintln!("strength 1 against 1 + 2^-40: {one_way:e} mm one way, {both:e} mm both ways");
+        assert!(one_way < 1e-9 && both < 1e-9, "{one_way:e} {both:e}");
+    }
+
+    /// A tangent strength that is not a number from 0.1 to 3 is refused, naming the curve
+    /// (#24168); the two bounds themselves build.
+    #[test]
+    fn strengths_out_of_range_are_refused() {
+        let edge = |sigma: f64| {
+            strong(
+                NetworkCurve {
+                    curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G1,
+                        Box::new(Plane) as Box<dyn CrossFace>,
+                    )),
+                },
+                sigma,
+            )
+        };
+        let far = || line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
+        for sigma in [
+            0.0,
+            0.099,
+            -1.0,
+            3.001,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let r = refused(vec![far(), edge(sigma)], vec![]);
+            assert!(
+                matches!(r, NetworkSurfaceRefusal::StrengthOutOfRange { curve, strength }
+                    if curve == u_id(1) && (strength.to_bits() == sigma.to_bits())),
+                "{sigma}: {r:?}"
+            );
+            // on a cross curve too, named in its own family
+            let r = refused(
+                vec![line(v(0.0, -1.0, 0.0), v(0.0, 11.0, 0.0))],
+                vec![edge(sigma)],
+            );
+            assert!(
+                matches!(r, NetworkSurfaceRefusal::StrengthOutOfRange { curve, .. } if curve == v_id(0)),
+                "{sigma}: {r:?}"
+            );
+        }
+        for sigma in [MIN_STRENGTH, MAX_STRENGTH] {
+            built(vec![edge(sigma), far()], vec![]);
+        }
     }
 
     /// A face whose frame is given in closed form along an edge: its unit normal, outward
@@ -3849,6 +4329,12 @@ mod tests {
     /// (its II(t, b) is c / (1 + c^2 y^2) where the plane's is 0). The last u-curve then starts
     /// along the saddle's slope, dz/dx = 10 c at (0, 10).
     fn both_ways(c: f64) -> Surface {
+        both_ways_strong(c, [1.0, 1.0])
+    }
+
+    /// [`both_ways`] with the tangent strengths `[σ_u, σ_v]` on the first u-curve and the first
+    /// v-curve (#24168).
+    fn both_ways_strong(c: f64, [su, sv]: [f64; 2]) -> Surface {
         let plane = Given(|_: Vec3| FaceFrame {
             normal: v(0.0, 0.0, 1.0),
             outward: v(0.0, 1.0, 0.0),
@@ -3862,14 +4348,26 @@ mod tests {
                 form: [0.0, c / (norm * norm), 0.0],
             }
         });
-        let u0 = NetworkCurve {
-            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((Continuity::G1, Box::new(plane) as Box<dyn CrossFace>)),
-        };
-        let v0 = NetworkCurve {
-            curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
-            condition: Some((Continuity::G1, Box::new(saddle) as Box<dyn CrossFace>)),
-        };
+        let u0 = strong(
+            NetworkCurve {
+                curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(plane) as Box<dyn CrossFace>,
+                )),
+            },
+            su,
+        );
+        let v0 = strong(
+            NetworkCurve {
+                curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(saddle) as Box<dyn CrossFace>,
+                )),
+            },
+            sv,
+        );
         // the far curves meet at (10, 10, 2 + 100 c)
         let u1 = curve(move |t: f64| v(10.0 * t, 10.0, 100.0 * c * t + 2.0 * t * t));
         let v1 = curve(move |t: f64| v(10.0, 10.0 * t, (2.0 + 100.0 * c) * t * t));
@@ -3915,7 +4413,7 @@ mod tests {
         let flat = |a: Vec3, b: Vec3| curve(move |t: f64| lerp(a, b, t));
         let mut us = vec![NetworkCurve {
             curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((
+            condition: Some(Condition::new(
                 Continuity::G1,
                 Box::new(plane(v(0.0, 1.0, 0.0))) as Box<dyn CrossFace>,
             )),
@@ -3926,7 +4424,7 @@ mod tests {
         let vs = vec![
             NetworkCurve {
                 curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
-                condition: Some((
+                condition: Some(Condition::new(
                     Continuity::G1,
                     Box::new(plane(v(1.0, 0.0, 0.0))) as Box<dyn CrossFace>,
                 )),
@@ -3984,18 +4482,22 @@ mod tests {
         });
         let u0 = NetworkCurve {
             curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((
+            condition: Some(Condition::new(
                 Continuity::G1,
                 Box::new(plane(v(0.0, 1.0, 0.0))) as Box<dyn CrossFace>,
             )),
         };
         let v0 = NetworkCurve {
             curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
-            condition: Some((Continuity::G1, Box::new(bump) as Box<dyn CrossFace>)),
+            condition: Some(Condition::new(
+                Continuity::G1,
+                Box::new(bump) as Box<dyn CrossFace>,
+            )),
         };
         let edge = |a: Vec3, b: Vec3, outward: Option<Vec3>| NetworkCurve {
             curve: Box::new(F(move |t: f64| lerp(a, b, t))),
-            condition: outward.map(|o| (Continuity::G1, Box::new(plane(o)) as Box<dyn CrossFace>)),
+            condition: outward
+                .map(|o| Condition::new(Continuity::G1, Box::new(plane(o)) as Box<dyn CrossFace>)),
         };
         let u1 = edge(
             v(0.0, 10.0, 0.0),
@@ -4391,7 +4893,8 @@ mod tests {
         g1: [bool; 4],
         speed: fn(f64) -> f64,
     ) -> (Vec<NetworkCurve<'a>>, Vec<NetworkCurve<'a>>) {
-        let cond = |side: usize| g1[side].then(|| (Continuity::G1, known_face(kn, side)));
+        let cond =
+            |side: usize| g1[side].then(|| Condition::new(Continuity::G1, known_face(kn, side)));
         let side_of = |i: usize, n: usize, first: usize| {
             if i == 0 {
                 Some(first)
@@ -4737,11 +5240,17 @@ mod tests {
             });
             let u0 = NetworkCurve {
                 curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-                condition: Some((Continuity::G1, Box::new(plane) as Box<dyn CrossFace>)),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(plane) as Box<dyn CrossFace>,
+                )),
             };
             let v0 = NetworkCurve {
                 curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
-                condition: Some((Continuity::G1, Box::new(tilted) as Box<dyn CrossFace>)),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(tilted) as Box<dyn CrossFace>,
+                )),
             };
             (
                 vec![u0, line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0))],
@@ -4809,7 +5318,10 @@ mod tests {
             let rise = 10.0 * det::tan(theta.to_radians());
             let u0 = NetworkCurve {
                 curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-                condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(Plane) as Box<dyn CrossFace>,
+                )),
             };
             // straight, then bending up by `kink` per unit past 0.3
             let v0 = curve(move |t: f64| v(0.0, 10.0 * t, rise * t + kink * (t - 0.3).max(0.0)));
@@ -4906,7 +5418,10 @@ mod tests {
             let (a, b) = (Vec3::from(a), Vec3::from(b));
             NetworkCurve {
                 curve: Box::new(F(move |t: f64| lerp(a, b, t))),
-                condition: Some((Continuity::G2, Box::new(Plane) as Box<dyn CrossFace>)),
+                condition: Some(Condition::new(
+                    Continuity::G2,
+                    Box::new(Plane) as Box<dyn CrossFace>,
+                )),
             }
         };
         let both = refused(

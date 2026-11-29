@@ -702,6 +702,10 @@ fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
         .collect()
 }
 
+/// The largest factor on a [`Monotone`]'s end slope that keeps it increasing for any data: the
+/// side of Fritsch and Carlson's square (derived at [`Monotone::with_end_factors`]).
+pub const MAX_END_FACTOR: f64 = 3.0;
+
 /// A monotone piecewise cubic Hermite function through `(x_k, y_k)`, both strictly increasing
 /// (Fritsch and Carlson): slopes are the weighted harmonic means of the neighbouring secants
 /// (Fritsch and Butland), the secant at the ends. Its slope is positive everywhere, and through
@@ -762,6 +766,39 @@ impl Monotone {
             return refuse(NurbsFailure::Numerical);
         }
         Ok(Monotone { x, y, m })
+    }
+
+    /// [`Monotone::new`] with the slope at each end made `factors` times that end's secant (a
+    /// factor of exactly 1 leaves the end as it is). The slopes inside are unchanged.
+    ///
+    /// Any factor in `(0, MAX_END_FACTOR]` keeps the cubic increasing. On an end interval of
+    /// secant `Δ`, write `α = m_end / Δ` (the factor) and `β = m_next / Δ`. Fritsch and Carlson
+    /// (1980) show the cubic is monotone there when `α` and `β` both lie in `[0, 3]`. The slope
+    /// inside is the weighted harmonic mean `(w₁ + w₂) / (w₁ / Δ + w₂ / Δ₁)` with `w₂ / w₁ =
+    /// (h₁ + 2h₀) / (2h₁ + h₀) < 2`, so `β < 1 + w₂ / w₁ < 3`; between two ends `β` is the other
+    /// end's factor. Past 3 the cubic is monotone only for some `β` (their region reaches `α = 4`
+    /// at `β = 1`), so the largest factor would depend on the data. A factor of 0 stops the
+    /// function at that end.
+    ///
+    /// # Errors
+    ///
+    /// As [`Monotone::new`]; [`NurbsFailure::Input`] for a factor that is not a number in
+    /// `(0, MAX_END_FACTOR]`.
+    pub fn with_end_factors(x: Vec<f64>, y: Vec<f64>, factors: [f64; 2]) -> Result<Monotone> {
+        if !factors.iter().all(|f| *f > 0.0 && *f <= MAX_END_FACTOR) {
+            return refuse(NurbsFailure::Input);
+        }
+        let mut f = Monotone::new(x, y)?;
+        let last = f.m.len().saturating_sub(1);
+        let [first_factor, last_factor] = factors;
+        for (k, factor) in [(0, first_factor), (last, last_factor)] {
+            if factor != 1.0 {
+                if let Some(slot) = f.m.get_mut(k) {
+                    *slot *= factor;
+                }
+            }
+        }
+        Ok(f)
     }
 
     /// The value and the first two derivatives at `t` (clamped to the points' range).
@@ -1093,6 +1130,45 @@ mod tests {
 
     fn close_to(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-10
+    }
+
+    /// End factors (#24168): each end slope is the factor times the end secant, the cubic stays
+    /// increasing for every factor in `(0, 3]` (Fritsch and Carlson's square, with the inner
+    /// slope below 3 secants), factor 1 is [`Monotone::new`] itself, and a factor out of range or
+    /// not a number is refused.
+    #[test]
+    fn monotone_end_factors_scale_the_end_slopes_and_keep_it_increasing() {
+        // uneven data: a steep middle makes the slope beside each end large against its secant
+        let (x, y) = (vec![0.0, 0.1, 0.5, 1.0], vec![0.0, 0.02, 0.95, 1.0]);
+        let (d0, d2) = (0.02 / 0.1, 0.05 / 0.5);
+        for a in [0.1, 0.25, 0.5, 1.0, 2.0, 3.0] {
+            for b in [0.1, 1.0, 3.0] {
+                let m = Monotone::with_end_factors(x.clone(), y.clone(), [a, b]).unwrap();
+                assert!(close_to(m.eval(0.0)[1], a * d0) && close_to(m.eval(1.0)[1], b * d2));
+                for (xk, yk) in x.iter().zip(&y) {
+                    assert!(close_to(m.eval(*xk)[0], *yk));
+                }
+                for k in 0..=2000 {
+                    let d = m.eval(f64::from(k) / 2000.0)[1];
+                    assert!(d >= 0.0, "factors {a}, {b}: slope {d} at {k}");
+                }
+            }
+            // two points: both ends are ends, the square holds for any two factors in range
+            let two = Monotone::with_end_factors(vec![0.0, 1.0], vec![0.0, 1.0], [a, 3.0]).unwrap();
+            assert!(
+                (0..=200).all(|k| two.eval(f64::from(k) / 200.0)[1] >= 0.0),
+                "{a}"
+            );
+        }
+        let plain = Monotone::new(x.clone(), y.clone()).unwrap();
+        assert_eq!(
+            Monotone::with_end_factors(x.clone(), y.clone(), [1.0, 1.0]).unwrap(),
+            plain
+        );
+        for bad in [0.0, -1.0, 3.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [bad, 1.0]).is_err());
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [1.0, bad]).is_err());
+        }
     }
 
     #[test]
