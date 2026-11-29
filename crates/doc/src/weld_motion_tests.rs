@@ -2,14 +2,18 @@
 //! same parts turned 37° about (1, 2, 3) and moved by (10, -20, 5), with the picks moved the same
 //! way, is the first weld moved: as many bodies, each of the same volume, and the first weld's
 //! bodies moved lie where the second's do (tight boxes within 1e-6 mm). Groove, spot, resistance
-//! seam, projection, fusion seam and stake welds; floating welds have their own in
+//! seam, projection, fusion seam, stake, plug and slot welds; floating welds have their own in
 //! `weld_float_tests.rs`.
 
+use std::f64::consts::TAU;
+
 use solidcore_record::Vec3;
-use solidcraft_kernel::{Body, Contour, FillOptions, affine, box_solid, transform};
+use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
+use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 
 use crate::weld_fusion::{FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{GroovePick, groove_weld};
+use crate::weld_plug::{PlugFace, PlugStyle, plug_weld};
 use crate::weld_projection::{Projection, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
 use crate::weld_seam::{SeamLook, SeamPiece, SeamWeld, Turn, seam_site, seam_weld};
 use crate::weld_spot::{SpotLook, SpotSide, SpotWeld, spot_site, spot_weld};
@@ -206,4 +210,37 @@ fn a_groove_weld_follows_its_plates() {
         vec![groove_weld([&l, &r], &flat).unwrap().body]
     };
     same_moved(&build(false), &build(true), "groove");
+}
+
+/// An 8 mm top plate with `hole` cut through it over a 5 mm plate, here or moved.
+fn plug_parts(hole: &Body, there: bool) -> (Body, Body) {
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), hole, BoolOp::Cut).unwrap().unwrap();
+    let below = block([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
+    if there { (moved_body(&top), moved_body(&below)) } else { (top, below) }
+}
+
+/// The plug weld in the hole whose wall a line from `from` along `toward` meets first.
+fn plug(hole: &Body, from: [f64; 3], toward: [f64; 3], style: &PlugStyle, there: bool) -> Vec<Body> {
+    let (top, below) = plug_parts(hole, there);
+    let wall = top.face_hits_by_ray(at(from, there), dir(toward, there)).unwrap()[0].face;
+    vec![plug_weld(&top, &below, wall, style).unwrap().body]
+}
+
+#[test]
+fn a_convex_plug_follows_its_plates() {
+    // a round hole of radius 6, filled to a 1 mm crown
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
+    let outline = [l([0.0, -1.0], [6.0, -1.0]), l([6.0, -1.0], [6.0, 9.0]), l([6.0, 9.0], [0.0, 9.0]), l([0.0, 9.0], [0.0, -1.0])];
+    let hole = profiles::revolve_curves(&outline, [0.0; 3], UP, TAU, true, None).unwrap();
+    let convex = PlugStyle { face: PlugFace::Convex { height: 1.0, shape: None }, ..PlugStyle::default() };
+    let build = |there: bool| plug(&hole, [0.0, 0.0, 4.0], [1.0, 0.0, 0.0], &convex, there);
+    same_moved(&build(false), &build(true), "plug");
+}
+
+#[test]
+fn a_slot_weld_follows_its_plates() {
+    // a 20 x 6 square-cornered slot, filled flush
+    let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
+    let build = |there: bool| plug(&hole, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], &PlugStyle::default(), there);
+    same_moved(&build(false), &build(true), "slot");
 }
