@@ -1864,10 +1864,16 @@ fn resolve_anchored_face_omitting(
     anchor: &crate::FaceAnchor,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    let body = st.body(&anchor.target.body).ok_or_else(|| lost("anchored projection body"))?;
+    let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
     let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
-    resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)
+    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
+    // The link keeps the body it was attached on: a face a join split off with a piece of it is
+    // found there again, and back on that body once the piece rejoins it.
+    if let LinkSource::Face { body, .. } = &mut resolved.source {
+        body.clone_from(&anchor.target.body);
+    }
+    Ok(resolved)
 }
 
 /// Project explicitly selected current face indices, without claiming persistent provenance.
@@ -2422,7 +2428,12 @@ pub fn face_link_edges(
         }
     };
     let LinkSource::Face { body, at } = &source else { return Err(DocError::Invalid("not a face".into())) };
-    let target = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
+    // An attached sketch's own face follows the attachment ([`Document::anchored_body`]).
+    let target = match anchor.filter(|_| link.auto_face) {
+        Some(anchor) => doc.anchored_body(st, &anchor.target),
+        None => st.body(body),
+    }
+    .ok_or_else(|| lost(&format!("body {body}")))?;
     if target.body.is_mesh() {
         return Err(DocError::Invalid("a mesh body's edges have no names to keep deleted members by".into()));
     }
@@ -2438,7 +2449,7 @@ pub fn face_link_edges(
     };
     // The face's edges as the link resolves them, so a member is the same edge both ways.
     let mut out = Vec::new();
-    resolve_face_indices(st, &plane, link.kind, body, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
+    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
     Ok(out)
 }
 
@@ -2570,7 +2581,7 @@ pub(crate) fn refresh_sketch_links_with(
             std::collections::BTreeSet::new()
         } else {
             let body = match (&source, anchor.filter(|_| l.auto_face)) {
-                (_, Some(anchor)) => anchor.target.body.clone(),
+                (_, Some(anchor)) => doc.anchored_body(st, &anchor.target).map_or_else(|| anchor.target.body.clone(), |body| body.name.clone()),
                 (LinkSource::Face { body, .. }, None) => body.clone(),
                 _ => String::new(),
             };
