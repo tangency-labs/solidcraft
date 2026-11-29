@@ -59,6 +59,10 @@
 //!   definition, the profile curve under the screw motion over the wall's stations, and
 //!   the wall's certified distance from it. The wall itself is built as before; an exact
 //!   cylinder (a profile line along the axis) and the caps keep none.
+//! - **A profile curve on the axis (#23809, not the fork's).** It sweeps a stretch of the
+//!   axis, no face: its wall is left out (the port built it, a surface degenerate to a line,
+//!   and failed), and the stitch joins the walls and caps beside it along the axis, splitting
+//!   their edges where each ends.
 
 // The fork's range tests are NaN-safe negations (`!(x > y)`); kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -935,6 +939,18 @@ pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool>
     Ok(plane_nearest(&walls, origin, k, farthest * (1.0 / reach), reach).is_some())
 }
 
+/// Whether the wall `w` lies on the axis: every control point within `1e-9 (1 + reach)` of it,
+/// [`plane_nearest`]'s bound. With no radial law such a profile curve sweeps only a stretch of
+/// the axis, no face: the walls and caps on either side of it meet along the axis, and the
+/// stitch splits their edges there where the others' end (#23809).
+fn on_axis(w: &Nurbs, o: Point3, k: Vec3, reach: f64) -> bool {
+    w.points.iter().all(|&p| {
+        let mut v = p - o;
+        v -= k * v.dot(k);
+        v.length() <= 1e-9 * (1.0 + reach)
+    })
+}
+
 /// The plane's nearest point to the axis along `e`, when every control point of `walls` lies
 /// in the half-plane through the axis along `e` (`None` otherwise). The bound is [`holds_axis`]'s.
 fn plane_nearest(walls: &[Nurbs], o: Point3, k: Vec3, e: Vec3, reach: f64) -> Option<f64> {
@@ -1045,6 +1061,7 @@ fn sweep_meeting_turns(
     m: &Screw,
     curves: &[BSplineCurve],
     radius: &[f64],
+    axial: &[bool],
     section: &overlap::Section,
     reach: f64,
     tol_b: f64,
@@ -1121,7 +1138,7 @@ fn sweep_meeting_turns(
                 checked.push((earlier, later));
             }
             for (a, arc) in arcs.iter().enumerate() {
-                if !section.exposed(a, earlier, later)? {
+                if !section.exposed(a, earlier, later)? || *at(axial, arc.curve)? {
                     continue;
                 }
                 k.check_cancelled(OP)?;
@@ -1171,6 +1188,7 @@ fn sweep_pieces(
     walls: &[Nurbs],
     curves: &[BSplineCurve],
     radius: &[f64],
+    axial: &[bool],
     motion: &ScrewMotion,
     walls_layout: Walls,
     tolerance: f64,
@@ -1235,15 +1253,19 @@ fn sweep_pieces(
             continue;
         };
         let (t0, t1) = (first.start, last.end);
-        for (c, (((wall, curve), nurbs), &r)) in walls
+        for (c, ((((wall, curve), nurbs), &r), &on)) in walls
             .iter()
             .zip(profile)
             .zip(curves)
             .zip(radius)
+            .zip(axial)
             .enumerate()
         {
             // A long thread is thousands of faces: a cancelled call stops between them.
             k.check_cancelled(OP)?;
+            if on {
+                continue;
+            }
             if r > 0.0 && m.offset(t0) == m.offset(t1) {
                 let ends = curve.ends(k)?;
                 for st in group {
@@ -1317,6 +1339,12 @@ fn sweep(
     for curve in profile {
         radius.push(axial_radius(k, m, curve, tolerance)?);
     }
+    // A radial law moves the whole profile off the axis (the check above), so a curve on the
+    // axis sweeps a wall then.
+    let axial: Vec<bool> = walls
+        .iter()
+        .map(|w| m.offsets.is_empty() && on_axis(w, m.o, m.k, reach))
+        .collect();
     let mut brep = crate::topology::brep::p3::new_brep(
         k,
         crate::geom::tol::USE_DEFAULT,
@@ -1351,6 +1379,7 @@ fn sweep(
             &walls,
             &curves,
             &radius,
+            &axial,
             &motion,
             walls_layout,
             tolerance,
@@ -1363,7 +1392,8 @@ fn sweep(
                 ));
             }
             sweep_meeting_turns(
-                k, m, &curves, &radius, &section, reach, tol_b, tolerance, &motion, &mut brep,
+                k, m, &curves, &radius, &axial, &section, reach, tol_b, tolerance, &motion,
+                &mut brep,
             )?
         }
     };

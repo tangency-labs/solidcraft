@@ -41,6 +41,7 @@ use solidcore::sweep::screw::{
     screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_walls,
     screw_sweep_with, Walls,
 };
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep::{p1, p2};
 use solidcore::topology::{edgeuse, face};
 use solidcore::SolidError;
@@ -286,6 +287,65 @@ fn square_tooth_volume_is_pappus() {
         assert!(
             (v - expected).abs() <= 2e-3 * expected,
             "pitch {pitch}: volume {v}, expected {expected}"
+        );
+    }
+}
+
+/// #23809: a section with an edge on the axis is a valid coil, its walls meeting along the
+/// axis. A 4 x 2 rectangle from the axis out (area 8, centroid 2 off it), pitch 8, 3 turns: by
+/// Pappus its volume is `2 pi * 3 * 8 * 2 = 96 pi`; half of it cut off along a diagonal, a
+/// triangle of area 4 with its centroid 4/3 off the axis, `2 pi * 3 * 4 * 4/3 = 32 pi`. A
+/// triangle that only touches the axis at its corner (centroid 8/3 off it) builds as well:
+/// `2 pi * 3 * 4 * 8/3 = 64 pi`. The rectangle also builds an eighth of a turn, which rises 1,
+/// less than the edge, so the caps meet along the axis (`2 pi / 8 * 8 * 2 = 4 pi`), a part turn
+/// (`2.6 * 32 pi`), and turns that meet at pitch 1.5: along each radius the union of three
+/// intervals 2 long, 1.5 apart, is `3 * 2 - 2 * 0.5 = 5` long, `2 pi * 8 * 5 = 80 pi`. Moved
+/// 0.5 off the axis by a radial law, the edge sweeps a wall again: centroid 2.5 off the axis,
+/// `2 pi * 3 * 8 * 2.5 = 120 pi`.
+#[test]
+fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
+    let mut k = Kernel::default();
+    let rectangle = vec![(0.0, -1.0), (4.0, -1.0), (4.0, 1.0), (0.0, 1.0)];
+    let moved: &[(f64, f64)] = &[(0.0, 0.5), (3.0, 0.5)];
+    let mut cases: Vec<(Vec<(f64, f64)>, f64, f64, Option<&[(f64, f64)]>, f64)> = Vec::new();
+    for (section, expected) in [
+        (rectangle.clone(), 96.0 * PI),
+        (vec![(0.0, -1.0), (4.0, -1.0), (0.0, 1.0)], 32.0 * PI),
+        (vec![(0.0, 0.0), (4.0, -1.0), (4.0, 1.0)], 64.0 * PI),
+    ] {
+        for pitch in [8.0, -8.0] {
+            cases.push((section.clone(), pitch, 3.0, None, expected));
+        }
+    }
+    cases.push((rectangle.clone(), 8.0, 0.125, None, 4.0 * PI));
+    cases.push((rectangle.clone(), 8.0, 2.6, None, 2.6 * 32.0 * PI));
+    cases.push((rectangle.clone(), 1.5, 3.0, None, 80.0 * PI));
+    cases.push((rectangle, 8.0, 3.0, Some(moved), 120.0 * PI));
+    for (section, pitch, turns, law, expected) in cases {
+        let m = Meridian::Polygon(section.clone());
+        let what = format!("{section:?}, pitch {pitch}, {turns} turns, law {law:?}");
+        let tol = pitch.abs() * 1e-4;
+        let mut b = match law {
+            Some(law) => screw_sweep_radial(&mut k, &m.curves(), O, Z, pitch, turns, law, tol),
+            None => screw_sweep(&mut k, &m.curves(), O, Z, pitch, turns, tol),
+        }
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(p2::is_manifold_solid(&b).unwrap(), "{what}");
+        for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
+            let checked = check_brep(&mut k, &mut b, level).unwrap();
+            assert!(
+                checked.is_valid(),
+                "{what}, {level:?}: {:?}",
+                checked.lines()
+            );
+        }
+        // Every wall lies within `tol` of its screw surface, so the volume is off by at most
+        // `tol` times the walls' area, at most 0.4 mm^3 of the 32 pi triangle (the worst: under
+        // 500 mm^2 of walls at tol 8e-4), 4e-3 of it.
+        let v = volume(&k, &mut b);
+        assert!(
+            (v - expected).abs() <= 4e-3 * expected,
+            "{what}: volume {v}, expected {expected}"
         );
     }
 }
