@@ -2717,50 +2717,92 @@ fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
     assert_eq!(route, SweepRoute::Segments);
 }
 
-/// tangency-labs/solidcore#3382: the rectangle x from 2 to 5, y from 0 to 4 turned about the y
-/// axis by a partial angle `theta`. Each of its two flat annular faces has the area
-/// `theta / 2 * (5^2 - 2^2)`, within the relative accuracy asked of the integrator, at every
-/// angle: the angles whose arcs' control points lie outside the face's plane (120, 135, 240 and
-/// 300 degrees, 2 and 4 radians) as well as those whose arcs' points lie inside it (30, 90 and
-/// 270 degrees). The body has six faces (two annuli, two walls, two end caps), twelve edges and
+/// tangency-labs/solidcore#3382: a rectangle, 2 to 5 from an axis and 4 along it, turned about
+/// that axis by a partial angle `theta`. Each of its two flat ring faces has the area
+/// `theta / 2 * (5^2 - 2^2)`, and each of their pcurves is the exact drop of its edge: a line's
+/// is of degree 1, an arc's the rational quadratic of the arc. Main fitted the far arc of one
+/// ring face where a control point of its surface of revolution lay outside the face's plane
+/// (120, 135, 240 and 300 degrees, 2 and 4 radians); that fit is a cubic of 73 to 193 control
+/// points, and the face's area estimate was off by 1.7e-7 to 1.1e-6 relative. The other angles
+/// keep every control point inside (30, 45, 60, 90, 180 and 270 degrees). Both about the y axis
+/// through the origin and about an axis of length 3 along (1, 2, 2) through (1000, -200, 50).
+/// The body has one shell, six faces (two rings, two walls, two end caps), twelve edges and
 /// eight vertices, and checks valid.
+///
+/// The area is the integrator's estimate held to `accuracy`, not a proved bound
+/// (`MassPropertiesEstimate`); the exact drops read within 4e-14 and the fits beyond 1e-7, so
+/// 1e-10 tells them apart, and the pcurves' degree is the check that does not rest on it.
 #[test]
 fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
+    use solidcore_record::brep::{Curve2, Loop};
     rig_fixes();
-    let profile = polygon(&[
-        [2.0, 0.0, 0.0],
-        [5.0, 0.0, 0.0],
-        [5.0, 4.0, 0.0],
-        [2.0, 4.0, 0.0],
-    ]);
+    let s5 = 5.0_f64.sqrt();
+    // (base point, axis, unit direction from the axis to the profile)
+    let places: [([f64; 3], [f64; 3], [f64; 3]); 2] = [
+        ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (
+            [1.0e3, -2.0e2, 5.0e1],
+            [1.0, 2.0, 2.0],
+            [2.0 / s5, -1.0 / s5, 0.0],
+        ),
+    ];
     let accuracy = 1e-10;
-    let degrees = [30.0_f64, 90.0, 120.0, 135.0, 240.0, 270.0, 300.0];
-    for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
-        let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], theta, true)
-            .unwrap_or_else(|e| panic!("theta {theta}: {e:?}"));
-        assert!(
-            body.check(CheckLevel::All).unwrap().is_valid(),
-            "theta {theta}"
-        );
-        assert_eq!(body.counts().unwrap(), [6, 12, 8], "theta {theta}");
-        let (record, order) = body.to_record().unwrap();
-        let exact = theta / 2.0 * (25.0 - 4.0);
-        let mut annuli = 0;
-        for f in 0..record.faces.len() {
-            let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
-                continue;
-            };
-            if n.value[1].abs() < 0.5 {
-                continue; // an end cap
+    let degrees = [
+        30.0_f64, 45.0, 60.0, 90.0, 120.0, 135.0, 180.0, 240.0, 270.0, 300.0,
+    ];
+    for (base, axis, out) in places {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let along = axis.map(|a| a / len);
+        let at = |r: f64, h: f64| [0, 1, 2].map(|i| base[i] + r * out[i] + h * along[i]);
+        let profile = polygon(&[at(2.0, 0.0), at(5.0, 0.0), at(5.0, 4.0), at(2.0, 4.0)]);
+        for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
+            let case = format!("base {base:?}, theta {theta}");
+            let body = revolve(&profile, base, axis, theta, true)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(body.counts().unwrap(), [6, 12, 8], "{case}");
+            let (record, order) = body.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "{case}");
+            let exact = theta / 2.0 * (25.0 - 4.0);
+            let mut rings = 0;
+            for f in 0..record.faces.len() {
+                let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
+                    continue;
+                };
+                let across: f64 = (0..3).map(|i| n.value[i] * along[i]).sum();
+                if across.abs() < 0.5 {
+                    continue; // an end cap
+                }
+                rings += 1;
+                for ring in &record.faces[f].loops {
+                    let Loop::Edges { edges } = ring else {
+                        panic!("{case}, face {f}: a vertex loop");
+                    };
+                    for e in edges {
+                        let (exact_drop, what) = match &e.pcurve {
+                            Curve2::Spline { knots, points } => {
+                                (knots.len() == points.len() + 2, "spline")
+                            }
+                            Curve2::RationalSpline { knots, homogeneous } => {
+                                let degree = knots.len() - homogeneous.len() - 1;
+                                (degree == 1 || degree == 2, "rational spline")
+                            }
+                        };
+                        assert!(
+                            exact_drop,
+                            "{case}, face {f}, edge {}: its pcurve is a fitted {what}",
+                            e.edge
+                        );
+                    }
+                }
+                let area = body.face_centroid(&order, f, accuracy).unwrap().area;
+                assert!(
+                    (area - exact).abs() <= accuracy * exact,
+                    "{case}, face {f}: area {area}, exact {exact}, off by {:e}",
+                    (area - exact) / exact
+                );
             }
-            annuli += 1;
-            let area = body.face_centroid(&order, f, accuracy).unwrap().area;
-            assert!(
-                (area - exact).abs() <= accuracy * exact,
-                "theta {theta}, face {f}: area {area}, exact {exact}, off by {:e}",
-                (area - exact) / exact
-            );
+            assert_eq!(rings, 2, "{case}");
         }
-        assert_eq!(annuli, 2, "theta {theta}");
     }
 }
