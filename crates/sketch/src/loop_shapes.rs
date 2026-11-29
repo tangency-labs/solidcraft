@@ -341,7 +341,7 @@ impl Sketch {
         }
         let half = |h: usize| -> Option<Piece> {
             let (p, _) = *pieces.get(h / 2)?;
-            Some(if h % 2 == 0 { p } else { Piece { from: p.to, to: p.from, ..p } })
+            Some(if h.is_multiple_of(2) { p } else { Piece { from: p.to, to: p.from, ..p } })
         };
         // Per corner, the half-edges leaving it.
         let mut leaving: HashMap<usize, Vec<usize>> = HashMap::new();
