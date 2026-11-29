@@ -1,10 +1,12 @@
-//! The symbol index a stripped macOS app bundle carries for its crash reports.
+//! The symbol index a package carries for its crash reports.
 //!
-//! The shipped app has no symbol table (104 MB of each architecture). The bundle instead carries
-//! `Contents/Resources/SolidCraft-<arch>.sym.gz`, written by `cargo xtask symbols`
-//! (`xtask/src/symbols.rs`, `packaging/macos/package.sh`): every function in `__TEXT,__text` as
-//! `<offset> <mangled name>`, from the image base. This module turns the frames `backtrace`
-//! captures into names with it, so `report.json`'s `backtrace` still names functions.
+//! Every shipped app is stripped (104 MB of each architecture on macOS), so each package carries
+//! a symbol index instead, written by `cargo xtask symbols` (`xtask/src/symbols.rs`) from the
+//! unstripped executable: every function as `<address> <mangled name>`, about 6 MB per
+//! architecture. It sits beside the app on Windows, in `Contents/Resources` in the macOS app
+//! bundle, and in `usr/lib/solidcraft` (Linux, the AppImage too) or `share/solidcraft` (FreeBSD)
+//! next to `/usr/bin`. This module turns the frames `backtrace` captures into names with it, so
+//! `report.json`'s `backtrace` still names functions.
 //!
 //! Nothing here may panic: it runs inside the panic hook, on a thread that is already unwinding.
 //! A missing, unreadable or mismatched index is not an error for the report: the caller falls
@@ -32,9 +34,9 @@ pub(crate) struct Index {
     names: String,
     /// (offset from the image base, name start, name length), sorted by offset.
     entries: Vec<(u64, u32, u32)>,
-    /// The `slide_anchor` entry and the text size, from the index's header.
+    /// The `slide_anchor` entry and the end of the text section, from the index's header.
     anchor: u64,
-    text_size: u64,
+    text_end: u64,
 }
 
 impl Index {
@@ -56,7 +58,7 @@ impl Index {
             return Err(format!("symbol index: for {arch}, not {}", std::env::consts::ARCH));
         }
         let anchor = hex(header(&mut lines, "anchor ")?)?;
-        let text_size = hex(header(&mut lines, "text ")?)?;
+        let text_end = hex(header(&mut lines, "text ")?)?;
         let start = text.as_ptr() as usize;
         let mut entries: Vec<(u64, u32, u32)> = Vec::new();
         for line in lines {
@@ -78,7 +80,7 @@ impl Index {
         if entries.is_empty() {
             return Err("symbol index: no symbols".into());
         }
-        Ok(Index { names: text, entries, anchor, text_size })
+        Ok(Index { names: text, entries, anchor, text_end })
     }
 
     /// The name of the function an address from the image base falls in.
@@ -100,12 +102,24 @@ fn hex(value: &str) -> Result<u64, String> {
     u64::from_str_radix(value, 16).map_err(|e| format!("symbol index: bad number {value}: {e}"))
 }
 
-/// The index beside the executable: `Contents/MacOS/SolidCraft` finds `Contents/Resources/…`.
+/// The index beside the executable, in the layout this package uses: beside the app (Windows,
+/// portable trees), `../Resources` (the macOS app bundle), `../lib/solidcraft` (Linux packages and
+/// the AppImage) and `../share/solidcraft` (FreeBSD).
 fn index_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let path = exe.parent()?.parent()?.join("Resources").join(format!("SolidCraft-{}.sym.gz", std::env::consts::ARCH));
-    path.is_file().then_some(path)
+    let dir = exe.parent()?;
+    let arch = format!("SolidCraft-{}.sym.gz", std::env::consts::ARCH);
+    let mut candidates = vec![dir.join(&arch), dir.join("SolidCraft.sym.gz")];
+    for folder in ["lib", "share"] {
+        let at = dir.join("..").join(folder).join("solidcraft");
+        candidates.push(at.join(&arch));
+        candidates.push(at.join("SolidCraft.sym.gz"));
+    }
+    let resources = dir.join("..").join("Resources");
+    candidates.push(resources.join(&arch));
+    candidates.push(resources.join("SolidCraft.sym.gz"));
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 /// Where dyld loaded this image: its run-time base, from the anchor's known link-time offset.
@@ -131,7 +145,7 @@ fn symbolize_at(index: &Index, base: usize) -> Option<Vec<String>> {
             continue;
         }
         let offset = (ip - base) as u64;
-        if offset >= index.text_size {
+        if offset >= index.text_end {
             continue;
         }
         // A return address points after the call: the instruction is the byte before it, which
@@ -166,7 +180,7 @@ mod tests {
     }
 
     fn parsed(entries: &str) -> Index {
-        let text = format!("solidcraft-symbols 1\narch {}\nanchor 0x10\ntext 0x1000\n{entries}", std::env::consts::ARCH);
+        let text = format!("solidcraft-symbols 1\narch {}\nanchor 0x10\ntext 0x100000\n{entries}", std::env::consts::ARCH);
         Index::parse(gzipped(&text).as_slice()).expect("parses")
     }
 
@@ -206,7 +220,7 @@ mod tests {
     fn the_anchor_gives_the_runtime_base() {
         let at = slide_anchor as *const () as usize;
         let Some(base) = at.checked_sub(0x1000) else { return };
-        let index = Index { names: String::new(), entries: Vec::new(), anchor: 0x1000, text_size: 0 };
+        let index = Index { names: String::new(), entries: Vec::new(), anchor: 0x1000, text_end: 0 };
         assert_eq!(runtime_base(&index), Some(base));
     }
 
@@ -219,7 +233,7 @@ mod tests {
             // Pretend the image is loaded 4 KiB below this function's address.
             let base = at.checked_sub(0x1000)?;
             let name = "solidcraft_crash_symbols_test";
-            let index = Index { names: name.into(), entries: vec![(0x1000, 0, name.len() as u32)], anchor: 0, text_size: 1 << 30 };
+            let index = Index { names: name.into(), entries: vec![(0x1000, 0, name.len() as u32)], anchor: 0, text_end: 1 << 30 };
             symbolize_at(&index, base)
         }
         let Some(frames) = capture() else { return };

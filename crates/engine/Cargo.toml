@@ -8,14 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-# The macOS release app ships stripped and carries a symbol index for its crash reports instead
-# (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
-# demangle the names it holds.
-[target.'cfg(target_os = "macos")'.dependencies]
-backtrace = "0.3"
-flate2 = "1"
-rustc-demangle = "0.1"
-
 [features]
 default = ["plugins"]
 plugins = ["dep:craft-plugin-wasm"]
@@ -120,7 +112,13 @@ required-features = ["raytrace-cpu"]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
 craft-plugin-wasm = { workspace = true, optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
+# Every shipped app ships stripped and carries a symbol index for its crash reports instead
+# (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
+# demangle the names it holds.
+backtrace = "0.3"
+flate2 = "1"
+rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

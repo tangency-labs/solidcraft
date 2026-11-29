@@ -139,6 +139,11 @@ if ($Phase -eq 'stage') {
 $Icon = if ($env:SOLIDCRAFT_ICONS) { Join-Path $env:SOLIDCRAFT_ICONS 'solidcraft.ico' } else { Join-Path $Root 'assets/icons/app/windows/exports/solidcraft.ico' }
 if (-not (Test-Path $Icon)) { throw "Missing package icon: $Icon" }
 
+# The crash symbol index: the app's frame names, used when a crash report is written
+# (docs/crash-reports.md). Generated from the staged executable; signing does not move code.
+$Symbols = Join-Path $Stage 'SolidCraft.sym.gz'
+Invoke-Native 'cargo xtask symbols (crash symbol index)' { cargo xtask symbols (Join-Path $Stage 'solidcraft.exe') --out $Symbols }
+
 # ---- MSI ---------------------------------------------------------------------------------------
 $Msi = Join-Path $Dist "solidcraft-$Version-windows-$Arch.msi"
 if (-not $PortableOnly) {
@@ -161,6 +166,7 @@ $Portable = Join-Path $TargetDir "windows-package\solidcraft-$Version-windows-$A
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
 Copy-Item (Join-Path $Stage '*.exe') $Portable
+Copy-Item (Join-Path $Stage 'SolidCraft.sym.gz') $Portable
 foreach ($f in 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Portable }
 $Zip = Join-Path $Dist "solidcraft-$Version-windows-$Arch-portable.zip"
 Remove-Item -Force $Zip -ErrorAction SilentlyContinue

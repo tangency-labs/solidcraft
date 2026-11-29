@@ -4264,7 +4264,9 @@ version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
+ "flate2",
  "memchr",
+ "ruzstd",
 ]
 
 [[package]]
@@ -8818,6 +8820,7 @@ name = "xtask"
 version = "0.51.2"
 dependencies = [
  "flate2",
+ "object 0.40.0",
  "proc-macro2",
  "quick-xml",
  "serde",
