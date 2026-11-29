@@ -408,7 +408,7 @@ pub fn loop_turn(points: &[Point3], dir: Vec3) -> Option<bool> {
         let t = (p[0] - a[0]) * ex + (p[1] - a[1]) * ey;
         side(a, b, p).abs() <= tol * l && t >= -tol * l && t <= l * l + tol * l
     };
-    let mut kept: Vec<[f64; 2]> = Vec::with_capacity(flat.len());
+    let mut kept: Vec<[f64; 2]> = Vec::new();
     let near = |p: [f64; 2], q: [f64; 2]| {
         let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
         dx * dx + dy * dy <= tol * tol
