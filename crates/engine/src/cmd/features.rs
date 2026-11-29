@@ -1343,6 +1343,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_refs = refs;
         f.edge_names = names;
         f.face_names = face_names;
+        f.plain_face_names = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -1360,6 +1361,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
         f.body_names = names.clone();
+        f.requested_body_names = names.clone();
+        while f.requested_body_names.last().is_some_and(String::is_empty) {
+            f.requested_body_names.pop();
+        }
     }
     s.active_sketch = None;
     s.sketching_view = None;
@@ -3238,6 +3243,8 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
+    // Where the one tool goes against the target (#23542).
+    let placement = super::joints::constraint::combine_placement(s, p, tools.len(), cmd)?;
     let mut out = add_feature(
         s,
         p,
@@ -3250,8 +3257,13 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             offset_edges,
             offset_faces,
             offset_radius,
+            placement,
         },
     )?;
+    // How free a placed tool is left: 0 when its rules fix it (#23542).
+    if let Some(Ok(placed)) = out["feature"].as_u64().and_then(|id| s.model.combine_placement(&s.doc, id)) {
+        out["dof"] = json!(placed.dof);
+    }
     // New Component: the result goes into a component of its own.
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));

@@ -99,6 +99,13 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
+it already shares with A borders. In a difference, where the region found for an unmated face of B
+is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
+and the face's region is looked for again among the shared ones
+(`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
+the radial-sector recovery in `solidcore-ops`.
+
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
 closes the gaps (`fix_gaps`); it repeats at most ten times. A pass goes on past each closure that
@@ -1031,7 +1038,7 @@ small error.
 | faces within 10° at a common edge | the binormals do not separate the sector | stepped off the edge at growing distances; 0.5° is taken as coincident | an enclosure of the sector test |
 | coincident faces not recognised | the coincidence check is sampled off the plane | the pair goes to SSI with parallel normals | coincidence from the definitions (§5) |
 | near-coincident planar strip | a crossing fixed only to tol / sin θ, its ends unrelated | upstream's `make_faceuse` `SM_ERR`; the crossing is no event, decided before the face pair is intersected | curved strips; offsets where the crossing's distance to an event equals the tolerance |
-| an intersection loop stays open across a cut | two curve ends on an edge with a loose tolerance lie apart (each face's curve ends where its own surface meets the other face, up to tol / sin φ along the edge), or one ends inside a face; the face is not cut through and the flood crosses the gap | the two causes found are closed before the imprint: one proto vertex per crossing of an edge with a face, and a curve end classified by the face's trims (§5); a loop still open is classified as before, wrong for the set flooded across the gap | a refusal by name for a loop left open across a cut; a crossing whose piece of the edge is not proved inside the band |
+| an intersection loop stays open across a cut | two curve ends on an edge with a loose tolerance lie apart (each face's curve ends where its own surface meets the other face, up to tol / sin φ along the edge), or one ends inside a face; the face is not cut through and the flood crosses the gap | the two causes found are closed before the imprint: one proto vertex per crossing of an edge with a face, and a curve end classified by the face's trims (§5); with the loop still open, the radial sector is read at every common edge use of a classified face; where one the binormals decide at the edge (every candidate read clear, exactly one holding the face) gives the face the other class than its flood set's, a point of the face stepped off the edge by the edges' tolerances over sin 10°, on the face clear of its boundary's band and strictly inside a region of the other operand of the other class, refuses the boolean by name at the end of the merge, after the leak refusal and before an empty result's refutation (`LoopLeftOpenAcrossCut`, `sector_conflict` and `witness` in `merge/p4.rs`; ops `Error::LoopLeftOpen`): the edge neighbourhood is a wedge only at a radius above the tolerance (Tilove; Requicha and Voelcker); a sector not found, through coincident faces, read stepped off the edge, into a region whose side is undecided, or without a witness is no evidence; a loop still open with no such witness is classified as before. The evidence pass runs on snapshots of both operands, put back after it, and any error of its readings but a cancellation or a spent work budget is no evidence; passes of the classification that never settle give none. A conflict whose result comes out empty is not refused here: an empty result is left to ops, which refutes it where an operand's vertex shows material, as before. In a two-B-rep boolean, closing a loop along an edge where the measured gap would grow the edge's tolerance to 1000 times the result's (the operands' larger body tolerance; pointer test 59) is refused too; a tolerance the source or the edge already carries is inherited and passes. Both refusals carry one message: which a cut reaches first can hang on a discrete decision of the merge that platforms' maths libraries take differently (whether one interval is classified along an edge), and both refuse the same wrong result (`EdgeMergeOverreaches`, `intersect/curve_class/p6.rs`) | an open loop whose crossing no common edge of a classified face sees, or whose result is empty; a crossing whose piece of the edge is not proved inside the band |
 | an imprint fails half way | both bodies are partly imprinted | the imprint's error is returned, not overwritten (`topology_intersector/p2.rs`) | |
 | union deletes a face between the outside and a solid | the solid merges into the infinite region | after post-processing, a union is refused with `SM_ERR` naming the face (`merge/p4.rs`) if the solid side of any such face (the uses of that solid's faces that stay) lies in no solid region, even when another solid region is left; when none of those uses is left, it is refused if no solid region is left | a leak whose solid's remaining face uses all end in solid regions is kept without a check that the union is right (no known input records one) |
 | result not a solid | an open or inward body from solid operands | ops refuses with `Error::NotSolid` under the closed contract, or `Error::NotSolidBecause` naming the test under the proved contract | |
@@ -1079,9 +1086,11 @@ A reviewer can check each of these on a change to the boolean.
 - Point solves on S with ε-grown cache boxes (§4.3).
 - Definitions carried through face splits and copies (§7), tested on a round.
 - The ops entry points with the result contract (`solidcore-ops/src/boolean.rs`).
-- The rig: 130 boolean cases in `solidcore/tests/kernel_cases/booleans/`, two listed in
-  `kernel_cases_known_failing/` (the two 3012 sliver cases: the kernel absorbs the 1e-4 wide faces, so it
-  returns 8 faces, 18 edges and 12 vertices instead of 10, 24 and 16; #15669).
+- The rig: 130 boolean cases in `solidcore/tests/kernel_cases/booleans/`, four listed in
+  `kernel_cases_known_failing/`: the two 3012 sliver cases (the kernel absorbs the 1e-4 wide faces, so it
+  returns 8 faces, 18 edges and 12 vertices instead of 10, 24 and 16; #15669), and the two cuts of a
+  screwed groove by a screw-swept disc lying on its wall, refused as a loop left open across the cut
+  until the cut is built (§8).
 - No opt-in fixes are left for the cases in §5, §6 and §8. Always on: the operand's exact trims on
   a face B gives to A (WR-361), the union's solid-leak refusal (WR-619), a boolean
   vertex placed again by a later edge crossing with a smaller misplacement bound (gap over sine) only

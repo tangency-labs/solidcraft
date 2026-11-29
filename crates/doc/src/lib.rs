@@ -167,6 +167,7 @@ pub mod weld_fusion;
 pub mod weld_groove;
 pub mod weld_groove_revolved;
 pub mod weld_joints;
+pub mod weld_passes;
 pub mod weld_plug;
 pub mod weld_projection;
 pub mod weld_seam;
@@ -232,6 +233,7 @@ pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::curve_pick_error;
+pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
@@ -270,6 +272,10 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::tab_slot::TabSlotJoint;
+pub use eval::tab_slot::TabSlotLeftOut;
+pub use eval::tab_slot::TabSlotReport;
+pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
 pub use eval::through_all_distance;
 pub use eval::through_all_side;
@@ -479,6 +485,8 @@ mod named_projection_tests;
 mod old_cap_anchor_tests;
 #[cfg(test)]
 mod saved_text_font_tests;
+#[cfg(test)]
+mod tab_slot_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
