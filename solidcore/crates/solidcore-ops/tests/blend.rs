@@ -3832,6 +3832,49 @@ fn a_chamfer_chain_ending_where_its_faces_are_tangent_keeps_its_offsets_and_says
     );
 }
 
+/// The kernel case `5835-chamfer-sloped-basin-1-mm-rim-2-two-edges` (#13710): the front and
+/// right top rim edges of a sloped basin chamfered 2, the front chamfer's leg running off the
+/// rim over the slab's front face. The setback path refuses the chain (not as setbacks proved
+/// to cross), so it is built as today's chamfer of offsets, with the warning naming the setback
+/// path's reason, and takes the case's analytic volume: the prismatoid's 144533.333333 less
+/// the strips Simpson's rule integrates exactly, 161.279149, to its 1e-6.
+#[test]
+fn a_chain_the_setback_path_refuses_builds_as_offsets_and_says_why() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "5835-chamfer-sloped-basin-1-mm-rim-2-two-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let rim = [
+        nearest_edge(&b, [50.0, 1.0, 30.0]),
+        nearest_edge(&b, [80.0, 25.5, 30.0]),
+    ];
+    assert_ne!(rim[0], rim[1]);
+    let made = blend(&b, Blend::Chamfer, &rim, &[2.0, 2.0], &[], Corners::Filled).unwrap();
+    assert!(
+        made.setbacks_kept
+            .iter()
+            .any(|&(_, why)| matches!(why, SetbacksKept::Refused(Some(_)))),
+        "{:?}",
+        made.setbacks_kept
+    );
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert!(
+        rel(volume(&b), 144_372.054_184_239_12) < 1e-6,
+        "{}",
+        volume(&b)
+    );
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();

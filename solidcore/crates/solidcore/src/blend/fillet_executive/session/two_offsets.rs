@@ -650,6 +650,14 @@ impl FilletSession<'_> {
         self.prepare_chamfers_kept(k, edges, sizes, along, &[])
     }
 
+    /// The chamfer chains of two distances [`Self::prepare_chamfers_kept`] routed through
+    /// setbacks (#13710), each its edges: what the caller builds as today's offsets instead,
+    /// chain by chain, where the setback path refuses.
+    #[must_use]
+    pub fn setbacks_routed(&self) -> &[Vec<EdgeId>] {
+        &self.objects.setbacks_routed
+    }
+
     /// The chamfer chains of two distances [`Self::prepare_chamfers_kept`] kept as today's
     /// offsets up front (#13710), each by one of its edges, with why: for the caller's warning.
     #[must_use]
@@ -805,6 +813,18 @@ impl FilletSession<'_> {
                 if let Some(r) = routed.get_mut(index) {
                     *r = false;
                 }
+            }
+        }
+        // the routed chains, each its edges, for the caller's retry as offsets
+        let mut routed_chains: Vec<((Option<usize>, ChamferSize), Vec<EdgeId>)> = Vec::new();
+        for (index, &id) in edges.iter().enumerate() {
+            if !routed.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let key = (chains.get(index).copied(), value(OP_ALONG, sizes, index)?);
+            match routed_chains.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, members)) => members.push(id),
+                None => routed_chains.push((key, vec![id])),
             }
         }
         // each edge's wedge: its chain's, past where unequal sizes fold (`unfolded_wedge`)
@@ -1015,6 +1035,9 @@ impl FilletSession<'_> {
         )?;
         self.objects.knife_chamfers.extend(knives);
         self.objects.setbacks_kept.extend(kept_here);
+        self.objects
+            .setbacks_routed
+            .extend(routed_chains.into_iter().map(|(_, members)| members));
         Ok(offsets)
     }
 }
@@ -2299,10 +2322,12 @@ mod tests {
                 .collect()
         }
 
-        /// #21518's bar cut at 4.32 degrees: every foot at every vertex lies on a face
-        /// (on its own, or across the rounds' tangent seams), so the rim's chain routes through
-        /// setbacks: twelve chamfers of setbacks (eight edges, four pieces at the deferred
-        /// Joins, as `the_cut_bar_s_rim_chamfered_by_setbacks_holds_them_and_rolls_over_at_its_arcs`
+        /// #21518's bar cut at 4.32 degrees: the rim's arcs lie between the cut plane and the
+        /// rounds' cylinders about y, and the cut plane y = 20 + slope x is not square to that
+        /// axis, so those edges are not in setbacks' exact class (`exact_class`) and the rim's
+        /// one tangent chain routes through setbacks as a whole: twelve chamfers of setbacks
+        /// (eight edges, four pieces at the deferred Joins, as
+        /// `the_cut_bar_s_rim_chamfered_by_setbacks_holds_them_and_rolls_over_at_its_arcs`
         /// derives).
         #[test]
         fn the_uncreased_cut_bar_s_rim_routes_through_setbacks() {

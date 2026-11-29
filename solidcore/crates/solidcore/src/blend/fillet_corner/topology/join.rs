@@ -993,7 +993,7 @@ fn setback_seam_sides(
         }
         // each blend's own foot inside its own face, and the other's, rolled over the seam,
         // on that face as the trace finds it there (`setback_foot_on`: the one classification
-        // of a foot past its own face, which the chamfer's routing reads too)
+        // of a foot past its own face)
         let a_native =
             soft(inside(target, &fs0, fa, pa))? && soft(rolls_onto(target, &mut fs1, fb, fa, pb))?;
         let b_native =

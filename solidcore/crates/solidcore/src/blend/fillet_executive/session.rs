@@ -432,6 +432,9 @@ struct SessionObjects<'target> {
         EdgeId,
         crate::surface::procedural_blend::chamfer::SetbacksKept,
     )>,
+    /// Not upstream (#13710): the chamfer chains of two distances the routing sent through
+    /// setbacks, each its edges.
+    setbacks_routed: Vec<Vec<EdgeId>>,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -1918,6 +1921,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_ends: Vec::new(),
                 narrowing_vertex: None,
                 setbacks_kept: Vec::new(),
+                setbacks_routed: Vec::new(),
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),

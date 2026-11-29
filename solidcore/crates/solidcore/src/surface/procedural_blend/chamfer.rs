@@ -63,10 +63,13 @@ pub enum ChamferSize {
 /// Why a chain of two distances was built as today's chamfer of offsets, whose sizes hold
 /// only at the wedge they were measured at, instead of setbacks held at every station
 /// (#13710): a warning for the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SetbacksKept {
     /// The setbacks were proved to cross (`NoRoom(SetbacksCross)`).
     Cross,
+    /// The setback path refused the chain otherwise: the kind of its innermost reason
+    /// (`None` where the refusal carries no error, a corner the session made none for).
+    Refused(Option<crate::error::ErrorKind>),
     /// The chain ends at a degenerate corner (its side faces tangent at the vertex), where
     /// a chamfer runs out and setbacks held at every station do not.
     DegenerateEnd,

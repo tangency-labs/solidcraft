@@ -1648,8 +1648,8 @@ pub struct Kernel {
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
     /// Not upstream (#13710): while `Some`, each chamfer pass that built a chain as today's
     /// offsets chamfer instead of setbacks appends an edge of that chain, as it was in the
-    /// pass's target, with why (`SetbacksKept`), for the caller's warning. `None` (the default) keeps nothing; it changes no
-    /// result.
+    /// pass's target, with why (`SetbacksKept`), for the caller's warning. `None` (the
+    /// default) keeps nothing; it changes no result.
     pub setbacks_cross_log: Option<
         Vec<(
             crate::topology::EdgeId,

@@ -299,9 +299,10 @@ pub struct Blended {
     pub made: Vec<usize>,
     /// A warning (#13710): the chamfer chains built as today's chamfer of offsets, whose sizes
     /// hold only at the wedge they were measured at, instead of setbacks held at every
-    /// station, each by one of its edges (by index in the body's native edge list) with why:
-    /// its setbacks were proved to cross. Empty when
-    /// every chain held its setbacks, and for any blend other than a chamfer.
+    /// station, each by one of its edges (by index in the body's native edge list) with why
+    /// ([`SetbacksKept`]): its setbacks were proved to cross, the setback path refused it
+    /// otherwise, or it ends at a degenerate corner. Empty when every chain held its
+    /// setbacks, and for any blend other than a chamfer.
     pub setbacks_kept: Vec<(usize, SetbacksKept)>,
 }
 
@@ -1087,76 +1088,82 @@ fn pass(
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     if !p.section.chamfer() {
-        return pass_kept(k, b, p, stopped, &[], &mut None, &mut Vec::new());
+        return pass_kept(k, b, p, stopped, &[], &mut Notes::default());
     }
-    // (#13710) a chamfer chain whose setbacks are proved to cross is built as today's
-    // chamfer of offsets, and logged for the caller's warning: the pass again on the body put
-    // back as it came in, that chain kept, once per chain at most. Any other failure is the
-    // pass's.
+    // (#13710) a chamfer chain routed through setbacks that the setback path refuses, for any
+    // reason, is built as today's chamfer of offsets, and logged for the caller's warning
+    // with that reason: the pass again on the body put back as it came in, that chain kept,
+    // once per chain at most. A refusal with no chain routed is the pass's, offsets' own.
     let mut kept: Vec<EdgeId> = Vec::new();
+    let mut kept_log: Vec<(EdgeId, SetbacksKept)> = Vec::new();
     loop {
-        let (done, crossed, routing) = b.with_rollback(
+        let (done, notes) = b.with_rollback(
             |b| {
-                let mut crossed = None;
-                let mut routing = Vec::new();
-                let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut crossed, &mut routing)?;
-                Ok((done, crossed, routing))
+                let mut notes = Notes::default();
+                let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut notes)?;
+                Ok((done, notes))
             },
-            |r| !matches!(r, Ok((Err(_), Some(_), _))),
+            |r| !matches!(r, Ok((Err(_), n)) if !n.routed.is_empty()),
         )?;
-        let Some(at) = crossed.filter(|_| done.is_err()) else {
+        if done.is_ok() || notes.routed.is_empty() {
             if let (true, Some(log)) = (done.is_ok(), k.setbacks_cross_log.as_mut()) {
-                log.extend(kept.iter().map(|&e| (e, SetbacksKept::Cross)));
-                log.extend(routing);
+                log.extend(kept_log);
+                log.extend(notes.routing);
             }
             return Ok(done);
-        };
-        // the chain of the edge the session failed on, else every edge of the pass
-        let more: Vec<EdgeId> = match at {
-            CrossedAt(Some(e)) if !kept.contains(&e) => vec![e],
-            _ => p
-                .edges
-                .iter()
-                .copied()
-                .filter(|e| !kept.contains(e))
-                .collect(),
-        };
-        if more.is_empty() {
-            return Ok(done);
         }
-        kept.extend(more);
+        // the routed chain of the edge the session failed on, else the first routed chain
+        let (edge, why) = notes.failed.unwrap_or((None, SetbacksKept::Refused(None)));
+        let chain = edge
+            .and_then(|e| notes.routed.iter().find(|c| c.contains(&e)))
+            .or_else(|| notes.routed.first())
+            .cloned()
+            .unwrap_or_default();
+        let Some(&first) = chain.first() else {
+            return Ok(done);
+        };
+        kept_log.push((first, why));
+        kept.extend(chain);
     }
 }
 
-/// Whether `e`, or a failure it was caused by, is the proof that a chamfer's setbacks cross
-/// (`NoRoom(SetbacksCross)`).
-fn setbacks_cross(e: &SolidError) -> bool {
+/// What one try of a chamfer pass noted for [`pass`]'s retry as offsets (#13710).
+#[derive(Default)]
+struct Notes {
+    /// Where the session failed: the target's edge it names, if any, and why, as the
+    /// warning says it.
+    failed: Option<(Option<EdgeId>, SetbacksKept)>,
+    /// The chains the routing kept as offsets up front, with why.
+    routing: Vec<(EdgeId, SetbacksKept)>,
+    /// The chains routed through setbacks, each its edges.
+    routed: Vec<Vec<EdgeId>>,
+}
+
+/// Why the setback path refused, as the warning names it: `Cross` where its setbacks were
+/// proved to cross (`NoRoom(SetbacksCross)`), else the kind of the innermost cause.
+fn setbacks_kept_why(e: &SolidError) -> SetbacksKept {
     let mut at = Some(e);
+    let mut last = e;
     while let Some(x) = at {
         if x.blend_failure() == Some(&BlendFailure::NoRoom(NoRoomReason::SetbacksCross)) {
-            return true;
+            return SetbacksKept::Cross;
         }
+        last = x;
         at = x.cause();
     }
-    false
+    SetbacksKept::Refused(Some(last.kind()))
 }
 
-/// Where a pass's session failed on setbacks proved to cross: the target's edge it failed on,
-/// `None` where it names none.
-#[derive(Clone, Copy)]
-struct CrossedAt(Option<EdgeId>);
-
 /// [`pass`] with the chamfer chains of `kept` built as today's offsets
-/// ([`FilletSession::prepare_chamfers_kept`]). Where the session fails on setbacks proved to
-/// cross, `crossed` is set to the edge it failed on (`None` inside where it names none).
+/// ([`FilletSession::prepare_chamfers_kept`]), noting in `notes` the chains routed and kept
+/// and where the session failed.
 fn pass_kept(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
     kept: &[EdgeId],
-    crossed: &mut Option<CrossedAt>,
-    routing_kept: &mut Vec<(EdgeId, SetbacksKept)>,
+    notes: &mut Notes,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let before = face_set(b);
     let mut fit_edge = None;
@@ -1176,8 +1183,10 @@ fn pass_kept(
             ChamferCorner::Facet => solidcore::blend::blend_corner::BlendChamferCorner::Facet,
         });
         let prepared = prepare(k, &mut s, p.edges, p.section, p.laws, kept);
-        // the chains the routing kept up front, for the warning when the pass builds
-        routing_kept.extend_from_slice(s.setbacks_kept());
+        // the chains the routing kept up front, for the warning when the pass builds, and
+        // those it routed, for the retry as offsets
+        notes.routing.extend_from_slice(s.setbacks_kept());
+        notes.routed.extend_from_slice(s.setbacks_routed());
         let prepared_ok = prepared.is_ok();
         // a set-back vertex is no Ball: its corner is the one the setback is set on
         if !p.section.chamfer() {
@@ -1222,9 +1231,7 @@ fn pass_kept(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
-                    if setbacks_cross(&e) {
-                        *crossed = Some(CrossedAt(failed_edge(&s)));
-                    }
+                    notes.failed = Some((failed_edge(&s), setbacks_kept_why(&e)));
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -1239,9 +1246,7 @@ fn pass_kept(
             },
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
-                if setbacks_cross(&e) {
-                    *crossed = Some(CrossedAt(failed_edge(&s)));
-                }
+                notes.failed = Some((failed_edge(&s), setbacks_kept_why(&e)));
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
@@ -2477,7 +2482,7 @@ fn blend_session(
                 .flatten()
                 .filter_map(|&(e, why)| native.iter().position(|&n| n == e).map(|i| (i, why)))
                 .collect();
-            kept.sort_unstable_by_key(|&(i, why)| (i, why as u8));
+            kept.sort_unstable();
             kept.dedup();
             blended.setbacks_kept = kept;
             blended.made = b
