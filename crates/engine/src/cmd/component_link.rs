@@ -238,7 +238,7 @@ pub fn resolve_design_links(doc: &mut Document, from: Option<&str>) {
 /// Whether `link`, of the component `comp`, has no bodies in `doc`: its Import feature holds
 /// neither STEP text nor records, as a file saved without linked bodies keeps it. That holds
 /// for a linked design and for a linked STEP file (Insert STEP) alike.
-fn left_out(doc: &Document, comp: u64, link: &DesignLink) -> bool {
+pub(super) fn left_out(doc: &Document, comp: u64, link: &DesignLink) -> bool {
     link.importer.is_none()
         && doc
             .feature(link.feature)
@@ -1803,7 +1803,7 @@ fn update_kicad_link(
 /// General), and the caller did not name it to Insert Design in this session. A design received
 /// from someone else names what files it likes, and none of them is read, nor any plugin run on
 /// it, until its folder is allowed. `None`: it may be read.
-fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
+pub(super) fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());

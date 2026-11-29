@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect_twin_readiness": "Twin Readiness"
+  },
+  "ar": {
+    "cmd.inspect_twin_readiness": "جاهزية النموذج التوأم"
+  },
+  "he": {
+    "cmd.inspect_twin_readiness": "מוכנות לתאום דיגיטלי"
+  },
+  "ja": {
+    "cmd.inspect_twin_readiness": "ツイン対応状況"
+  },
+  "vi": {
+    "cmd.inspect_twin_readiness": "Mức sẵn sàng bản sao số"
+  },
+  "zh": {
+    "cmd.inspect_twin_readiness": "孪生就绪度"
+  },
+  "de": {
+    "cmd.inspect_twin_readiness": "Twin-Bereitschaft"
+  },
+  "ko": {
+    "cmd.inspect_twin_readiness": "트윈 준비 상태"
+  }
+}

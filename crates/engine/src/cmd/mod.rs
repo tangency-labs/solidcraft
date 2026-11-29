@@ -345,6 +345,7 @@ mod surface_morph;
 mod surface_offset_curve;
 mod tab_layouts;
 mod tab_views;
+mod twin_readiness;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
@@ -734,6 +735,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(twin_readiness::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
