@@ -44,6 +44,14 @@ column for each step.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
 
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
+
 ### abbe number
 
 Number measuring optical dispersion as `(nd - 1) / (nF - nC)` at the Fraunhofer d, F and C wavelengths.
@@ -73,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material*.
+*material* and *display opacity*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -129,6 +137,19 @@ chart often gives it for a 90° bend. Compare *bend allowance*.
   Rules › Unfold › Bend Deduction), with the 90° value in `unfold_value`.
 - **Elsewhere:** BD.
 - **For translators:** a length taken off the flat blank, not a tax or a logical deduction.
+
+### bend offset
+
+The distance an edge flange's bend is moved out past where its bend position starts it.
+
+The panel the flange stands on grows by the strip between, and so does the flat. A negative bend
+offset moves the bend in.
+
+- **In SolidCraft:** the Flange dialog's Bend Offset; `sheet.flange`'s `offset` and the edge
+  flange feature's `offset` key.
+- **Don't use:** flange offset, bend shift.
+- **Elsewhere:** offset (of a flange position).
+- **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
 ### bill of materials
 
@@ -358,6 +379,17 @@ A dimension can drive the sketch, or be driven by it and only show the value.
 - **Don't use:** measurement (for a dimension), size.
 - **Elsewhere:** dimension, dimensional constraint, driving dimension.
 - **For translators:** not a drawing dimension and not a measured value.
+
+### display opacity
+
+How opaque a body or component is drawn in the modelling view, in percent of what its appearance
+says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
+own opacity is part of how the body looks everywhere.
+
+- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
+- **Elsewhere:** opacity.
+- **For translators:** in the menus the word is only *Opacity*.
 
 ### dogbone
 
@@ -949,6 +981,12 @@ flange slope.
 - **Elsewhere:** standard section, section size, section designation.
 - **For translators:** a steel section's size by name, not a dimension and not a standard part.
 
+### stroke
+
+A freehand curve in a sketch with its own color and diameter.
+
+- **In SolidCraft:** **Edit Stroke**, the `strokes` command input, and the saved `ink_color` and `ink_diameter` fields.
+
 ### surface texture indication
 
 A drawing requirement for the small-scale shape of a manufactured surface, expressed by
@@ -958,6 +996,23 @@ parameters and a production-process symbol.
   standard, parameter limits, lay, process note and all-round intent.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
+
+### tab and slot
+
+A joint between two flat plates that meet at a right angle, made of tongues on one plate's edge
+(tabs) that pass through matching openings in the other plate's face (slots), with a clearance on
+each side of every tab.
+
+The tab plate gets the tabs, the slot plate gets the slots; a plate joint is one place where a tab
+plate's end meets a slot plate's face, and one feature can make several.
+
+- **In SolidCraft:** the `solid.tab_slot` command ("Tab and Slot") and its `tab_slot` feature
+  type; its `tab_plates`, `slot_plates`, `count`, `spacing`, `tab_width`, `end_distance`,
+  `clearance` (on each side) and `protrusion` parameters and design-file keys.
+- **Don't use:** slot and tab, tabbed joint, finger joint (a corner joint), mortise and tenon.
+- **Elsewhere:** tab and slot, slot and tab joint, tab-and-slot construction.
+- **For translators:** a tab is a tongue of a plate, not a tab of the window or the ribbon; see
+  *Words with more than one meaning*, "Tab" and "Clearance".
 
 ### thin-film interference
 
@@ -1088,12 +1143,14 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
+| | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |
 | | a hem that lies flat on the sheet | flat hem | the Hem dialog's type |
 | Tab | flat material a sheet metal Tab adds to a panel | tab (sheet metal) | `sheet.tab`, `cmd.sheet_tab` |
 | | a page of the ribbon or of a document strip | tab (ribbon, document) | the ribbon tabs, the document tabs |
+| | a tongue on a plate's edge that goes through a slot | tab (joint) | `solid.tab_slot`, `ui.tab_slot.*` |
 | Round | a round relief or corner shape | round (shape) | relief shapes, plastic rests, ruled surface corners |
 | | a fillet | *fillet* | `solid.fillet` |
 | Normal | a sketch entity that isn't a construction entity | normal (line type) | the sketch palette's line type |

@@ -581,7 +581,7 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
     if !placing_dimension(app) {
         close_panel(app);
     }
-    crate::dim_view::edit_sheet_text(target, solidcraft_ui_text::tr(title), text, at);
+    crate::dim_view::edit_sheet_text(target, solidcraft_ui_text::tr_by_id(title), text, at);
     true
 }
 
@@ -703,7 +703,7 @@ pub(crate) fn valid_sheets_visibility(value: &str) -> bool {
 }
 
 pub(crate) fn sheets_visibility_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let choices = SHEETS_VISIBILITY.map(|(_, label)| app.tr(label).to_string());
+    let choices = SHEETS_VISIBILITY.map(|(_, label)| app.tr_by_id(label).to_string());
     let choices = choices.each_ref().map(String::as_str);
     let current = SHEETS_VISIBILITY.iter().position(|(key, _)| *key == app.preferences.drawing_sheets_visibility).unwrap_or_default();
     let mut selected = current;
@@ -721,7 +721,7 @@ pub(crate) fn sheets_visibility_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// Add a Sheet from this window's view menu without visiting another window's Sheet.
 pub(crate) fn new_sheet_from_view_menu(app: &mut SolveApp) -> Result<(), String> {
     if !crate::workspace::switcher_available(app) {
-        return Err(solidcraft_ui_text::tr("workspace_focus.finish_operation").into());
+        return Err(tr!("workspace_focus.finish_operation").into());
     }
     let drawing = (app.docs.views.active().kind == solidcraft_views::ViewKind::Sheet)
         .then(|| crate::sheet_views::resolve(app, app.docs.views.active().subject.as_deref()).ok().map(|(drawing, _)| drawing))
@@ -749,7 +749,7 @@ fn sheet_settings_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     if drawing.sheets.len() > 1 && !sheets_visible(app) && app.preferences.drawing_sheets_visibility != "legacy" {
         let active_name = drawing.sheets.iter().find(|sheet| sheet.id == active).map_or("", |sheet| sheet.name.as_str());
-        let label = app.tr("ui.drawing_sheets.active").to_string();
+        let label = tr!(app, "ui.drawing_sheets.active").to_string();
         ui_kit::row(ui, &label, |ui| {
             ui_kit::dropdown_menu(ui, "drawing_active_sheet", active_name, |ui| {
                 for sheet in &drawing.sheets {
@@ -761,7 +761,7 @@ fn sheet_settings_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
     }
-    if !sheets_visible(app) && ui_kit::button(ui, app.tr("ui.drawing_sheets.add"), ui_kit::Button::Normal).clicked() {
+    if !sheets_visible(app) && ui_kit::button(ui, tr!(app, "ui.drawing_sheets.add"), ui_kit::Button::Normal).clicked() {
         open_add_sheet(app);
     }
 }
@@ -870,7 +870,7 @@ fn sheet_card(
         }
     }
 
-    let menu_button = ui_kit::icon_button_at(ui, menu, "dots", app.tr("ui.drawing_sheets.actions"));
+    let menu_button = ui_kit::icon_button_at(ui, menu, "dots", tr!(app, "ui.drawing_sheets.actions"));
     crate::scenario::publish_target(&format!("drawing:sheets:menu:{key}"), menu_button.rect);
     if menu_button.clicked() {
         let owner = (app.session.uid, drawing.id);
@@ -920,24 +920,24 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
             let refusal = solidcraft_engine::find_command("drawing.delete").and_then(|spec| spec.allowed(&app.session).err());
             vec![
                 Item::heading(&drawing.name),
-                Item::action(drawing_settings::COMMAND, app.tr("cmd.drawing_set"), "settings"),
+                Item::action(drawing_settings::COMMAND, tr!(app, "cmd.drawing_set"), "settings"),
                 Item::sep(),
-                Item::action("delete", app.tr("cmd.drawing_delete"), "delete").off_because(refusal.map(|why| crate::i18n::tr_diagnostic(&why))),
+                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal.map(|why| crate::i18n::tr_diagnostic(&why))),
             ]
         }
         MenuRow::Sheet(sheet_id) => {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id) else { return };
             vec![
                 Item::heading(&sheet.name),
-                Item::action("open_new", app.tr("sheet_views.open_new"), "sheet"),
-                Item::action("settings", app.tr("cmd.drawing_sheet_set"), "settings"),
+                Item::action("open_new", tr!(app, "sheet_views.open_new"), "sheet"),
+                Item::action("settings", tr!(app, "cmd.drawing_sheet_set"), "settings"),
                 Item::action("rename", app.tr_label("Rename"), "rename"),
-                Item::action("duplicate", app.tr("ui.drawing_sheets.duplicate"), "copy")
-                    .off_because(Some(app.tr("ui.drawing_first.unavailable").into())),
-                Item::action("add", app.tr("ui.drawing_sheets.add"), "plus"),
+                Item::action("duplicate", tr!(app, "ui.drawing_sheets.duplicate"), "copy")
+                    .off_because(Some(tr!(app, "ui.drawing_first.unavailable").into())),
+                Item::action("add", tr!(app, "ui.drawing_sheets.add"), "plus"),
                 Item::sep(),
-                Item::action("delete", app.tr("cmd.drawing_sheet_delete"), "delete")
-                    .off_because((drawing.sheets.len() <= 1).then(|| app.tr("ui.drawing_sheets.last_sheet").into())),
+                Item::action("delete", tr!(app, "cmd.drawing_sheet_delete"), "delete")
+                    .off_because((drawing.sheets.len() <= 1).then(|| tr!(app, "ui.drawing_sheets.last_sheet").into())),
             ]
         }
     };
@@ -1242,25 +1242,24 @@ fn show_delete(app: &mut SolveApp, ctx: &egui::Context) {
     let encode = solidcraft_engine::doc::ids::encode;
     let (label, message, command, params) = match row {
         MenuRow::Drawing => (
-            "cmd.drawing_delete",
-            solidcraft_ui_text::format("ui.drawing_browser.delete_confirm", &[("name", &drawing.name)]),
+            tr!(app, "cmd.drawing_delete"),
+            tr!("ui.drawing_browser.delete_confirm", name = &drawing.name),
             "drawing.delete",
             serde_json::json!({"drawing": encode(drawing_id)}),
         ),
         MenuRow::Sheet(sheet_id) => {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id).filter(|_| drawing.sheets.len() > 1) else { return };
             (
-                "cmd.drawing_sheet_delete",
-                solidcraft_ui_text::format("ui.drawing_sheets.delete_confirm", &[("name", &sheet.name)]),
+                tr!(app, "cmd.drawing_sheet_delete"),
+                tr!("ui.drawing_sheets.delete_confirm", name = &sheet.name),
                 "drawing.sheet.delete",
                 serde_json::json!({"sheet": encode(sheet_id), "contents": "delete"}),
             )
         }
     };
-    let label = app.tr(label);
     let (closed, answer) = ui_kit::Confirm::new(egui::Id::unique(("drawing_delete", pending)), "delete", label)
         .tone(ui_kit::Tone::Danger)
-        .actions(label, app.tr("ui.cancel"), None)
+        .actions(label, tr!(app, "ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui.label(message);
         });
@@ -1373,7 +1372,7 @@ fn floating_panel(app: &mut SolveApp, ui: &mut egui::Ui, left: bool, width: f32)
 }
 
 fn panel_title(app: &SolveApp) -> &'static str {
-    app.drawing_workspace.options.map_or_else(|| solidcraft_ui_text::tr("cmd.drawing_sheet_set"), Tool::title)
+    app.drawing_workspace.options.map_or_else(|| tr!("cmd.drawing_sheet_set"), Tool::title)
 }
 
 pub(crate) fn inspector_visible(app: &SolveApp) -> bool {
@@ -1934,7 +1933,7 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(crate::toolbar::coming_soon(&h.app, spec), "{id} opens nothing yet: faded, coming soon");
         }
-        assert_eq!(h.app.tr("ui.drawing_ribbon.planned"), "Coming soon");
+        assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
     }
 
     /// A drawing's views and notes are picked, selected all, cleared and deleted with the model's
@@ -3003,7 +3002,7 @@ mod tests {
     fn new_sheet_view_menu_keeps_its_model_window_when_existing_sheets_are_elsewhere() {
         fn paint(h: &mut Harness, window: u32, events: Vec<egui::Event>) {
             let ctx = h.ctx.clone();
-            let output = crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
+            let mut output = crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
                 Ok(ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -3015,6 +3014,7 @@ mod tests {
                 ))
             })
             .unwrap();
+            output.textures_delta.clear();
             h.output = output.platform_output;
             h.shapes = output.shapes;
         }
@@ -3059,7 +3059,7 @@ mod tests {
             let before_layout = h.app.docs.views.views_of(origin).unwrap().tiles().cloned();
             let before_revision = h.app.session.revision;
             let camera = h.app.cam;
-            let title = h.app.tr("ui.drawing_sheets.add").to_owned();
+            let title = tr!(h.app, "ui.drawing_sheets.add").to_owned();
             for commit in [false, true] {
                 crate::view_windows::with_strip(&mut h.app, Some(origin), |app| {
                     assert!(crate::sheet_views::menu_action(app, "sheet.new"));
@@ -3080,7 +3080,7 @@ mod tests {
                     paint(&mut h, origin, Vec::new());
                 }
                 assert!(h.widget(&title).is_some(), "the actual Add Sheet form paints on its Model host");
-                let button = if commit { title.clone() } else { h.app.tr("ui.cancel").to_owned() };
+                let button = if commit { title.clone() } else { tr!(h.app, "ui.cancel").to_owned() };
                 click(&mut h, origin, &button);
                 assert!(h.app.drawing_workspace.add_sheet.is_none());
                 if !commit {
