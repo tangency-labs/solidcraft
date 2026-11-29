@@ -2023,6 +2023,18 @@ fn blend_impl_in(
                 .unwrap_or(0.0)
         })
         .collect();
+    // (#24060) chamfers whose convex and concave edges meet tangentially, folding back: the
+    // convex edges first, then the concave ones on what they left
+    if kind == Blend::Chamfer && in_turn == InTurn::No && corners == Corners::Filled {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+        };
+        if let Some(made) = turned_over_in_turns(body, asked, options)? {
+            return Ok(made);
+        }
+    }
     let mut crossing = Vec::new();
     let first = blend_session(
         body,
@@ -2158,20 +2170,7 @@ fn crossing_in_turns(
     crossing: &[[usize; 2]],
 ) -> Result<Option<Blended>> {
     let Asked { order, edges, each } = asked;
-    // each asked edge's place in the body's native list (a copy keeps it)
-    let places = with_body("blend_in_turns", body, |_, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let native = b.edge_list();
-        let places: Option<Vec<usize>> = edges
-            .iter()
-            .map(|&i| {
-                let e = edge_order.get(i)?;
-                native.iter().position(|n| n == e)
-            })
-            .collect();
-        Ok(Ok::<_, Error>(places))
-    })??;
-    let Some(places) = places else {
+    let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
     let mut by_place: Vec<usize> = (0..edges.len()).collect();
@@ -2208,6 +2207,7 @@ fn crossing_in_turns(
     let backward: Vec<usize> = (0..turns).rev().collect();
     for sequence in [forward, backward] {
         let turned = Turned {
+            kind: Blend::Round,
             places: &places,
             turn_of: &turn_of,
             each,
@@ -2225,19 +2225,122 @@ fn crossing_in_turns(
     Ok(None)
 }
 
-/// What [`in_turns`] builds: each asked edge's place in the body's native list, its turn and
-/// its radius, and the options of every turn's blend.
+/// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those
+/// record indices through `order`, or in the body's own edge order. `None` where one is not
+/// found.
+///
+/// # Errors
+/// The kernel's, from reading the body.
+fn native_places(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<Option<Vec<usize>>> {
+    with_body("blend_in_turns", body, |_, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let native = b.edge_list();
+        let places: Option<Vec<usize>> = edges
+            .iter()
+            .map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(Ok::<_, Error>(places))
+    })?
+}
+
+/// The angle within which two picked edges leave a vertex in one direction (or one runs on
+/// from the other) for [`turned_over_in_turns`]: SolidCraft's tangent chain's, 2 degrees.
+const TURN_OVER_ANGLE: f64 = 0.034_906_585_039_886_59;
+
+/// (#24060) The chamfers of `asked` built in two turns where some of their edges turn over
+/// ([`crate::tangent::turned_over`]): a convex edge and a concave one meet tangentially at a
+/// shared vertex, folding back on each other (within [`TURN_OVER_ANGLE`]), so the face between
+/// them ends in a point there: a slot's top rim and the foot of a post standing on the slot's
+/// rounded end, coaxial with it. Chamfered together, the convex bevel and the concave one
+/// meet at that point in a corner of their own, a patch of free-form faces between the two;
+/// the convex edges chamfered first and the concave ones after, on what the first turn left,
+/// give the shape asked for: the convex bevel runs on until it meets the face the concave
+/// edge bounds (the post's wall, carried on below the rim), and the concave bevel, cut by the
+/// convex one, ends in a point. So the first turn chamfers every asked edge but the
+/// turned-over concave ones (and the concave edges that run on from them), the second those, each
+/// at its own distance, as [`in_turns`] builds them (the edges found again by their tags,
+/// `options` the options of both turns). The order is decided from the geometry before
+/// anything is built. `body` takes the result.
+///
+/// `None`, `body` untouched, where no asked edge turns over, an asked edge is not found again
+/// or a turn is refused (the chamfers are then built together, as before), or where the
+/// measures that decide it are refused (a pcurve the kernel cannot build).
+///
+/// # Errors
+/// A turn's cancellation, and the session running out of fuel.
+fn turned_over_in_turns(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked { order, edges, each } = asked;
+    let classified = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("chamfer_turns", &copy, |k, b| {
+                crate::tangent::turned_over(k, b, &mapped.edges, edges, TURN_OVER_ANGLE)
+            })
+        }),
+        None => measure_body("chamfer_turns", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            crate::tangent::turned_over(k, b, &list, edges, TURN_OVER_ANGLE)
+        }),
+    };
+    let second = match classified {
+        Ok(Some(second)) => second,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    if !second.contains(&true) || !second.contains(&false) {
+        return Ok(None);
+    }
+    let places = match native_places(body, order, edges) {
+        Ok(Some(places)) => places,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let turn_of: Vec<Option<usize>> = second.iter().map(|&s| Some(usize::from(s))).collect();
+    let turned = Turned {
+        kind: Blend::Chamfer,
+        places: &places,
+        turn_of: &turn_of,
+        each,
+        options,
+    };
+    match in_turns(body, turned, &[0, 1]) {
+        Ok(Some((out, made))) => {
+            body.take_from(&out);
+            Ok(Some(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            }))
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
+/// What [`in_turns`] builds: the kind of blend, each asked edge's place in the body's native
+/// list, its turn and its size, and the options of every turn's blend.
 #[derive(Clone, Copy)]
 struct Turned<'a> {
+    kind: Blend,
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     each: &'a [f64],
     options: BlendOptions,
 }
 
-/// [`crossing_in_turns`]' turns in the order `sequence`, on a copy of `body`: the copy and the
-/// faces the turns made (by index in its face list), or `None` where an asked edge is not found
-/// again or a turn is refused.
+/// The turns of [`crossing_in_turns`] or [`turned_over_in_turns`] in the order `sequence`, on a
+/// copy of `body`: the copy and the faces the turns made (by index in its face list), or `None`
+/// where an asked edge is not found again or a turn is refused.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copy; a turn's cancellation.
@@ -2247,6 +2350,7 @@ fn in_turns(
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>)>> {
     let Turned {
+        kind,
         places,
         turn_of,
         each,
@@ -2293,7 +2397,7 @@ fn in_turns(
         let made = match blend_impl_in(
             &out,
             None,
-            Blend::Round,
+            kind,
             &at,
             &sizes,
             &[],

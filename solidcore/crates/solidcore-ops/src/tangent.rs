@@ -35,8 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore::query::edge_turn::{convex_at, turn_at};
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
+use solidcore::topology::VertexId;
 use solidcore::topology::{edge, face, vertex};
-use solidcore::{Brep, EdgeId, FaceId, Kernel};
+use solidcore::{Brep, EdgeId, FaceId, Kernel, SolidError};
 
 use crate::session::with_body;
 use crate::{Body, Error, Order, Result};
@@ -183,6 +184,102 @@ pub(crate) fn edge_walk(
         (Some(members), Some(undecided)) => Ok(Chain { members, undecided }),
         _ => Err(Error::Exception),
     })
+}
+
+/// Which of the edges `edges` (indices into `list`, the body's edges in record order) a
+/// blend of them all reaches only by turning over: each concave one that a convex one of
+/// them meets tangentially at a shared vertex, folding back on it (the two leave the vertex
+/// in the same direction, within `angle`, so the face between them narrows to a point
+/// there), convex on one side of the vertex and concave on the other, as the kernel's
+/// [`solidcore::query::edge_turn::convex_at`] decides at that vertex with `angle` as its
+/// smooth angle; then each concave one of them that runs on from one of those within `angle`
+/// at a vertex, concave there too, and so on. A slot's convex top rim and the concave foot of a post standing on the
+/// slot's rounded end, coaxial with it, meet so where the rim reaches the post: the top face
+/// between them ends in a point. One flag per edge of `edges`; `None` for an index past
+/// `list` or an edge the body does not have. The edges' faces are given the UV trims they
+/// lack ([`give_trims`]), so the caller runs this on a copy.
+///
+/// # Errors
+/// The kernel's, from the measures and the trims it builds.
+pub(crate) fn turned_over(
+    k: &Kernel,
+    b: &mut Brep,
+    list: &[EdgeId],
+    edges: &[usize],
+    angle: f64,
+) -> solidcore::Result<Option<Vec<bool>>> {
+    let mut picked: Vec<EdgeId> = Vec::with_capacity(edges.len());
+    for &i in edges {
+        match list.get(i) {
+            Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+            _ => return Ok(None),
+        }
+    }
+    // each picked edge's two ends (one for a closed edge, none for a ring)
+    let mut ends: Vec<Vec<VertexId>> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        let mut at: Vec<VertexId> = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+            .into_iter()
+            .flatten()
+            .collect();
+        at.dedup();
+        ends.push(at);
+    }
+    // whether `f` meets `e` at `v` as `pair` asks: folding back on it (the two leave `v` in
+    // one direction, within the angle), `e` convex there and `f` concave, when `pair` is true;
+    // running on from it (within the angle), both concave there, when it is false
+    let meets = |b: &mut Brep, e: EdgeId, f: EdgeId, v: VertexId, pair: bool| {
+        let tangent = turn_at(k, b, e, f, v)?.is_some_and(|t| {
+            if pair {
+                t > std::f64::consts::PI - angle
+            } else {
+                t < angle
+            }
+        });
+        if e == f || !tangent {
+            return Ok::<_, SolidError>(false);
+        }
+        give_trims(k, b, e)?;
+        give_trims(k, b, f)?;
+        Ok(convex_at(k, b, e, v, angle)? == Some(pair)
+            && convex_at(k, b, f, v, angle)? == Some(false))
+    };
+    let mut second = vec![false; picked.len()];
+    for (a, (&e, at)) in picked.iter().zip(&ends).enumerate() {
+        for &v in at {
+            for (c, (&f, other)) in picked.iter().zip(&ends).enumerate() {
+                if c != a && other.contains(&v) && meets(b, e, f, v, true)? {
+                    if let Some(s) = second.get_mut(c) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+    }
+    // the concave chains they start, along the picked edges
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (a, (&e, at)) in picked.iter().zip(&ends).enumerate() {
+            if !second.get(a).copied().unwrap_or(false) {
+                continue;
+            }
+            for &v in at {
+                for (c, (&f, other)) in picked.iter().zip(&ends).enumerate() {
+                    if second.get(c).copied().unwrap_or(true) || !other.contains(&v) {
+                        continue;
+                    }
+                    if meets(b, e, f, v, false)? {
+                        if let Some(s) = second.get_mut(c) {
+                            *s = true;
+                            grown = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(second))
 }
 
 /// The edges of `body` at record indices `edges` (through `order`), each once in order, then
