@@ -1,0 +1,229 @@
+{
+  "ar": {
+    "plugin_error.deadline_request_stopped": "استهلك هذا الملحق كل وقت التشغيل المسموح به، {allowed} ms.{request} اطلب من مؤلف الملحق رفع runtime.limits في ملف البيان، ثم أعد تثبيت الملحق ووافق على الطلب الجديد.",
+    "plugin_error.deadline_stopped": "استهلك هذا الملحق كل وقت التشغيل المسموح به، {allowed} ms.{request} ارفع Preferences › Plugins › Max plugin guest time (ms).",
+    "plugin_error.fuel_request_stopped": "استهلك هذا الملحق كل الوقود المسموح به، {allowed}.{request} اطلب من مؤلف الملحق رفع runtime.limits في ملف البيان، ثم أعد تثبيت الملحق ووافق على الطلب الجديد.",
+    "plugin_error.fuel_stopped": "استهلك هذا الملحق كل الوقود المسموح به، {allowed}.{request} ارفع Preferences › Plugins › Max plugin fuel، أو وافق على طلبه عند تثبيته.",
+    "plugin_error.limit_request": " يطلب {requested}.",
+    "plugin_error.memory_request_stopped": "احتاج هذا الملحق إلى أكثر من {allowed} MiB من الذاكرة المسموح بها.{request} اطلب من مؤلف الملحق رفع runtime.limits في ملف البيان، ثم أعد تثبيت الملحق ووافق على الطلب الجديد.",
+    "plugin_error.memory_stopped": "احتاج هذا الملحق إلى أكثر من {allowed} MiB من الذاكرة المسموح بها.{request} ارفع Preferences › Plugins › Max plugin memory (MiB)، أو وافق على طلبه عند تثبيته."
+  },
+  "bg": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "bs": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ca": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "cs": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "da": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "de": {
+    "plugin_error.deadline_request_stopped": "Dieses Plugin hat die erlaubten {allowed} ms Gastzeit verbraucht.{request} Bitten Sie den Plugin-Autor, runtime.limits im Manifest zu erhöhen. Installieren Sie das Plugin dann erneut und genehmigen Sie die neue Anfrage.",
+    "plugin_error.deadline_stopped": "Dieses Plugin hat die erlaubten {allowed} ms Gastzeit verbraucht.{request} Erhöhen Sie Einstellungen › Plugins › Max plugin guest time (ms).",
+    "plugin_error.fuel_request_stopped": "Dieses Plugin hat die erlaubten {allowed} Brennstoffeinheiten verbraucht.{request} Bitten Sie den Plugin-Autor, runtime.limits im Manifest zu erhöhen. Installieren Sie das Plugin dann erneut und genehmigen Sie die neue Anfrage.",
+    "plugin_error.fuel_stopped": "Dieses Plugin hat die erlaubten {allowed} Brennstoffeinheiten verbraucht.{request} Erhöhen Sie Einstellungen › Plugins › Max plugin fuel oder genehmigen Sie die Anfrage bei der Installation.",
+    "plugin_error.limit_request": " Es fordert {requested} an.",
+    "plugin_error.memory_request_stopped": "Dieses Plugin benötigt mehr als die erlaubten {allowed} MiB Speicher.{request} Bitten Sie den Plugin-Autor, runtime.limits im Manifest zu erhöhen. Installieren Sie das Plugin dann erneut und genehmigen Sie die neue Anfrage.",
+    "plugin_error.memory_stopped": "Dieses Plugin benötigt mehr als die erlaubten {allowed} MiB Speicher.{request} Erhöhen Sie Einstellungen › Plugins › Max plugin memory (MiB) oder genehmigen Sie die Anfrage bei der Installation."
+  },
+  "en": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.deadline_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Raise Preferences › Plugins › Max plugin guest time (ms).",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_stopped": "This plugin used all {allowed} fuel allowed.{request} Raise Preferences › Plugins › Max plugin fuel, or approve its request when you install it.",
+    "plugin_error.limit_request": " It asks for {requested}.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Raise Preferences › Plugins › Max plugin memory (MiB), or approve its request when you install it."
+  },
+  "en-GB": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "es": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "eu": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "fi": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "fr": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "gl": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "he": {
+    "plugin_error.deadline_request_stopped": "התוסף ניצל את כל {allowed} ms זמן האורח המותר.{request} בקש ממחבר התוסף להגדיל את runtime.limits במניפסט, ואז התקן מחדש את התוסף ואשר את הבקשה החדשה.",
+    "plugin_error.deadline_stopped": "התוסף ניצל את כל {allowed} ms זמן האורח המותר.{request} הגדל את Preferences › Plugins › Max plugin guest time (ms).",
+    "plugin_error.fuel_request_stopped": "התוסף ניצל את כל {allowed} יחידות הדלק המותרות.{request} בקש ממחבר התוסף להגדיל את runtime.limits במניפסט, ואז התקן מחדש את התוסף ואשר את הבקשה החדשה.",
+    "plugin_error.fuel_stopped": "התוסף ניצל את כל {allowed} יחידות הדלק המותרות.{request} הגדל את Preferences › Plugins › Max plugin fuel, או אשר את הבקשה בעת ההתקנה.",
+    "plugin_error.limit_request": " הוא מבקש {requested}.",
+    "plugin_error.memory_request_stopped": "התוסף זקוק ליותר מ־{allowed} MiB הזיכרון המותרים.{request} בקש ממחבר התוסף להגדיל את runtime.limits במניפסט, ואז התקן מחדש את התוסף ואשר את הבקשה החדשה.",
+    "plugin_error.memory_stopped": "התוסף זקוק ליותר מ־{allowed} MiB הזיכרון המותרים.{request} הגדל את Preferences › Plugins › Max plugin memory (MiB), או אשר את הבקשה בעת ההתקנה."
+  },
+  "hr": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "hu": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "id": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "it": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ja": {
+    "plugin_error.deadline_request_stopped": "このプラグインは許可されたゲスト時間 {allowed} ms を使い切りました。{request} プラグインの作者にマニフェストの runtime.limits を増やすよう依頼し、プラグインを再インストールして新しい要求を承認してください。",
+    "plugin_error.deadline_stopped": "このプラグインは許可されたゲスト時間 {allowed} ms を使い切りました。{request} Preferences › Plugins › Max plugin guest time (ms) を増やしてください。",
+    "plugin_error.fuel_request_stopped": "このプラグインは許可された燃料 {allowed} をすべて使い切りました。{request} プラグインの作者にマニフェストの runtime.limits を増やすよう依頼し、プラグインを再インストールして新しい要求を承認してください。",
+    "plugin_error.fuel_stopped": "このプラグインは許可された燃料 {allowed} をすべて使い切りました。{request} Preferences › Plugins › Max plugin fuel を増やすか、インストール時に要求を承認してください。",
+    "plugin_error.limit_request": " 要求値は {requested} です。",
+    "plugin_error.memory_request_stopped": "このプラグインは許可された {allowed} MiB を超えるメモリーを必要としました。{request} プラグインの作者にマニフェストの runtime.limits を増やすよう依頼し、プラグインを再インストールして新しい要求を承認してください。",
+    "plugin_error.memory_stopped": "このプラグインは許可された {allowed} MiB を超えるメモリーを必要としました。{request} Preferences › Plugins › Max plugin memory (MiB) を増やすか、インストール時に要求を承認してください。"
+  },
+  "ka": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ko": {
+    "plugin_error.deadline_request_stopped": "이 플러그인은 허용된 게스트 시간 {allowed} ms를 모두 사용했습니다.{request} 플러그인 작성자에게 매니페스트의 runtime.limits를 늘리도록 요청한 다음 플러그인을 다시 설치하고 새 요청을 승인하세요.",
+    "plugin_error.deadline_stopped": "이 플러그인은 허용된 게스트 시간 {allowed} ms를 모두 사용했습니다.{request} Preferences › Plugins › Max plugin guest time (ms)를 늘리세요.",
+    "plugin_error.fuel_request_stopped": "이 플러그인은 허용된 연료 {allowed}을 모두 사용했습니다.{request} 플러그인 작성자에게 매니페스트의 runtime.limits를 늘리도록 요청한 다음 플러그인을 다시 설치하고 새 요청을 승인하세요.",
+    "plugin_error.fuel_stopped": "이 플러그인은 허용된 연료 {allowed}을 모두 사용했습니다.{request} Preferences › Plugins › Max plugin fuel을 늘리거나 설치할 때 요청을 승인하세요.",
+    "plugin_error.limit_request": " 요청 값은 {requested}입니다.",
+    "plugin_error.memory_request_stopped": "이 플러그인은 허용된 메모리 {allowed} MiB보다 많은 메모리가 필요했습니다.{request} 플러그인 작성자에게 매니페스트의 runtime.limits를 늘리도록 요청한 다음 플러그인을 다시 설치하고 새 요청을 승인하세요.",
+    "plugin_error.memory_stopped": "이 플러그인은 허용된 메모리 {allowed} MiB보다 많은 메모리가 필요했습니다.{request} Preferences › Plugins › Max plugin memory (MiB)를 늘리거나 설치할 때 요청을 승인하세요."
+  },
+  "lo": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "lv": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ms": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "nb": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "nl": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "pl": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "pt-BR": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "pt-PT": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ro": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "ru": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "sr": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "sv": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "tr": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "uk": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  },
+  "vi": {
+    "plugin_error.deadline_request_stopped": "Plugin này đã dùng hết {allowed} ms thời gian khách được phép.{request} Yêu cầu tác giả plugin tăng runtime.limits trong tệp kê khai, sau đó cài đặt lại plugin và chấp thuận yêu cầu mới.",
+    "plugin_error.deadline_stopped": "Plugin này đã dùng hết {allowed} ms thời gian khách được phép.{request} Tăng Preferences › Plugins › Max plugin guest time (ms).",
+    "plugin_error.fuel_request_stopped": "Plugin này đã dùng hết {allowed} nhiên liệu được phép.{request} Yêu cầu tác giả plugin tăng runtime.limits trong tệp kê khai, sau đó cài đặt lại plugin và chấp thuận yêu cầu mới.",
+    "plugin_error.fuel_stopped": "Plugin này đã dùng hết {allowed} nhiên liệu được phép.{request} Tăng Preferences › Plugins › Max plugin fuel, hoặc chấp thuận yêu cầu khi cài đặt.",
+    "plugin_error.limit_request": " Plugin yêu cầu {requested}.",
+    "plugin_error.memory_request_stopped": "Plugin này cần nhiều hơn {allowed} MiB bộ nhớ được phép.{request} Yêu cầu tác giả plugin tăng runtime.limits trong tệp kê khai, sau đó cài đặt lại plugin và chấp thuận yêu cầu mới.",
+    "plugin_error.memory_stopped": "Plugin này cần nhiều hơn {allowed} MiB bộ nhớ được phép.{request} Tăng Preferences › Plugins › Max plugin memory (MiB), hoặc chấp thuận yêu cầu khi cài đặt."
+  },
+  "zh": {
+    "plugin_error.deadline_request_stopped": "此插件已用完允许的 {allowed} ms 客体时间。{request} 请联系插件作者提高清单中的 runtime.limits，然后重新安装插件并批准新的请求。",
+    "plugin_error.deadline_stopped": "此插件已用完允许的 {allowed} ms 客体时间。{request} 请提高 Preferences › Plugins › Max plugin guest time (ms)。",
+    "plugin_error.fuel_request_stopped": "此插件已用完允许的 {allowed} 燃料。{request} 请联系插件作者提高清单中的 runtime.limits，然后重新安装插件并批准新的请求。",
+    "plugin_error.fuel_stopped": "此插件已用完允许的 {allowed} 燃料。{request} 请提高 Preferences › Plugins › Max plugin fuel，或在安装时批准其请求。",
+    "plugin_error.limit_request": " 请求值为 {requested}。",
+    "plugin_error.memory_request_stopped": "此插件所需内存超过允许的 {allowed} MiB。{request} 请联系插件作者提高清单中的 runtime.limits，然后重新安装插件并批准新的请求。",
+    "plugin_error.memory_stopped": "此插件所需内存超过允许的 {allowed} MiB。{request} 请提高 Preferences › Plugins › Max plugin memory (MiB)，或在安装时批准其请求。"
+  },
+  "zh-TW": {
+    "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
+  }
+}
