@@ -1488,14 +1488,21 @@ pub fn projected_curves(
                     tangent: e.kind == EdgeKind::Tangent,
                 },
                 e.acc,
+                0.,
             ));
         }
     }
     let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx, true)?;
-    for (face, _, _, sils) in &sets {
+    for (face, _, bound, sils) in &sets {
         for s in sils {
             for r in &s.ranges {
-                tracks.push((&s.curve, *r, Source::Silhouette { face: *face }, s.acc));
+                tracks.push((
+                    &s.curve,
+                    *r,
+                    Source::Silhouette { face: *face },
+                    s.acc,
+                    *bound,
+                ));
             }
         }
     }
@@ -1504,7 +1511,7 @@ pub fn projected_curves(
     }
     let mut out = Vec::new();
     let mut sag: f64 = 0.;
-    for (curve, range, source, acc) in tracks {
+    for (curve, range, source, acc, bound) in tracks {
         let mut track = Track {
             placement: 0,
             curve,
@@ -1512,6 +1519,7 @@ pub fn projected_curves(
             source,
             acc,
             own: Vec::new(),
+            bound,
             own_eps: 0.,
             samples: Vec::new(),
             sags: Vec::new(),
@@ -1530,6 +1538,7 @@ pub fn projected_curves(
             sag: track.sags.iter().copied().fold(0., f64::max),
         };
         let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
+        let accuracy = widened(accuracy, track.bound);
         sag = sag.max(match accuracy {
             CurveAccuracy::Analytic => 0.,
             CurveAccuracy::Bounded { max_deviation_mm } => max_deviation_mm,
