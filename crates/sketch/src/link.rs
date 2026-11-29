@@ -779,6 +779,27 @@ fn same_nurbs(a: Option<&crate::Nurbs>, b: Option<&crate::Nurbs>) -> bool {
     }
 }
 
+impl CurveKind {
+    /// Whether two curves of one kind on the same points are the same curve: what the points do
+    /// not say (a circle's or ellipse's radius, a conic's rho, a spline's knots and weights)
+    /// agrees, as [`same_geometry`] reads it. Curves of two kinds are not.
+    pub fn same_values(&self, other: &CurveKind) -> bool {
+        let close = |x: f64, y: f64| (x - y).abs() <= SAME_TOL * (1.0 + x.abs().max(y.abs()));
+        match (self, other) {
+            (CurveKind::Line { .. }, CurveKind::Line { .. }) | (CurveKind::Arc { .. }, CurveKind::Arc { .. }) => true,
+            (CurveKind::Circle { r: a, .. }, CurveKind::Circle { r: b, .. }) | (CurveKind::Ellipse { r: a, .. }, CurveKind::Ellipse { r: b, .. }) => {
+                close(*a, *b)
+            }
+            (CurveKind::Conic { rho: a, .. }, CurveKind::Conic { rho: b, .. }) => close(*a, *b),
+            (
+                CurveKind::Spline { control: ca, degree: da, periodic: pa, nurbs: ka, .. },
+                CurveKind::Spline { control: cb, degree: db, periodic: pb, nurbs: kb, .. },
+            ) => ca == cb && da == db && pa == pb && same_nurbs(ka.as_ref(), kb.as_ref()),
+            _ => false,
+        }
+    }
+}
+
 /// [`same_geometry`], and for each curve of `a` the index of the curve of `b` it is.
 fn same_geometry_map(a: &[(LCurve, Vec<Vec2>)], b: &[(LCurve, Vec<Vec2>)]) -> Option<Vec<usize>> {
     let near = near_point;
