@@ -326,6 +326,7 @@ mod tests {
                             through_all: false,
                             second_follows_first: false,
                             through_all_to_corner: false,
+                            through_all_by_direction: false,
                             taper: None,
                             taper2: None,
                             corner: Default::default(),

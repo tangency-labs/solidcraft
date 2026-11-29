@@ -3729,7 +3729,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         skip: Vec<u64>,
         #[serde(default)]
-        records: Option<std::sync::Arc<solidcraft_kernel::ImportRecords>>,
+        records: Option<crate::SharedRecords>,
     }
     impl From<ImportWire> for crate::Feature {
         fn from(w: ImportWire) -> Self {

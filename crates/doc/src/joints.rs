@@ -1035,7 +1035,7 @@ impl JointExprs {
 }
 
 /// Largest offset or value an expression may give a joint (mm, or radians for an angle).
-const MAX_EXPR_VALUE: f64 = 1e9;
+pub(crate) const MAX_EXPR_VALUE: f64 = 1e9;
 
 /// A design's parameter values, worked out the first time an expression names one and kept for
 /// the next: a pass over the joints works out every joint's expressions again, and each would
@@ -1342,8 +1342,9 @@ pub struct Assembly {
 }
 
 impl Assembly {
-    /// Every expression the joints and motion links keep, with the joint (or the driven joint of
-    /// a link) and what it sets: `offset`, `angle`, a value's name, or a coupling's length.
+    /// Every expression the joints, motion links, traces and motion studies keep, with the joint
+    /// (or the driven joint of a link) and what it sets: `offset`, `angle`, a value's name, a
+    /// coupling's length, a trace bound, or a motion study step.
     pub fn exprs(&self) -> Vec<(u64, String, &str)> {
         let mut out = Vec::new();
         for j in &self.joints {
@@ -1389,6 +1390,15 @@ impl Assembly {
                 }
             }
         }
+        for study in &self.studies {
+            for key in &study.keys {
+                for ((step, _), expr) in key.points.iter().zip(&key.exprs) {
+                    if let Some(e) = expr.as_deref() {
+                        out.push((key.joint, format!("motion study {} step {step}", study.name), e));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -1419,6 +1429,11 @@ impl Assembly {
                         out.push(e);
                     }
                 }
+            }
+        }
+        for study in &mut self.studies {
+            for key in &mut study.keys {
+                out.extend(key.exprs.iter_mut().flatten());
             }
         }
         out
