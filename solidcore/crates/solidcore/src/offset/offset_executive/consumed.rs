@@ -139,7 +139,7 @@ fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoin
             let (Some(&first), Some(&last)) = (net.knots().first(), net.knots().last()) else {
                 return Ok(None);
             };
-            if !(first < last) {
+            if !first.is_finite() || !last.is_finite() || first >= last {
                 return Ok(None);
             }
             let mut rest = net.clone();
