@@ -50,6 +50,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::offset_surface::SS_UNKNOWN;
@@ -996,7 +997,7 @@ fn edge_pipe_support(
     inputs: &Inputs,
     rail: usize,
     rollover: Rollover,
-) -> Result<Option<(EdgeSupport, [Vec3; 2])>> {
+) -> Result<Option<EdgeSupport>> {
     let Some(curve) = edge::evaluation_curve(target, rollover.edge)? else {
         return Ok(None);
     };
@@ -1018,29 +1019,12 @@ fn edge_pipe_support(
         if !dropped.success {
             return Ok(None);
         }
-        // the face's normal in the sense of its use of the edge, as the material side reads it
-        let Some(use_) = edge::edgeuse_of_face(target, rollover.edge, Some(face))? else {
-            return Ok(None);
-        };
-        let Some(loop_use) = eu1::loopuse(target, use_)? else {
-            return Ok(None);
-        };
-        let Some(faceuse) = crate::topology::loopuse::faceuse(target, loop_use)? else {
-            return Ok(None);
-        };
-        *normal = crate::query::api_queries::face_normal_at_uv(
-            k,
-            target,
-            face,
-            dropped.result_uv,
-            faceuse,
-        )?
-        .value;
+        *normal = surface.evaluate_normal(k, dropped.result_uv, KnotSide::Left, KnotSide::Left)?;
     }
     let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
         return Ok(None);
     };
-    Ok(Some((support, normals)))
+    Ok(Some(support))
 }
 
 /// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
@@ -1070,16 +1054,15 @@ fn carried_rolled(
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
-    // each rolled side's fan's end normals, for an edge the ball rolls onto
-    let mut fans: [Option<[Vec3; 2]>; 2] = [None, None];
+    // each rolled side's fan surface and its v range, for an edge the ball rolls onto
+    let mut fans: [Option<(crate::surface::surface::Surface, f64, f64)>; 2] = [None, None];
     let mut rollovers = rollovers;
     for (rail, rollover) in rollovers.iter_mut().enumerate() {
         let Some(rollover) = rollover else {
             continue;
         };
         if rollover.onto_edge {
-            let Some((support, normals)) = edge_pipe_support(k, target, inputs, rail, *rollover)?
-            else {
+            let Some(support) = edge_pipe_support(k, target, inputs, rail, *rollover)? else {
                 return Ok(false);
             };
             let Some(&offset) = inputs.offsets.get(rail) else {
@@ -1087,8 +1070,10 @@ fn carried_rolled(
             };
             rollover.opposite_normals = support.offset * offset < 0.0;
             roll_solver_surface(k, solver.base_mut(), rail, &support.surface, *rollover)?;
+            let fan_surface = support.surface.clone_for_evaluation()?;
+            let fan = fan_surface.natural_uv_domain_with_nurb(k)?;
             if let Some(slot) = fans.get_mut(rail) {
-                *slot = Some(normals);
+                *slot = Some((fan_surface, fan.min().y, fan.max().y));
             }
             continue;
         }
@@ -1112,9 +1097,17 @@ fn carried_rolled(
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
                 // fan's end normals, each at least the tangency tolerance from it
-                let Some([n0, n1]) = fans.get(rail).copied().flatten() else {
+                let Some((fan_surface, v_lo, v_hi)) = fans.get(rail).and_then(Option::as_ref)
+                else {
                     return Ok(false);
                 };
+                // the fan's end directions: the support's normals at its v ends, at this section's u
+                let mut at_lo = uv;
+                at_lo.y = *v_lo;
+                let mut at_hi = uv;
+                at_hi.y = *v_hi;
+                let n0 = fan_surface.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
+                let n1 = fan_surface.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
                 let Some(slot) = solver.base().surface(rail)? else {
                     return Ok(false);
                 };
