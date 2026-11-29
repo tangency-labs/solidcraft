@@ -2404,6 +2404,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
+        // Saved body copies predating cosmetic thread propagation must rebuild once.
+        "body-copy-threads".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -5288,7 +5292,7 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
     let names = |bodies: &[ModelBody]| bodies.iter().map(|b| b.name.clone()).collect::<std::collections::BTreeSet<_>>();
     let same = names(&before) == names(&after)
         && old.state.bodies.len() == state.bodies.len()
-        && old.state.threads.len() == state.threads.len()
+        && old.state.threads == state.threads
         && old.state.construct.len() == state.construct.len();
     same.then_some(after)
 }
@@ -16144,6 +16148,32 @@ fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &M
         .collect()
 }
 
+/// Repeated combined mirrors can reflect a marking back onto an existing site.
+/// Provenance is deliberately excluded: the original and copy describe the same thread.
+fn extend_unique_threads(st: &mut ModelState, threads: Vec<ThreadInfo>) {
+    let same = |a: &ThreadInfo, b: &ThreadInfo| {
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-8;
+        a.body == b.body
+            && a.designation == b.designation
+            && a.internal == b.internal
+            && a.form == b.form
+            && a.hand == b.hand
+            && a.starts == b.starts
+            && near(a.major_diameter, b.major_diameter)
+            && near(a.radius, b.radius)
+            && near(a.pitch, b.pitch)
+            && a.axis_point.dist(b.axis_point) <= 1e-8
+            && (*a.axis).dist(*b.axis) <= 1e-8
+            && near(a.start, b.start)
+            && near(a.end, b.end)
+    };
+    for thread in threads {
+        if !st.threads.iter().any(|old| same(old, &thread)) {
+            st.threads.push(thread);
+        }
+    }
+}
+
 /// Assign cosmetic records to the exact output lumps after a union splits its result.
 fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -> Result<()> {
     for t in &mut st.threads {
@@ -21980,7 +22010,7 @@ fn eval_feature_kind(
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
-                    st.threads.extend(threads);
+                    extend_unique_threads(st, threads);
                     let mut outputs = vec![mb.name.clone()];
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {

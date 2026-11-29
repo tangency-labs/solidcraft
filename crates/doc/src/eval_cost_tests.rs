@@ -7,13 +7,16 @@
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
-use crate::eval::{PlacementReads, body_world, hash_placement, placement_digest};
+use crate::eval::{
+    DESIGN_LEN, ImportDigests, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names, placement_digest,
+};
 use crate::*;
 
 /// Work counted on this thread: bodies moved, STEP/mesh contents digested, joint faces and bodies
@@ -9604,4 +9607,188 @@ fn cosmetic_tapped_hole_feature_pattern_has_no_duplicate_threads() {
         assert_eq!(t.body, "Plate");
         assert!((t.axis_point.x - point.x).abs() < 1e-8);
     }
+}
+
+// Reproduce the previous hash without the body-copy thread marker.
+fn fingerprint_before_copied_threads(
+    doc: &Document,
+    prev: u64,
+    f: &Feature,
+    vals: &BTreeMap<String, Value>,
+    rolled_back: bool,
+    steps: &ImportDigests,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prev.hash(&mut h);
+    rolled_back.hash(&mut h);
+    vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+    let cached = hash_feature_json(f, steps, &mut h);
+    // An import read, and a Repair evaluated, with the tolerance heal off are other results.
+    if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
+        ("tolerance heal", "off").hash(&mut h);
+    }
+    // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
+    if let Some(digest) = steps.heal_digest(f.id) {
+        digest.hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::FrameMember { .. }) {
+        // Older cached member bodies do not have line provenance; rebuild them once.
+        "frame-member-line".hash(&mut h);
+    }
+    let owned;
+    let names: &[String] = match &cached {
+        Some(entry) => &entry.2,
+        None => {
+            owned = param_names(f);
+            &owned
+        }
+    };
+    for n in names {
+        n.hash(&mut h);
+        match (vals.get(n), doc.text_param(n)) {
+            (Some(v), _) => {
+                v.v.to_bits().hash(&mut h);
+                v.len.hash(&mut h);
+                v.ang.hash(&mut h);
+                // Only a value that has a mass power hashes it, so the fingerprints a design's
+                // saved model cache holds from before masses existed still match.
+                if v.mass != 0 {
+                    v.mass.hash(&mut h);
+                }
+            }
+            (None, Some(p)) => p.text.hash(&mut h),
+            (None, None) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+fn threaded_copy_plate() -> Document {
+    let mut doc = Document::new("cosmetic body copies");
+    block(&mut doc, "Plate", Vec3::new(10.0, 0.0, 0.0), [30.0, 30.0, 10.0]);
+    let mut hole = m8_hole(Vec3::new(20.0, 10.0, 10.0), false);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    doc.add_feature(hole, None).unwrap();
+    doc
+}
+
+#[test]
+fn saved_body_copies_without_thread_marker_rebuild() {
+    for mirror in [false, true] {
+        let mut doc = threaded_copy_plate();
+        let kind = if mirror {
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: Vec::new(),
+            }
+        } else {
+            let mut kind = pattern_along_x(0);
+            if let FeatureKind::Pattern { features, bodies, .. } = &mut kind {
+                features.clear();
+                *bodies = vec!["Plate".into()];
+            }
+            kind
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        let expected = model.state().threads.clone();
+        let mut saved = model.saved(&doc).unwrap();
+        // Simulate a pre-change result: no copied markings and the old chain hash.
+        let vals = super::evaluation_values(&doc).0;
+        let f = doc.feature(id).unwrap();
+        let prev = model.results[model.results.len() - 2].fingerprint;
+        let steps = ImportDigests::default();
+        let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+        let legacy = fingerprint_before_copied_threads(&doc, prev, f, &vals, false, &steps);
+        assert_ne!(current, legacy);
+        let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
+        saved.records["states"].as_array_mut().unwrap().last_mut().unwrap()["threads"] = serde_json::json!([[0, 1]]);
+        assert!(Model::adopt(&doc, &saved).is_ok(), "the incomplete markings alone do not invalidate the saved hash");
+        let features = saved.records["features"].as_array_mut().unwrap();
+        features.last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+        assert!(Model::adopt(&doc, &saved).is_err(), "old fingerprint must reject stale saved results");
+        let rebuilt = built(&doc);
+        assert_eq!(rebuilt.state().threads, expected);
+    }
+}
+
+#[test]
+fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
+    let mut doc = threaded_copy_plate();
+    let part = doc.add_component(Some("Source"), 0).unwrap();
+    for f in &mut doc.features {
+        f.component = part;
+    }
+    let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: vec![vec![occurrence]],
+            },
+            None,
+        )
+        .unwrap();
+    block(&mut doc, "Unrelated", Vec3::new(200.0, 0.0, 0.0), [5.0; 3]);
+    let mut model = built(&doc);
+    let before = model.state().threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
+    place(&mut doc, part, rigid(Vec3::new(7.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    let after = state.threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
+    assert!(after.dist(before + Vec3::new(-7.0, 0.0, 0.0)) < 1e-8);
+    assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
+}
+
+#[test]
+fn repeated_combined_mirror_has_no_duplicate_threads() {
+    let mut doc = threaded_copy_plate();
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec!["Plate".into(), "Plate".into()],
+            combine: true,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let model = built(&doc);
+    assert_eq!(model.state().threads.len(), 2);
+    let state = model.state();
+    assert!(state.threads.iter().any(|t| (t.axis_point.x - 20.0).abs() < 1e-8));
+    assert!(state.threads.iter().any(|t| (t.axis_point.x + 20.0).abs() < 1e-8));
+}
+
+#[test]
+fn combined_mirror_thread_dedup_preserves_distinct_markings() {
+    let model = built(&threaded_copy_plate());
+    let mut state = (*model.state()).clone();
+    let seed = state.threads[0].clone();
+    let mut same = seed.clone();
+    same.feature += 1;
+    same.axis_point.x += 1e-10;
+    super::extend_unique_threads(&mut state, vec![same]);
+    assert_eq!(state.threads.len(), 1);
+    let mut variants = vec![seed.clone(); 7];
+    variants[0].body = "Other".into();
+    variants[1].axis_point.x += 0.01;
+    variants[2].axis = solidcraft_geom::UnitVec3::new(Vec3::X).unwrap();
+    variants[3].start += 0.01;
+    variants[4].end += 0.01;
+    variants[5].hand = crate::thread_forms::ThreadHand::Left;
+    variants[6].pitch += 0.01;
+    super::extend_unique_threads(&mut state, variants);
+    assert_eq!(state.threads.len(), 8);
 }
