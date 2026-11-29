@@ -1941,7 +1941,10 @@ impl SolidError {
     /// or [`SolidError::FaceTrimsUnavailable`], which no upstream status stands for), or is a
     /// blend certificate that ran out of its work budget
     /// ([`crate::error::blend::BlendFailure::NotCertified`]): like a cancellation, work given
-    /// up never becomes a different geometric result.
+    /// up never becomes a different geometric result; or is a Boolean merge refused for a
+    /// tolerance past the kernel's own check
+    /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
+    /// may turn into a body the check refuses.
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1951,6 +1954,7 @@ impl SolidError {
                 | Self::OutOfFuel { .. }
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
+            || self.is_edge_merge_overreach()
     }
 
     /// True for a blend certificate that spent its work budget

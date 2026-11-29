@@ -313,16 +313,15 @@ enum Lean {
 /// direction is along `z`, or square to it, within the body's tolerance across it, as
 /// [`on_panel`] reads a face parallel to the panel.
 fn lean(b: &Body, f: usize, z: Vec3, t: f64, tol: f64) -> Lean {
-    let size = b.size();
-    let along = |v: Vec3| v.cross(z).len() * size <= tol;
-    let across = |v: Vec3| v.dot(z).abs() * size <= tol;
-    let slight = |sin: f64, cos: f64| cos > 0.0 && t * sin <= tol * 10.0 * cos;
+    let (size, slight) = (b.size(), t / 10.0);
+    let along = |v: Vec3, over: f64| v.cross(z).len() * over <= tol;
+    let across = |v: Vec3, over: f64| v.dot(z).abs() * over <= tol;
     match face_surface(b, f) {
-        Some(FaceSurface::Plane { normal, .. }) if along(normal.vec()) || across(normal.vec()) => Lean::Square,
-        Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec()) => Lean::Square,
-        Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec()) => Lean::Lying(origin, axis.vec(), radius),
-        Some(FaceSurface::Plane { normal, .. }) if slight(normal.vec().dot(z).abs(), normal.vec().cross(z).len()) => Lean::Slight,
-        Some(FaceSurface::Cylinder { axis, .. }) if slight(axis.vec().cross(z).len(), axis.vec().dot(z).abs()) => Lean::Slight,
+        Some(FaceSurface::Plane { normal, .. }) if along(normal.vec(), size) || across(normal.vec(), size) => Lean::Square,
+        Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), size) => Lean::Square,
+        Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec(), size) => Lean::Lying(origin, axis.vec(), radius),
+        Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), slight) => Lean::Slight,
+        Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), slight) => Lean::Slight,
         Some(_) => Lean::Leaning,
         None => Lean::Square,
     }
