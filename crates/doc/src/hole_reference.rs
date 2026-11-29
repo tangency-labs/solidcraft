@@ -134,6 +134,85 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
     Ok(ReferenceFrame { body: b.name.clone(), face, origin, normal, lines, edges: found.iter().map(|(_, _, i)| *i).collect() })
 }
 
+/// A reference circle's frame (#18047): its centre on the hole's face, and the directions its
+/// offset is measured along.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircleFrame {
+    /// The body and the circle's edge (its index in [`solidcraft_kernel::Body::edges`]).
+    pub body: String,
+    pub edge: usize,
+    /// The circle's centre, on the hole's face (see [`circle_frame`]).
+    pub centre: Vec3,
+    /// Square to the circle's axis: world X projected, else world Y where the axis is world X.
+    pub x: Vec3,
+    /// Square to the circle's axis: `z` crossed with `x`.
+    pub y: Vec3,
+    /// Along the circle's axis, out of the material (against the drill).
+    pub z: Vec3,
+    pub radius: f64,
+}
+
+impl CircleFrame {
+    /// The point at `offset` (X, Y) from the centre, on the hole's face.
+    pub fn place(&self, offset: [f64; 2]) -> Result<Vec3> {
+        let [ox, oy] = offset;
+        if !(ox.is_finite() && ox.abs() < 1e9) {
+            return Err(DocError::Invalid("the circle offset's X must be a length".into()));
+        }
+        if !(oy.is_finite() && oy.abs() < 1e9) {
+            return Err(DocError::Invalid("the circle offset's Y must be a length".into()));
+        }
+        Ok(self.centre + self.x * ox + self.y * oy)
+    }
+
+    /// The offset (X, Y) of `p` from the centre.
+    pub fn offset_of(&self, p: Vec3) -> [f64; 2] {
+        let d = p - self.centre;
+        [d.dot(self.x), d.dot(self.y)]
+    }
+}
+
+/// The frame of the circle or arc edge at `edge` (a point on it, and its persistent name when it
+/// has one), for a hole at `at` (on its face) drilled along `dir`. Its centre is the circle's
+/// centre moved along the axis onto the face's plane through `at`, so the circle may lie at
+/// another height than the face: the rim at a boss's foot places a hole on its top just as well. A fresh pick (`exact`) must lie on its edge; a stored one is found by its
+/// name, else the edge nearest its point. The edge must be a circle or an arc whose axis is along
+/// the drill. Read from the edge's exact curve.
+pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
+    let (p, name) = edge;
+    let down = dir.normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?;
+    if !at.is_finite() || !p.is_finite() {
+        return Err(DocError::Invalid("a reference circle needs a finite point".into()));
+    }
+    let b = body_for(st, at, &[p]).ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let size = b.body.size().max(1e-9);
+    let index = match name.filter(|n| !n.is_empty()) {
+        Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
+        None => {
+            let reach = if exact { (size * 1e-2).max(1e-3) } else { size * 0.25 };
+            match b.body.nearest_edge(p, reach) {
+                Ok(Some((i, d))) if d <= reach => i,
+                _ if exact => return Err(DocError::Invalid(format!("reference circle: no edge at [{}, {}, {}]", p.x, p.y, p.z))),
+                _ => return Err(DocError::Invalid("the reference circle no longer exists".into())),
+            }
+        }
+    };
+    let c = crate::kernel::edge_circle(&b.body, index)
+        .ok_or_else(|| DocError::Invalid("the reference edge is not a circle or an arc: pick a round edge".into()))?;
+    let axis: Vec3 = *c.axis;
+    if axis.dot(down).abs() < 1.0 - 1e-6 {
+        return Err(DocError::Invalid("the reference circle's axis is not along the hole's direction: pick a circle square to it".into()));
+    }
+    let z = -down;
+    let flat = |v: Vec3| (v - z * v.dot(z)).normalized().filter(|_| (v - z * v.dot(z)).len() > 1e-6);
+    let x = flat(Vec3::new(1.0, 0.0, 0.0))
+        .or_else(|| flat(Vec3::new(0.0, 1.0, 0.0)))
+        .ok_or_else(|| DocError::Invalid("the reference circle's plane".into()))?;
+    let y = z.cross(x);
+    let centre = c.center + z * (at - c.center).dot(z);
+    Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, z, radius: c.radius })
+}
+
 /// Whether `p` lies on the flat face a reference frame was made for.
 pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bool {
     let Some(b) = st.bodies.iter().find(|b| b.name == frame.body) else { return false };

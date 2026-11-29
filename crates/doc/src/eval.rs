@@ -12605,6 +12605,17 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     if references.is_empty() {
         return Ok(at);
     }
+    // A reference circle (#18047): the centre is its centre, moved by the offset.
+    if let [r] = references
+        && let Some(o) = &r.circle
+    {
+        let offset = [Document::eval_in(vals, &o.x, Kind::Length)?, Document::eval_in(vals, &o.y, Kind::Length)?];
+        let name = f.edge_names.first().map(String::as_str);
+        return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
+    }
+    if references.iter().any(|r| r.circle.is_some()) {
+        return Err(DocError::Invalid("a reference circle is the only reference".into()));
+    }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
         distances.push(Document::eval_in(vals, &r.distance, Kind::Length)?);
