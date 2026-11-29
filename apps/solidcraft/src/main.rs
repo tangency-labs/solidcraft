@@ -2495,8 +2495,9 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         let environment = std::env::var("WGPU_ADAPTER_NAME").ok();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         startup::configure_adapter(setup, cpu, environment, adapter);
-        // egui-wgpu's own request, lowered only for an adapter below its limits, and with the
-        // adapter's own sample counts (`window_device_request`).
+        // egui-wgpu's own request, lowered only for an adapter below its limits, with the
+        // adapter's own sample counts and 32-bit float depth with stencil where offered
+        // (`window_device_request`).
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
     }
@@ -3292,8 +3293,9 @@ mod viewport_tests {
 mod msaa_tests {
     /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
     /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
-    /// choice of API names the backends. The device request is
-    /// egui-wgpu's with `window_device_request`'s two targeted changes (tested in viewport-gpu).
+    /// choice of API names the backends. The device request is egui-wgpu's with
+    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
+    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();

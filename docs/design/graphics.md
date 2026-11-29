@@ -215,6 +215,7 @@ own code, never as a patch to wgpu or egui. Examples on main:
   gets the stock request.
 - 2x and 8x anti-aliasing where the adapter has them
   (`TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`).
+- 32-bit float reversed depth with stencil where the adapter has it (`DEPTH32FLOAT_STENCIL8`).
 - Pop-out windows present without waiting for vsync where the surface can (our painter).
 - The blur behind panels composes in our own painter, not in an egui-wgpu patch
   ([#23469](https://github.com/tangency-labs/solidcraft/pull/23469)).

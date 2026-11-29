@@ -8771,6 +8771,58 @@ mod glass_tests {
         }
     }
 
+    /// A window device (`window_device_request`) asks for 32-bit float depth with stencil so
+    /// close perspective views of large assemblies (`near = 0.001`, `far = 1000.0`) use reversed
+    /// depth and do not let hidden edges behind a solid face bleed through.
+    #[test]
+    fn window_device_hides_edges_behind_faces_at_close_zoom() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else { return };
+        if !adapter.features().contains(crate::FLOAT_DEPTH_STENCIL) {
+            eprintln!("skipping: adapter does not offer FLOAT_DEPTH_STENCIL");
+            return;
+        }
+        let base_limits =
+            if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+        let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+        let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock, ..Default::default() };
+        let request = crate::window_device_request(&adapter, base);
+        let (device, queue) = match pollster::block_on(adapter.request_device(&request)) {
+            Ok(opened) => opened,
+            Err(error) => panic!("window device failed: {error}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(reversed_depth(Some(depth)));
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (near, far) = (0.001f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut sc = GpuScene::default();
+        let (green, black) = (sc.color([0, 200, 0, 255]), sc.color([0, 0, 0, 255]));
+        for p in [
+            [-300.0, -300.0, -200.0],
+            [300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, 300.0, -200.0],
+        ] {
+            sc.tri(p, [0.0, 0.0, 1.0], green);
+        }
+        sc.line([-300.0, 0.0, -205.0], [300.0, 0.0, -205.0], black, 2.0, false);
+        let mut frame = test_frame(sc, 1.0);
+        frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let img = render_frame(&mut renderer, &device, &queue, &frame, true);
+        let at = (32 * 64 + 32) * 4;
+        let p = img.get(at..at + 3).unwrap_or_default();
+        assert!(
+            p.len() == 3 && p[1] > p[0].saturating_add(50) && p[1] > p[2].saturating_add(50),
+            "hidden edge behind solid face bled through at close zoom: {p:?}"
+        );
+    }
+
     /// A still view shows the picture it drew last: a reused frame (whose filtered picture is
     /// cached once) draws the same pixels as the frame before it, and changing the camera draws
     /// again rather than keeping the cached picture.
