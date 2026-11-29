@@ -18,6 +18,9 @@ impl Model {
     /// Only explicitly supported local geometry qualifies. Geometry edits, unknown feature
     /// kinds, stale/primed results and `no_cache` continue through the ordinary evaluator.
     pub fn evaluate_shared(&mut self, doc: &Arc<Document>) -> bool {
+        if self.is_shown_only() {
+            return false;
+        }
         let reusable = !self.no_cache
             && self.primed.is_empty()
             && !doc.has_capture_position_timeline()
