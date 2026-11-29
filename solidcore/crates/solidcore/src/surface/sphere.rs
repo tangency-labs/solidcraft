@@ -102,7 +102,10 @@
 //!   the cone is taken without owner (its zone tolerance finds no face). Not upstream:
 //!   where the cone's straight boundary touches the sphere's great circle (one point of
 //!   `smgu_LineCoPlanarCircleIntersect`), its circles are `Tangent`, not `Crossing`, as
-//!   the general intersector types that contact.
+//!   the general intersector types that contact. Also not upstream: on a sphere closed about
+//!   its axis, a whole circle of the cone starts where it crosses the sphere's seam
+//!   (`seam_start_axes`), as the sphere's own iso circles do; upstream starts it
+//!   at the cone's x axis, which left a vertex of its own on a face's rim.
 //! - **Small circles** (WR-79, #396, #2412): `IntersectWithPlane` and
 //!   `IntersectWithSphere` return a touching point only when the intersection circle's
 //!   own radius is within the tolerance. Upstream returns one whenever the gap to
@@ -2074,13 +2077,22 @@ impl Sphere {
                     // get Curve's analytic interval
                     let step_ivl = circle.step_interval();
                     let circle_position = circle.position;
+                    let (x_axis, y_axis) = if step_ivl.min() == 0.0 && step_ivl.max() == 360.0 {
+                        self.seam_start_axes(
+                            circle_position.origin(),
+                            circle_position.x_axis(),
+                            circle_position.y_axis(),
+                        )
+                    } else {
+                        (circle_position.x_axis(), circle_position.y_axis())
+                    };
 
                     // trim circle segment to Sphere
                     let trimmed = self.create_trimmed_circle_segments(
                         k,
                         circle_position.origin(),
-                        circle_position.x_axis(),
-                        circle_position.y_axis(),
+                        x_axis,
+                        y_axis,
                         &step_ivl,
                         tol,
                     )?;
@@ -2123,6 +2135,57 @@ impl Sphere {
 
         // all done
         Ok(false)
+    }
+
+    /// The axes `(x, y)` of the whole circle about `center` with axes `x_axis` and `y_axis`,
+    /// turned in its plane to start where it crosses this sphere's seam, when the sphere is
+    /// closed about its axis and the circle crosses the seam's half plane (not upstream). A
+    /// whole circle is one edge from its start round to it, so a start off the seam left a
+    /// vertex of its own on the face's rim, besides the two where the circle crosses the
+    /// face's seam edge; the sphere's own iso circles start on the seam. Otherwise the axes
+    /// as given.
+    fn seam_start_axes(&self, center: Point3, x_axis: Vec3, y_axis: Vec3) -> (Vec3, Vec3) {
+        let unchanged = (x_axis, y_axis);
+        if !self.is_closed_u() {
+            return unchanged;
+        }
+        // the seam's half plane: the sphere's axis and the direction of its least sweep angle
+        let origin = self.base.position.origin();
+        let z_axis = self.base.position.z_axis();
+        let u_rad = deg2rad(self.base.anal_uv_domain.min().x);
+        let seam = det::cos(u_rad) * self.base.position.x_axis()
+            + det::sin(u_rad) * self.base.position.y_axis();
+        let normal = seam.cross(z_axis);
+        // the circle's points c + r (cos t x + sin t y) on that plane:
+        // a cos t + b sin t = -m / r
+        let radius_sq = self.radius * self.radius - (center - origin).length_squared();
+        if radius_sq <= 0.0 {
+            return unchanged;
+        }
+        let radius = sqrt(radius_sq);
+        let (a, b, m) = (
+            normal.dot(x_axis),
+            normal.dot(y_axis),
+            normal.dot(center - origin),
+        );
+        let reach = det::hypot(a, b) * radius;
+        if reach <= m.abs() {
+            return unchanged;
+        }
+        let phase = det::atan2(b, a);
+        let spread = det::acos(-m / reach);
+        let crossing = [phase - spread, phase + spread].into_iter().find(|&t| {
+            let p = center + radius * (det::cos(t) * x_axis + det::sin(t) * y_axis);
+            seam.dot(p - origin) > 0.0
+        });
+        let Some(t) = crossing else {
+            return unchanged;
+        };
+        let (cos_t, sin_t) = (det::cos(t), det::sin(t));
+        (
+            cos_t * x_axis + sin_t * y_axis,
+            cos_t * y_axis - sin_t * x_axis,
+        )
     }
 
     // ---- recognition ----------------------------------------------------------------
