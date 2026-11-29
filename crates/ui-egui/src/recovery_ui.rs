@@ -22,6 +22,131 @@ pub struct Autosaves {
     pub interval: Duration,
     pub(crate) active: Option<Autosaver>,
     last_at: Instant,
+    /// The desktop app's crash restart (`apps/solidcraft/src/watchdog.rs`): every change a design
+    /// takes is copied at once (on the autosave worker, one write at a time), and the design files
+    /// open are recorded, so a restart after a crash comes back with nothing lost. Off with
+    /// autosave off.
+    pub keep_current: bool,
+    /// What was last recorded of the open designs ([`recovery::record_open_designs`]), and when.
+    recorded: Option<(recovery::OpenDesigns, Instant)>,
+    /// When a copy last failed to write: copies after every change wait [`COPY_RETRY`] after it.
+    copy_failed: Option<Instant>,
+    /// When a copy after a change last started: the next one waits [`COPY_GAP`].
+    copy_started: Option<Instant>,
+    /// Writes the record off the window thread, the latest last.
+    #[cfg(not(target_arch = "wasm32"))]
+    record_writer: Option<RecordWriter>,
+    /// The record last written here (no writer thread) failed.
+    record_failed: bool,
+}
+
+/// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
+/// the app closes, so neither waits on the recovery folder on the window thread.
+#[cfg(not(target_arch = "wasm32"))]
+struct RecordWriter {
+    send: std::sync::mpsc::Sender<Option<recovery::OpenDesigns>>,
+    /// Its last write failed: the record is sent again after [`RECORD_RETRY`] (the writer wakes the
+    /// window for it).
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ends (disconnects) when the thread does.
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordWriter {
+    /// `None` sent: the app is closing; the record goes and the thread ends.
+    fn start(dir: PathBuf, ctx: Option<egui::Context>) -> Option<RecordWriter> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receive) = std::sync::mpsc::channel::<Option<recovery::OpenDesigns>>();
+        let (ended, done) = std::sync::mpsc::channel::<()>();
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let failed_w = failed.clone();
+        let started = std::thread::Builder::new().name("recovery record".into()).spawn(move || {
+            let _ended = ended;
+            while let Ok(mut next) = receive.recv() {
+                // Only the latest of those waiting matters.
+                while let Ok(newer) = receive.try_recv() {
+                    next = newer;
+                }
+                let Some(open) = next else {
+                    recovery::forget_open_designs(&dir);
+                    return;
+                };
+                let written = recovery::record_open_designs(&dir, &open);
+                if let Err(e) = &written {
+                    log::warn!("recovery: open designs not recorded: {e}");
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint_after_for(RECORD_RETRY, egui::ViewportId::ROOT);
+                    }
+                }
+                failed_w.store(written.is_err(), Ordering::SeqCst);
+            }
+        });
+        started.ok().map(|_| RecordWriter { send, failed, done })
+    }
+
+    /// The app is closing: the record goes, after any write under way; closing waits for that at
+    /// most [`RECORD_CLOSE_WAIT`] (a stuck folder must not stall the close).
+    fn close(self) {
+        let _ = self.send.send(None);
+        drop(self.send);
+        let _ = self.done.recv_timeout(RECORD_CLOSE_WAIT);
+    }
+}
+
+/// After a copy fails, copies after every change wait this long (the cadence still runs).
+const COPY_RETRY: Duration = Duration::from_secs(30);
+/// Copies after changes start at most this often: a drag or a scrub that changes the design on
+/// every frame writes a copy every so often, not one after another.
+const COPY_GAP: Duration = Duration::from_millis(200);
+/// A running app rewrites its record at least this often ([`recovery::prune_open_designs`]).
+const RECORD_REFRESH: Duration = Duration::from_secs(86_400);
+/// A record that failed to write is sent again after this long.
+const RECORD_RETRY: Duration = Duration::from_secs(5);
+/// How long closing waits for a record write under way (a stuck folder must not stall the close).
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+impl Autosaves {
+    /// Record `open`, off the window thread, when it differs from the last record, that is a day
+    /// old, or its write failed (again after [`RECORD_RETRY`]). Returns when to look again for a
+    /// retry, if one waits.
+    fn record(&mut self, open: recovery::OpenDesigns, ctx: &egui::Context) -> Option<Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = self.record_failed || self.record_writer.as_ref().is_some_and(|w| w.failed.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(target_arch = "wasm32")]
+        let failed = {
+            let _ = ctx;
+            self.record_failed
+        };
+        if let Some((last, at)) = &self.recorded {
+            let since = at.elapsed();
+            if failed && since < RECORD_RETRY {
+                return Some(RECORD_RETRY - since);
+            }
+            if !failed && *last == open && since < RECORD_REFRESH {
+                return None;
+            }
+        }
+        self.recorded = Some((open.clone(), Instant::now()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(w) = &self.record_writer {
+                w.failed.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.record_writer.is_none() {
+                self.record_writer = RecordWriter::start(self.dir.clone(), Some(ctx.clone()));
+            }
+            if self.record_writer.as_ref().is_some_and(|w| w.send.send(Some(open.clone())).is_ok()) {
+                self.record_failed = false;
+                return None;
+            }
+        }
+        // No writer thread: written here, and tried again after a failure.
+        self.record_failed =
+            recovery::record_open_designs(&self.dir, &open).map_err(|e| log::warn!("recovery: open designs not recorded: {e}")).is_err();
+        self.record_failed.then_some(RECORD_RETRY)
+    }
 }
 
 impl Autosaves {
@@ -82,12 +207,31 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let mut repaint = None;
     let mut error = None;
     let mut wake_queued = false;
+    // Every change, when the copy is kept current: a design whose copy is behind it (and isn't
+    // being written) is due now, at most every [`COPY_GAP`] and not soon after a failed copy.
+    // Off with autosave off.
+    let every_change = a.keep_current && a.interval != Duration::MAX && a.copy_failed.is_none_or(|at| at.elapsed() >= COPY_RETRY);
+    let gap_left = a.copy_started.map_or(Duration::ZERO, |at| COPY_GAP.saturating_sub(at.elapsed()));
+    let mut behind_count = 0;
+    let mut started_copy = false;
     let background = app.docs.background_mut().map(|slot| (&mut slot.autosave, &slot.session, std::mem::take(&mut slot.big_operation)));
     // The active design goes last to preserve its crash-journal checkpoint.
     for (saver, session, big) in background.chain(std::iter::once((&mut a.active, &app.session, big))) {
-        let result = save_slot(&a.dir, saver, session, due || big, Some(ctx));
+        let behind = every_change && session.is_dirty() && saver.as_ref().is_none_or(|s| !s.has_pending_write() && !s.caught_up(session));
+        if behind && !gap_left.is_zero() {
+            repaint = Some(repaint.map_or(gap_left, |r: Duration| r.min(gap_left)));
+        }
+        let copy_now = behind && gap_left.is_zero();
+        started_copy |= copy_now;
+        let result = save_slot(&a.dir, saver, session, due || big || copy_now, Some(ctx));
         let pending = saver.as_ref().is_some_and(Autosaver::has_pending_write);
+        if session.is_dirty() && saver.as_ref().is_none_or(|s| !s.caught_up(session)) {
+            behind_count += 1;
+        }
         if let Err(e) = result {
+            if a.keep_current {
+                a.copy_failed = Some(Instant::now());
+            }
             error.get_or_insert(e);
             // If collecting a failed write left a turn queued, that turn has no worker
             // to wake it. Ask for one more frame to start it.
@@ -95,6 +239,22 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
         }
         if !pending && repaint.is_none() && cadence_delay.is_some() && session.is_dirty() && saver.as_ref().is_none_or(|a| !a.caught_up(session)) {
             repaint = cadence_delay;
+        }
+    }
+    if started_copy {
+        a.copy_started = Some(Instant::now());
+    }
+    if a.keep_current {
+        let files = app.docs.background().chain([&app.session]).filter_map(|s| s.path.clone()).collect();
+        if let Some(retry) = a.record(recovery::OpenDesigns { files, behind: behind_count, ..Default::default() }, ctx) {
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
+        }
+        // A copy waiting out a failure is tried again when the wait ends, not at the next cadence.
+        if behind_count > 0
+            && let Some(at) = a.copy_failed.filter(|at| at.elapsed() < COPY_RETRY)
+        {
+            let retry = COPY_RETRY.saturating_sub(at.elapsed()).max(MIN_CADENCE_DELAY);
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
         }
     }
     if let Some(e) = error {
@@ -114,7 +274,19 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
     match Autosaver::new(dir, SHARED_CADENCE) {
         Ok(a) => {
             app.recoverable = recovery::orphans(dir);
-            app.autosave = Some(Autosaves { dir: dir.to_path_buf(), interval, active: Some(a), last_at: Instant::now() });
+            app.autosave = Some(Autosaves {
+                dir: dir.to_path_buf(),
+                interval,
+                active: Some(a),
+                last_at: Instant::now(),
+                keep_current: false,
+                recorded: None,
+                copy_failed: None,
+                copy_started: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                record_writer: None,
+                record_failed: false,
+            });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
     }
@@ -152,7 +324,42 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     if let Some(saver) = a.active.take() {
         saver.close(&app.session);
     }
+    if a.keep_current {
+        // The writer removes the record after anything it still had to write, so nothing brings it
+        // back; without one there is nothing it wrote.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = a.record_writer.take() {
+            writer.close();
+        } else {
+            recovery::forget_open_designs(&a.dir);
+        }
+        #[cfg(target_arch = "wasm32")]
+        recovery::forget_open_designs(&a.dir);
+    }
     unkept
+}
+
+/// The start after a crash (`apps/solidcraft/src/watchdog.rs`): the unsaved designs the crashed
+/// runs (`runs`: the one that crashed and, after repeated crashes, those before it) left are
+/// recovered at once, without the Recover unsaved design?
+/// window; entries other runs left are still offered there. Returns how many are recovered.
+pub fn restore_after_crash(app: &mut SolveApp, runs: &[recovery::Run]) -> usize {
+    let Some(dir) = app.autosave.as_ref().map(|a| a.dir.to_string_lossy().to_string()) else { return 0 };
+    let theirs: Vec<Entry> = app.recoverable.iter().filter(|e| runs.iter().any(|r| r.wrote(&e.id))).cloned().collect();
+    let mut count = 0;
+    for entry in theirs {
+        app.recoverable.retain(|x| x.id != entry.id);
+        let kind = crate::file_load::Kind::Recover { id: entry.id.clone(), dir: Some(dir.clone()) };
+        match crate::file_load::begin_request(app, crate::file_load::Request::new(&entry.name, kind)) {
+            Ok(()) => count += 1,
+            // Offered in the window instead, as after any other crash.
+            Err(e) => {
+                log::warn!("recovery: {}: {e}", entry.name);
+                app.recoverable.insert(0, entry);
+            }
+        }
+    }
+    count
 }
 
 pub(crate) fn ago(secs: u64) -> String {
@@ -165,10 +372,10 @@ pub(crate) fn ago(secs: u64) -> String {
 pub fn ago_between(now: u64, secs: u64) -> String {
     let d = now.saturating_sub(secs);
     match d {
-        0..=59 => solidcraft_ui_text::tr("recovery.just_now").to_string(),
-        60..=3599 => solidcraft_ui_text::format("recovery.min_ago", &[("count", &(d / 60).to_string())]),
-        3600..=86_399 => solidcraft_ui_text::format("recovery.hours_ago", &[("count", &(d / 3600).to_string())]),
-        _ => solidcraft_ui_text::format("recovery.days_ago", &[("count", &(d / 86_400).to_string())]),
+        0..=59 => tr!("recovery.just_now").to_string(),
+        60..=3599 => tr!("recovery.min_ago", count = &(d / 60).to_string()),
+        3600..=86_399 => tr!("recovery.hours_ago", count = &(d / 3600).to_string()),
+        _ => tr!("recovery.days_ago", count = &(d / 86_400).to_string()),
     }
 }
 
@@ -210,17 +417,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 act = Some((e.clone(), false));
                             }
                         });
-                        let file = e.path.as_deref().map_or_else(|| solidcraft_ui_text::tr("recovery.never_saved"), crate::display_user_path);
-                        let detail = solidcraft_ui_text::format(
-                            "recovery.detail",
-                            &[("file", file), ("features", &e.features.to_string()), ("when", &ago(e.saved_at))],
-                        );
+                        let file = e.path.as_deref().map_or_else(|| tr!("recovery.never_saved"), crate::display_user_path);
+                        let detail = tr!("recovery.detail", file = file, features = &e.features.to_string(), when = &ago(e.saved_at));
                         ui_kit::text(ui, &detail, ui_kit::Text::Note(&format!("detail:{index}")));
                     }
                 },
                 // Away from Later: it asks first, then discards every listed autosave (#9299).
                 |ui| {
-                    let response = ui_kit::button(ui, solidcraft_ui_text::tr("recovery.discard_all"), ui_kit::Button::Normal);
+                    let response = ui_kit::button(ui, tr!("recovery.discard_all"), ui_kit::Button::Normal);
                     crate::scenario::publish_target("recovery:discard_all", response.rect);
                     discard_all = response.clicked();
                 },
@@ -312,22 +516,22 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
     let _language = solidcraft_ui_text::scope(language);
     copies.first()?;
     let title = match copies {
-        [one] => solidcraft_ui_text::format("recovery.restore_title_one", &[("name", &crate::i18n::tr_name(one.name)), ("when", &one.when)]),
-        _ => solidcraft_ui_text::tr("recovery.restore_title").to_string(),
+        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_name(one.name), when = &one.when),
+        _ => tr!("recovery.restore_title").to_string(),
     };
     let mut act = None;
     let _ = ui_kit::Window::new(egui::Id::unique("sc_browser_keep_restore"), "restore", &title).required().show_body(ctx, |ui| {
-        ui_kit::text(ui, solidcraft_ui_text::tr("recovery.restore_intro"), ui_kit::Text::Report("intro", false));
+        ui_kit::text(ui, tr!("recovery.restore_intro"), ui_kit::Text::Report("intro", false));
         for (index, c) in copies.iter().enumerate() {
             if copies.len() > 1 {
                 ui_kit::divider(ui, &format!("entry:{index}"));
-                let row = solidcraft_ui_text::format("recovery.restore_row", &[("name", &crate::i18n::tr_name(c.name)), ("when", &c.when)]);
+                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_name(c.name), when = &c.when);
                 ui_kit::text(ui, &row, ui_kit::Text::Report(&format!("row:{index}"), false));
             }
             ui.horizontal(|ui| {
-                let mut answers = vec![(CopyAnswer::Restore, solidcraft_ui_text::tr("recovery.restore"))];
+                let mut answers = vec![(CopyAnswer::Restore, tr!("recovery.restore"))];
                 if c.open_saved {
-                    answers.push((CopyAnswer::OpenSaved, solidcraft_ui_text::tr("recovery.open_saved")));
+                    answers.push((CopyAnswer::OpenSaved, tr!("recovery.open_saved")));
                 }
                 answers.push((CopyAnswer::Discard, solidcraft_ui_text::tr_label("Discard")));
                 for (answer, text) in answers {
@@ -344,16 +548,13 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
 /// Discard all asks first; Cancel (or the close button) goes back to the list unchanged.
 fn confirm_discard_all(app: &mut SolveApp, ctx: &egui::Context) {
     let count = app.recoverable.len();
-    let title = if count == 1 {
-        solidcraft_ui_text::tr("recovery.discard_all_title_one").to_string()
-    } else {
-        solidcraft_ui_text::format("recovery.discard_all_title", &[("count", &count.to_string())])
-    };
+    let title =
+        if count == 1 { tr!("recovery.discard_all_title_one").to_string() } else { tr!("recovery.discard_all_title", count = &count.to_string()) };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_recover_discard_all"), "delete", &title)
         .tone(ui_kit::Tone::Danger)
-        .actions(solidcraft_ui_text::tr("recovery.discard_all"), solidcraft_ui_text::tr("ui.cancel"), None)
+        .actions(tr!("recovery.discard_all"), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, solidcraft_ui_text::tr("recovery.discard_all_detail"), ui_kit::Text::Report("discard_all", false));
+            ui_kit::text(ui, tr!("recovery.discard_all_detail"), ui_kit::Text::Report("discard_all", false));
         });
     match action {
         ui_kit::Action::Ok => {
@@ -569,6 +770,110 @@ mod tests {
         let id = app.autosave.as_ref().unwrap().active.as_ref().unwrap().id.clone();
         assert_eq!(recovery::load(&dir, &id).unwrap().0, *app.session.doc);
         drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The desktop app's copy follows every change (`keep_current`): each edit is copied by the
+    /// next tick, with no cadence and no big operation, and the open design files are recorded.
+    #[test]
+    fn a_kept_current_copy_follows_every_change_and_records_the_open_files() {
+        let (mut app, dir) = app("every-change", Duration::from_secs(3600));
+        app.autosave.as_mut().unwrap().keep_current = true;
+        let file = dir.join("bracket.sc");
+        app.session.execute("file.save", &json!({"path": file})).unwrap();
+        for boxes in 1..=3 {
+            edit(&mut app);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let caught_up = |app: &SolveApp| app.autosave.as_ref().unwrap().active.as_ref().is_some_and(|a| a.caught_up(&app.session));
+            while !caught_up(&app) {
+                assert!(Instant::now() < deadline, "edit {boxes} was never copied");
+                tick(&mut app, &egui::Context::default());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = app.autosave.as_ref().unwrap().active.as_ref().unwrap().id.clone();
+            assert_eq!(recovery::load(&dir, &id).unwrap().0.features.len(), boxes, "the copy has edit {boxes}");
+        }
+        // The record is written off the window thread: wait for it.
+        let all = recovery::Run { pid: std::process::id(), from: 0, to: u64::MAX };
+        let expected = recovery::OpenDesigns { files: vec![file.to_string_lossy().into_owned()], ..Default::default() };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while recovery::open_designs_of(&dir, &all).as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the open designs were never recorded: {:?}", recovery::open_designs_of(&dir, &all));
+            tick(&mut app, &egui::Context::default());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A normal close removes the record.
+        close(&mut app);
+        assert_eq!(recovery::open_designs_of(&dir, &all), None);
+        // Autosave off: nothing is copied between big operations.
+        let (mut off, off_dir) = self::app("every-change-off", Duration::MAX);
+        off.autosave.as_mut().unwrap().keep_current = true;
+        edit(&mut off);
+        for _ in 0..5 {
+            tick(&mut off, &egui::Context::default());
+            std::thread::sleep(COPY_GAP);
+        }
+        let copies = fs::read_dir(&off_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "sc")).count();
+        assert_eq!(copies, 0, "autosave off copies nothing between big operations");
+        drop((app, off));
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(off_dir).unwrap();
+    }
+
+    /// The start after a crash recovers the crashed run's unsaved designs without asking, and
+    /// still offers what other runs left.
+    #[test]
+    fn a_start_after_a_crash_recovers_that_runs_designs_without_asking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Another run's entry, from long ago (its id names another process).
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        theirs.save(&other).unwrap();
+        let foreign = format!("1700000000-{}-0", std::process::id().wrapping_add(1));
+        for ext in ["json", "sc"] {
+            fs::rename(dir.join(format!("{}.{ext}", theirs.id)), dir.join(format!("{foreign}.{ext}"))).unwrap();
+        }
+        let json_path = dir.join(format!("{foreign}.json"));
+        let mut entry: Entry = serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        entry.id = foreign.clone();
+        fs::write(&json_path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        theirs.discard();
+        // This process's run "crashes" with two unsaved designs.
+        let mut app = restart(&dir);
+        name(&mut app, "First");
+        edit(&mut app);
+        documents::new_tab(&mut app);
+        name(&mut app, "Second");
+        edit(&mut app);
+        edit(&mut app);
+        tick_and_wait(&mut app);
+        drop(app);
+        let mut restarted = restart(&dir);
+        assert_eq!(restarted.recoverable.len(), 3);
+        let crashed = recovery::Run { pid: std::process::id(), from: 0, to: u64::MAX };
+        assert_eq!(restore_after_crash(&mut restarted, &[crashed]), 2);
+        assert_eq!(
+            restarted.recoverable.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [foreign.as_str()],
+            "another run's design is still offered"
+        );
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        while !restarted.file_load.idle() {
+            assert!(began.elapsed() < Duration::from_secs(120), "the recovered designs never opened");
+            crate::file_load::tick(&mut restarted, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut names: Vec<String> = restarted.docs.background().chain([&restarted.session]).map(|s| s.doc.name.clone()).collect();
+        names.retain(|n| !n.is_empty() && n != "Untitled");
+        names.sort();
+        assert_eq!(names, ["First", "Second"]);
+        let second = restarted.docs.background().chain([&restarted.session]).find(|s| s.doc.name == "Second").unwrap();
+        assert_eq!(second.doc.features.len(), 2);
+        assert!(second.is_dirty(), "a recovered design is still unsaved");
+        drop(restarted);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -6,6 +6,7 @@ use solidcore::geom::axial_section::{
     self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
 };
 use solidcore::geom::vector3d::Vec3;
+use solidcore_record::brep::Surface;
 
 /// A surface of revolution ([`k::Revolved`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +215,25 @@ pub fn holds_axis(
         &extent,
         tol,
     )
+}
+
+/// Whether the record surface `surface` is one of revolution about the line through `origin`
+/// along `axis` (any length): a cylinder, cone, sphere or torus whose frame's z, or a placed
+/// revolution whose axis mapped by its matrix, is that line (the axis its seam is a profile
+/// about) within `tol` over `reach` either side of the origins (the kernel's
+/// [`solidcore::eval::surface::turns_about`]). `false` for any other surface, one the kernel
+/// does not take, and an axis of no length.
+#[must_use]
+pub fn turns_about(
+    surface: &Surface,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+    reach: f64,
+) -> bool {
+    solidcore_convert::surface(surface).is_ok_and(|surface| {
+        solidcore::eval::surface::turns_about(&surface, vec(origin), vec(axis), tol, reach)
+    })
 }
 
 /// The section of a face on `surface` by the plane through `plane_point` square to

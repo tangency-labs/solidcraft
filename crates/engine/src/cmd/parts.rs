@@ -1341,10 +1341,14 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
     let mut seats = Vec::new();
     for (i, a) in hole_picks(p, cmd)?.into_iter().enumerate() {
-        let found = hole_wall(s, a);
-        let flat = if found.is_none() { outward_normal(s, a) } else { None };
-        let wall = found.unwrap_or(HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 });
-        let host = super::joints::occurrence_at(s, wall.at).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
+        let (wall, host, flat) = match hole_wall(s, a) {
+            Some((wall, path)) => (wall, path, None),
+            None => {
+                let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
+                let flat = outward_normal(s, &path, a);
+                (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+            }
+        };
         add_seat(&mut seats, i, host, wall, flat);
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| part_name(&family, &size, &sh));
@@ -1409,7 +1413,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => [0.0, 0.0, 0.0],
             };
             // On a flat face: seated at the picked point, its z the face's outward normal.
-            let host = wall.origin(h, face);
+            let host = wall.origin(&h, face);
             let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": {"occurrence": o, "point": at_rim, "z": part_z}, "name": seat}))?;
             joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
         }
@@ -1456,16 +1460,17 @@ fn world_of(s: &Session, occ: u64) -> solidcraft_doc::Mat {
     if occ == 0 { solidcraft_doc::IDENTITY } else { solidcraft_doc::joints::occurrence_world(&s.doc, occ) }
 }
 
-/// The outward normal (world) of the flat face at `a`, on the body the pick is on.
-fn outward_normal(s: &Session, a: Vec3) -> Option<Vec3> {
+/// The outward normal (world) of the flat face at `a`, on the placement `path` the pick is on.
+fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
     use solidcraft_doc::joints::{JointOrigin, Snap};
-    let occurrence = super::joints::occurrence_at(s, a)?;
-    let t = world_of(s, occurrence);
+    let placed = s.placed_document();
+    let t = if path.is_empty() { solidcraft_doc::IDENTITY } else { placed.path_placement(path)?.1 };
     let inv = solidcraft_doc::mat_inverse(&t)?;
     let pick = solidcraft_doc::apply_point(&inv, a);
+    let occurrence = path.last().copied().unwrap_or(0);
     let st = s.model.state();
     let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None });
-    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &o).ok()?;
+    let m = solidcraft_doc::joints::resolve_origin(&placed, &st, &o).ok()?;
     let (c, n) = (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
     // The nearest plane must be the one picked: the point lies on it.
     if (pick - c).dot(n).abs() > 1e-6 {
@@ -1511,11 +1516,18 @@ struct HoleWall {
 }
 
 impl HoleWall {
-    fn origin(&self, occurrence: u64, flat: Option<Vec3>) -> Value {
-        match flat {
+    fn origin(&self, path: &[u64], flat: Option<Vec3>) -> Value {
+        let occurrence = path.last().copied().unwrap_or(0);
+        let mut o = match flat {
             Some(n) => json!({"occurrence": occurrence, "point": self.at, "z": n}),
             None => json!({"occurrence": occurrence, "circle": self.at}),
+        };
+        if !path.is_empty()
+            && let Some(m) = o.as_object_mut()
+        {
+            m.insert("path".into(), json!(path));
         }
+        o
     }
 
     fn shank_offset(&self, diameter: Option<f64>) -> f64 {
@@ -1541,10 +1553,15 @@ impl HoleWall {
 }
 
 /// The wall of the hole at `a`, a little in from the picked rim, and whether that rim is an open
-/// end of the hole: the centre of its rim lies in free space.
-fn hole_wall(s: &Session, a: Vec3) -> Option<HoleWall> {
+/// end of the hole: the centre of its rim lies in free space. Also returns the exact occurrence
+/// path of the placed body whose cylindrical face was hit.
+fn hole_wall(s: &Session, a: Vec3) -> Option<(HoleWall, Vec<u64>)> {
     // Picks are in world coordinates, including rims on already placed standard parts.
-    let st = s.world_state().ok()?;
+    let world = s.world_state().ok()?;
+    let st = s.model.state();
+    let placed = s.placed_document();
+    let body_paths: std::collections::HashMap<String, Vec<u64>> =
+        placed.body_frames_with_source(&st).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
     let dirs = [Vec3::Z * -1.0, Vec3::Z, Vec3::X, Vec3::X * -1.0, Vec3::Y, Vec3::Y * -1.0];
     let steps = [0.2, 0.5, 1.0, 2.0];
     // Each probe meshes the body it looks at (`cylinder_face_at`): only the bodies a probe can
@@ -1552,16 +1569,36 @@ fn hole_wall(s: &Session, a: Vec3) -> Option<HoleWall> {
     // meshes a body once rather than once per probe and leaves the bodies far away alone (#6552).
     // A probe is on a wall only when it lies on the body's surface, inside its exact box.
     let reach = steps.iter().copied().fold(0.0, f64::max);
-    let bodies: Vec<_> = st
+    let bodies: Vec<_> = world
         .bodies
         .iter()
         .filter(|b| {
             b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.record().tolerance).contains(a))
         })
-        .map(|b| b.body.keeping_meshes())
+        .map(|b| (b.body.keeping_meshes(), body_paths.get(&b.name).cloned().unwrap_or_default()))
         .collect();
+    // Check `a` itself first so picks directly on a tilted or thin (<0.2 mm) cylindrical wall
+    // succeed without relying on cardinal axis probes; keep a rim hit as fallback if cardinal
+    // probes miss (e.g. a rim on a tilted or thin-plate hole).
+    let mut rim_hit: Option<(HoleWall, Vec<u64>)> = None;
+    for (b, path) in &bodies {
+        if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, a) {
+            let v = a - c.axis_point;
+            let along = v.dot(c.axis);
+            let on_radius = ((v - c.axis * along).len() - c.radius).abs() < 1e-3;
+            let margin = ((c.end - c.start) * 0.01).min(1e-3);
+            if on_radius && along > c.start + margin && along < c.end - margin {
+                return Some((wall_from_cylinder(b, c, a), path.clone()));
+            }
+            if rim_hit.is_none() && on_radius && c.end > c.start && along >= c.start - 1e-3 && along <= c.end + 1e-3 {
+                let inset = (c.end - c.start).min(1.0) * 0.1;
+                let q = a + c.axis * (along.clamp(c.start + inset, c.end - inset) - along);
+                rim_hit = Some((wall_from_cylinder(b, c, q), path.clone()));
+            }
+        }
+    }
     for step in steps {
-        for b in &bodies {
+        for (b, path) in &bodies {
             for d in dirs {
                 let q = a + d * step;
                 if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
@@ -1569,13 +1606,13 @@ fn hole_wall(s: &Session, a: Vec3) -> Option<HoleWall> {
                     let along = v.dot(c.axis);
                     let on_wall = ((v - c.axis * along).len() - c.radius).abs() < 1e-3 && along > c.start && along < c.end;
                     if on_wall {
-                        return Some(wall_from_cylinder(b, c, q));
+                        return Some((wall_from_cylinder(b, c, q), path.clone()));
                     }
                 }
             }
         }
     }
-    None
+    rim_hit
 }
 
 /// Keep the first pick's position in the batch. Prefer an open end over a blind floor.
@@ -2774,7 +2811,8 @@ mod tests {
         let (wall, work) = solidcraft_kernel::profile::capture(|| super::hole_wall(&s, Vec3::new(250.0, 15.0, 5.0)));
         assert!(wall.is_none());
         assert_eq!(work.tessellate_ms, 0.0, "a pick away from every body meshes none of them");
-        let wall = super::hole_wall(&s, Vec3::new(21.7, 15.0, 10.0)).unwrap_or_else(|| panic!("the rim pick finds the hole"));
+        let (wall, path) = super::hole_wall(&s, Vec3::new(21.7, 15.0, 10.0)).unwrap_or_else(|| panic!("the rim pick finds the hole"));
+        assert!(path.is_empty(), "{path:?}");
         assert!((wall.radius - 1.7).abs() < 1e-3 && (wall.seat - Vec3::new(20.0, 15.0, wall.seat.z)).len() < 1e-3, "{wall:?}");
         let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "at": [21.7, 15, 10]}));
         assert!(r["joint"].is_number(), "{r}");
@@ -3016,5 +3054,117 @@ mod tests {
 
         // Unknown material error
         assert!(s.execute("parts.insert", &json!({"family":"hex_nut","size":"M6","material":"Vibranium"})).is_err());
+    }
+
+    /// #24091: a fastener placed on a hole (including a split two-half-cylinder bore) inside an
+    /// inner component whose bounding box is enclosed by an earlier hollow frame attaches to the
+    /// inner component rather than the enclosing frame.
+    #[test]
+    fn fastener_in_enclosing_frame_and_split_bore_attaches_to_inner_part() {
+        let mut s = Session::default();
+        // Earlier root body whose AABB [0..100, 0..100, 0..60] completely encloses the inner part.
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 60, "body_name": "Frame"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 80, "width": 80, "height": 60, "body_name": "Cavity"}));
+        run(&mut s, "solid.combine", json!({"target": "Frame", "tools": ["Cavity"], "operation": "cut"}));
+
+        // Inner component inside the frame cavity with a through-bore split into two 180-degree halves.
+        let inner = run(&mut s, "component.create", json!({"name": "SplitBorePart", "grounded": true}));
+        let inner_occ = inner["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [30, 30, 20], "length": 40, "width": 40, "height": 10, "body_name": "Housing"}));
+        run(&mut s, "solid.hole", json!({"position": [50, 50, 30], "diameter": 6.4}));
+        run(
+            &mut s,
+            "solid.split_face",
+            json!({"body": "Housing", "faces": [[53.2, 50, 25]], "plane": {"origin": [50, 50, 25], "normal": [1, 0, 0]}}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let st = s.model.state();
+        let housing = &st.body("Housing").unwrap().body;
+        let cyl_faces = (0..housing.face_count())
+            .filter(|&f| matches!(solidcraft_kernel::face_surface(housing, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .count();
+        assert!(cyl_faces >= 2, "bore should be split into half-cylinder faces, got {cyl_faces}");
+        drop(st);
+
+        // Exact surface distance in placement_at must pick the inner housing, not the enclosing frame.
+        assert_eq!(super::super::joints::placement_at(&s, Vec3::new(53.2, 50.0, 28.0)), Some(vec![inner_occ]));
+
+        // Seating on either half-cylinder wall succeeds and joins to the inner component.
+        for pick in [[53.2, 50.0, 28.0], [46.8, 50.0, 28.0]] {
+            let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": pick}));
+            let jid = r["joint"].as_u64().unwrap();
+            let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+            assert_eq!(j.a.occurrence, inner_occ, "joint must attach to inner component for pick {pick:?}");
+            assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+            let (lo, hi) = bbox(&s, "SHCS M6x16");
+            assert!((hi.z - 36.0).abs() < 1e-6 && (lo.z - 14.0).abs() < 1e-6, "{pick:?}: {lo:?} {hi:?}");
+            assert!(((lo.x + hi.x) / 2.0 - 50.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 50.0).abs() < 1e-6, "{pick:?}: {lo:?} {hi:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// #24091: placing a fastener on a hole in the second copy of a nested repeated sub-assembly
+    /// (`path.len() > 1`) carries the full occurrence path into `joint.create` and seats the screw
+    /// at the second copy rather than failing or jumping to the first copy.
+    #[test]
+    fn fastener_in_repeated_nested_subassembly_attaches_to_second_instance() {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "SubAsm", "grounded": true}));
+        let sub_comp = sub["component"].as_u64().unwrap();
+        let child = run(&mut s, "component.create", json!({"name": "BrakeBlock", "parent": sub_comp, "grounded": true}));
+        let child_occ = child["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let copy = run(&mut s, "occurrence.copy", json!({"component": sub_comp, "translate": [100, 0, 0]}));
+        let sub_occ2 = copy["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.ground", json!({"occurrence": sub_occ2, "grounded": true}));
+
+        let (_, path) = super::hole_wall(&s, Vec3::new(123.2, 15.0, 10.0)).expect("hole wall on second sub-assembly copy");
+        assert_eq!(path, vec![sub_occ2, child_occ]);
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": [123.2, 15.0, 10.0]}));
+        let jid = r["joint"].as_u64().unwrap();
+        let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+        assert_eq!(j.a.occurrence, sub_occ2, "joint anchor must be the second sub-assembly copy");
+        assert_eq!(j.a.inside, vec![child_occ], "joint origin must preserve nested path inside second copy");
+        let (lo, hi) = bbox(&s, "SHCS M6x16");
+        assert!((hi.z - 16.0).abs() < 1e-6 && (lo.z + 6.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((lo.x + hi.x) / 2.0 - 120.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// #24091: picking directly on a tilted (45-degree) or thin (<0.2 mm) cylindrical hole wall
+    /// seats the fastener concentrically on the hole without relying on cardinal axis probes.
+    #[test]
+    fn fastener_seats_on_tilted_and_thin_hole_walls() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "AngledPlate"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 6.4}));
+        run(&mut s, "solid.move", json!({"bodies": ["AngledPlate"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": "45 deg"}));
+
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let pick = [8.0 * s45, 3.2, 8.0 * s45];
+        let (wall, path) = super::hole_wall(&s, Vec3::new(pick[0], pick[1], pick[2])).expect("tilted cylindrical wall hit");
+        assert!(path.is_empty(), "{path:?}");
+        assert!((wall.radius - 3.2).abs() < 1e-3, "{wall:?}");
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": pick}));
+        assert!(r["joint"].is_number(), "{r}");
+        let dir = vec3(&r["directions"][0]).unwrap();
+        assert!(dir.dist(Vec3::new(s45, 0.0, s45)) < 1e-6, "head must align with the 45-degree bore axis: {r}");
+        let occ = r["occurrence"].as_u64().unwrap();
+        let m = solidcraft_doc::joints::occurrence_world(&s.doc, occ);
+        let seat = Vec3::new(m[3][0], m[3][1], m[3][2]);
+        assert!(seat.dist(Vec3::new(10.0 * s45, 0.0, 10.0 * s45)) < 1e-5, "screw must seat at tilted rim centre: {seat:?}");
+
+        // Thin wall (<0.2 mm) where all cardinal step probes overshoot the plate thickness.
+        let mut thin = Session::default();
+        run(&mut thin, "solid.box", json!({"length": 20, "width": 20, "height": 0.15, "body_name": "Shim"}));
+        run(&mut thin, "solid.hole", json!({"position": [10, 10, 0.15], "diameter": 3.4}));
+        let r = run(&mut thin, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 6, "at": [11.7, 10.0, 0.1]}));
+        assert!(r["joint"].is_number(), "{r}");
+        assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
     }
 }

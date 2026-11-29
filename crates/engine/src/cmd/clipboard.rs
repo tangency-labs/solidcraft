@@ -349,6 +349,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            nf.plain_face_names = false;
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);

@@ -8,7 +8,7 @@
 //! dropped when pasting into another sketch or design, or if the referenced curve no longer
 //! exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
@@ -68,6 +68,8 @@ pub struct ClipCurve {
     pub centerline: bool,
     pub reversed: bool,
     pub infinite: bool,
+    pub spline_handle_of: Option<String>,
+    pub spline_control_polygon_of: Option<String>,
 }
 
 /// A constraint or dimension of the clipboard, over clipboard points and curves. A dimension
@@ -227,6 +229,15 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             return Err(bad(cmd, format!("unknown sketch entity `{e}`")));
         }
     }
+    // A spline and its guides are one editable entity. A guide copied alone is
+    // ordinary construction geometry; a copied spline brings every guide.
+    let parents: BTreeSet<String> =
+        cs.iter().filter_map(|i| sk.curves.get(*i)).filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
+    for (i, c) in sk.curves.iter().enumerate() {
+        if c.spline_guide_owner().is_some_and(|owner| parents.contains(owner)) && !cs.contains(&i) {
+            cs.push(i);
+        }
+    }
     let mut clip = SketchClip { sketch: id, source_sketch: (!whole).then_some(id), ..Default::default() };
     // Points: those of the copied curves, then the lone ones, each once.
     let mut pmap: BTreeMap<usize, usize> = BTreeMap::new();
@@ -258,6 +269,8 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             centerline: cu.centerline,
             reversed: cu.reversed,
             infinite: cu.infinite,
+            spline_handle_of: cu.spline_handle_of.clone().filter(|owner| parents.contains(owner)),
+            spline_control_polygon_of: cu.spline_control_polygon_of.clone().filter(|owner| parents.contains(owner)),
         });
     }
     for &q in &ps {
@@ -555,6 +568,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             cu.infinite = c.infinite;
         }
         made.push(i);
+    }
+    // Resolve owners after all curves exist: paste may have assigned new ids.
+    for (c, &i) in clip.curves.iter().zip(&made) {
+        let owner = |id: &Option<String>| {
+            let at = clip.curves.iter().position(|c| Some(&c.id) == id.as_ref())?;
+            sk.curves.get(*made.get(at)?).map(|c| c.id.clone())
+        };
+        let tangent = owner(&c.spline_handle_of);
+        let polygon = owner(&c.spline_control_polygon_of);
+        if let Some(curve) = sk.curves.get_mut(i) {
+            curve.spline_handle_of = tangent;
+            curve.spline_control_polygon_of = polygon;
+        }
     }
     let mut cons = Vec::new();
     for c in &clip.constraints {
