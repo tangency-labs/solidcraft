@@ -70,6 +70,7 @@ pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
+pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
 pub use design::write_design_container;
 pub use design::write_design_container_as_is;
@@ -3305,3 +3306,8 @@ mod tests {
         assert!(!xml.contains("ft:"));
     }
 }
+
+/// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
+/// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");

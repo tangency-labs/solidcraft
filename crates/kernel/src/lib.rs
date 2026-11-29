@@ -456,10 +456,11 @@ pub use polyhedron::convex_polyhedron;
 pub use polyhedron::offset_solid;
 pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
+pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
-pub use prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;
@@ -492,6 +493,7 @@ pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::check_bend_clearance;
+pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::default_cell_grid;
@@ -522,6 +524,7 @@ pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
 pub use route::member_extent;
+pub use route::member_run_on;
 pub use route::mesh;
 pub use route::offset_faces;
 pub use route::orient_stock;
@@ -1022,3 +1025,21 @@ mod trimmed_face_mesh_tests;
 // A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
+
+/// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
+/// Path for file-based readers of `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+/// Shared compile-time input: `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/cylinder_seam.step"));
+/// Path for file-based readers of `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+/// Shared compile-time input: `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/plate_100_holes.step"));
+/// Path for file-based readers of `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+/// Shared compile-time input: `tests/step-conformance/washer.step`.
+pub const STEP_WASHER: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/washer.step"));
+/// Path for file-based readers of `tests/step-conformance/washer.step`.
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");

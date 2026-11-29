@@ -7623,6 +7623,104 @@ fn a_line_along_the_member_gives_no_end() {
     assert_eq!(s.doc.features.len(), before + 1);
 }
 
+#[test]
+fn a_member_is_coped_to_a_curved_face() {
+    // A cylinder of radius 50 standing on Z at x = 300, past the bar's end. Coped to its side, the
+    // bar runs on and is cut by the cylinder's surface: at each y of its section it ends at
+    // x = 300 − √(2500 − y²), so its far corners reach 300 − √(2500 − y_max²) and its volume is
+    // its height times ∫ (300 − √(2500 − y²)) dy over its y range.
+    let mut s = Session::default();
+    let (m, y0, y1) = bar_along_x(&mut s);
+    let b = s.model.state().body(&m[0]).unwrap().body.exact_bounds().unwrap();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 200, "base": [300, 0, -100], "body_name": "Post"}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"surface": {"face": [250, 0, 0]}}}))["feature"].clone();
+    // With a weld gap the cut is the cylinder's surface moved out by the gap: radius 50 + gap.
+    for gap in [0.0, 2.0] {
+        if gap > 0.0 {
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"surface": {"face": [250, 0, 0]}}, "gap": gap}}),
+            );
+        }
+        let (volume, lo, hi) = bar_volume_and_box(&mut s, &m[0]);
+        let r: f64 = 50.0 + gap;
+        let far = y0.abs().max(y1.abs());
+        assert!(lo[0].abs() < 1e-6 && (hi[0] - (300.0 - (r * r - far * far).sqrt())).abs() < 1e-4, "gap {gap}: {lo:?} {hi:?}");
+        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).asin()) / 2.0;
+        let want = (b.max.z - b.min.z) * (300.0 * (y1 - y0) - (arc(y1) - arc(y0)));
+        assert!(rel(volume, want) < MEASURED, "gap {gap}: {volume} against {want}");
+    }
+    // The other members of the model are as they were: the post stands whole.
+    assert!(bodies(&mut s).iter().any(|b| b.0 == "Post" && rel(b.1, PI * 2500.0 * 200.0) < MEASURED));
+}
+
+#[test]
+fn a_member_is_coped_to_a_body_and_reads_as_changed() {
+    // A plate x 200…210 across the bar's way: coped to it, the bar runs on and keeps what lies
+    // before the plate, ending flat on its near face, x = 200.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}))["feature"].clone();
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 200.0).abs() < 1e-6, "{hi:?}");
+    assert!(rel(volume, 2025.0 * 200.0) < MEASURED, "{volume}");
+    // With a weld gap of 2 the plate is grown by 2 all round: the bar ends at x = 198.
+    run(&mut s, "timeline.redefine", json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": 2}}));
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 198.0).abs() < 1e-6, "{hi:?}");
+    assert!(rel(volume, 2025.0 * 198.0) < MEASURED, "{volume}");
+    // A coped end is no plane a later trim could rebuild it from: that trim is refused.
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"plane": {"origin": [-50, 0, 0], "normal": [1, 0, 0]}}})).unwrap_err().to_string();
+    assert!(err.contains("changed after it was made"), "{err}");
+}
+
+#[test]
+fn a_member_coped_to_a_channel_with_a_weld_gap_stands_off_every_face_it_meets() {
+    // A channel rail with root rounds across the bar's way (Auto corners: a body, not a member Trim/Extend
+    // rebuilds). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
+    // flanges' faces and their corners included: grown by 1.9 it misses the channel, by 2.1 it meets it.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[130, -200, 0], [130, 200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let channel = json!({"kind": "channel", "height": 60, "width": 45, "web": 5, "flange": 6, "root_radius": 4});
+    let c = made(&run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": channel, "corner": "auto", "body_name": "Rail"})));
+    run(&mut s, "frame.trim", json!({"members": m, "to": {"body": c[0]}, "gap": 2}));
+    let st = s.model.state();
+    let (bar, rail) = (&st.body(&m[0]).unwrap().body, &st.body(&c[0]).unwrap().body);
+    let meets = |by: f64| {
+        let grown = solidcraft_kernel::offset_tool(bar, None, by, None).unwrap();
+        solidcraft_kernel::boolean(&grown, rail, solidcraft_kernel::BoolOp::Intersect).unwrap().is_some()
+    };
+    assert!(!meets(1.9) && meets(2.1));
+}
+
+#[test]
+fn a_cope_that_cannot_be_made_is_refused() {
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 200, "base": [300, 0, -100], "body_name": "Post"}));
+    let before = s.doc.features.len();
+    // A thin pin off to the side: its surface, extended, never crosses the bar.
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 200, "base": [300, 200, -100], "body_name": "Pin"}));
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"surface": {"face": [295, 200, 0]}}})).unwrap_err().to_string();
+    assert!(err.contains("doesn't cut across"), "{err}");
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": "Pin"}})).unwrap_err().to_string();
+    assert!(err.contains("doesn't cut across"), "{err}");
+    // A face reference must be a face, a body a body there is.
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"surface": {"edge": [250, 0, 0]}}})).unwrap_err().to_string();
+    assert!(err.contains("must be a face"), "{err}");
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": "Nope"}})).unwrap_err().to_string();
+    assert!(err.contains("no body"), "{err}");
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": m[0]}})).unwrap_err().to_string();
+    assert!(err.contains("is a member"), "{err}");
+    assert_eq!(s.doc.features.len(), before + 1);
+}
+
 /// Hostile values in every parameter of `frame.trim`, on a real tower so they get past the member
 /// lookups: refused, never a panic or an internal error.
 #[test]
@@ -7660,6 +7758,10 @@ fn hostile_trims_are_refused_not_crashed() {
         json!([{"line": {"sketch": "nope", "curve": "l9"}}]),
         json!([{"line": {"type": "world", "axis": "X"}}]),
         json!([{"line": {"type": "edge", "at": [0, 0, 0]}}]),
+        json!([{"surface": 7}]),
+        json!([{"surface": {"face": [1e308, 0, 0]}}]),
+        json!([{"body": 7}]),
+        json!([{"body": "nope"}]),
         json!("x".repeat(100_000)),
     ];
     let good = json!({"members": [rails[0]], "to": uprights});
