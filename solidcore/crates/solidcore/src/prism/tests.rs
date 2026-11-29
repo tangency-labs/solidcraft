@@ -1478,7 +1478,10 @@ fn a_segment_shorter_than_the_loop_tolerance_is_left_out_of_the_split() {
     assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
     // the six other segments, the notch's arc ending `d` short of where the next line starts
     let segs = &lp.material[0].segs;
-    assert!(segs.len() == 6 && segs.iter().all(|s| !matches!(s, Seg2::Cubic { .. })), "{lp:?}");
+    assert!(
+        segs.len() == 6 && segs.iter().all(|s| !matches!(s, Seg2::Cubic { .. })),
+        "{lp:?}"
+    );
     assert!(segs.iter().any(|s| s.start() == p(12.0 + d, 1.0)), "{lp:?}");
     let area = lp.material[0].signed_area().unwrap();
     assert!((area.value - exact).abs() <= 1e-9, "{area:?} vs {exact}");
@@ -1487,7 +1490,10 @@ fn a_segment_shorter_than_the_loop_tolerance_is_left_out_of_the_split() {
     assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
     assert_eq!(lp.material[0].segs.len(), 7);
     let area = lp.material[0].signed_area().unwrap();
-    assert!((area.value - (exact - d * d / 20.0)).abs() <= 1e-9, "{area:?} vs {exact}");
+    assert!(
+        (area.value - (exact - d * d / 20.0)).abs() <= 1e-9,
+        "{area:?} vs {exact}"
+    );
 }
 
 /// A line ending a hair from an arc's start is welded onto the arc only when the move fits the

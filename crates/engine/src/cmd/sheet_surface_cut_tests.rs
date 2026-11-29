@@ -2100,7 +2100,8 @@ fn holes_in_a_folded_spline_sheet_with_a_notch_a_hair_from_its_seam_are_cut() {
     run(&mut s, "sheet.fold", json!({"points": [[200.0, -200.0, 1.0], [200.0, 200.0, 1.0]], "angle": "90 deg", "radius": "1.0 mm"}));
     let folded = part(&s);
     let pocket = PI * 0.2 * 0.2 * 0.4;
-    let hole = json!({"radius": 0.2, "height": 0.4, "base": [-300.0, -0.6, 0.6], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+    let hole =
+        json!({"radius": 0.2, "height": 0.4, "base": [-300.0, -0.6, 0.6], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
     run(&mut s, "solid.cylinder", hole);
     let one = folded - pocket;
     assert!((part(&s) - one).abs() < 1e-6, "{} vs {one}", part(&s));
