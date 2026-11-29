@@ -2906,7 +2906,7 @@ fn after_a_dimension_is_applied_the_status_shows_the_tool_is_still_on() {
     assert!(!crate::dim_view::editing());
     assert!((h.app.session.doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 30.).abs() < 1e-6);
     assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on for the next dimension");
-    let applied = solidcraft_ui_text::tr("sketch.dimension_applied").to_string();
+    let applied = tr!("sketch.dimension_applied").to_string();
     let expected = solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &applied)]);
     assert_eq!(h.app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((expected, false)));
     assert!(h.app.status_is_tool_hint, "the status is the running tool's hint");
