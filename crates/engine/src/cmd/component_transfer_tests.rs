@@ -375,7 +375,7 @@ fn mirror_transferred_hole_with_root_active() {
 
 #[test]
 fn mirror_transferred_hole_into_rotated_component_with_another_body_left_in_root() {
-    // Fail-first (#1491): a body left in root beyond the plate must not decide the copy's frame.
+    // Fail-first: a body left in root beyond the plate must not decide the copy's frame.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [200, 200, 200], "length": 8, "width": 8, "height": 4, "body_name": "Far"}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
