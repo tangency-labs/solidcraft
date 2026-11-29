@@ -989,3 +989,80 @@ fn a_later_feature_elsewhere_on_the_start_face_leaves_the_callout_resolved() {
         assert_eq!(lines(&c), [expected], "{name}: {c}");
     }
 }
+
+#[test]
+fn a_patterned_drilled_blind_hole_counts_its_copies() {
+    // Copies at x = -40, -20 and 0 in a plate from x = -50 to 50 (y 15 within 0..30, radius 3):
+    // each is the same drill-point hole, 5 deep to the shoulder from z = 8 in an 8 mm plate.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "H"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 ↧ 5.00"]);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["3× Ø6.00 ↧ 5.00"]);
+}
+
+#[test]
+fn a_blind_hole_and_its_coaxial_copy_both_count() {
+    // The plate runs from z = -8 to 8: the hole goes 8 -> 3 and its mirror image -8 -> -3, 6 mm of
+    // material left between them. Both are Ø6 and 5 deep below their own start faces.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 16, "corner": [-50, 0, -8], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 ↧ 5.00"]);
+    run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "XY"}));
+    assert!(!solid_at(&s, -40.0, 15.0, -6.0) && solid_at(&s, -40.0, 15.0, 0.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["2× Ø6.00 ↧ 5.00"]);
+}
+
+#[test]
+fn blind_copies_of_a_hole_on_a_curved_face_count() {
+    // A radial hole 8 deep from x = 20 to x = 12 in an R20 cylinder, turned about Z: none of the
+    // copies reaches the axis (12 > 3) or another copy. Four (90 degree steps) put one on the
+    // hole's own axis from the other side of the part, three do not.
+    for (count, expected) in [(3, "3× Ø6.00 ↧ 8.00"), (4, "4× Ø6.00 ↧ 8.00")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+        run(&mut s, "solid.hole", json!({"position": [20, 0, 25], "diameter": 6, "depth": 8, "name": "Radial"}));
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Radial"], "axis": "Z", "count": count}));
+        let c = callout(&mut s, "Radial");
+        assert_eq!(c["status"], "resolved", "{c}");
+        assert_eq!(lines(&c), [expected]);
+    }
+}
+
+#[test]
+fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
+    // The copy at -40 + 92 = 52 is 2 past the end at x = 50: with radius 3 it cuts a 1 mm deep
+    // notch (x 49..50, y 15 +- sqrt(9 - 4)), not a Ø6 hole. The plate has one hole.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 92}));
+    assert!(!solid_at(&s, 49.5, 15.0, 4.0) && solid_at(&s, 48.5, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["Ø6.00 THRU"]);
+    // Centres 3 apart, less than the diameter 6: the bores merge into one slot. No two Ø6 holes.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 3}));
+    let c = callout(&mut s, "H");
+    assert!(lines(&c).first().is_none_or(|l| !l.starts_with("2×")), "{c}");
+}
+
+#[test]
+fn many_blind_copies_read_in_a_pattern_of_two_hundred() {
+    // 200 blind holes 10 apart, each Ø6 and 5 deep, every one inside the plate.
+    let n = 200usize;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10.0 * n as f64 + 20.0, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10}));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), [format!("{n}× Ø6.00 ↧ 5.00")]);
+}
