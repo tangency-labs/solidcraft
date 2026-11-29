@@ -181,6 +181,11 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::Closed { curve } => unsupported(format!("{} is closed: closed curves in a boundary surface", label(curve))),
         R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions with fewer than two curves in one of them".into()),
         R::CurvatureBothWays => unsupported("curvature (G2) continuity on curves of both directions; use Tangent there".into()),
+        R::CreasedCorner { u: uc, v: vc, degrees } => invalid(format!(
+            "the faces along {} and {} meet at {degrees:.2}° where the two curves cross: no surface is tangent to both faces there; set one of the two curves to Position",
+            label(uc),
+            label(vc)
+        )),
         R::CornerNotFitted { u: uc, v: vc, off } => unsupported(format!(
             "the surface where {} and {} meet (off by {off:.2e} at the best fit) can't be fitted closely enough: their faces bend too differently there",
             label(uc),

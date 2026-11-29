@@ -66,7 +66,8 @@
 //!   weight is 1 on its own curve and 0 on the crossing ones, so the surface takes each field
 //!   exactly along its curve and no twist is chosen. A weighted term is not a polynomial: it is
 //!   fitted ([`fit_weighted`]) on a mesh graded toward each corner, so that the misfit the two
-//!   twists force stays in one small cell there. With conditions on
+//!   twists force stays in one small cell there, and a corner whose faces have no common
+//!   tangent plane is refused ([`NetworkSurfaceRefusal::CreasedCorner`]). With conditions on
 //!   one direction only there is nothing to weight: the construction is the one above. G2 on
 //!   curves of both directions is not supported yet, and closed curves are not supported yet.
 //!
@@ -332,6 +333,16 @@ pub enum NetworkSurfaceRefusal {
     ConditionsBothWays,
     /// G2 on curves of both directions (their corners are not built yet).
     CurvatureBothWays,
+    /// Two conditioned curves, one of each direction, that meet where their faces have no
+    /// common tangent plane: no surface is tangent to both faces there.
+    CreasedCorner {
+        /// The u-curve.
+        u: CurveId,
+        /// The v-curve.
+        v: CurveId,
+        /// The angle between the two faces' normals there (degrees).
+        degrees: f64,
+    },
     /// The surface where two conditioned curves, one of each direction, meet cannot be fitted
     /// within its tolerance in the most spans allowed.
     CornerNotFitted {
@@ -1707,6 +1718,30 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     } else {
         Some(Across::new(&vbar, [0, 0])?)
     };
+    // A corner where conditioned curves of both directions meet needs one tangent plane for the
+    // two faces (#23840). It is checked before the crossing curves are checked against each
+    // face, which would otherwise name one of the two curves as leaving the other's face.
+    for (eu, &ou) in end_order.iter().enumerate() {
+        for (ev, &ov) in end_order_v.iter().enumerate() {
+            if ou == 0 || ov == 0 {
+                continue;
+            }
+            let i = if eu == 0 { 0 } else { nu.saturating_sub(1) };
+            let j = if ev == 0 { 0 } else { nv.saturating_sub(1) };
+            let fu = end_frame(&mut us, &up, i, param(&ubar, j)?)?;
+            let fv = end_frame(&mut vs, &vp, j, param(&vbar, i)?)?;
+            // the angle between the two tangent planes, whichever way each normal points
+            let sin = fu.n.cross(fv.n).length().clamp(0.0, 1.0);
+            if sin > det::sin(TANGENT_TOL) {
+                return refuse(NetworkSurfaceRefusal::CreasedCorner {
+                    u: track(&mut us, i)?.id,
+                    v: track(&mut vs, j)?.id,
+                    degrees: det::asin(sin).to_degrees(),
+                });
+            }
+        }
+    }
+
     // Cross-boundary conditions: for each conditioned end, the frame along it, the natural
     // derivatives, and the corrections that make them agree with the crossing curves.
     let ends = end_conditions(
@@ -4363,6 +4398,53 @@ mod tests {
                 "{angles:?} {far}"
             );
         }
+    }
+
+    /// Faces that meet at an angle at a corner where conditions sit both ways (#23840): the
+    /// first u-curve against the plane z = 0, the first v-curve against a plane through the y
+    /// axis tilted by `alpha` about it. 5° is refused, naming both curves and the angle, before
+    /// either curve is named as leaving the other's face.
+    #[test]
+    fn faces_creased_at_a_corner_are_refused() {
+        let net = |alpha: f64| {
+            let (s, c) = det::sin_cos(alpha.to_radians());
+            let plane = Given(|_: Vec3| FaceFrame {
+                normal: v(0.0, 0.0, 1.0),
+                outward: v(0.0, 1.0, 0.0),
+                form: [0.0; 3],
+            });
+            let tilted = Given(move |_: Vec3| FaceFrame {
+                normal: v(-s, 0.0, c),
+                outward: v(c, 0.0, s),
+                form: [0.0; 3],
+            });
+            let u0 = NetworkCurve {
+                curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                condition: Some((Continuity::G1, Box::new(plane) as Box<dyn CrossFace>)),
+            };
+            let v0 = NetworkCurve {
+                curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
+                condition: Some((Continuity::G1, Box::new(tilted) as Box<dyn CrossFace>)),
+            };
+            (
+                vec![u0, line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0))],
+                vec![v0, line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0))],
+                (s, c),
+            )
+        };
+        // 0.5°: the curves are fitted with the crossing face's field as end derivative, so
+        // each curve's own tangent, 0.5° out of the other face, is a misfit at its end (as on
+        // main for a crossing curve that leans out of its face within the 1°)
+        let (us, vs, _) = net(0.5);
+        let r = network_surface(us, vs, TOL).unwrap();
+        eprintln!("0.5° crease: {:?}", r.as_ref().map(|_| "built"));
+        let (us, vs, _) = net(5.0);
+        let r = refused(us, vs);
+        assert!(
+            matches!(r, NetworkSurfaceRefusal::CreasedCorner { u, v, degrees }
+                if u == u_id(0) && v == v_id(0) && (degrees - 5.0).abs() < 1e-6),
+            "{r:?}"
+        );
     }
 
     /// Networks that can't be built are refused, naming the curves; none panics.
