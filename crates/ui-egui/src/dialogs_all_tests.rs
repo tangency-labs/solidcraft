@@ -358,6 +358,24 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// A remembered Combine brings back whether to place the tool and the next rule's values, not the
+/// rules it added: those were picked on that Combine's bodies (#23542).
+#[test]
+fn combine_recall_keeps_place_tool_but_not_its_rules() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut combine = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &mut combine.kind else { panic!("combine") };
+    placement.on = true;
+    placement.flip = true;
+    placement.rules.push(serde_json::json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}));
+    remember(&mut h.app, &combine);
+    let recalled = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &recalled.kind else { panic!("combine") };
+    assert!(placement.on && placement.flip, "the choices come back");
+    assert!(placement.rules.is_empty(), "{:?}", placement.rules);
+}
+
 #[test]
 fn primitive_dialog_remembers_values_without_reusing_its_picked_placement() {
     let mut h = Harness::new();
@@ -1184,7 +1202,7 @@ fn cell_grid_sketch_shape_sends_the_cell_sketch_and_layout_and_edits_back() {
     if let Kind::CellGrid(c) = &mut d.kind {
         c.shape = 5;
     }
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_cell_sketch")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_cell_sketch")));
     d.inputs[3].items = vec![Sel::Profile { sketch: cell, index: 0 }];
     if let Kind::CellGrid(c) = &mut d.kind {
         // The default clip is snap: a sketched cell sends whole.
@@ -1305,7 +1323,7 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     d.take_box(&h.app.session, picks.clone(), false);
     assert_eq!(d.inputs[0].items, [Sel::Profile { sketch: second, index: 0 }]);
     d.inputs[0].items = picks;
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_one_sketch")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
 /// The anchor takes a construction point as well as a vertex: the command gets its point; a
 /// pick that names no point in the model is refused.
@@ -1322,7 +1340,7 @@ fn cell_grid_anchor_takes_a_construction_point() {
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].1.get("anchor"), Some(&crate::selection::point_value(Vec3::new(5.0, 7.0, 0.0))), "{commands:?}");
     d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Nowhere".into() }];
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_anchor")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_anchor")));
 }
 
 /// A construction point in a moved component is the anchor where the view shows it: the session's
@@ -4167,7 +4185,7 @@ fn pattern_says_why_a_clicked_sketch_is_not_taken() {
     assert!(crate::dialogs::missing_pick(crate::dialogs::SKETCH_NOT_OBJECT), "shown as what to pick, with no Create Issue");
     let _japanese = solidcraft_ui_text::scope("ja");
     assert!(!solidcraft_ui_text::tr_label(crate::dialogs::SKETCH_NOT_OBJECT).is_ascii(), "the hint reads in the user's language");
-    assert!(!solidcraft_ui_text::tr("ui.pattern_object_type_tip").is_ascii(), "so does the Object Type tooltip");
+    assert!(!solidcraft_ui_text::tr_by_id("ui.pattern_object_type_tip").is_ascii(), "so does the Object Type tooltip");
 }
 
 /// Features stored with bare numbers edit with their units written out, as the Plastic ones do

@@ -2054,6 +2054,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_level") {
         keep_from_level_on_the_same_face(s, &f, &mut nf);
     }
+    if !sets_path(set, "extent.from_curved_level") {
+        keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
+    }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
@@ -3258,6 +3261,15 @@ fn keep_from_level_on_the_same_face(s: &Session, before: &Feature, after: &mut F
     }
 }
 
+/// Keep an older curved start through edits that keep the same From face.
+fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    let keep = was.from_curved_level && solidcraft_doc::same_extrude_from_face(&s.doc, &s.model.state_before(before.id), before, after);
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.from_curved_level = keep;
+    }
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -3676,7 +3688,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *after = *before;
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
+    keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
+    // An old design's Through All keeps the side Direction names through an edit that stays
+    // Through All, so the window's preview and arrow show the material that was there (#13198).
+    if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind) {
+        after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
+    }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
         _ => [false; 2],

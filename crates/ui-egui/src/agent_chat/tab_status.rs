@@ -6,7 +6,6 @@
 use super::{AgentChat, State, shown};
 use crate::SolveApp;
 use crate::i18n::LocaleNames as _;
-use solidcraft_ui_text::{format as trf, tr};
 
 /// What a tab's Assistant shows ([`tab_status_for`] says which wins when several apply).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,20 +159,20 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
 /// The status in words: the tab's tooltip names it, the overview lists it.
 pub(crate) fn tab_status_text(status: TabStatus) -> String {
     match status {
-        TabStatus::Waiting(count) => trf("ui.assistant_tab_waiting", &[("count", &count.to_string())]),
-        TabStatus::Working => tr("ui.assistant_tab_working").to_string(),
-        TabStatus::Error => tr("ui.assistant_tab_error").to_string(),
-        TabStatus::NeedsAuth => tr("ui.assistant_tab_needs_auth").to_string(),
-        TabStatus::Done => tr("ui.assistant_tab_done").to_string(),
+        TabStatus::Waiting(count) => tr!("ui.assistant_tab_waiting", count = &count.to_string()),
+        TabStatus::Working => tr!("ui.assistant_tab_working").to_string(),
+        TabStatus::Error => tr!("ui.assistant_tab_error").to_string(),
+        TabStatus::NeedsAuth => tr!("ui.assistant_tab_needs_auth").to_string(),
+        TabStatus::Done => tr!("ui.assistant_tab_done").to_string(),
     }
 }
 
 /// A tab's tooltip line: "Assistant: Working…".
 pub(crate) fn tab_status_tip(status: TabStatus) -> String {
-    trf("ui.assistant_tab_tip", &[("status", &tab_status_text(status))])
+    tr!("ui.assistant_tab_tip", status = &tab_status_text(status))
 }
 
 /// The overview's headline count: "2 Assistants working".
 pub(crate) fn busy_text(count: usize) -> String {
-    trf("ui.assistant_overview_busy", &[("count", &count.to_string())])
+    tr!("ui.assistant_overview_busy", count = &count.to_string())
 }

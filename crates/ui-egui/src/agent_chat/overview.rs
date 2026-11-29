@@ -11,7 +11,6 @@ use crate::SolveApp;
 use crate::ui_kit::{AssistantEntryState, Container, Surface};
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::tr;
 
 /// The card's width.
 const WIDTH: f32 = 260.0;
@@ -207,7 +206,7 @@ fn rows(ui: &mut egui::Ui, overview: &AssistantOverview, idle: &str, card: egui:
     ui.painter().text(
         pos2(head.left() + t.space_8, head.center().y),
         Align2::LEFT_CENTER,
-        tr("ui.assistant_overview_title"),
+        tr!("ui.assistant_overview_title"),
         crate::ui_kit::type_face::semibold(t.font_small),
         t.form_dim,
     );
