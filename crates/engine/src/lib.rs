@@ -1426,8 +1426,7 @@ impl SurfaceAnalysis {
 }
 
 /// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
-pub const PROVISIONAL_REFUSAL: &str =
-    "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only, until the rebuild is done";
+pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
 /// Checkpoints kept (the oldest go first).
@@ -1483,8 +1482,10 @@ impl Session {
 
     /// `doc` as the model cache another build computed for it (`stale`) has it, without
     /// evaluating anything: a [`Session::provisional`] design, read only, to show while this
-    /// build evaluates `doc`. `None` when the cache does not fit `doc` (a feature's fingerprint
-    /// or a record) or showing it would need an evaluation first.
+    /// build evaluates `doc`. Every feature's saved result when this build takes them (the same
+    /// fingerprints), else only the model's final state ([`Model::showing`]: a version that
+    /// fingerprints features otherwise). `None` when neither can be read, or showing it would
+    /// need an evaluation first.
     pub fn provisional_from(mut doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
         if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
             return None;
@@ -1493,7 +1494,13 @@ impl Session {
         let visibility = std::mem::take(&mut doc.visibility);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
-        let model = Model::adopt(&doc, stale).map_err(|e| log::info!("the stale model is not shown: {e}")).ok()?;
+        let model = match Model::adopt(&doc, stale) {
+            Ok(model) => model,
+            Err(e) => {
+                log::info!("the stale model's features are not taken ({e}); its final state is shown");
+                Model::showing(&doc, stale.final_state().map_err(|e| log::info!("the stale model is not shown: {e}")).ok()?)
+            }
+        };
         // Settling fold sides evaluates: not for a picture of the saved model.
         if doc.with_fold_sides(&model).is_some() {
             return None;
@@ -1504,16 +1511,17 @@ impl Session {
         Some(session)
     }
 
-    /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run:
-    /// anything that changes the design, saves it or exports from it.
-    pub(crate) fn provisional_refusal(&self, spec: &CommandSpec, params: &Value) -> Option<EngineError> {
+    /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run.
+    /// Only looking at it runs: the view's commands, what the document says of itself, and the
+    /// commands that put another design in its place. Everything else (an edit, a save, an
+    /// export, a pick, a measurement, a plugin) would act on bodies this build did not compute.
+    pub(crate) fn provisional_refusal(&self, spec: &CommandSpec) -> Option<EngineError> {
         if !self.provisional {
             return None;
         }
-        let exports = spec.id.split('.').skip(1).any(|part| part.starts_with("export"));
-        let writes = control_pending::command_effect(spec.id, params) == solidcraft_control::Effect::WritesFile;
-        (spec.undoable || writes || exports || spec.id == "plugin.run")
-            .then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
+        let looks = spec.id.starts_with("view.")
+            || matches!(spec.id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover");
+        (!looks).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
     }
 
     /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.
@@ -3394,7 +3402,7 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
-        if let Some(refusal) = self.provisional_refusal(spec, params) {
+        if let Some(refusal) = self.provisional_refusal(spec) {
             return Err(refusal);
         }
         self.check_command(spec, params)?;

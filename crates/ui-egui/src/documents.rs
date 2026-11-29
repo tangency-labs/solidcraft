@@ -2120,6 +2120,21 @@ pub(crate) fn replace_provisional(app: &mut SolveApp, session: Session) -> bool 
     app.session.provisional && take_in_active(app, session, false)
 }
 
+/// The design rebuilt from a [`Session::provisional`] one in the tab numbered `tab`, behind the
+/// one shown, takes its place there; its view stays as the person left it.
+pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut session: Session) -> bool {
+    let Some(index) = app.docs.provisional_behind(tab) else { return false };
+    let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) else { return false };
+    if session.plugin_state.publish_user_settings().is_err() {
+        return false;
+    }
+    let rev = slot.session.revision;
+    slot.session.replace_design(session);
+    slot.session.invalidate_view(rev);
+    slot.link_stamps.clear();
+    true
+}
+
 /// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab
 /// numbered anew; otherwise the same design, its tab, views and camera kept).
 fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {

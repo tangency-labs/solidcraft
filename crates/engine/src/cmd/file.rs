@@ -5873,26 +5873,45 @@ mod tests {
         let (current, provisional) = opening(&path);
         assert!(provisional.is_none());
         assert_eq!(current.model.last_recomputed, 0, "a current cache is adopted");
-        // The same file with another build's evaluation key.
-        let bytes = std::fs::read(&path).unwrap();
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
-        let mut out = std::io::Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut out);
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).unwrap();
-            let name = entry.name().unwrap().to_string();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).unwrap();
-            if name == "cache/model.json" {
-                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
-                manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
-                data = serde_json::to_vec(&manifest).unwrap();
+        // The same file with another build's evaluation key (`change` edits its manifest too).
+        let saved = std::fs::read(&path).unwrap();
+        let restamp = |at: &std::path::Path, change: &dyn Fn(&mut Value)| {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut out);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().unwrap().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == "cache/model.json" {
+                    let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                    manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                    change(&mut manifest);
+                    data = serde_json::to_vec(&manifest).unwrap();
+                }
+                zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+                zip.write_all(&data).unwrap();
             }
-            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
-            zip.write_all(&data).unwrap();
-        }
-        zip.finish().unwrap();
-        std::fs::write(&path, out.into_inner()).unwrap();
+            zip.finish().unwrap();
+            std::fs::write(at, out.into_inner()).unwrap();
+        };
+        // A version that fingerprints features otherwise: its results are not taken, and its
+        // final state is shown, a model that is never evaluated or kept.
+        let other = dir.path().join("other-fingerprints.sc");
+        restamp(&other, &|manifest| {
+            for feature in manifest["model"]["features"].as_array_mut().unwrap() {
+                feature["fingerprint"] = json!("0000000000000001");
+            }
+        });
+        let (_, shown) = opening(&other);
+        let mut shown = shown.expect("its final state is shown");
+        assert!(shown.provisional && shown.model.is_shown_only());
+        assert_eq!(shown.world_state().unwrap().bodies.len(), 1);
+        assert!(shown.model.saved(&shown.doc).is_none(), "nothing of it is ever kept as a model");
+        shown.refresh();
+        assert!(shown.model.is_shown_only(), "nor evaluated");
+        restamp(&path, &|_| {});
         let (opened, provisional) = opening(&path);
         let mut provisional = provisional.expect("the stale model is shown");
         // The open itself evaluated the design: the stale cache is not its model.
@@ -5912,6 +5931,8 @@ mod tests {
             ("file.save", json!({})),
             ("file.save_as", json!({"path": copy})),
             ("file.export", json!({"path": stl})),
+            ("inspect.minimum_radius", json!({})),
+            ("selection.get", json!({})),
         ] {
             let refused = provisional.execute(command, &params).unwrap_err().to_string();
             assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");

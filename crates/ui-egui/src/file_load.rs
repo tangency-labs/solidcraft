@@ -1852,8 +1852,9 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     }
     // The rebuilt design takes the tab that shows the saved one, once that tab is shown and the
     // person is not in the middle of something there.
+    // Behind the one shown, it takes that tab at once.
     if let Some(tab) = provisional_tab(app, r) {
-        return if tab == app.docs.current_tab() && quiet(app, r) { Land::Now } else { Land::Wait };
+        return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
     }
     match r.request.kind {
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
@@ -1951,6 +1952,25 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
 
 /// Take up a finished file operation now.
 fn land_now(app: &mut SolveApp, mut running: Running) {
+    // Behind the tab shown, the rebuilt design takes its tab there and says so.
+    if let Some(tab) = provisional_tab(app, &running).filter(|tab| *tab != app.docs.current_tab())
+        && !running.cancelled()
+        && matches!(running.ready, Some(Ok(_)))
+        && let Some(Ok(made)) = running.ready.take()
+    {
+        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
+        if crate::documents::replace_provisional_behind(app, tab, made.session) {
+            app.set_status(solidcraft_ui_text::format("file_load.provisional_done", &[("name", &name)]), false);
+            running.request.answer(Ok(made.result));
+            crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
+        } else {
+            close_provisional(app, Some(tab));
+            let e = "the rebuilt design could not take its tab";
+            running.request.answer(Err(e.into()));
+            crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(e.into()));
+        }
+        return;
+    }
     let Some(job) = running.ready.take() else { return };
     if app.file_load.warm.as_ref().is_some_and(|(serial, _)| *serial == running.request.serial) {
         app.file_load.warm = None;
@@ -3333,13 +3353,14 @@ M30
     }
 
     /// A design whose file keeps a model cache another build computed shows that model at once,
-    /// view only, in a tab of its own; the rebuilt design takes that same tab when it is ready,
-    /// with the view the person turned it to. Cancelled, the tab goes with the open.
+    /// view only, in a tab of its own; the rebuilt design takes that same tab the moment it is
+    /// ready, with the view the person turned it to, also while another tab is shown. Cancelled,
+    /// the tab goes with the open.
     #[test]
     fn a_stale_cache_shows_the_saved_model_until_the_rebuilt_design_takes_its_tab() {
         crate::i18n::install();
         let ctx = crate::fonts::test_context();
-        for cancel in [false, true] {
+        for (cancel, behind) in [(false, false), (false, true), (true, false)] {
             let mut app = SolveApp::new(Session::default(), Default::default());
             app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
             let part = || {
@@ -3376,13 +3397,18 @@ M30
             assert_eq!(app.docs.count(), 2, "the saved model is shown in a tab of its own at once");
             assert!(app.session.provisional && app.session.read_only);
             let status = app.status.clone().unwrap_or_default().0;
-            assert!(status.contains("view only"), "{status}");
+            assert!(status.starts_with("Rebuilding") && status.contains("view only"), "{status}");
             let tab = app.docs.current_tab();
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "view only");
             app.cam.yaw += 0.5;
             let turned = app.cam;
             if cancel {
                 progress.cancel();
+            }
+            let first = app.docs.active.saturating_sub(1);
+            if behind {
+                crate::documents::switch(&mut app, first);
+                assert!(!app.session.provisional);
             }
             tx.send(Ok(Made { session: part(), result: json!({"path": "part.sc"}), thumbnail: false })).unwrap();
             tick(&mut app, &ctx);
@@ -3393,6 +3419,10 @@ M30
                 continue;
             }
             assert_eq!(app.docs.count(), 2, "the rebuilt design takes the same tab");
+            if behind {
+                assert!(app.status.clone().unwrap_or_default().0.ends_with("is rebuilt."));
+                assert!(crate::documents::select_tab(&mut app, tab), "the tab is still there");
+            }
             assert_eq!(app.docs.current_tab(), tab);
             assert!(!app.session.provisional && !app.session.read_only);
             assert_eq!(app.session.path.as_deref(), Some("part.sc"));

@@ -2168,6 +2168,9 @@ impl FeatureResult {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     pub results: Vec<FeatureResult>,
+    /// Only shows a state another build computed ([`Model::showing`]): never evaluated, never
+    /// current, never saved.
+    shown_only: bool,
     /// Imports whose SMLib check found a part to repair after they were shown, not yet taken by
     /// a window ([`Model::take_import_notices`]), in the order their checks were settled.
     import_notices: Vec<u64>,
@@ -6667,7 +6670,7 @@ impl Model {
     /// gives it, none stale, so [`Model::evaluate`] would keep every one of them. A document
     /// changed without an evaluation since is not.
     pub fn is_current(&self, doc: &Document) -> bool {
-        if self.results.len() != doc.features.len() || self.is_stale() {
+        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() {
             return false;
         }
         let driven_meta = doc.driven_params();
@@ -6777,6 +6780,10 @@ impl Model {
 
     /// Re-evaluate the document, reusing results up to the first changed feature.
     pub fn evaluate(&mut self, doc: &Document) {
+        // A model that only shows another build's state is replaced, never evaluated.
+        if self.shown_only {
+            return;
+        }
         // The checks the last evaluation left running stand before anything is built on them.
         self.settle_feature_checks(true);
         self.feature_refusal_owed = false;
