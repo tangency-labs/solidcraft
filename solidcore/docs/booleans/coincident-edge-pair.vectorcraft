@@ -947,7 +947,7 @@
                     "text": "A trough touching the bottom plane: two edges at one place",
                     "style": {
                       "font_family": "Helvetica",
-                      "font_style": "Regular",
+                      "font_style": "Bold",
                       "size": 20.0,
                       "tracking": 0.0,
                       "baseline_shift": 0.0,
@@ -2524,7 +2524,7 @@
       "copyrightNotice": "",
       "copyrightUrl": "",
       "created": 1795990453,
-      "modified": 1795990475
+      "modified": 1795991067
     }
   },
   "images": {}

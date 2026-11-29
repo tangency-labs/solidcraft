@@ -13,7 +13,7 @@
     <circle id="P_zoom" data-name="P zoom" cx="630" cy="260" r="4" fill="#555555"/>
     <line id="leader_e1" data-name="leader e1" x1="630" y1="175" x2="630" y2="252" fill="none" stroke="#555555" stroke-miterlimit="10"/>
     <line id="leader_e2" data-name="leader e2" x1="630" y1="268" x2="630" y2="282" fill="none" stroke="#555555" stroke-miterlimit="10"/>
-    <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" fill="#000000"><tspan x="0" y="0">A trough touching the bottom plane: two edges at one place</tspan></text>
+    <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A trough touching the bottom plane: two edges at one place</tspan></text>
     <text transform="matrix(1 0 0 1 30 75)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Section at y = 45 through the cradle and the box (dashed)</tspan></text>
     <text transform="matrix(1 0 0 1 200 212)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">box fills the trough</tspan></text>
     <text transform="matrix(1 0 0 1 38 232)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">cradle</tspan></text>

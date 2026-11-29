@@ -3184,6 +3184,42 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     );
 }
 
+/// #24090 the other way round: the box is the target and the cradle the tool, so the cradle's two
+/// edges on the touching line are in the tool. The join was refused ("the union deleted face 5
+/// and the solid it bounded merged into the outside"): the box's split edge was related to the
+/// trough's edge, not to the edge the cradle's bottom faces share. Expected as above: the join
+/// is the cradle and the trough's 50 mm, 50 S; the cut leaves the box's part in the trough, 50 S;
+/// the intersection is B - 50 S. Bound as above.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_tool() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    for operation in ["join", "cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
+        let cradle = volume(&s, "Body1");
+        assert!(close(volume(&s, "Body2"), boxed), "the box alone: {}", volume(&s, "Body2"));
+        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation})).unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut total = 0.0;
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+            total += solidcraft_kernel::measure(&b.body).unwrap().volume;
+        }
+        let want = match operation {
+            "join" => cradle + 50.0 * segment,
+            "cut" => 50.0 * segment,
+            _ => boxed - 50.0 * segment,
+        };
+        assert!(close(total, want), "{operation}: {total} against {want} (cradle {cradle})");
+    }
+}
+
 /// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
 fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
     let start = std::time::Instant::now();
