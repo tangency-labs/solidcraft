@@ -223,6 +223,10 @@ pub fn classify_pieces(
     limit: usize,
     max_coord: f64,
 ) -> Result<Vec<Projection>> {
+    // A spline stored as many pieces (a fillet's rail is a Hermite piece per station, every
+    // interior knot three times) is read as the one spline it is: the knot copies it loses
+    // exactly go, so a sketch gets one curve for it where the control budget split it before,
+    // exactly where the edge is. One that loses none, or that the merge refuses, is as it was.
     let pieces: Vec<_> = pieces
         .iter()
         .map(|p| match p {
@@ -230,12 +234,15 @@ pub fn classify_pieces(
                 solidcore::prism::read::PlanarPiece::Seg(solidcore_convert::seg2(s))
             }
             PlanarPiece::Spline(s) => {
-                solidcore::prism::read::PlanarPiece::Spline(solidcore::prism::read::PlanarSpline {
+                let spline = solidcore::prism::read::PlanarSpline {
                     degree: s.degree,
                     knots: s.knots.clone(),
                     points: s.points.iter().copied().map(vec2).collect(),
                     weights: s.weights.clone(),
-                })
+                };
+                let merged = solidcore::curve::spline_projection::merge_planar_joints(&spline)
+                    .unwrap_or(spline);
+                solidcore::prism::read::PlanarPiece::Spline(merged)
             }
         })
         .collect();
