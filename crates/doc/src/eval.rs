@@ -18544,12 +18544,6 @@ fn replay(
             let (m, t) = count_copy_misses(&shown, f, &targets, &copies, &some_instances, &some_axes);
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
-            // The only copy of a carried mirror hole that cuts nothing is a mirror plane that
-            // misses its body: that is refused, not warned about.
-            let alone = matches!(&f.kind, FeatureKind::Mirror { features, .. } if features.len() == 1);
-            if alone && instances.len() == 1 && transferred_mirror_hole(doc, st, f, src).is_some() && *total > 0 && *missed == *total {
-                return Err(DocError::Invalid("the mirrored hole does not intersect its target body".into()));
-            }
         }
         let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches)?;
         if unthreaded > 0 {

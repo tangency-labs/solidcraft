@@ -410,16 +410,31 @@ fn mirror_transferred_hole_after_two_transfers() {
     assert_transferred_bores(&s, second, &[8.0, 22.0]);
 }
 
-// Fail-first: fails on upstream/main without the fix.
+// A mirror whose plane misses the plate warns, as every other mirror that cuts nothing does.
 #[test]
-fn mirror_transferred_hole_that_misses_the_body_is_refused() {
+fn mirror_transferred_hole_that_misses_the_body_warns() {
     let (mut s, component) = transferred_bored_plate(Some([1, 0, 0]));
     run(&mut s, "component.activate", json!({"component": component}));
     // The plane y = 50 is outside the plate and reflects the bore to y = 92.
-    let err =
-        s.execute("solid.mirror", &json!({"features": ["Bore"], "plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}})).unwrap_err().to_string();
-    assert!(err.contains("bod") && (err.contains("does not intersect") || err.contains("doesn't intersect") || err.contains("misses")), "{err}");
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}}));
+    assert_eq!(reply["warning"], "1 of 1 cut copies remove no material", "{reply}");
     assert_transferred_bores(&s, component, &[8.0]);
+}
+
+// The same mirror with no transfer: both paths give the same warning and keep the one bore.
+#[test]
+fn mirror_hole_that_misses_the_body_warns_without_a_transfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}}));
+    assert_eq!(reply["warning"], "1 of 1 cut copies remove no material", "{reply}");
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let bores = (0..plate.body.face_count())
+        .filter(|f| matches!(solidcraft_kernel::face_surface(&plate.body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+        .count();
+    assert_eq!(bores, 1);
 }
 
 #[test]
