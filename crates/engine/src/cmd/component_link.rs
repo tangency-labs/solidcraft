@@ -284,7 +284,7 @@ pub(super) fn kept_linked_bodies(s: &Session) -> Vec<String> {
 
 /// What one linked design gave when it was read for a link saved without bodies: the parts of
 /// its Import feature, its face names, its file's digest and its mesh bodies, or why it could
-/// not be read.
+/// not be read. Repair notes are carried separately from ordinary feature warnings.
 type ReadOnce = std::result::Result<
     (
         String,
@@ -296,6 +296,7 @@ type ReadOnce = std::result::Result<
         Vec<Vec<String>>,
         String,
         Vec<MeshData>,
+        Vec<String>,
     ),
     String,
 >;
@@ -307,8 +308,8 @@ type StepReadOnce =
 
 /// What [`left_out_bodies`] gives for one link: its Import feature as the file gives it now,
 /// the face names, whether the file changed since the link read it, and the mesh bodies of a
-/// linked design (none for a STEP file).
-type LeftOut = (solidcraft_io::StepFeature, Vec<Vec<String>>, bool, Vec<MeshData>);
+/// linked design (none for a STEP file), followed by its repair notes.
+type LeftOut = (solidcraft_io::StepFeature, Vec<Vec<String>>, bool, Vec<MeshData>, Vec<String>);
 
 /// Cache key for a linked design read during one open ([`Reading::read`]): target path,
 /// configuration selection, allowed folder root, and current nesting depth (`opening.len()`) so a
@@ -761,6 +762,17 @@ pub(super) fn read_left_out_bodies(
     validation: solidcraft_kernel::Validation,
     which: LinkedRead,
 ) -> Vec<String> {
+    read_left_out_bodies_with_repairs(doc, from, validation, which, &mut Vec::new())
+}
+
+/// Read omitted bodies, retaining source repairs separately from other open warnings.
+pub(super) fn read_left_out_bodies_with_repairs(
+    doc: &mut Document,
+    from: Option<&str>,
+    validation: solidcraft_kernel::Validation,
+    which: LinkedRead,
+    repairs: &mut Vec<String>,
+) -> Vec<String> {
     let links: Vec<(u64, DesignLink)> = doc.links.iter().filter(|(comp, link)| left_out(doc, **comp, link)).map(|(c, l)| (*c, l.clone())).collect();
     if links.is_empty() {
         return Vec::new();
@@ -1024,17 +1036,23 @@ pub(super) fn read_left_out_bodies(
         let read_result = if let Some(step_res) = prefetched_steps.remove(&link_idx) {
             step_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, digest)| {
                 let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
-                (solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import }, Vec::new(), changed, Vec::new())
+                (
+                    solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import },
+                    Vec::new(),
+                    changed,
+                    Vec::new(),
+                    Vec::new(),
+                )
             })
         } else if let Some(design_res) = prefetched_designs.remove(&link_idx) {
-            design_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, faces, digest, meshes)| {
+            design_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, faces, digest, meshes, repair_notes)| {
                 let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
-                (solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import }, faces, changed, meshes)
+                (solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import }, faces, changed, meshes, repair_notes)
             })
         } else {
             left_out_bodies(&link, from, step_import_flat(doc, &link), validation)
         };
-        let (feature, faces, changed, meshes) = match read_result {
+        let (feature, faces, changed, meshes, repair_notes) = match read_result {
             Ok(read) => read,
             Err(e) => {
                 warnings.push(format!("{name} has no bodies: {e}"));
@@ -1042,8 +1060,11 @@ pub(super) fn read_left_out_bodies(
             }
         };
         let step_file = link.step_names.is_some();
+        // Repairs affect the bodies on every open; ordinary read warnings only repeat
+        // when the source changed. Shared reads retain the two lists separately.
+        repairs.extend(repair_notes.iter().cloned());
+        warnings.extend(repair_notes);
         if changed {
-            // What an unchanged file's read warns of was said when the link took it in.
             warnings.extend(feature.warnings.iter().cloned());
             warnings.push(if step_file {
                 format!("{name}: its linked STEP file changed since this design was saved; its bodies are the new ones, and Update Links records that this design read it")
@@ -1182,9 +1203,9 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, flat: bool, validation
             read
         }
     };
-    let (name, kind, body_names, invisible, warnings, import, faces, digest, meshes) = read.map_err(EngineError::Other)?;
+    let (name, kind, body_names, invisible, warnings, import, faces, digest, meshes, repair_notes) = read.map_err(EngineError::Other)?;
     let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
-    Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, faces, changed, meshes))
+    Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, faces, changed, meshes, repair_notes))
 }
 
 /// [`left_out_step`]'s single read of a linked STEP file at `file`, for a design opened from `from`.
@@ -1211,22 +1232,22 @@ fn left_out_step(link: &DesignLink, file: &Path, from: Option<&str>, flat: bool,
     };
     let (name, kind, body_names, invisible, warnings, import, digest) = read.map_err(EngineError::Other)?;
     let changed = link.file_sha256.as_deref().is_some_and(|kept| kept != digest);
-    Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, Vec::new(), changed, Vec::new()))
+    Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, Vec::new(), changed, Vec::new(), Vec::new()))
 }
 
 /// [`left_out_bodies`]' read of the design at `file`, for a design opened from `from`.
 fn read_once(file: &Path, from: Option<&str>, configuration: Option<SelectedConfiguration>, validation: solidcraft_kernel::Validation) -> ReadOnce {
     let bytes = read_link(file, from, false).map_err(|e| e.to_string())?;
-    let ((_, feature, faces, _, _, meshes), _) =
+    let ((_, feature, faces, _, _, meshes, repair_notes), _) =
         design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, true).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, faces, DesignLink::file_digest(&bytes), meshes))
+    Ok((name, kind, body_names, invisible, warnings, import, faces, DesignLink::file_digest(&bytes), meshes, repair_notes))
 }
 
 /// The bodies of a linked design: its name, the Import feature that holds its solids and the
 /// names the design gives their faces (`Feature::link_faces`), with the source's design
-/// properties, and its mesh bodies as placed in it.
-type Linked = (String, solidcraft_io::StepFeature, Vec<Vec<String>>, solidcraft_doc::Metadata, Vec<SourceProperties>, Vec<MeshData>);
+/// properties, its mesh bodies as placed in it, and source repair notes.
+type Linked = (String, solidcraft_io::StepFeature, Vec<Vec<String>>, solidcraft_doc::Metadata, Vec<SourceProperties>, Vec<MeshData>, Vec<String>);
 
 /// A linked design's canvases and decals, each on a plane in the design's own coordinates (the
 /// frame its linked bodies come in), with what could not be carried as it is.
@@ -1265,6 +1286,8 @@ struct LinkRead {
     step: u64,
     faces: u64,
     warnings: Vec<String>,
+    /// Source repairs, reported even when opening an unchanged link.
+    repair_notes: Vec<String>,
     properties: Vec<SourceProperties>,
     metadata: solidcraft_doc::Metadata,
     /// The mesh bodies it gave. They share their arrays with the link that took them, so the
@@ -1372,7 +1395,7 @@ fn unchanged_read(
     reads
         .iter()
         .find(|r| r.file == file && r.configuration == configuration && r.bytes == bytes && r.step == step && r.faces == faces && r.meshes == meshes)
-        .map(|r| (r.warnings.clone(), r.properties.clone(), r.metadata.clone()))
+        .map(|r| (r.warnings.iter().chain(&r.repair_notes).cloned().collect(), r.properties.clone(), r.metadata.clone()))
 }
 
 fn import_source_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> u64 {
@@ -1391,6 +1414,7 @@ fn remember_read_parts(
     bytes: u64,
     kind: &FeatureKind,
     warnings: &[String],
+    repair_notes: &[String],
     faces: &[Vec<String>],
     properties: &[SourceProperties],
     metadata: &solidcraft_doc::Metadata,
@@ -1410,6 +1434,7 @@ fn remember_read_parts(
         step: import_source_digest(step, records.as_deref()),
         faces: digest(faces),
         warnings: warnings.to_vec(),
+        repair_notes: repair_notes.to_vec(),
         properties: properties.to_vec(),
         metadata: metadata.clone(),
         meshes: meshes.to_vec(),
@@ -1425,8 +1450,9 @@ fn remember_read(
     properties: &[SourceProperties],
     metadata: &solidcraft_doc::Metadata,
     meshes: &[MeshData],
+    repair_notes: &[String],
 ) {
-    remember_read_parts(file, configuration, bytes, &feature.kind, &feature.warnings, faces, properties, metadata, meshes);
+    remember_read_parts(file, configuration, bytes, &feature.kind, &feature.warnings, repair_notes, faces, properties, metadata, meshes);
 }
 
 /// The bytes of the source at `file`, which must not be the design saved at `own`.
@@ -1565,8 +1591,8 @@ fn source_bodies(
     if let FeatureKind::Import { skip, .. } = &mut feature.kind {
         *skip = if flat { Vec::new() } else { super::file::import::step_skip(&feature.import) };
     }
-    remember_read(file, None, digest(bytes), &feature, &[], &[], &Default::default(), &[]);
-    Ok(((feature.name.clone(), feature, Vec::new(), Default::default(), Vec::new(), Vec::new()), (Vec::new(), Vec::new())))
+    remember_read(file, None, digest(bytes), &feature, &[], &[], &Default::default(), &[], &[]);
+    Ok(((feature.name.clone(), feature, Vec::new(), Default::default(), Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new())))
 }
 
 /// Read a link's source again by what read it: the importer plugin it names (which writes the design
@@ -1592,7 +1618,7 @@ fn linked_bodies(s: &mut Session, comp: u64, file: &Path, bytes: &[u8], link: &D
     let made = crate::plugin::import_design_bytes(s, &slot, &file.to_string_lossy(), &options).map_err(|e| other_version(s, e))?;
     let (mut read, images) = design_bodies(&Source::File(file.to_path_buf()), &made.design, None, s.validation())?;
     // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-    remember_read(file, None, digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5);
+    remember_read(file, None, digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5, &read.6);
     read.1.warnings.extend(made.notes);
     if let Some(kept) = s.doc_mut().links.get_mut(&comp).and_then(|l| l.importer.as_mut()) {
         kept.version = Some(made.version);
@@ -1768,6 +1794,9 @@ fn evaluate_parsed_design(
     {
         return Err(EngineError::Other(format!("{shown}: configuration `{}` was replaced; select a configuration again", selected.row)));
     }
+    // The evaluation cache serializes the repaired document, so retain the notes from
+    // the source bytes before adopting its cached document.
+    let mut load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
     let file = source.file();
     let store = if reuse && saved.is_none() && configuration.is_none() && doc.links.is_empty() {
         file.and_then(|f| linked_evaluation(f, bytes))
@@ -1786,7 +1815,9 @@ fn evaluate_parsed_design(
     // that holds it.
     let path = file.map(|f| f.display().to_string());
     let outside = READING.with(|reading| reading.borrow().outside);
-    let mut part = Session::opened_at_validating(doc, saved.as_ref(), path.as_deref(), validation);
+    let design_name = doc.name.clone();
+    let (mut part, nested_repairs) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), path.as_deref(), validation);
+    load_warnings.extend(nested_repairs.into_iter().map(|note| format!("{design_name}: {note}")));
     if READING.with(|reading| reading.borrow().outside) != outside {
         // Part of the design would pass for the whole of it.
         return Err(EngineError::Other(format!(
@@ -1805,12 +1836,12 @@ fn evaluate_parsed_design(
         // Its scratch evaluation cannot use the saved geometry of another row.
         part.execute("config.activate", &json!({"row": selected.row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
-    let (name, feature, faces, metadata, properties, meshes) = session_bodies(&part, &shown)?;
+    let (name, feature, faces, metadata, properties, meshes, _) = session_bodies(&part, &shown)?;
     if let Some(file) = source.file() {
-        remember_read(file, configuration, digest(bytes), &feature, &faces, &properties, &metadata, &meshes);
+        remember_read(file, configuration, digest(bytes), &feature, &faces, &properties, &metadata, &meshes, &load_warnings);
     }
     let images = design_images(&part, &shown);
-    Ok(((name, feature, faces, metadata, properties, meshes), images))
+    Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), images))
 }
 
 /// [`design_bodies`], with `reuse` taking the design's evaluation from the local store of reused
@@ -2015,7 +2046,7 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
                 .push(format!("cosmetic threads on {} are not linked because the source body was split into several bodies", source.name));
         }
     }
-    Ok((name, feature, faces, part.doc.metadata.clone(), properties, meshes))
+    Ok((name, feature, faces, part.doc.metadata.clone(), properties, meshes, Vec::new()))
 }
 
 fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
@@ -2040,6 +2071,11 @@ fn linked_stem(name: &str) -> &str {
 
 fn is_linked_copy(name: &str) -> bool {
     linked_stem(name) != name
+}
+
+/// Whether the design holds a material named like a `(linked N)` copy.
+fn has_linked_material_copy(doc: &Document) -> bool {
+    doc.user_materials.iter().any(|m| is_linked_copy(&m.name))
 }
 
 fn same_material_properties(a: &UserMaterial, b: &UserMaterial) -> bool {
@@ -2103,6 +2139,12 @@ pub(super) fn prune_unused_linked_materials(doc: &mut Document, candidates: &std
 /// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
 /// left intact.
 fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
+    // design without one has nothing to do, and the walk over every body's material that
+    // `referenced_materials` makes would run once per link for nothing.
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
     let proven = link_inherited_linked_copies(doc);
     let referenced = referenced_materials(doc);
     // First pick one canonical link-proven `(linked N)` entry per (exact linked_stem, properties).
@@ -2187,14 +2229,11 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     Ok(!remap.is_empty() || pruned)
 }
 
-/// Copy a design-owned definition without changing a same-named assembly material.
-fn inherit_material(
-    doc: &mut Document,
-    source: &SourceProperties,
-    previous: Option<&str>,
-    prune_candidates: &std::collections::HashSet<String>,
-) -> Result<String> {
-    let Some(definition) = &source.definition else { return Ok(source.material.clone()) };
+/// The material an inheriting link takes for `source` when the design already holds it, without
+/// changing the design: the source's own name when it has no definition, else an existing material
+/// with the same properties. `None` when a copy has to be made ([`inherit_material`]).
+fn reusable_material(doc: &Document, source: &SourceProperties, previous: Option<&str>) -> Option<String> {
+    let Some(definition) = &source.definition else { return Some(source.material.clone()) };
     let stem = linked_stem(&definition.name);
     let short: String = stem.chars().take(64).collect();
     // Equal density/optics do not make differently named materials interchangeable. Reuse the exact
@@ -2209,10 +2248,24 @@ fn inherit_material(
     for same_name in [&exact as &dyn Fn(&UserMaterial) -> bool, &copy, &prev] {
         for existing in doc.user_materials.iter().filter(|m| same_name(m)) {
             if same_material_properties(definition, existing) {
-                return Ok(existing.name.clone());
+                return Some(existing.name.clone());
             }
         }
     }
+    None
+}
+
+/// Copy a design-owned definition without changing a same-named assembly material.
+fn inherit_material(
+    doc: &mut Document,
+    source: &SourceProperties,
+    previous: Option<&str>,
+    prune_candidates: &std::collections::HashSet<String>,
+) -> Result<String> {
+    if let Some(material) = reusable_material(doc, source, previous) {
+        return Ok(material);
+    }
+    let Some(definition) = &source.definition else { return Ok(source.material.clone()) };
     if doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
         prune_unused_linked_materials(doc, prune_candidates);
     }
@@ -2338,7 +2391,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         return Ok(false);
     }
     let mut prune_candidates = link_inherited_linked_copies(&s.doc);
-    let mut changed = consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    // A write forgets the session's caches (`Session::doc_mut`), so the design is written only
+    // where its content changes: a link that took nothing new leaves the refresh it follows valid.
+    let mut changed = if has_linked_material_copy(&s.doc) { consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)? } else { false };
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let body_slots: Vec<(String, usize)> = {
@@ -2361,8 +2416,8 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     } else {
         Vec::new()
     };
-    if let Some(feature) = s.doc_mut().feature_mut(link.feature)
-        && feature.link_threads != threads
+    if s.doc.feature(link.feature).is_some_and(|f| f.link_threads != threads)
+        && let Some(feature) = s.doc_mut().feature_mut(link.feature)
     {
         feature.link_threads = threads;
         changed = true;
@@ -2382,21 +2437,28 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         };
         let mut next = old.cloned().unwrap_or_default();
         if may_change_material {
-            let material = inherit_material(s.doc_mut(), source, old_material.map(|old| old.material.as_str()), &prune_candidates)?;
+            let previous = old_material.map(|old| old.material.as_str());
+            let material = match reusable_material(&s.doc, source, previous) {
+                Some(material) => material,
+                None => inherit_material(s.doc_mut(), source, previous, &prune_candidates)?,
+            };
             changed |= s.doc.materials.get(name).map_or(solidcraft_doc::DEFAULT_MATERIAL, String::as_str) != material;
-            s.doc_mut().materials.insert(name.clone(), material.clone());
+            if s.doc.materials.get(name) != Some(&material) {
+                s.doc_mut().materials.insert(name.clone(), material.clone());
+            }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
             next.material = material;
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
             changed |= s.doc.appearances.bodies.get(name) != source.appearance.as_ref();
             match &source.appearance {
-                Some(look) => {
+                Some(look) if s.doc.appearances.bodies.get(name) != Some(look) => {
                     s.doc_mut().appearances.bodies.insert(name.clone(), look.clone());
                 }
-                None => {
+                None if s.doc.appearances.bodies.contains_key(name) => {
                     s.doc_mut().appearances.bodies.remove(name);
                 }
+                _ => {}
             }
             next.appearance.clone_from(&source.appearance);
         }
@@ -2407,10 +2469,14 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
             *snapshot = next;
         }
     }
-    if let Some(link) = s.doc_mut().links.get_mut(&component) {
+    if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
+        && let Some(link) = s.doc_mut().links.get_mut(&component)
+    {
         link.inherited = inherited;
     }
-    changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    if has_linked_material_copy(&s.doc) {
+        changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    }
     Ok(changed)
 }
 
@@ -2444,12 +2510,14 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
         }
     }
     let changed = after != before;
-    let d = s.doc_mut();
-    if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
-        c.metadata = after;
-    }
-    if let Some(link) = d.links.get_mut(&component) {
-        link.inherited_metadata = source.clone();
+    if changed || taken != *source {
+        let d = s.doc_mut();
+        if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
+            c.metadata = after;
+        }
+        if let Some(link) = d.links.get_mut(&component) {
+            link.inherited_metadata = source.clone();
+        }
     }
     (changed, warnings)
 }
@@ -2654,15 +2722,16 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, None),
     };
     let design_bytes = produced.as_ref().map_or(bytes.as_slice(), |(design, _)| design.as_slice());
-    let ((design_name, mut sf, faces, metadata, properties, meshes), (images, image_warnings)) =
+    let ((design_name, mut sf, faces, metadata, properties, meshes, repair_notes), (images, image_warnings)) =
         design_bodies(&source, design_bytes, configuration, s.validation())?;
     if let Some((_, notes)) = produced {
         // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
         if let Some(file) = source.file() {
-            remember_read(file, None, digest(bytes.as_slice()), &sf, &faces, &properties, &metadata, &meshes);
+            remember_read(file, None, digest(bytes.as_slice()), &sf, &faces, &properties, &metadata, &meshes, &repair_notes);
         }
         sf.warnings.extend(notes);
     }
+    sf.warnings.extend(repair_notes);
     sf.warnings.extend(image_warnings);
     let read = DesignLink::file_digest(&bytes);
     let name = str_(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or(design_name);
@@ -2788,6 +2857,7 @@ struct EvaluatedLink {
     kind: FeatureKind,
     body_names: Vec<String>,
     warnings: Vec<String>,
+    repair_notes: Vec<String>,
     /// Held alive until `s.refresh()` so timeline evaluation reuses the parsed STEP import.
     import: std::sync::Arc<solidcraft_kernel::StepImport>,
     faces: Vec<Vec<String>>,
@@ -2798,8 +2868,8 @@ struct EvaluatedLink {
 
 impl EvaluatedLink {
     fn from_linked(linked: Linked) -> Self {
-        let (_, sf, faces, metadata, properties, meshes) = linked;
-        Self { kind: sf.kind, body_names: sf.body_names, warnings: sf.warnings, import: sf.import, faces, metadata, properties, meshes }
+        let (_, sf, faces, metadata, properties, meshes, repair_notes) = linked;
+        Self { kind: sf.kind, body_names: sf.body_names, warnings: sf.warnings, repair_notes, import: sf.import, faces, metadata, properties, meshes }
     }
 }
 
@@ -2824,7 +2894,7 @@ enum TargetLink {
         link: DesignLink,
         old: ImportSource,
         file: PathBuf,
-        before: Option<solidcraft_doc::ModelState>,
+        before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     },
     Native {
         comp: u64,
@@ -2834,7 +2904,7 @@ enum TargetLink {
         file: PathBuf,
         canonical: PathBuf,
         flat: bool,
-        before: Option<solidcraft_doc::ModelState>,
+        before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     },
 }
 
@@ -2858,7 +2928,7 @@ struct ApplyContext<'a> {
     s: &'a mut Session,
     link_warnings: &'a mut [Vec<String>],
     kept_imports: &'a mut Vec<std::sync::Arc<solidcraft_kernel::StepImport>>,
-    rebind_queue: &'a mut Vec<(usize, u64, Option<solidcraft_doc::ModelState>)>,
+    rebind_queue: &'a mut Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
     tie_queue: &'a mut Vec<(usize, String, Vec<TieNumberedJointSide>)>,
     realigned_features: &'a mut std::collections::HashSet<u64>,
     post_entries: &'a mut Vec<PostRefreshEntry>,
@@ -2902,11 +2972,12 @@ fn apply_evaluated_link(
     link: &DesignLink,
     old: &ImportSource,
     file: &Path,
-    before: Option<solidcraft_doc::ModelState>,
+    before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     eval: EvaluatedLink,
 ) -> Result<()> {
     ctx.kept_imports.push(eval.import);
     ctx.link_warnings[slot].extend(eval.warnings);
+    ctx.link_warnings[slot].extend(eval.repair_notes);
     let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
     let mesh_changed = set_link_meshes(ctx.s, comp, link.feature, &cname, &file.display().to_string(), eval.meshes)?;
@@ -3087,7 +3158,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let old = (old_step.clone(), old_records.clone());
         let file = resolve(own.as_deref(), &link.path);
-        let before = s.model.result(link.feature).map(|r| (*r.state).clone());
+        let before = s.model.result(link.feature).map(|r| r.state.clone());
         if link.importer.is_some() {
             if let Some(error) = importer_file_refusal(s, &file) {
                 if !go_on {
@@ -3268,7 +3339,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
-    let mut rebind_queue: Vec<(usize, u64, Option<solidcraft_doc::ModelState>)> = Vec::new();
+    let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
     let mut tie_queue: Vec<(usize, String, Vec<TieNumberedJointSide>)> = Vec::new();
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
@@ -3452,6 +3523,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         bytes_hash,
                         &eval.kind,
                         &eval.warnings,
+                        &eval.repair_notes,
                         &eval.faces,
                         &eval.properties,
                         &eval.metadata,
@@ -3499,7 +3571,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if doc != *s.doc {
-            *s.doc_mut() = doc;
+            s.set_doc(doc);
             rebind_modified_doc = true;
         }
     }
@@ -4008,7 +4080,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Read/evaluate the candidate before changing anything. Session::execute owns the single
     // undo step and restores both the document and evaluated state on any later failure.
-    let ((source_name, sf, faces, metadata, properties, meshes), _) =
+    let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), _) =
         design_bodies(&Source::File(file.clone()), &bytes, configuration, s.validation()).map_err(|e| bad(cmd, e.to_string()))?;
     let read = DesignLink::file_digest(&bytes);
     let source_names = sf.body_names.clone();
@@ -4016,6 +4088,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         || link_meshes(s, comp, link.feature) != meshes.as_slice();
     let path = stored(s.path.as_deref(), &file);
     let mut warnings = sf.warnings;
+    warnings.extend(repair_notes);
     let relink_joints_before = snapshot_relink_joints(s, comp, None);
     let poses_before = snapshot_occurrence_poses(s);
     if geometry_changed
@@ -5120,6 +5193,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn save_design_with_damaged_spline(part: &Path) {
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+        source.doc_mut().name = "Repaired part".into();
+        let mut sketch = Sketch::new();
+        for n in 1..=15 {
+            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+        }
+        sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![9, 8, 3, 4, 5, 6],
+                    handles: vec![10, 11, 15, 12, 13, 14],
+                    degree: 3,
+                    control: false,
+                    periodic: false,
+                    nurbs: None,
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        for (n, a, b) in [(1, 9, 10), (2, 8, 11), (3, 3, 15), (4, 4, 12), (5, 5, 13), (6, 14, 6)] {
+            let line = sketch.add_line_pts(a, b, Some(&format!("h{n}"))).unwrap();
+            sketch.curves[line].construction = true;
+            sketch.curves[line].spline_handle_of = Some("s1".into());
+        }
+        source
+            .doc_mut()
+            .add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sketch3"))
+            .unwrap();
+        let mut data = serde_json::to_value(&source.doc).unwrap();
+        let feature = data["features"].as_array_mut().unwrap().last_mut().unwrap();
+        feature["sketch"]["curves"].as_array_mut().unwrap().retain(|c| c["id"] != "h3");
+        std::fs::write(part, data.to_string()).unwrap();
+    }
+
+    #[test]
+    fn linked_spline_repairs_are_reported_on_insert_and_unchanged_opens() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-linked-spline-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let parent = dir.join("parent.sc");
+        save_design_with_damaged_spline(&part);
+        let expected = "Repaired part: Sketch3: spline s1 was missing 1 tangent line; it was restored";
+        let assert_note = |reply: &Value| {
+            assert!(reply["warnings"].as_array().unwrap().iter().any(|note| note.as_str() == Some(expected)), "{reply}");
+        };
+        let mut assembly = Session::default();
+        assert_note(&run(&mut assembly, "component.insert_design", json!({"path": part})));
+        run(&mut assembly, "file.save", json!({"path": parent, "linked_bodies": false}));
+        for _ in 0..2 {
+            let mut reopened = Session::default();
+            let reply = run(&mut reopened, "doc.open", json!({"path": parent}));
+            assert_note(&reply);
+            assert_eq!(reply["warnings"], json!([expected]), "{reply}");
+            assert_eq!(run(&mut reopened, "component.links", json!({}))["links"][0]["changed"], false);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nested_linked_spline_repairs_are_reported_on_insert_and_unchanged_opens() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-linked-spline-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let damaged = dir.join("damaged.sc");
+        let middle = dir.join("B.sc"); // file and document both named B: main names a linked design by either
+        let parent = dir.join("parent.sc");
+        save_design_with_damaged_spline(&damaged);
+        let mut b = Session::default();
+        b.doc_mut().name = "B".into();
+        run(&mut b, "component.insert_design", json!({"path": damaged}));
+        run(&mut b, "file.save", json!({"path": middle, "linked_bodies": false}));
+        let expected = "B: Repaired part: Sketch3: spline s1 was missing 1 tangent line; it was restored";
+        let mut assembly = Session::default();
+        let inserted = run(&mut assembly, "component.insert_design", json!({"path": middle}));
+        assert_eq!(inserted["warnings"], json!([expected]), "{inserted}");
+        run(&mut assembly, "file.save", json!({"path": parent, "linked_bodies": false}));
+        for _ in 0..2 {
+            let mut reopened = Session::default();
+            let reply = run(&mut reopened, "doc.open", json!({"path": parent}));
+            assert_eq!(reply["warnings"], json!([expected]), "{reply}");
+            assert_eq!(run(&mut reopened, "component.links", json!({}))["links"][0]["changed"], false);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_saved_assembly_reopens_with_its_link_updates_it_and_breaks_it() {
         let dir = std::env::temp_dir().join(format!("solidcraft-link-reopen-{}", std::process::id()));
@@ -5195,6 +5355,52 @@ mod tests {
         let before = evaluated();
         assert_eq!(run(&mut a, "component.update_links", json!({}))["unchanged"], json!(["plate", "block"]));
         assert_eq!(evaluated(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sibling link whose design did not change is not read or evaluated again when another link
+    /// is updated (one refresh serves the update), while a feature of the assembly that works on the
+    /// updated link's bodies is evaluated again for them (#23896).
+    #[test]
+    fn update_links_evaluates_only_the_changed_link_and_what_depends_on_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-dependents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plate, block, third) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"), dir.join("third.solidcraft"));
+        save_box(&plate, 30.0);
+        save_box(&block, 10.0);
+        save_box(&third, 20.0);
+        let mut a = Session::default();
+        run(&mut a, "component.insert_design", json!({"path": plate}));
+        run(&mut a, "component.insert_design", json!({"path": block, "translate": [50, 0, 0]}));
+        run(&mut a, "component.insert_design", json!({"path": third, "translate": [100, 0, 0]}));
+        // A cut of the assembly through the plate: it depends on the plate link's bodies.
+        run(
+            &mut a,
+            "solid.cylinder",
+            json!({"base": [5, 10, -1], "diameter": 4, "height": 100, "operation": "cut", "targets": ["Plate"], "name": "Bore"}),
+        );
+        let bore = |height: f64| std::f64::consts::PI * 4.0 * height;
+        let total = |plate_height: f64| plate_height * 200.0 + 2000.0 + 4000.0 - bore(plate_height);
+        assert!((volume(&mut a) - total(30.0)).abs() < 0.5, "{}", volume(&mut a));
+        // Only the plate changes: it is the one design evaluated, with one refresh for the update.
+        save_box(&plate, 45.0);
+        EVALUATED.with(|n| n.replace(0));
+        UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+        let r = run(&mut a, "component.update_links", json!({}));
+        assert_eq!((r["updated"].clone(), r["unchanged"].clone()), (json!(["plate"]), json!(["block", "third"])), "{r}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1, "only the plate design is evaluated");
+        assert_eq!(UPDATE_LINKS_REFRESHES.with(std::cell::Cell::get), 1, "the update itself refreshes once");
+        // The bore was evaluated again on the new plate, and the siblings are as they were.
+        assert!((volume(&mut a) - total(45.0)).abs() < 0.5, "{}", volume(&mut a));
+        // Nothing changed since: nothing is evaluated or refreshed.
+        EVALUATED.with(|n| n.replace(0));
+        UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+        let r = run(&mut a, "component.update_links", json!({}));
+        assert_eq!(r["updated"], json!([]), "{r}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(UPDATE_LINKS_REFRESHES.with(std::cell::Cell::get), 0);
+        assert!((volume(&mut a) - total(45.0)).abs() < 0.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1216,6 +1216,31 @@ fn moving_a_side_places_the_part_as_create_would() {
     assert!(differ.is_empty(), "moved sides place B differently from create: {differ:?}");
 }
 
+/// A joint given a new side keeps the angle it was given (#22215): a literal 90 degrees, like
+/// the offset, stays 90 when side b moves to another part's plane, and the new part is turned by
+/// it. A joint created with no angle still takes the least turn on a new side (above).
+#[test]
+fn moving_a_side_keeps_a_given_angle() {
+    for angle in [json!(90), json!("90 deg")] {
+        let mut s = Session::default();
+        for name in ["A", "B", "C"] {
+            run(&mut s, "component.create", json!({"name": name, "parent": 0}));
+        }
+        let (a, b, c) = (occ(&s, "A"), occ(&s, "B"), occ(&s, "C"));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": "J1", "a": {"occurrence": a, "plane": "XY"}, "b": {"occurrence": b, "plane": "XY"}, "offset": 5, "angle": angle}),
+        );
+        run(&mut s, "joint.edit", json!({"joint": "J1", "b": {"occurrence": c, "plane": "XY"}}));
+        let j = run(&mut s, "joint.inspect", json!({"joint": "J1"}));
+        let j = &j["joints"][0];
+        assert_eq!((j["angle"].as_f64(), j["offset"].as_f64()), (Some(90.0), Some(5.0)), "{angle}: {j}");
+        // C's x lies along the world's y: it was turned the given quarter turn.
+        assert!(near(place(&s, "C", Vec3::X), Vec3::new(0.0, 1.0, 5.0)), "{angle}: {:?}", place(&s, "C", Vec3::X));
+    }
+}
+
 /// A side that makes no joint is refused, and the joint is left as it was: a side on the other
 /// side's component, a side that is not a joint origin, an unknown occurrence.
 #[test]

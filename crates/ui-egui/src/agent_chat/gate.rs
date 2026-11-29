@@ -103,7 +103,7 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path", "output_path"];
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
 /// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
@@ -461,8 +461,13 @@ mod tests {
             ("solid.box", json!({"path": "../x.step"})),
             ("solid.box", json!({"paths": ["a/b.step"]})),
             ("solid.box", json!({"dir": "out"})),
+            ("motion.simulate", json!({"duration": 1, "output_path": "run.json"})),
         ] {
             assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
+        }
+        // A simulation that writes no file runs without a question.
+        for p in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
+            assert!(!matches!(exec("motion.simulate", p.clone()), Verdict::Ask(_)), "{p}");
         }
     }
 
