@@ -345,6 +345,12 @@ fn nurbs_face(rows: [Vec<[f64; 4]>; 2]) -> Record {
     record
 }
 
+/// The control net of a rational NURBS face.
+type Net = Vec<Vec<[f64; 4]>>;
+
+/// An edit of a face's `u_knots`, `v_knots` and control net.
+type Edit<'a> = &'a dyn Fn(&mut Vec<f64>, &mut Vec<f64>, &mut Net);
+
 fn recognised(record: &Record) -> Option<Analytic> {
     match FaceSurface::of(record, 0).map(|s| s.exact().clone()) {
         Ok(Exact::Recognised(a)) => Some(a),
@@ -356,15 +362,32 @@ fn recognised(record: &Record) -> Option<Analytic> {
 fn a_nurbs_cylinder_is_reported_as_its_cylinder() {
     all_fixes();
     // radius 5 about the line x = 10, y = 0, from z = 0 to 20
-    let record = nurbs_face([circle_row(10.0, 0.0, 5.0, 5.0, 0.0), circle_row(10.0, 0.0, 5.0, 5.0, 20.0)]);
-    let Some(Analytic::Cylinder { origin, axis, radius }) = recognised(&record) else {
-        panic!("not a cylinder: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+    let record = nurbs_face([
+        circle_row(10.0, 0.0, 5.0, 5.0, 0.0),
+        circle_row(10.0, 0.0, 5.0, 5.0, 20.0),
+    ]);
+    let Some(Analytic::Cylinder {
+        origin,
+        axis,
+        radius,
+    }) = recognised(&record)
+    else {
+        panic!(
+            "not a cylinder: {:?}",
+            FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+        );
     };
     assert!((radius - 5.0).abs() <= 1e-9, "radius {radius}");
-    assert!(axis[0].abs() <= 1e-9 && axis[1].abs() <= 1e-9, "axis {axis:?}");
+    assert!(
+        axis[0].abs() <= 1e-9 && axis[1].abs() <= 1e-9,
+        "axis {axis:?}"
+    );
     assert!((length(axis) - 1.0).abs() <= 1e-9 && (axis[2].abs() - 1.0).abs() <= 1e-9);
     // a point of the axis: on the line x = 10, y = 0
-    assert!((origin[0] - 10.0).abs() <= 1e-9 && origin[1].abs() <= 1e-9, "origin {origin:?}");
+    assert!(
+        (origin[0] - 10.0).abs() <= 1e-9 && origin[1].abs() <= 1e-9,
+        "origin {origin:?}"
+    );
     // the face keeps its own (u, v): the range is the NURBS's, and u = 0, v = 1/2 is (15, 0, 10)
     let s = FaceSurface::of(&record, 0).unwrap();
     assert_eq!(s.domain(), [[0.0, 4.0], [0.0, 1.0]]);
@@ -376,12 +399,29 @@ fn a_nurbs_cylinder_is_reported_as_its_cylinder() {
 fn a_nurbs_cone_is_reported_as_its_cone() {
     all_fixes();
     // radius 5 at z = 0 and 3 at z = 10: the apex is at z = 25, the half-angle atan(0.2)
-    let record = nurbs_face([circle_row(0.0, 0.0, 5.0, 5.0, 0.0), circle_row(0.0, 0.0, 3.0, 3.0, 10.0)]);
-    let Some(Analytic::Cone { apex, axis, half_angle }) = recognised(&record) else {
-        panic!("not a cone: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+    let record = nurbs_face([
+        circle_row(0.0, 0.0, 5.0, 5.0, 0.0),
+        circle_row(0.0, 0.0, 3.0, 3.0, 10.0),
+    ]);
+    let Some(Analytic::Cone {
+        apex,
+        axis,
+        half_angle,
+    }) = recognised(&record)
+    else {
+        panic!(
+            "not a cone: {:?}",
+            FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+        );
     };
-    assert!(apex[0].abs() <= 1e-9 && apex[1].abs() <= 1e-9 && (apex[2] - 25.0).abs() <= 1e-9, "apex {apex:?}");
-    assert!((half_angle - 0.2_f64.atan()).abs() <= 1e-9, "half-angle {half_angle}");
+    assert!(
+        apex[0].abs() <= 1e-9 && apex[1].abs() <= 1e-9 && (apex[2] - 25.0).abs() <= 1e-9,
+        "apex {apex:?}"
+    );
+    assert!(
+        (half_angle - 0.2_f64.atan()).abs() <= 1e-9,
+        "half-angle {half_angle}"
+    );
     // the axis points into the cone, away from the apex: -z
     assert!(length(sub(axis, [0.0, 0.0, -1.0])) <= 1e-9, "axis {axis:?}");
 }
@@ -402,10 +442,15 @@ fn a_nurbs_plane_is_reported_as_its_plane_and_a_freeform_patch_is_not() {
     };
     face.domain = [[0.0, 1.0], [0.0, 1.0]];
     let Some(Analytic::Plane { point, normal }) = recognised(&record) else {
-        panic!("not a plane: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+        panic!(
+            "not a plane: {:?}",
+            FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+        );
     };
     assert!((point[2] - 3.0).abs() <= 1e-9, "point {point:?}");
-    assert!(normal[0].abs() <= 1e-9 && normal[1].abs() <= 1e-9 && (normal[2].abs() - 1.0).abs() <= 1e-9);
+    assert!(
+        normal[0].abs() <= 1e-9 && normal[1].abs() <= 1e-9 && (normal[2].abs() - 1.0).abs() <= 1e-9
+    );
 
     // a doubly curved bicubic patch is no analytic surface
     let bump = |i: usize, j: usize| {
@@ -416,7 +461,9 @@ fn a_nurbs_plane_is_reported_as_its_plane_and_a_freeform_patch_is_not() {
     face.surface = Surface::Spline {
         u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-        points: (0..4).map(|i| (0..4).map(|j| bump(i, j)).collect()).collect(),
+        points: (0..4)
+            .map(|i| (0..4).map(|j| bump(i, j)).collect())
+            .collect(),
     };
     assert_eq!(recognised(&record), None);
     assert_eq!(*FaceSurface::of(&record, 0).unwrap().exact(), Exact::Nurbs);
@@ -425,9 +472,17 @@ fn a_nurbs_plane_is_reported_as_its_plane_and_a_freeform_patch_is_not() {
 #[test]
 fn a_nurbs_that_only_nearly_is_a_cylinder_is_not_reported_as_one() {
     all_fixes();
-    let straight = |rx, ry| nurbs_face([circle_row(0.0, 0.0, rx, ry, 0.0), circle_row(0.0, 0.0, rx, ry, 20.0)]);
+    let straight = |rx, ry| {
+        nurbs_face([
+            circle_row(0.0, 0.0, rx, ry, 0.0),
+            circle_row(0.0, 0.0, rx, ry, 20.0),
+        ])
+    };
     // radii (5, 5): the cylinder; an oval of radii 5 and 5.01 is not
-    assert!(matches!(recognised(&straight(5.0, 5.0)), Some(Analytic::Cylinder { .. })));
+    assert!(matches!(
+        recognised(&straight(5.0, 5.0)),
+        Some(Analytic::Cylinder { .. })
+    ));
     assert_eq!(recognised(&straight(5.0, 5.01)), None);
     // a cylinder with one control point of the top ring 1e-3 off
     let mut record = straight(5.0, 5.0);
@@ -441,10 +496,20 @@ fn a_nurbs_that_only_nearly_is_a_cylinder_is_not_reported_as_one() {
 #[test]
 fn hostile_nurbs_are_never_reported_and_never_panic() {
     all_fixes();
-    let good = || nurbs_face([circle_row(0.0, 0.0, 5.0, 5.0, 0.0), circle_row(0.0, 0.0, 5.0, 5.0, 20.0)]);
-    let edit = |f: &dyn Fn(&mut Vec<f64>, &mut Vec<f64>, &mut Vec<Vec<[f64; 4]>>)| {
+    let good = || {
+        nurbs_face([
+            circle_row(0.0, 0.0, 5.0, 5.0, 0.0),
+            circle_row(0.0, 0.0, 5.0, 5.0, 20.0),
+        ])
+    };
+    let edit = |f: Edit| {
         let mut r = good();
-        if let Surface::RationalSpline { u_knots, v_knots, homogeneous } = &mut r.faces[0].surface {
+        if let Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } = &mut r.faces[0].surface
+        {
             f(u_knots, v_knots, homogeneous);
         }
         r
@@ -463,8 +528,13 @@ fn hostile_nurbs_are_never_reported_and_never_panic() {
         edit(&|_, _, h| h.clear()),
     ];
     for (i, record) in cases.iter().enumerate() {
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceSurface::of(record, 0).map(|s| s.exact().clone())));
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            FaceSurface::of(record, 0).map(|s| s.exact().clone())
+        }));
         let got = got.unwrap_or_else(|_| panic!("case {i} panicked"));
-        assert!(!matches!(got, Ok(Exact::Recognised(_))), "case {i} reported {got:?}");
+        assert!(
+            !matches!(got, Ok(Exact::Recognised(_))),
+            "case {i} reported {got:?}"
+        );
     }
 }
