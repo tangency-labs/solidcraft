@@ -1099,9 +1099,6 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     crate::ui_kit::section(ui, "flange_advanced", "Advanced", false, |ui| {
                         enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
                         enter |= hint_row(ui, "Bend Offset", offset, solidcraft_ui_text::tr_label("none"));
-                        for ((_, label), value) in FLANGE_ENDS.iter().zip(ends.iter_mut()) {
-                            enter |= hint_row(ui, label, value, solidcraft_ui_text::tr_label("none"));
-                        }
                         // The relief beside the bends' ends: the rule's unless set here.
                         choice_row(ui, "Bend Relief Shape", "sm_flange_bend_relief", bend_relief, &FLANGE_BEND_RELIEF_LABELS);
                         // The relief at the corners these flanges make: the rule's unless set here.
@@ -1139,6 +1136,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                                     });
                                 });
                             }
+                        }
+                        for ((_, label), value) in FLANGE_ENDS.iter().zip(ends.iter_mut()) {
+                            enter |= hint_row(ui, label, value, solidcraft_ui_text::tr_label("none"));
                         }
                     });
                     enter |= flange_corner_rows(app, ui, corners, corner_pairs, thickness);
