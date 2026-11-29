@@ -71,6 +71,7 @@ pub mod query;
 pub mod surface;
 pub mod sweep;
 pub mod teeth;
+pub mod threads;
 pub mod weld_symbol;
 
 pub use error::EntityRef;

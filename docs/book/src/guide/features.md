@@ -310,7 +310,8 @@ defaults to countersink.
 
 The **Thread** feature's **Hand** is **Right** (the default), **Left**, or **Both** (a right- and
 a left-handed groove crossing, as on a reversing screw). Scripts use `hand: "left"` (or `"right"`,
-`"both"`) on `solid.thread`; omitted, a thread is right-handed. Tapped holes are right-handed.
+`"both"`) on `solid.thread`; omitted, a thread is right-handed, unless its designation ends in LH
+(`M8x1-LH`). A tapped hole's **Hand** is Right or Left.
 
 **Shaft Spline** (MODEL › CREATE, in the Create menu) is one History feature that cuts a spline into a
 picked round shaft or bore, or, with nothing picked, makes a new splined shaft, a hub or both. Pick

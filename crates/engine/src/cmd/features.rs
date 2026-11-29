@@ -325,7 +325,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is mirrored into it; ignored with sketch points unless single); ",
-            "diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill: ISO metric (a custom metric size: major minus pitch), UNC/UNF, G, Rp, Rc 1/16 to 4, NPT 1/16 to 3; a `diameter` given with it chooses another drill, from the thread's minor diameter to 5% over the tap maker's) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
+            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; from where the hole starts, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane) | to?: [x,y,z] (To Object: drill to that face or point); ",
@@ -334,10 +334,11 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?; ",
-            "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
+            "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
+            "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
-            "thread_class?: the tapped thread's tolerance class, saved for drawings and changing no geometry (ISO metric: 6H, 5H, 7G, or a pitch and minor diameter class such as 5H6H; UNC/UNF: 1B, 2B or 3B; G, Rp, Rc and NPT take none; needs thread);thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
-            "modeled?: bool (needs thread: the tapped thread cut into the wall, the groove between its teeth, as solid.thread's modelled one; default false: listed only); ",
+            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
+            "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited)",
@@ -398,35 +399,25 @@ pub static COMMANDS: &[CommandSpec] = &[
             "single_face_selection?: bool (default false; true requires exactly one entry in faces and keeps single-face replacement when editing); ",
             "shared options apply to every face, automatic size fits each independently; ",
             "cosmetic replies include threads for faces and retain thread as the first; ",
-            "form?: metric|unified|trapezoidal|acme|buttress|buttress_asme|bspp|rp|bspt|npt|custom (default: the one `designation` names, else metric; square is refused: no current standard defines it); ",
-            "designation?: the size, as its standard writes it: metric \"M8\", \"M8x1\", \"M16xPh3P1.5\" (ISO 68-1, ISO 261, ISO 965-1), optionally then an ISO 965-1 tolerance class after a hyphen, \"M8-6g\", \"M8x1-6H\", \"M10x1.25-5g6g\" (e, f, g or h on a shaft, G or H in a hole; kept in the callout, refused on the wrong side, changes no geometry); ",
-            "unified \"1/4-20 UNC-2A\", \"#10-32 UNF\" (ASME B1.1, 60 degrees; <size>-<TPI> UNC|UNF|UNEF|UN, optional -1A/-2A/-3A external or -1B/-2B/-3B internal, class retained; size #0..#12 or fractional/decimal inches, major from size, pitch exactly 25.4/TPI; automatic unified uses nearest catalogued UNC, default automatic remains metric); ",
-            "trapezoidal \"Tr20x4\", \"Tr40x14(P7)\" (ISO 2904, ISO 2903); ",
-            "buttress \"S20x4\", \"S40x14(P7)\" (DIN 513, 3°/30°); ",
-            "acme \"1/2-10 ACME\" (ASME B1.5); ",
-            "buttress_asme \"2.5-8 BUTT\" (ASME B1.9, 7°/45°, basic profile; no size table); ",
-            "custom \"C10x1.5x90\" (not a standard: C<major diameter>x<pitch>x<included angle> in mm and degrees, the ISO 68-1 basic profile at that angle, 20° to 90°; no size table; no chamfered tip); ",
-            "bspp \"G 1/2\" (ISO 228-1, 55° parallel); ",
-            "rp \"Rp 1/2\" (ISO 7-1's parallel internal thread, 55°, an R screws into it; internal only); ",
-            "bspt \"R 1/2\" external, \"Rc 1/2\" internal (ISO 7-1, 55°, taper 1 in 16); ",
-            "npt \"1/2-14 NPT\" (ASME B1.20.1, 60°, taper 1 in 16) — a taper thread starts at a free end (the pipe end or the hole mouth) with its standard diameter there, and an external one runs its standard length unless `length` or `up_to` says otherwise (default: the standard size that fits the face, a shaft its major diameter, a hole its nominal diameter (a 12 mm hole is M12) or else the size whose tap drill it is); ",
+            "series?: the thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Stub Acme\", \"Custom\"); without a designation the face is sized from the series' catalogue sizes (custom lists none: it needs its designation); with one the designation must name a thread of that series (default: the series the designation names, else iso_metric_coarse); ",
+            "class?: the thread's tolerance class: one the thread service gives the thread on the face's side (a shaft's 6g or 2A, a hole's 6H or 2B); a modelled thread is made at the middle of its tolerances, a cosmetic one carries it for drawings; a class the designation writes after the size (\"1/4-20 UNC-2A\", \"M8x1-6g\") is its class too, and the two must agree; a thread the service gives no class takes none; needs designation; ",
+            "designation?: the size, as the thread service reads it, of any series, kept as given: metric \"M8\", \"M8x1\", a custom \"M7x0.9\", \"M16xPh3P1.5\" (lead 3, pitch 1.5), \"M8x1-LH\" (left-handed); Unified \"1/4-20 UNC\", \"1/4-20 UNC-2A\" (with its class), \"#10-32 UNF\", \"0.390-27 UNS\"; Whitworth \"1/4 BSW\" or \"1/4-20 BSW\", \"7/32 BSF\", \"2BA\"; pipe \"G 1/2\", \"R 1/2\" (external taper), \"Rc 1/2\" (internal taper), \"Rp 1/2\" (internal parallel), \"1/2-14 NPT\", \"Pg 9\"; power \"Tr20x4\", \"Tr40x14(P7)\", \"1/2-10 ACME\", \"1/2-10 Stub ACME\", \"S20x4\", \"2.5-8 BUTT\"; the knuckle thread \"Rd 40 x 1/6\" (cosmetic only: its round form is no polygon to cut); a custom thread off the standards' lists, series custom, \"Custom <d>x<P>x<angle>\" in mm and degrees for a V (a symmetric V, ISO 68-1's construction at 20 to 90 degrees), or \"Custom <symbol><d>x<P>\" in mm for Tr (30 degrees, ISO 2904), Acme (29 degrees, ASME B1.5), S (3/30 degree buttress, DIN 513), Butt (7/45 degree buttress) or Square, in any case (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\", \"Custom Acme25.4x5.08\"), no class, its hand and starts this command's — a taper thread starts at a free end (the pipe end or the hole mouth) with its standard diameter there, and an external one runs its standard length unless `length` or `up_to` says otherwise (default: the size of the series that fits the face, from its catalogue sizes: a shaft the size whose major diameter is nearest, a hole the size whose major diameter it is (a 12 mm hole is M12) or else the size whose drill is nearest; a face past the series' largest size takes the sizes its family lists beyond it at their coarsest pitch, ISO 261's for ISO metric (a 100 mm shaft is M100x6, a 150 mm one M150x8, up to M300); a face past every size is refused); ",
             "hand?: right|left|both (default right; both: a right- and a left-handed groove crossing); ",
             "old_auto_size?: bool (an automatic size keeps the rule of designs saved before a hole was sized by its nominal diameter: a 12 mm hole is M14; set on those threads, keeps them as they were when edited); ",
-            "steep_flank?: start|end (buttress only, default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
+            "steep_flank?: start|end (buttress threads only: the series buttress_metric and buttress_inch, and a custom S or Butt profile; default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
             "starts?: 1..8 (lead = starts x pitch: that many grooves, each a turn's starts-th further round; a designation that gives the lead gives the starts); ",
             "ease_out?: expr|standard|short (modelled threads: the inner end, away from where the thread starts, fades out over this length (shorter than a turn too), its section moving out of the material as it turns; standard 2.5 P, short 1.25 P per ISO 3508; it lies past the full-form length, up to a shoulder's clearance; at a free end, inside the face; without it the groove stops square there, ending in its own profile; the start never fades: it runs off its free end, plain or chamfered (`tip`)); ",
-            "tip?: none|start|both (modelled external threads: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches, ISO 4753's chamfered end, the last teeth tapering into the cone; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial from the major diameter, default for a metric thread down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows; other forms give it); ",
+            "tip?: none|start|both (any thread, cosmetic or modelled: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
             "extent?: full|length|up_to (default: length when `length` is given, up_to when `up_to` is, else full: the whole face); ",
             "length?: expr (from where the thread starts: the end it starts at, or `offset` in from it); ",
             "offset?: length expr (default 0: how far in from the end it starts at (`from`) the thread starts, leaving that much of the face plain, a lead-in on a bolt or a plain stretch below a hole's mouth; `length` and `up_to` are measured from there, a length past the face's far end stops there, and the runout stays at the inner end; 0 or more and shorter than the face; not with `tip: start`, whose chamfer needs a free end, and not on a taper pipe thread, whose standard diameter is set at the pipe's end or the hole's mouth); ",
             "up_to?: [x,y,z] (a point, such as on a shoulder face: the thread runs to its place along the axis) | plane name or {origin, normal} (to where the plane crosses the axis); ",
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
-            "modeled?: bool (default false); ",
+            "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
-            "a hole as wide as the thread or wider is narrowed to the thread's minor diameter first, and the reply's warning says so, unless its wall is open along the thread (a cross hole, a cut through the side, a slanted end), which is refused with the drill to use; ",
-            "a shaft thicker than the thread is refused with the size to make it, never turned down",
+            "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
         )),
     CommandSpec::new("solid.shell", "Shell", crate::checked!("solid.shell", shell)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -5232,56 +5223,6 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
     }))
 }
 
-/// The pitches to try for a plain `M<d>` that has no ISO coarse pitch, `None` for anything else.
-fn fine_only_hint(t: &str) -> Option<String> {
-    let diameter = t.trim().strip_prefix(['M', 'm']).and_then(|d| d.trim().parse::<f64>().ok());
-    diameter.and_then(solidcraft_doc::thread_forms::no_coarse_pitch)
-}
-
-/// Largest nominal diameter automatic thread sizing knows (the last ISO coarse size).
-const LARGEST_COARSE: f64 = 56.0;
-
-/// The size the Thread dialog fills in for a cylinder past the coarse table (`M150x4` for a Ø150
-/// shaft), where automatic sizing has none to give. `None` for any other face.
-pub fn large_thread_size(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<String> {
-    beyond_coarse_sizes(st, face)?.2.into_iter().next()
-}
-
-/// The refusal for automatic sizing on a cylinder too big for the coarse table (a Ø75 shaft):
-/// `None` when sizing finds a thread, or the cylinder is not past the table's end (the feature's
-/// own error then explains). It suggests sizes with a pitch to type, scaled to the diameter.
-fn beyond_coarse_range(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<String> {
-    let (dia, kind, sizes) = beyond_coarse_sizes(st, face)?;
-    Some(format!(
-        "a {dia:.2} mm {kind} is beyond the coarse thread range (up to M{LARGEST_COARSE}): type a size with its pitch, e.g. {}",
-        sizes.join(" or ")
-    ))
-}
-
-/// The diameter, kind (`cylinder` or `hole`) and sizes with a pitch for a cylinder past the coarse
-/// table, `None` when sizing finds a thread or the cylinder is not past the table's end.
-fn beyond_coarse_sizes(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<(f64, &'static str, Vec<String>)> {
-    if solidcraft_doc::suggested_thread(st, face).is_ok() {
-        return None;
-    }
-    let cyl = st.bodies.iter().filter_map(|b| solidcraft_doc::kernel::cylinder_face_at(&b.body, face)).min_by(|a, b| {
-        let dist =
-            |c: &solidcraft_doc::kernel::CylinderFace| ((face - c.axis_point - c.axis * (face - c.axis_point).dot(c.axis)).len() - c.radius).abs();
-        dist(a).total_cmp(&dist(b))
-    })?;
-    let dia = cyl.radius * 2.0;
-    if !dia.is_finite() || dia <= LARGEST_COARSE * 0.9 || dia > 1e4 {
-        return None;
-    }
-    // ISO fine pitches for large sizes: the largest up to about a 25th of the diameter, then the
-    // next finer one. A hole's major diameter is about its bore plus one pitch.
-    const PITCHES: [f64; 4] = [4.0, 3.0, 2.0, 1.5];
-    let first = PITCHES.iter().position(|p| *p <= dia / 25.0 + 1e-6).unwrap_or(PITCHES.len() - 1);
-    let sizes: Vec<String> =
-        PITCHES.iter().skip(first).take(2).map(|p| format!("M{}x{p}", if cyl.internal { dia + p } else { dia }.round())).collect();
-    Some((dia, if cyl.internal { "hole" } else { "cylinder" }, sizes))
-}
-
 fn hole(s: &mut Session, p: &Value) -> Result<Value> {
     hole_with(s, p, "solid.hole", None)
 }
@@ -5321,6 +5262,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // The series the tapped thread is of: its key or the catalogue's name for it (blank: left
+    // out). The designation must name a thread of it.
+    let series = match str_(p, "series").map(str::trim).filter(|t| !t.is_empty()) {
+        Some(named) => Some(super::threads::series_named(named).ok_or_else(|| bad(cmd, super::threads::unknown_series(named)))?),
+        None => None,
+    };
+    if series.is_some() && thread.is_none() {
+        return Err(bad(cmd, "`series` needs `thread` (the tapped hole's size)"));
+    }
     let hand = match str_(p, "hand") {
         None | Some("right") => solidcraft_doc::thread_forms::ThreadHand::Right,
         Some("left") => solidcraft_doc::thread_forms::ThreadHand::Left,
@@ -5329,22 +5279,25 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if thread.is_none() && hand != solidcraft_doc::thread_forms::ThreadHand::Right {
         return Err(bad(cmd, "`hand` needs `thread` (a tapped hole)"));
     }
-    if let Some(t) = &thread
-        && solidcraft_doc::parse_tapped_thread(t).is_none()
-    {
-        return Err(bad(
-            cmd,
-            fine_only_hint(t)
-                .or_else(|| solidcraft_doc::untabulated_taper_tap(t))
-                .unwrap_or_else(|| format!("unknown tapped thread `{t}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)")),
-        ));
-    }
-    // The tolerance class the thread's standard gives (#16336): checked here, saved as written.
+    // The tapped thread as the thread service reads it (one with an internal side), of the series
+    // asked for.
+    let tapped = match &thread {
+        Some(t) => {
+            let tapped = super::threads::tapped_thread(t).map_err(|e| bad(cmd, e))?;
+            if let Some(asked) = series {
+                super::threads::check_series(&tapped, asked, t).map_err(|e| bad(cmd, e))?;
+            }
+            Some(tapped)
+        }
+        None => None,
+    };
+    // The tolerance class the thread service gives the thread's internal side (#16336): checked
+    // here, saved as written. The thread names its size alone ([`super::threads::tapped_thread`]).
     let thread_class = str_(p, "thread_class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    match (&thread_class, thread.as_deref().and_then(solidcraft_doc::parse_tapped_thread)) {
+    match (&thread_class, &tapped) {
         (None, _) => {}
         (Some(_), None) => return Err(bad(cmd, "`thread_class` needs `thread` (a tapped hole)")),
-        (Some(class), Some(tapped)) => tapped.check_class(class).map_err(|e| bad(cmd, e))?,
+        (Some(class), Some(tapped)) => tapped.check_tapped_class(class).map_err(|e| bad(cmd, e))?,
     }
     let thread_depth = match p.get("thread_depth") {
         None | Some(Value::Null) => None,
@@ -5452,13 +5405,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
-    // The diameter: given, or a metric-estimate/Unified-table tap drill, or an ISO 273
-    // clearance hole for a bolt size (close, normal or loose fit).
+    // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
+    // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
     if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
     }
-    let diameter = match (expr(p, "diameter"), &thread, str_(p, "clearance")) {
+    let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -5469,20 +5422,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             let d = clearance_diameter(c, &fit).ok_or_else(|| bad(cmd, format!("no clearance hole for `{c}` ({fit} fit): M1.6 to M64")))?;
             Expr::new(format!("{d} mm"))
         }
-        (None, Some(t), None) => {
-            let size = solidcraft_doc::parse_tapped_thread(t).ok_or_else(|| bad(cmd, "thread"))?;
-            Expr::new(format!("{} mm", size.tap_drill))
-        }
+        (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),
         (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
     };
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    // A tapped hole drilled to another size than the tap maker's: from the thread's minor
-    // diameter to 5% over that drill.
-    if let (Some(t), Some(_)) = (&thread, expr(p, "diameter"))
-        && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
-    {
+    // A tapped hole drilled to another size than the thread service's drill: one the thread takes
+    // in the hole's tolerance class, the drills the thread service gives it (the internal thread's
+    // minor diameter: the class's limits of it, else from the basic minor diameter to the drill).
+    if let (Some(tapped), Some(_)) = (&tapped, expr(p, "diameter")) {
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
-        size.check_drill(given).map_err(|e| bad(cmd, e))?;
+        tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }
     let depth = expr(p, "depth");
     if let Some(d) = &depth {
@@ -5608,6 +5557,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             thread_class,
             modeled,
             ease_out,
+            // Never given: a hole made or redefined now sets its modelled thread's wall to the
+            // thread's size. Only the format note keeps an older design's as drilled.
+            face_as_drawn: false,
             to: to.map(FacePick),
             references,
             old_surface_start,
@@ -6283,30 +6235,52 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
             target_bodies.push(body.name.clone().into());
         }
     }
-    use solidcraft_doc::thread_forms::{SteepFlank, ThreadForm, ThreadHand, ThreadTip};
+    use solidcore_record::threads::ThreadProfile;
+    use solidcraft_doc::thread_forms::{SteepFlank, ThreadHand, ThreadItem, ThreadTip};
+    use solidcraft_kernel::threads as kernel_threads;
+    // The designation, kept as given: the thread service reads it, with a class it writes after the
+    // size (`1/4-20 UNC-2A`). The tolerance class may be given as `class` instead.
     let designation = str_(p, "designation").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    // Resolve and store the form at creation or redefinition, including an inferred Unified
-    // designation. Evaluation must not reinterpret an older Thread that saved no form.
-    let form = match str_(p, "form") {
-        Some(f) => ThreadForm::from_name(f).ok_or_else(|| {
-            bad(
-                cmd,
-                format!(
-                    "unknown thread form `{f}` (metric, unified, trapezoidal, acme, buttress, buttress_asme, bspp, rp, bspt, npt, custom or square)"
-                ),
-            )
-        })?,
-        None => designation.as_deref().and_then(ThreadForm::of_designation).unwrap_or_default(),
-    };
-    if let Some(why) = form.refused() {
-        return Err(bad(cmd, why));
+    let class = str_(p, "class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    if class.is_some() && designation.is_none() {
+        return Err(bad(cmd, "`class` needs `designation` (the size it is a class of)"));
     }
+    // `form`, the older name of `series`, is gone: a call names the series itself.
+    if p.get("form").is_some() {
+        return Err(bad(cmd, super::threads::FORM_IS_GONE));
+    }
+    // The series asked for (blank: left out).
+    let asked = match str_(p, "series").map(str::trim).filter(|t| !t.is_empty()) {
+        Some(named) => Some(super::threads::series_named(named).ok_or_else(|| bad(cmd, super::threads::unknown_series(named)))?),
+        None => None,
+    };
     let starts = match p.get("starts") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad(cmd, "`starts` must be a whole number from 1 to 8"))? as u32,
     };
-    if let Some(t) = &designation {
-        form.parse(t, starts).map_err(|e| bad(cmd, e))?;
+    // The thread the designation names, as the thread service reads it, of the series asked for,
+    // and with no other class written in it than `class`.
+    let named = match &designation {
+        Some(t) => {
+            let thread = super::threads::read_thread(t).map_err(|e| bad(cmd, e))?;
+            if let Some(asked) = asked {
+                super::threads::check_series(&thread, asked, t).map_err(|e| bad(cmd, e))?;
+            }
+            if let (Some(given), Some(written)) = (&class, &thread.class)
+                && given != written
+            {
+                return Err(bad(cmd, format!("`{t}` writes class {written}, not {}", brief(given))));
+            }
+            Some(thread)
+        }
+        None => None,
+    };
+    // Stored at creation or redefinition: the designation's series, else the one asked for (its
+    // sizes are those automatic sizing picks from), else ISO metric coarse. The Custom series lists
+    // no sizes: a custom thread is its designation.
+    let series = named.as_ref().map(|t| t.series).or(asked).unwrap_or_else(solidcraft_doc::thread_forms::default_series);
+    if designation.is_none() && series == ThreadItem::Custom {
+        return Err(bad(cmd, solidcraft_doc::thread_forms::CUSTOM_NEEDS_DESIGNATION));
     }
     let hand = match str_(p, "hand") {
         None | Some("right") => ThreadHand::Right,
@@ -6319,8 +6293,15 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some("start") => SteepFlank::Start,
         Some(h) => return Err(bad(cmd, format!("unknown steep_flank `{h}` (start or end)"))),
     };
-    if p.get("steep_flank").is_some() && !matches!(form, ThreadForm::Buttress | ThreadForm::ButtressAsme) {
-        return Err(bad(cmd, "`steep_flank` is for the buttress forms"));
+    // A buttress profile's teeth have a steep flank: the series' profile, as the thread service's
+    // catalogue gives it, or a custom thread's, its designation's (`S`, `Butt`).
+    let profile = match &named {
+        Some(t) if t.series == ThreadItem::Custom => kernel_threads::find(&t.designation).ok().map(|found| found.form.profile),
+        _ => Some(kernel_threads::item(series).profile),
+    };
+    let buttress = profile == Some(ThreadProfile::Buttress);
+    if p.get("steep_flank").is_some() && !buttress {
+        return Err(bad(cmd, "`steep_flank` is for a buttress thread (buttress_metric, buttress_inch, or a custom `S` or `Butt` profile)"));
     }
     let tip = match str_(p, "tip") {
         None | Some("none") => ThreadTip::None,
@@ -6329,9 +6310,6 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => return Err(bad(cmd, "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)")),
         Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start or both)"))),
     };
-    if tip != ThreadTip::None && form == ThreadForm::Custom {
-        return Err(bad(cmd, solidcraft_doc::thread_forms::CUSTOM_TIP));
-    }
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
         let e = expr(p, key);
         if let Some(e) = &e {
@@ -6407,26 +6385,6 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
-    // The coarse metric range bounds only a metric thread with no designation given.
-    if designation.is_none() && form == ThreadForm::Metric {
-        let state = s.model.state();
-        for (index, face) in faces.iter().enumerate() {
-            let scoped;
-            let input = if let Some(body) = target_bodies.get(index) {
-                scoped = {
-                    let mut input = solidcraft_doc::ModelState::default();
-                    input.bodies = state.bodies.iter().filter(|b| b.name == body.as_ref()).cloned().collect();
-                    input
-                };
-                &scoped
-            } else {
-                &*state
-            };
-            if let Some(msg) = beyond_coarse_range(input, *face) {
-                return Err(bad(cmd, msg));
-            }
-        }
-    }
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
@@ -6436,13 +6394,14 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
+        class,
         length,
         offset,
         modeled,
         continuous_flanks,
         from,
         up_to,
-        form,
+        series,
         hand,
         starts,
         ease_out,
@@ -6453,6 +6412,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         steep_flank,
         // Only a thread saved before holes were sized by nominal diameter, edited by `timeline.redefine`.
         old_auto_size: designation_is_none && bool_(p, "old_auto_size").unwrap_or(false),
+        // Never given: a thread made or redefined now sets its face to the thread's size. Only the
+        // format note keeps an older design's modelled thread's face as drawn.
+        face_as_drawn: false,
         additional_faces: additional_faces.iter().copied().map(FacePick).collect(),
         target_bodies,
         single_face_selection,
@@ -6467,7 +6429,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         name: name.to_string(),
         thread: st.threads.iter().find(|t| t.feature == feature).map(ModelThread::from),
         threads: grouped.then_some(threads),
-        // A hole narrowed to the thread's minor diameter says so.
+        // A groove that could not be run down to a shoulder says so.
         warning: v.get("warning").and_then(Value::as_str).map(str::to_string),
         param_warnings: Vec::new(),
     };

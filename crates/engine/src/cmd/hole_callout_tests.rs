@@ -449,7 +449,8 @@ fn a_tapped_hole_takes_every_thread_the_hole_feature_takes() {
     }
     let g = callout(&mut s, "G");
     assert_eq!(g["status"], "resolved", "{g}");
-    assert!(near(&g["callout"]["diameter"], 11.75), "G's tap drill: {g}");
+    // ISO 2306's tap drill for G 1/4 (table 5), the thread library's.
+    assert!(near(&g["callout"]["diameter"], 11.8), "G's tap drill: {g}");
     assert_eq!(lines(&g), ["G 1/4 ↧ 12.00"]);
     assert_eq!(lines(&callout(&mut s, "Rp")), ["Rp 1/4 ↧ 12.00"]);
     // A catalogued size by its designation, however it was typed.

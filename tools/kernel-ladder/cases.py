@@ -575,17 +575,18 @@ case(T5, "014-tapped-1-4-20-unc-through", "a 1/4-20 UNC tapped hole through the 
      {"body_count": 1, "volume_mm3": VB - PI * (0.201 * 25.4 / 2) ** 2 * 20, "faces": 7},
      "ASME B1.1 1/4-20 UNC: D = 0.25 in, P = 1/20 in, basic minor D1 = D - 1.082532 P = 0.1959 in; the tap drill is #7, 0.201 in = 5.1054 mm "
      "(the cutting-tap drill for about 75% thread, Guhring's table in thread_catalog.rs); removed pi 2.5527^2 20; the cosmetic thread adds no geometry: + one cylinder face", base=B1)
-case(T5, "015-tapped-1-4-28-unf-blind", "a 1/4-28 UNF tapped blind hole 10 deep, flat bottom: drilled 5.45 mm, cosmetic thread",
+case(T5, "015-tapped-1-4-28-unf-blind", "a 1/4-28 UNF tapped blind hole 10 deep, flat bottom: drilled 5.4102 mm, cosmetic thread",
      [H(position=top, thread="1/4-28 UNF", depth=10)],
-     {"body_count": 1, "volume_mm3": VB - PI * 2.725 ** 2 * 10, "faces": 8},
-     "ASME B1.1 1/4-28 UNF: D = 0.25 in, P = 1/28 in, basic minor D1 = D - 1.082532 P = 5.368 mm; the tap maker's drill 5.45 mm (Guhring, thread_catalog.rs), "
-     "above D1 as a drill must be; removed pi 2.725^2 10; + wall and floor", base=B1)
-case(T5, "016-tapped-rc-1-2-through", "an Rc 1/2 tapped hole through the stock (ISO 7-1 internal taper): a straight hole at the tap maker's 17.6 mm, cosmetic thread",
+     {"body_count": 1, "volume_mm3": VB - PI * (0.213 * 25.4 / 2) ** 2 * 10, "faces": 8},
+     "ASME B1.1 1/4-28 UNF: D = 0.25 in, P = 1/28 in, basic minor D1 = D - 1.082532 P = 5.368 mm; the federal handbook's drill for about 75% thread, "
+     "#3 = 0.213 in = 5.4102 mm (FED-STD-H28/2B, tables II.A.1 and II.A.2), above D1 as a drill must be; removed pi 2.7051^2 10; + wall and floor", base=B1)
+RC_HALF_DRILL = 20.955 - 2 * 0.640327 * 25.4 / 14 - 13.2 / 16
+case(T5, "016-tapped-rc-1-2-through", "an Rc 1/2 tapped hole through the stock (ISO 7-1 internal taper): a straight hole at the minor diameter where the useful thread ends, 17.806 mm, cosmetic thread",
      [H(position=top, thread="Rc 1/2")],
-     {"body_count": 1, "volume_mm3": VB - PI * 8.8 ** 2 * 20, "faces": 7},
-     "ISO 7-1 Rc 1/2: gauge diameter d = 20.955 at the face, 14 threads per inch, h = 0.640327 P, minor d1 = d - 2h = 18.631 there and 1/16 smaller per mm deeper "
-     "(18.631 - 13.2/16 = 17.806 at the end of the 13.2 mm useful thread); a straight (not reamed) hole takes the tap maker's 17.6 (Yamawa YEU23 p.709, the largest for "
-     "non-full threads): removed pi 8.8^2 20; + one cylinder face", base=B1)
+     {"body_count": 1, "volume_mm3": VB - PI * (RC_HALF_DRILL / 2) ** 2 * 20, "faces": 7},
+     "ISO 7-1 Rc 1/2: gauge diameter d = 20.955 at the face, 14 threads per inch, h = 0.640327 P, minor d1 = d - 2h = 18.631 there and 1/16 smaller per mm deeper; "
+     "a straight (not reamed) hole is drilled to the minor diameter at the end of the 13.2 mm useful thread, 18.631 - 13.2/16 = 17.806, so it cuts the thread nowhere: "
+     "removed pi 8.903^2 20; + one cylinder face", base=B1)
 case(T5, "017-tapped-1-4-npt-through", "a 1/4-18 NPT tapped hole through the stock (ASME B1.20.1): a straight hole at the tap maker's 10.85 mm, cosmetic thread",
      [H(position=top, thread="1/4-18 NPT")],
      {"body_count": 1, "volume_mm3": VB - PI * 5.425 ** 2 * 20, "faces": 7},
@@ -649,11 +650,14 @@ case(T6, "004-external-m10-to-shoulder", "a modelled M10 thread on a d10 shaft r
      "(the old free-end overrun) removes 0.9% more")
 dI, PI_ = 10, 1.5
 g = iso_groove_fraction_int(dI, PI_)
-vg = 20 * 2 * PI * quad(lambda r: r * g(r), 4.25, 5)
-case(T6, "005-internal-m10-through", "a modelled internal M10 thread in a d8.5 (tap drill) hole through a 30x30x20 block",
+r1I = (dI - 1.082532 * PI_) / 2
+vg = 20 * 2 * PI * quad(lambda r: r * g(r), r1I, 5)
+case(T6, "005-internal-m10-through", "a modelled internal M10 thread in a d8.5 (tap drill) hole through a 30x30x20 block: the hole set to the thread's minor diameter, then cut",
      [box([0, 0, 0], 30, 30, 20, body_name="Part"), H(position=[15, 15, 20], diameter=8.5), thr([19.25, 15, 10], designation="M10")],
-     {"body_count": 1, "volume_mm3": 18000 - PI * 4.25 ** 2 * 20 - vg, "tolerance": TOL_T},
-     "ISO 68-1 internal basic profile: groove P/8 wide at the major diameter, growing 2 tan30 per mm inward; the drilled hole r4.25 is above the minor r4.188, so the groove removes 2 pi int_4.25^5 r g(r) dr per mm; screw motion argument as in 001; both ends run out")
+     {"body_count": 1, "volume_mm3": 18000 - PI * r1I ** 2 * 20 - vg, "tolerance": TOL_T},
+     "ISO 68-1 internal basic profile: groove P/8 wide at the major diameter, growing 2 tan30 per mm inward; a modelled thread first sets its face to the thread's size, a hole's "
+     "to the minor diameter D1 = D - 1.082532 P = 8.376 (with no class the basic size), so the drilled r4.25 is narrowed to r4.188 and the groove removes 2 pi int_4.188^5 r g(r) dr "
+     "per mm; screw motion argument as in 001; both ends run out")
 case(T6, "006-external-m10-into-chamfer", "a d10 x 30 cylinder with a 1 mm chamfer on top, then a modelled M10 thread over its cylinder face, running out through the chamfer",
      cylT + [C("solid.chamfer", edges=[[5, 0, 30]], distance=1), thr([5, 0, 15], designation="M10")],
      {"body_count": 1, "volume_mm3": ext_volume(10, 1.5, [(0, 29, lambda z: 5), (29, 30, lambda z: 5 - (z - 29))]), "tolerance": TOL_T},
@@ -725,10 +729,10 @@ INCH = 25.4
 TOL_F = {"rel": 1e-4}
 FMETH = ("groove volume per turn 2 pi int r w(r) dr over the material it cuts (Pappus on the axial section; a screw motion), w(r) = P - flat - depth (tan a + tan b); "
          "six whole turns between free ends, so V = stock - 6 x that. Tolerance 0.01%: SMLib's exact screw sweep. ")
-def shaft_form(name, what, form, desig, d, P, flat, a, b, r3, extra="", **p):
+def shaft_form(name, what, series, desig, d, P, flat, a, b, r3, extra="", **p):
     L = 6 * P
     v = PI * (d / 2) ** 2 * L - 6 * form_turn(P, flat, d / 2, a, b, r3, d / 2)
-    case(T6, name, what, [cyl([0, 0, 0], d / 2, L, body_name="Part"), thr([d / 2, 0, L / 2], form=form, designation=desig, **p)],
+    case(T6, name, what, [cyl([0, 0, 0], d / 2, L, body_name="Part"), thr([d / 2, 0, L / 2], series=series, designation=desig, **p)],
          {"body_count": 1, "volume_mm3": v, "tolerance": TOL_F}, FMETH + extra)
 t15, t145 = math.tan(math.radians(15)), math.tan(math.radians(14.5))
 shaft_form("011-external-tr20x4", "a modelled trapezoidal Tr20x4 thread (ISO 2904) on a d20 shaft, six turns", "trapezoidal", "Tr20x4", 20, 4,
@@ -738,14 +742,15 @@ shaft_form("012-external-acme-3-4-6", "a modelled 3/4-6 ACME thread (ASME B1.5, 
            INCH / 12 * (1 - t145), 14.5, 14.5, 0.375 * INCH - INCH / 12 - 0.010 * INCH,
            "ASME B1.5: 29 deg, h = P/2, crest flat 0.3707 P, external minor d - P - 0.020 in (10 threads per inch or coarser)")
 t3 = math.tan(math.radians(3)) + math.tan(math.radians(30))
-shaft_form("013-external-s20x4", "a modelled metric buttress S20x4 thread (DIN 513, 3/30 deg) on a d20 shaft, six turns", "buttress", "S20x4", 20, 4,
+shaft_form("013-external-s20x4", "a modelled metric buttress S20x4 thread (DIN 513, 3/30 deg) on a d20 shaft, six turns", "buttress_metric", "S20x4", 20, 4,
            (4 - 3 * t3) / 2, 3, 30, 10 - 0.86777 * 4,
            "DIN 513-1: 3 deg load flank, 30 deg clearance flank, H1 = 0.75 P, flats (P - 0.75 P (tan3 + tan30))/2 = 0.26384 P, external minor d3 = d - 2 x 0.86777 P = 13.058 (IS 4696-3 table)")
 t7 = math.tan(math.radians(7)) + 1
 P8 = INCH / 8
-shaft_form("014-external-buttress-asme-1.5-8", "a modelled 1.5-8 buttress thread (ASME B1.9 basic profile, 7/45 deg) on a 1.5 in shaft, six turns", "buttress_asme", "1.5-8 BUTT",
-           1.5 * INCH, P8, (P8 - 0.6 * P8 * t7) / 2, 7, 45, 0.75 * INCH - 0.6 * P8,
-           "ASME B1.9 basic profile: 7 deg load flank, 45 deg clearance flank, h = 0.6 P, flats (P - 0.6 P (tan7 + tan45))/2 = 0.16316 P; the root radius and allowances are not modelled")
+shaft_form("014-external-buttress-asme-1.5-8", "a modelled 1.5-8 buttress thread (ASME B1.9 form, 7/45 deg) on a 1.5 in shaft, six turns", "buttress_inch", "1.5-8 BUTT",
+           1.5 * INCH, P8, (P8 - 0.6 * P8 * t7) / 2, 7, 45, 0.75 * INCH - 0.66271 * P8,
+           "ASME B1.9 form (FED-STD-H28 figure XIV.1): 7 deg load flank, 45 deg clearance flank, crest flat F = (P - 0.6 P (tan7 + tan45))/2 = 0.16316 P, "
+           "the external thread cut to its own root, hs = 0.66271 P (minor Ks = D - 1.32542 P), as 013's d3; the root radius and allowances are not modelled")
 dT, PT = 20, 4
 vnut = 6 * form_turn(PT, 2 * (1 - t15), (dT - PT) / 2, 15, 15, (dT - PT) / 2, dT / 2 + 0.25, internal=True)
 case(T6, "015-internal-tr20x4-nut", "a modelled internal Tr20x4 thread in a d16 (D1 = d - P) bore through a 40x40x24 block",
@@ -800,7 +805,7 @@ t275 = math.tan(math.radians(27.5))
 G12 = 20.955
 PIPE = ("the space between the teeth is a groove of straight flanks, its tooth (H - h) tan(half angle) wide at the crest and its groove as wide at the root (the truncations "
         "split equally); the standard's crest and root rounds are flats here. ")
-shaft_form("020-external-g-1-2", "a modelled G 1/2 parallel pipe thread (ISO 228-1, 55 deg) on a d20.955 shaft, six turns", "bspp", "G 1/2", G12, P14,
+shaft_form("020-external-g-1-2", "a modelled G 1/2 parallel pipe thread (ISO 228-1, 55 deg) on a d20.955 shaft, six turns", "bspp_g", "G 1/2", G12, P14,
            (H_PAR - H55) * t275, 27.5, 27.5, G12 / 2 - H55,
            PIPE + "ISO 228-1 G 1/2: d = 20.955, 14 threads per inch, H = 0.960491 P, h = 0.640327 P, so the crest flat (H - h) tan27.5 = 0.16667 P and the minor d1 = d - 2h = 18.631")
 r1rp = G12 / 2 - H55
@@ -909,14 +914,23 @@ case(T6, "028-external-tr20x4-chamfer-30-deg-2.5-deep", "011's modelled Tr20x4 t
      "V = 2 pi int int r m(r) dr dz over the stock's section, m = 1 - w(r)/P the tooth's share of a pitch (1 below the root r 7.75). Both ends are free: the chamfer, "
      "axisymmetric and cut after the groove, lowers the stock's radius to 7.5 + y tan30 at y mm from each end (the cone at 30 deg to the axis through d_f = d - 2 x 2.5 = 15, "
      "below the root, so a whole ring is left on the end), reaching the major 4.330 mm in")
-case(T6, "029-external-tr20x4-chamfer-needs-depth", "011's Tr20x4 thread with a chamfered tip and no depth: refused, ISO 4753 is for metric threads",
-     trS + [thr([10, 0, 12], designation="Tr20x4", tip="both")], {"outcome": "refused", "refusal": "ISO 4753's chamfered end is for ISO metric threads"},
-     "ISO 4753's chamfered end (d_f at most the external minor diameter, ISO 724's d3) is defined for ISO metric threads only: a trapezoidal thread has no standard chamfer depth, "
-     "so without `chamfer_depth` there is no right answer and the thread must be refused, naming the depth to give", source="invariants")
-case(T6, "030-square-thread-refused", "a square thread on a d10 x 30 cylinder: refused, no current standard defines one",
-     cylT + [thr([5, 0, 15], form="square")], {"outcome": "refused", "refusal": "no current standard defines a square thread"},
-     "ISO, ASME and DIN define no square thread (Machinery's Handbook gives only historical proportions), so no dimension of it can be taken from a standard: the right answer "
-     "is a refusal pointing to trapezoidal (ISO 2904) or acme (ASME B1.5)", source="invariants")
+# No standard gives a trapezoidal thread's chamfer depth: with none given, the chamfer goes as far
+# past the root, in proportion to the thread's depth, as ISO 4753's does on an ISO metric shaft.
+cD = 2.25 * 1.226869 / 1.082532
+case(T6, "029-external-tr20x4-chamfer-needs-depth", "011's modelled Tr20x4 thread with chamfered ends and no depth given: the default 45 deg cone, its depth in proportion to the thread's",
+     trS + [thr([10, 0, 12], designation="Tr20x4", tip="both")],
+     {"body_count": 1, "volume_mm3": tr_volume([(0, cD, lambda z: 10 - cD + z), (cD, 24 - cD, lambda z: 10.0), (24 - cD, 24, lambda z: 10 - cD + (24 - z))]),
+      "tolerance": TOL_F},
+     "ISO 2904 Tr20x4 (011): crest flat 0.366 P, minor d3 = 15.5, so the thread is h3 = H1 + ac = 2.25 deep. ISO 4753 gives the chamfer depth of an ISO metric shaft only, "
+     "down to ISO 724's root d3 = d - 1.226869 P, past the basic root d1 = d - 1.082532 P; with no depth given, any other thread's chamfer goes as far past its root in "
+     "proportion to its depth: 2.25 x 1.226869 / 1.082532 = %.6f, so d_f = d - 2 x that = %.6f, below the root, and a whole ring is left on the end. As 028: "
+     "V = 2 pi int int r m(r) dr dz over the stock's section, m = 1 - w(r)/P the tooth's share of a pitch (1 below the root r 7.75); both ends are free, and the chamfer "
+     "is axisymmetric, so whether it is cut before or after the groove it only lowers the stock's radius, to d_f/2 + y at y mm from each end (the default 45 deg to "
+     "the axis), reaching the major %.6f mm in" % (cD, 20 - 2 * cD, cD))
+case(T6, "030-square-thread-refused", "a square thread on a d10 x 30 cylinder: refused, the thread service lists no square size that small",
+     cylT + [thr([5, 0, 15], series="square")], {"outcome": "refused", "refusal": "no Square thread fits a 10.00 mm shaft"},
+     "ISO, ASME and DIN define no square thread; the thread service lists one encyclopedia table's sizes, 22 to 100 mm (en.wikipedia.org, \"Square thread form\"), "
+     "so a d10 shaft takes none of them: the right answer is a refusal saying none fits", source="invariants")
 
 # ---------------------------------------------------------------- 07 fillets
 F = lambda edges, r, **p: C("solid.fillet", edges=edges, radius=r, **p)

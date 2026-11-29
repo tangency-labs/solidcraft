@@ -22,7 +22,7 @@
 //! | `ignored`, `ignore_status` (crate) | a call whose `SmStatus` upstream ignores    |
 //! | `native_failure` (crate)  | a call whose failing `SmStatus` upstream handles (internal errors propagate) |
 //! | `?` operator                | `SER(...)` / `NER(...)` (return on error)        |
-//! | [`SolidError::Failed`], [`Failure`], [`Reason`] | none: a failure in solidcore's own terms (#2615) |
+//! | [`SolidError::Failed`], [`SolidError::new`], [`Failure`], [`Reason`] | none: a failure in solidcore's own terms (#2615) |
 //! | [`ErrorKind`], [`SolidError::kind`] | none: solidcore's stable error codes (#2615) |
 //! | [`offset::OffsetFailure`]   | none: the offset subsystem's refusals (#2615)    |
 //! | [`boolean::BooleanFailure`] | none: the Boolean operation's failures           |
@@ -30,6 +30,7 @@
 //! | [`defeature::DefeatureFailure`] | none: why a defeature keeps a feature (#3218) |
 //! | [`sweep::SweepFailure`]     | none: why a sweep or loft refuses, and the sweep routines' failures |
 //! | [`teeth::TeethFailure`], [`teeth::Why`], [`teeth::PlanRefusal`], [`teeth::ProfileWhy`], [`teeth::SplineQuantity`], [`teeth::RequiredUnit`] | none: why numbers give no teeth, and the shaft-spline planner's refusals with the number each is about |
+//! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`query::QueryFailure`]     | none: the query routines' failures               |
 //! | [`topology::TopologyFailure`] | none: the topology routines' failures          |
@@ -114,6 +115,7 @@ mod stage_sites;
 pub mod surface;
 pub mod sweep;
 pub mod teeth;
+pub mod threads;
 pub mod topology;
 
 use crate::math::Point3;
@@ -1117,6 +1119,8 @@ pub enum Reason {
     Fill(fill::FillFailure),
     /// A tooth outline, fit or shaft-spline plan refused (`crate::teeth`).
     Teeth(teeth::TeethFailure),
+    /// A screw thread, its size, class or tap drill refused (`crate::threads`).
+    Threads(threads::ThreadFailure),
     /// A blend certificate's feet box runs past a support's net in a direction the
     /// support's kind does not continue (not upstream, tangency-labs/solidcraft#14284):
     /// support `support` (0 or 1) over the leader's piece `s`, the box `uv` against the net's
@@ -1165,6 +1169,7 @@ impl Reason {
             | Self::Topology(_)
             | Self::Surface(_)
             | Self::Teeth(_)
+            | Self::Threads(_)
             | Self::FootPastDomainEnd { .. }
             | Self::EdgeOffItsFaces { .. } => None,
             Self::Blend(b) => b.entity(),
@@ -1197,6 +1202,7 @@ impl Reason {
             Self::Blend(b) => b.comparison_status(),
             Self::Fill(w) => w.comparison_status(),
             Self::Teeth(t) => t.comparison_status(),
+            Self::Threads(t) => t.comparison_status(),
         }
     }
 
@@ -1224,6 +1230,7 @@ impl Reason {
             Self::Blend(b) => b.class(),
             Self::Fill(w) => w.kind(),
             Self::Teeth(t) => t.kind(),
+            Self::Threads(t) => t.kind(),
         }
     }
 }
@@ -1257,6 +1264,7 @@ impl core::fmt::Display for Reason {
             Self::Blend(b) => b.fmt(f),
             Self::Fill(w) => w.fmt(f),
             Self::Teeth(t) => t.fmt(f),
+            Self::Threads(t) => t.fmt(f),
             Self::FootPastDomainEnd {
                 support,
                 s,
@@ -1370,6 +1378,12 @@ impl From<blend::BlendFailure> for Reason {
 impl From<teeth::TeethFailure> for Reason {
     fn from(t: teeth::TeethFailure) -> Self {
         Self::Teeth(t)
+    }
+}
+
+impl From<threads::ThreadFailure> for Reason {
+    fn from(t: threads::ThreadFailure) -> Self {
+        Self::Threads(t)
     }
 }
 
@@ -1762,6 +1776,15 @@ fn fmt_size(size: Option<f64>) -> String {
 }
 
 impl SolidError {
+    /// [`SolidError::Failed`] of `operation` for `reason`: the reason's entity and status, an
+    /// empty site, no fit and no cause, built at the caller ([`Failure::origin`]). Shorthand
+    /// for [`Failure::new`] followed by [`Failure::into_error`].
+    #[must_use]
+    #[track_caller]
+    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
+        Failure::new(operation, reason).into_error()
+    }
+
     /// [`SolidError::Upstream`] with code [`SM_ERR`] and no entity (upstream
     /// `return SE(SM_ERR)`).
     #[must_use]

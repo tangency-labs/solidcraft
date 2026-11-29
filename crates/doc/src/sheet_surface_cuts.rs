@@ -1393,7 +1393,8 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 | FeatureKind::Rest { .. }
                 | FeatureKind::BodyTransfer { .. }
                 | FeatureKind::SplitFace { .. }
-                | FeatureKind::Thread { modeled: false, .. }
+                // (a cosmetic thread only marks faces, unless it chamfers its ends)
+                | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
         )
     {
         return Ok(Vec::new());

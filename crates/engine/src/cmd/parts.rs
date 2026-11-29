@@ -14,7 +14,9 @@
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
+use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_, vec3};
@@ -99,24 +101,6 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("hex_nut_inch", "Hex nut (inch)", "ASME B18.2.2"),
     ("washer_sae", "Plain washer, SAE (narrow)", "ANSI B18.22.1 Type A"),
     ("washer_uss", "Plain washer, USS (wide)", "ANSI B18.22.1 Type A"),
-];
-
-/// ISO metric coarse: (size, d, pitch).
-const METRIC: [(&str, f64, f64); 14] = [
-    ("M2", 2.0, 0.4),
-    ("M2.5", 2.5, 0.45),
-    ("M3", 3.0, 0.5),
-    ("M4", 4.0, 0.7),
-    ("M5", 5.0, 0.8),
-    ("M6", 6.0, 1.0),
-    ("M8", 8.0, 1.25),
-    ("M10", 10.0, 1.5),
-    ("M12", 12.0, 1.75),
-    ("M14", 14.0, 2.0),
-    ("M16", 16.0, 2.0),
-    ("M20", 20.0, 2.5),
-    ("M24", 24.0, 3.0),
-    ("M30", 30.0, 3.5),
 ];
 
 /// ISO 4762: (size, head diameter dk, head height k, socket s, socket depth t).
@@ -283,108 +267,110 @@ const BEARINGS: [(&str, f64, f64, f64); 13] = [
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
-/// thread of GOST 24705: (size, d, pitch, width across flats S, bolt head height k, nut height m).
-/// The two standards share S; the bolts start at M6, so the smaller sizes have no k. M3.5, M14,
-/// M18, M22 and M27 are the sizes both standards put in brackets (not recommended).
+/// thread of GOST 24705 (ISO 261's coarse pitches: the thread is the thread service's ISO metric
+/// coarse size of the same name, [`metric`]): (size, width across flats S, bolt head height k, nut
+/// height m). The two standards share S; the bolts start at M6, so the smaller sizes have no k.
+/// M3.5, M14, M18, M22 and M27 are the sizes both standards put in brackets (not recommended).
 ///
 /// S is the main table's. Each standard's appendix 2 also allows the widths older hardware has:
 /// 17, 19, 22 and 32 for M10, M12, M14 and M22. Those are not built here.
-const GOST_HEX: &[(&str, f64, f64, f64, Option<f64>, f64)] = &[
-    ("M1.6", 1.6, 0.35, 3.2, None, 1.3),
-    ("M2", 2.0, 0.4, 4.0, None, 1.6),
-    ("M2.5", 2.5, 0.45, 5.0, None, 2.0),
-    ("M3", 3.0, 0.5, 5.5, None, 2.4),
-    ("M3.5", 3.5, 0.6, 6.0, None, 2.8),
-    ("M4", 4.0, 0.7, 7.0, None, 3.2),
-    ("M5", 5.0, 0.8, 8.0, None, 4.7),
-    ("M6", 6.0, 1.0, 10.0, Some(4.0), 5.2),
-    ("M8", 8.0, 1.25, 13.0, Some(5.3), 6.8),
-    ("M10", 10.0, 1.5, 16.0, Some(6.4), 8.4),
-    ("M12", 12.0, 1.75, 18.0, Some(7.5), 10.8),
-    ("M14", 14.0, 2.0, 21.0, Some(8.8), 12.8),
-    ("M16", 16.0, 2.0, 24.0, Some(10.0), 14.8),
-    ("M18", 18.0, 2.5, 27.0, Some(12.0), 16.4),
-    ("M20", 20.0, 2.5, 30.0, Some(12.5), 18.0),
-    ("M22", 22.0, 2.5, 34.0, Some(14.0), 19.8),
-    ("M24", 24.0, 3.0, 36.0, Some(15.0), 21.5),
-    ("M27", 27.0, 3.0, 41.0, Some(17.0), 23.6),
-    ("M30", 30.0, 3.5, 46.0, Some(18.7), 25.6),
-    ("M36", 36.0, 4.0, 55.0, Some(22.5), 31.0),
-    ("M42", 42.0, 4.5, 65.0, Some(26.0), 34.0),
-    ("M48", 48.0, 5.0, 75.0, Some(30.0), 38.0),
+const GOST_HEX: &[(&str, f64, Option<f64>, f64)] = &[
+    ("M1.6", 3.2, None, 1.3),
+    ("M2", 4.0, None, 1.6),
+    ("M2.5", 5.0, None, 2.0),
+    ("M3", 5.5, None, 2.4),
+    ("M3.5", 6.0, None, 2.8),
+    ("M4", 7.0, None, 3.2),
+    ("M5", 8.0, None, 4.7),
+    ("M6", 10.0, Some(4.0), 5.2),
+    ("M8", 13.0, Some(5.3), 6.8),
+    ("M10", 16.0, Some(6.4), 8.4),
+    ("M12", 18.0, Some(7.5), 10.8),
+    ("M14", 21.0, Some(8.8), 12.8),
+    ("M16", 24.0, Some(10.0), 14.8),
+    ("M18", 27.0, Some(12.0), 16.4),
+    ("M20", 30.0, Some(12.5), 18.0),
+    ("M22", 34.0, Some(14.0), 19.8),
+    ("M24", 36.0, Some(15.0), 21.5),
+    ("M27", 41.0, Some(17.0), 23.6),
+    ("M30", 46.0, Some(18.7), 25.6),
+    ("M36", 55.0, Some(22.5), 31.0),
+    ("M42", 65.0, Some(26.0), 34.0),
+    ("M48", 75.0, Some(30.0), 38.0),
 ];
 
-/// GOST 5916-70 thin hex nuts, product grade B: (size, d, pitch, width across flats S, height m).
-/// M1, M1.4, M3.5, M14, M18, M22 and M27 are the sizes the standard puts in brackets. S is the
-/// main table's, as for the nuts above.
-const GOST_THIN_NUT: &[(&str, f64, f64, f64, f64)] = &[
-    ("M1", 1.0, 0.25, 3.2, 0.8),
-    ("M1.4", 1.4, 0.3, 3.2, 0.8),
-    ("M1.6", 1.6, 0.35, 3.2, 1.0),
-    ("M2", 2.0, 0.4, 4.0, 1.2),
-    ("M2.5", 2.5, 0.45, 5.0, 1.6),
-    ("M3", 3.0, 0.5, 5.5, 1.8),
-    ("M3.5", 3.5, 0.6, 6.0, 2.0),
-    ("M4", 4.0, 0.7, 7.0, 2.2),
-    ("M5", 5.0, 0.8, 8.0, 2.7),
-    ("M6", 6.0, 1.0, 10.0, 3.2),
-    ("M8", 8.0, 1.25, 13.0, 4.0),
-    ("M10", 10.0, 1.5, 16.0, 5.0),
-    ("M12", 12.0, 1.75, 18.0, 6.0),
-    ("M14", 14.0, 2.0, 21.0, 7.0),
-    ("M16", 16.0, 2.0, 24.0, 8.0),
-    ("M18", 18.0, 2.5, 27.0, 9.0),
-    ("M20", 20.0, 2.5, 30.0, 10.0),
-    ("M22", 22.0, 2.5, 34.0, 11.0),
-    ("M24", 24.0, 3.0, 36.0, 12.0),
-    ("M27", 27.0, 3.0, 41.0, 13.5),
-    ("M30", 30.0, 3.5, 46.0, 15.0),
-    ("M36", 36.0, 4.0, 55.0, 18.0),
-    ("M42", 42.0, 4.5, 65.0, 21.0),
-    ("M48", 48.0, 5.0, 75.0, 24.0),
+/// GOST 5916-70 thin hex nuts, product grade B, with the coarse thread of GOST 24705 ([`metric`]):
+/// (size, width across flats S, height m). M1, M1.4, M3.5, M14, M18, M22 and M27 are the sizes the
+/// standard puts in brackets. S is the main table's, as for the nuts above.
+const GOST_THIN_NUT: &[(&str, f64, f64)] = &[
+    ("M1", 3.2, 0.8),
+    ("M1.4", 3.2, 0.8),
+    ("M1.6", 3.2, 1.0),
+    ("M2", 4.0, 1.2),
+    ("M2.5", 5.0, 1.6),
+    ("M3", 5.5, 1.8),
+    ("M3.5", 6.0, 2.0),
+    ("M4", 7.0, 2.2),
+    ("M5", 8.0, 2.7),
+    ("M6", 10.0, 3.2),
+    ("M8", 13.0, 4.0),
+    ("M10", 16.0, 5.0),
+    ("M12", 18.0, 6.0),
+    ("M14", 21.0, 7.0),
+    ("M16", 24.0, 8.0),
+    ("M18", 27.0, 9.0),
+    ("M20", 30.0, 10.0),
+    ("M22", 34.0, 11.0),
+    ("M24", 36.0, 12.0),
+    ("M27", 41.0, 13.5),
+    ("M30", 46.0, 15.0),
+    ("M36", 55.0, 18.0),
+    ("M42", 65.0, 21.0),
+    ("M48", 75.0, 24.0),
 ];
 
-/// GOST 11738-84 socket head cap screws, product grade A: (size, d, pitch, head diameter D, head
-/// height k, socket S, socket depth t, the last being the standard's minimum). The standard gives
-/// no pitch of its own: the thread is GOST 24705's, here with the coarse pitch. M14, M18, M22,
+/// GOST 11738-84 socket head cap screws, product grade A: (size, head diameter D, head height k,
+/// socket S, socket depth t, the last being the standard's minimum). The standard gives no pitch
+/// of its own: the thread is GOST 24705's, here with the coarse pitch ([`metric`]). M14, M18, M22,
 /// M27 and M33 are the sizes it puts in brackets.
-const GOST_SHCS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
-    ("M3", 3.0, 0.5, 5.5, 3.0, 2.5, 1.3),
-    ("M4", 4.0, 0.7, 7.0, 4.0, 3.0, 2.0),
-    ("M5", 5.0, 0.8, 8.5, 5.0, 4.0, 2.5),
-    ("M6", 6.0, 1.0, 10.0, 6.0, 5.0, 3.0),
-    ("M8", 8.0, 1.25, 13.0, 8.0, 6.0, 4.0),
-    ("M10", 10.0, 1.5, 16.0, 10.0, 8.0, 5.0),
-    ("M12", 12.0, 1.75, 18.0, 12.0, 10.0, 6.0),
-    ("M14", 14.0, 2.0, 21.0, 14.0, 12.0, 7.0),
-    ("M16", 16.0, 2.0, 24.0, 16.0, 14.0, 8.0),
-    ("M18", 18.0, 2.5, 27.0, 18.0, 14.0, 9.0),
-    ("M20", 20.0, 2.5, 30.0, 20.0, 17.0, 10.0),
-    ("M22", 22.0, 2.5, 33.0, 22.0, 17.0, 11.0),
-    ("M24", 24.0, 3.0, 36.0, 24.0, 19.0, 12.0),
-    ("M27", 27.0, 3.0, 40.0, 27.0, 19.0, 13.5),
-    ("M30", 30.0, 3.5, 45.0, 30.0, 22.0, 15.5),
-    ("M33", 33.0, 3.5, 50.0, 33.0, 24.0, 17.5),
-    ("M36", 36.0, 4.0, 54.0, 36.0, 27.0, 19.0),
+const GOST_SHCS: &[(&str, f64, f64, f64, f64)] = &[
+    ("M3", 5.5, 3.0, 2.5, 1.3),
+    ("M4", 7.0, 4.0, 3.0, 2.0),
+    ("M5", 8.5, 5.0, 4.0, 2.5),
+    ("M6", 10.0, 6.0, 5.0, 3.0),
+    ("M8", 13.0, 8.0, 6.0, 4.0),
+    ("M10", 16.0, 10.0, 8.0, 5.0),
+    ("M12", 18.0, 12.0, 10.0, 6.0),
+    ("M14", 21.0, 14.0, 12.0, 7.0),
+    ("M16", 24.0, 16.0, 14.0, 8.0),
+    ("M18", 27.0, 18.0, 14.0, 9.0),
+    ("M20", 30.0, 20.0, 17.0, 10.0),
+    ("M22", 33.0, 22.0, 17.0, 11.0),
+    ("M24", 36.0, 24.0, 19.0, 12.0),
+    ("M27", 40.0, 27.0, 19.0, 13.5),
+    ("M30", 45.0, 30.0, 22.0, 15.5),
+    ("M33", 50.0, 33.0, 24.0, 17.5),
+    ("M36", 54.0, 36.0, 27.0, 19.0),
 ];
 
-/// GOST 11074-93 hex socket set screws with a flat point: (size, d, pitch, socket S, socket
-/// depth t). t is the standard's minimum key engagement for the shorter screws of each size (the
-/// longer ones have a deeper socket), as in the ISO 4026 table above.
-const GOST_SET_SCREW: &[(&str, f64, f64, f64, f64)] = &[
-    ("M1.6", 1.6, 0.35, 0.7, 0.7),
-    ("M2", 2.0, 0.4, 0.9, 0.8),
-    ("M2.5", 2.5, 0.45, 1.3, 1.2),
-    ("M3", 3.0, 0.5, 1.5, 1.2),
-    ("M4", 4.0, 0.7, 2.0, 1.5),
-    ("M5", 5.0, 0.8, 2.5, 2.0),
-    ("M6", 6.0, 1.0, 3.0, 2.0),
-    ("M8", 8.0, 1.25, 4.0, 3.0),
-    ("M10", 10.0, 1.5, 5.0, 4.0),
-    ("M12", 12.0, 1.75, 6.0, 4.8),
-    ("M16", 16.0, 2.0, 8.0, 6.4),
-    ("M20", 20.0, 2.5, 10.0, 8.0),
-    ("M24", 24.0, 3.0, 12.0, 10.0),
+/// GOST 11074-93 hex socket set screws with a flat point, with the coarse thread of GOST 24705
+/// ([`metric`]): (size, socket S, socket depth t). t is the standard's minimum key engagement for
+/// the shorter screws of each size (the longer ones have a deeper socket), as in the ISO 4026
+/// table above.
+const GOST_SET_SCREW: &[(&str, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7),
+    ("M2", 0.9, 0.8),
+    ("M2.5", 1.3, 1.2),
+    ("M3", 1.5, 1.2),
+    ("M4", 2.0, 1.5),
+    ("M5", 2.5, 2.0),
+    ("M6", 3.0, 2.0),
+    ("M8", 4.0, 3.0),
+    ("M10", 5.0, 4.0),
+    ("M12", 6.0, 4.8),
+    ("M16", 8.0, 6.4),
+    ("M20", 10.0, 8.0),
+    ("M24", 12.0, 10.0),
 ];
 
 /// GOST 11371-78 plain washers, version 1 (no chamfer), product grade A: (size, the thread
@@ -486,7 +472,9 @@ const LENGTHS: [f64; 23] =
 const INCH: f64 = 25.4;
 
 /// ASME B18.2.1 hex cap screw, in inches: (nominal size, width across flats F, head height H).
-/// 9/16 is left out until the thread catalogue has its UNC and UNF threads.
+/// 9/16 is not tabled here: the inch parts keep the nine sizes they had, so the UNC and UNF series'
+/// 9/16-12 UNC and 9/16-18 UNF are refused as parts. Each row's threads are those series' sizes of
+/// its nominal size ([`unified_threads`]).
 const INCH_HEX_CAP: [(&str, f64, f64); 9] = [
     ("1/4", 0.4375, 0.156),
     ("5/16", 0.5, 0.203),
@@ -554,19 +542,57 @@ fn is_inch(family: &str) -> bool {
     matches!(family, "hex_cap_screw_inch" | "hex_nut_inch" | "washer_sae" | "washer_uss")
 }
 
-/// A unified inch thread from the catalogue (`1/2-13 UNC`): its nominal size (`1/2`), and its
-/// major diameter and pitch (mm).
-fn unified(size: &str) -> Option<(String, f64, f64)> {
-    use solidcraft_doc::TappedThreadFamily::{Unc, Unf};
-    let t = solidcraft_doc::parse_tapped_thread(size).filter(|t| matches!(t.family, Unc | Unf))?;
-    let nominal = t.designation.split('-').next()?.to_string();
-    Some((nominal, t.major_diameter, t.pitch))
+/// A thread's major diameter and pitch (mm), as the document crate reads its designation through
+/// the thread service.
+fn thread_numbers(designation: &str) -> Option<(f64, f64)> {
+    let t = thread_forms::read_thread(designation).ok()?;
+    (t.major_diameter.is_finite() && t.pitch.is_finite() && t.major_diameter > 0.0 && t.pitch > 0.0).then_some((t.major_diameter, t.pitch))
 }
 
-/// The catalogue's threads for a nominal inch size, UNC before UNF.
-fn unified_sizes(nominal: &str) -> Vec<solidcraft_doc::TappedThread> {
-    use solidcraft_doc::TappedThreadFamily::{Unc, Unf};
-    [Unc, Unf].into_iter().flat_map(solidcraft_doc::tapped_thread_sizes).filter(|t| t.designation.split('-').next() == Some(nominal)).collect()
+/// A unified inch thread of the UNC or UNF series as the thread service lists their sizes
+/// (`1/2-13 UNC`, in any spelling the service reads): its nominal size as its standard writes it
+/// (`1/2`), and its major diameter and pitch (mm), the service's. The inch parts' tables are for
+/// those two series: a size of another (UNEF, UN, UNS), one the series do not list, one written
+/// with a class or a hand (a part's size names the size alone) or a callout whose symbol names
+/// another series than its size's (`1/2-20 UNC`, which the service refuses) is refused, and a size
+/// their tables have no row for is refused there.
+fn unified(size: &str) -> Option<(String, f64, f64)> {
+    let t = kernel_threads::find(size.trim()).ok()?;
+    if !matches!(t.item, ThreadItem::Unc | ThreadItem::Unf)
+        || t.class.is_some()
+        || t.left_hand
+        || !kernel_threads::designations(t.item).contains(&t.designation)
+    {
+        return None;
+    }
+    let (d, p) = (t.dimensions_mm.major, t.dimensions_mm.pitch);
+    (d.is_finite() && p.is_finite() && d > 0.0 && p > 0.0).then_some((t.nominal, d, p))
+}
+
+/// A UNC or UNF thread of the thread service's lists ([`unified_threads`]): its designation, its
+/// nominal size as its standard writes it (`1/2`, the service's), and its major diameter and
+/// pitch (mm).
+type UnifiedThread = (String, String, f64, f64);
+
+/// The UNC and UNF threads the thread service lists, UNC before UNF, worked out once for a whole
+/// table.
+fn unified_threads() -> Vec<UnifiedThread> {
+    [ThreadItem::Unc, ThreadItem::Unf]
+        .into_iter()
+        .flat_map(kernel_threads::designations)
+        .filter_map(|designation| {
+            let t = kernel_threads::find(&designation).ok()?;
+            let (d, p) = (t.dimensions_mm.major, t.dimensions_mm.pitch);
+            (d.is_finite() && p.is_finite() && d > 0.0 && p > 0.0).then_some((designation, t.nominal, d, p))
+        })
+        .collect()
+}
+
+/// The threads among `threads` ([`unified_threads`]) of a nominal inch size, by the nominal the
+/// thread service gives each, in their order: a table's row takes the threads of its own size,
+/// whatever other sizes the series list.
+fn unified_sizes<'a>(threads: &'a [UnifiedThread], nominal: &'a str) -> impl Iterator<Item = &'a UnifiedThread> {
+    threads.iter().filter(move |t| t.1 == nominal)
 }
 
 /// A length (mm) in fractional inches to the nearest 1/64 (`1-1/2`), or none off that grid.
@@ -603,19 +629,28 @@ fn size_with_length(family: &str, size: &str, len: f64) -> String {
     }
 }
 
-/// A metric size as the head tables write it (`M6`, `M1.6`), from any form `clearance` takes:
-/// `6`, `m6`, `M6.0`, `M6x1`. A size that is not a number is returned as written (trimmed, without
-/// the pitch), so the error can name it.
+/// A metric size as the head tables write it, the nominal the thread service gives an ISO metric
+/// thread (`M6`, `M1.6`), from any form `clearance` takes: `6`, `m6`, `M6.0`, `M6x1`. A size the
+/// service reads as no ISO metric thread is returned as written (trimmed, a bare number with its
+/// letter M), so the error can name it.
 fn metric_size_key(size: &str) -> String {
-    let nominal = size.trim().split(['x', 'X']).next().unwrap_or("").trim();
-    match nominal.trim_start_matches(['M', 'm']).parse::<f64>() {
-        Ok(d) if d.is_finite() && d > 0.0 => format!("M{d}"),
-        _ => nominal.to_string(),
+    let size = size.trim();
+    // `clearance` takes a size with or without its letter: `6` is M6 (`clearance_diameter`).
+    let named = if size.starts_with(|c: char| c.is_ascii_digit()) { format!("M{size}") } else { size.to_string() };
+    match kernel_threads::find(&named) {
+        Ok(t) if matches!(t.item, ThreadItem::IsoMetricCoarse | ThreadItem::IsoMetricFine) => t.nominal,
+        _ => named,
     }
 }
 
+/// An ISO metric coarse thread by its designation (`M8`, in any case), as the document crate lists
+/// the series' sizes: its major diameter and pitch (mm), the thread service's. None for a size the
+/// series does not have (a fine pitch, `M6x1`, is another series' size). Every metric family's
+/// thread is read here: the ISO and the GOST tables hold no thread numbers of their own.
 fn metric(size: &str) -> Option<(f64, f64)> {
-    METRIC.iter().find(|(s, _, _)| s.eq_ignore_ascii_case(size)).map(|(_, d, p)| (*d, *p))
+    let size = size.trim();
+    let listed = thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))?;
+    thread_numbers(&listed)
 }
 
 /// The head a counterbore seats, for `solid.hole`'s `head`: (head diameter dk, head height k)
@@ -682,8 +717,8 @@ fn default_length(d: f64) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
     /// A head (round, domed or hex), a shank down −z, an optional hex socket in the head's top.
-    /// `pitch` is that of a metric cosmetic thread; inch parts have none, as `solid.thread` takes
-    /// only metric designations (#9571).
+    /// `pitch` is that of a metric cosmetic thread; inch parts are built without a thread, as they
+    /// always have been (#9571).
     Screw { d: f64, pitch: Option<f64>, len: f64, head: Head, socket: Option<(f64, f64)> },
     /// A hex prism with a through hole (nut), z 0…m.
     Nut { d: f64, pitch: Option<f64>, s: f64, m: f64 },
@@ -756,27 +791,31 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         }
         "hex_bolt_gost" => {
             let row = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied();
-            let Some((_, d, pitch, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
+            let Some((_, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_BOLT_LENGTHS, 2.5 * d));
             Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None }
         }
         "socket_head_cap_screw_gost" => {
-            let (_, d, pitch, dk, k, s, t) =
-                GOST_SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11738-84"))?;
+            let (_, dk, k, s, t) = GOST_SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11738-84"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_SCREW_LENGTHS, 2.5 * d));
             Shape::Screw { d, pitch: Some(pitch), len, head: Head::Round { dk, k }, socket: Some((s, t)) }
         }
         "set_screw_gost" => {
-            let (_, d, pitch, s, t) = GOST_SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11074-93"))?;
+            let (_, s, t) = GOST_SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11074-93"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_SET_SCREW_LENGTHS, d));
             Shape::Rod { d, pitch: Some(pitch), len, socket: Some((s, t)) }
         }
         "hex_nut_gost" => {
-            let (_, d, pitch, s, _, m) = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5915-70"))?;
+            let (_, s, _, m) = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5915-70"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m }
         }
         "hex_nut_thin_gost" => {
-            let (_, d, pitch, s, m) = GOST_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5916-70"))?;
+            let (_, s, m) = GOST_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5916-70"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m }
         }
         "washer_gost" | "washer_large_gost" => {
@@ -1017,18 +1056,24 @@ fn check_turns(family: &str, sh: &Shape, mode: ThreadMode) -> std::result::Resul
     }
 }
 
-/// The thread of a part: on the cylindrical face at `at`, of diameter `d`. `start` is a point near
-/// the end the thread starts from and `length` how far it runs from there (none: the whole face);
-/// `external` threads get their start chamfered when modelled, as a real screw's end is.
+/// The thread of a part: on the cylindrical face at `at`, of diameter `d` and pitch `pitch`, the
+/// ISO metric coarse size every metric part's thread is ([`metric`]), as the thread service writes
+/// it (`M6`). `start` is a point near the end the thread starts from and `length` how far it runs
+/// from there (none: the whole face); `external` threads get their start chamfered when modelled,
+/// as a real screw's end is.
 fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, start: Vec3, length: Option<f64>, external: bool) -> Result<()> {
-    let mut p = json!({"face": at, "designation": format!("M{}x{}", d, pitch)});
+    let designation = kernel_threads::write_size(ThreadItem::IsoMetricCoarse, d, pitch)
+        .map_err(|_| bad("solid.thread", format!("no ISO metric coarse thread is {d} mm with a pitch of {pitch} mm")));
     match mode {
         // A cosmetic thread a part can't take is left off, as it always was.
         ThreadMode::Cosmetic => {
-            let _ = run(s, "solid.thread", p);
+            if let Ok(designation) = designation {
+                let _ = run(s, "solid.thread", json!({"face": at, "designation": designation}));
+            }
             Ok(())
         }
         ThreadMode::Modeled => {
+            let mut p = json!({"face": at, "designation": designation?});
             p["modeled"] = json!(true);
             p["from"] = json!(start);
             if external {
@@ -1137,24 +1182,30 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
             "set_screw" => SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
             "dowel_pin" => DOWEL.iter().map(|d| json!({"size": format!("{d}"), "d": d})).collect(),
             "bearing" => BEARINGS.iter().map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3})).collect(),
-            "hex_bolt_gost" => GOST_HEX.iter().filter_map(|r| r.4.map(|k| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "head_height": k}))).collect(),
-            "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "head_diameter": r.3, "head_height": r.4, "socket": r.5, "socket_depth": r.6})).collect(),
-            "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "socket": r.3, "socket_depth": r.4})).collect(),
-            "hex_nut_gost" => GOST_HEX.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "height": r.5})).collect(),
-            "hex_nut_thin_gost" => GOST_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "height": r.4})).collect(),
+            "hex_bolt_gost" => GOST_HEX.iter().filter_map(|r| r.2.map(|k| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": k}))).collect(),
+            "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "head_diameter": r.1, "head_height": r.2, "socket": r.3, "socket_depth": r.4})).collect(),
+            "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
+            "hex_nut_gost" => GOST_HEX.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.3})).collect(),
+            "hex_nut_thin_gost" => GOST_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
             "washer_gost" | "washer_large_gost" => {
                 let table = if id == "washer_gost" { GOST_WASHER } else { GOST_LARGE_WASHER };
                 table.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect()
             }
             "dowel_pin_gost" => GOST_PIN.iter().map(|d| json!({"size": format!("{d}"), "d": d})).collect(),
-            "hex_cap_screw_inch" => INCH_HEX_CAP
-                .iter()
-                .flat_map(|r| unified_sizes(r.0).into_iter().map(move |t| json!({"size": t.designation, "d": t.major_diameter, "pitch": t.pitch, "across_flats": r.1 * INCH, "head_height": r.2 * INCH})))
-                .collect(),
-            "hex_nut_inch" => INCH_HEX_NUT
-                .iter()
-                .flat_map(|r| unified_sizes(r.0).into_iter().map(move |t| json!({"size": t.designation, "d": t.major_diameter, "pitch": t.pitch, "across_flats": r.1 * INCH, "height": r.2 * INCH})))
-                .collect(),
+            "hex_cap_screw_inch" => {
+                let threads = unified_threads();
+                INCH_HEX_CAP
+                    .iter()
+                    .flat_map(|r| unified_sizes(&threads, r.0).map(move |t| json!({"size": t.0, "d": t.2, "pitch": t.3, "across_flats": r.1 * INCH, "head_height": r.2 * INCH})))
+                    .collect()
+            }
+            "hex_nut_inch" => {
+                let threads = unified_threads();
+                INCH_HEX_NUT
+                    .iter()
+                    .flat_map(|r| unified_sizes(&threads, r.0).map(move |t| json!({"size": t.0, "d": t.2, "pitch": t.3, "across_flats": r.1 * INCH, "height": r.2 * INCH})))
+                    .collect()
+            }
             "washer_sae" | "washer_uss" => {
                 let table = if id == "washer_sae" { &WASHER_SAE } else { &WASHER_USS };
                 table.iter().map(|r| json!({"size": r.0, "inner": r.1 * INCH, "outer": r.2 * INCH, "thickness": r.3 * INCH})).collect()
@@ -2078,6 +2129,64 @@ mod tests {
             ("washer_uss", "1/2-13 UNC"),
         ] {
             assert!(Session::default().execute("parts.insert", &json!({"family": family, "size": size})).is_err(), "{family} {size}");
+        }
+    }
+
+    /// Every part's thread is the document crate's thread model, the thread service's: the d and
+    /// pitch `parts.library` lists for a metric size are the ISO metric coarse size of that name
+    /// (ISO 261 and ISO 262: M3.5 is 3.5 x 0.6, M12 12 x 1.75, M33 33 x 3.5, the GOST tables' coarse
+    /// pitches too), and an inch size's are its UNC or UNF thread's (1/2-13 UNC: 12.7 mm, 25.4/13
+    /// mm). A part's cosmetic thread is that size.
+    #[test]
+    fn parts_read_their_threads_from_the_thread_service() {
+        use solidcraft_doc::thread_forms::ThreadItem;
+        let coarse = solidcraft_doc::series_sizes(ThreadItem::IsoMetricCoarse);
+        let all = run(&mut Session::default(), "parts.library", json!({}));
+        let mut checked = 0;
+        for family in all["families"].as_array().unwrap() {
+            let id = family["family"].as_str().unwrap();
+            for row in family["sizes"].as_array().into_iter().flatten().filter(|r| r.get("pitch").is_some()) {
+                let size = row["size"].as_str().unwrap();
+                let thread = solidcraft_doc::read_thread(size).unwrap();
+                assert_eq!((row["d"].as_f64(), row["pitch"].as_f64()), (Some(thread.major_diameter), Some(thread.pitch)), "{id} {size}");
+                if family["system"] == "metric" {
+                    assert!(coarse.iter().any(|c| c == size), "{id} {size} is an ISO metric coarse size");
+                } else {
+                    assert!(matches!(thread.series, ThreadItem::Unc | ThreadItem::Unf), "{id} {size}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked} sizes");
+        for (family, size, d, pitch) in [
+            ("hex_bolt_gost", "M12", 12.0, 1.75),
+            ("hex_nut_thin_gost", "M3.5", 3.5, 0.6),
+            ("socket_head_cap_screw_gost", "M33", 33.0, 3.5),
+            ("hex_cap_screw_inch", "1/2-13 UNC", 12.7, 25.4 / 13.0),
+        ] {
+            let listed = run(&mut Session::default(), "parts.library", json!({"family": family}));
+            let row = listed["sizes"].as_array().and_then(|a| a.iter().find(|x| x["size"] == size)).cloned().unwrap();
+            let (got_d, got_pitch) = (row["d"].as_f64().unwrap(), row["pitch"].as_f64().unwrap());
+            assert!((got_d - d).abs() < 1e-9 && (got_pitch - pitch).abs() < 1e-12, "{family} {size}: {row}");
+        }
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "hex_nut_thin_gost", "size": "M3.5"}));
+        let threads = s.model.state().threads.clone();
+        let m3_5 =
+            |t: &solidcraft_doc::ThreadInfo| t.designation == "M3.5" && (t.pitch - 0.6).abs() < 1e-12 && t.series == ThreadItem::IsoMetricCoarse;
+        assert!(threads.iter().any(m3_5), "{threads:?}");
+    }
+
+    /// The thread catalogue lists more unified sizes than the tables have rows for (9/16, 1 1/8 and
+    /// up, #5, and the UNEF, UN and UNS series): the inch screws and nuts keep their nine sizes.
+    #[test]
+    fn inch_parts_keep_their_nine_sizes_beside_the_thread_catalogue() {
+        for family in ["hex_cap_screw_inch", "hex_nut_inch"] {
+            let listed = run(&mut Session::default(), "parts.library", json!({"family": family}));
+            assert_eq!(listed["sizes"].as_array().map(Vec::len), Some(18), "{family}");
+            for size in ["9/16-18 UNF", "1 1/8-7 UNC", "#5-40 UNC", "1/4-32 UNEF"] {
+                assert!(Session::default().execute("parts.insert", &json!({"family": family, "size": size})).is_err(), "{family} {size}");
+            }
         }
     }
 

@@ -41,6 +41,7 @@ pub mod projection;
 pub mod round_face;
 pub mod shaft_spline;
 pub mod step;
+pub mod threads;
 pub mod tube_cope;
 pub mod vec;
 

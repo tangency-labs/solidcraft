@@ -45,6 +45,7 @@ pub mod sections;
 pub mod shaft_spline;
 pub mod sweep;
 pub mod tessellate;
+pub mod threads;
 pub mod tube_cope;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
@@ -70,6 +71,7 @@ pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
+pub use threads::Threads;
 pub use tube_cope::{CopeFailed, CopeRefusal, TemplateRefusal, TubeCopes};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
@@ -156,6 +158,9 @@ pub enum OpKind {
     TubeCope,
     /// Shaft splines planned, and round faces' seats and ends ([`ShaftSplines`]).
     ShaftSpline,
+    /// Screw threads from the catalogue: its series and sizes, the limits of size of every class,
+    /// and the tap drills ([`Threads`]).
+    Threads,
     /// DXF geometry: paths converted for a file, bounds, scales, entity checks ([`Dxf`]).
     Dxf,
     /// Blend sections: a section's frames from its points, which open sections to turn
@@ -205,6 +210,7 @@ impl OpKind {
         OpKind::Mesh,
         OpKind::TubeCope,
         OpKind::ShaftSpline,
+        OpKind::Threads,
         OpKind::Dxf,
         OpKind::Sections,
         OpKind::Tessellate,
@@ -247,6 +253,7 @@ impl OpKind {
             OpKind::Mesh => "mesh",
             OpKind::TubeCope => "tube_cope",
             OpKind::ShaftSpline => "shaft_spline",
+            OpKind::Threads => "threads",
             OpKind::Dxf => "dxf",
             OpKind::Sections => "sections",
             OpKind::Tessellate => "tessellate",

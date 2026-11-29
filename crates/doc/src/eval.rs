@@ -3743,8 +3743,23 @@ fn whole_extrude_sketch_key(f: &Feature, st: &ModelState) -> Option<(u64, u64)> 
 }
 
 fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
-    let crate::ThreadInfo { feature, body, designation, major_diameter, radius, pitch, internal, axis_point, axis, start, end, form, hand, starts } =
-        t;
+    let crate::ThreadInfo {
+        feature,
+        body,
+        designation,
+        major_diameter,
+        radius,
+        pitch,
+        internal,
+        axis_point,
+        axis,
+        start,
+        end,
+        series,
+        class,
+        hand,
+        starts,
+    } = t;
     feature.hash(h);
     body.hash(h);
     designation.hash(h);
@@ -3757,7 +3772,8 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     (axis.x.to_bits(), axis.y.to_bits(), axis.z.to_bits()).hash(h);
     start.to_bits().hash(h);
     end.to_bits().hash(h);
-    form.hash(h);
+    series.hash(h);
+    class.hash(h);
     hand.hash(h);
     starts.hash(h);
 }
@@ -4631,14 +4647,28 @@ fn local_geometric_naming(f: &Feature) -> bool {
 }
 
 /// Inflated exact bounding box of output body `after` for geometric-naming overlap checks. For a
-/// Thread feature, `before_body` already bounds the grooved output (even when a wide bore is
-/// narrowed inside the part's wall) without measuring tight NURBS bounds of every helical flank.
+/// Thread feature, `before_body` bounds the grooved output, grown by as much as a modelled thread
+/// may build its shaft up to the thread's size (a bore set to its size stays inside the part's
+/// wall; one kept as drawn, `face_as_drawn`, cuts into its face as it is), without measuring tight
+/// NURBS bounds of every helical flank.
 fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
     if matches!(f.kind, FeatureKind::Thread { .. })
         && let Some(prev) = before_body
         && let Some(bb) = more::exact_box(&prev.body)
     {
-        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0;
+        // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
+        // the series whose major diameter is nearest it (the thread service's rule), so a modelled
+        // one grows by at most the named thread's depth, or by half the step to the next size: under
+        // a tenth of the shaft's diameter, which the body's box is at least as long as.
+        let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
+        let depth = match &f.kind {
+            FeatureKind::Thread { designation: Some(d), .. } => {
+                crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
+            }
+            _ => 0.0,
+        };
+        let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
+        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
         return Some(bb.inflated(tol));
     }
     let bb = more::exact_box(&after.body)?;
@@ -8920,7 +8950,8 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
             | FeatureKind::Rest { .. }
             | FeatureKind::BodyTransfer { .. }
             | FeatureKind::SplitFace { .. }
-            | FeatureKind::Thread { modeled: false, .. }
+            // (a cosmetic thread only marks faces, unless it chamfers its ends)
+            | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
             | FeatureKind::CapturePosition { .. }
     ) {
         return;
@@ -18412,17 +18443,13 @@ fn hole_threads(
     copy: bool,
     collect: Option<&mut TapBatch>,
 ) -> Result<usize> {
-    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
     let thread_depth = thread_depth.as_ref().map(|d| val(vals, d, Kind::Length)).transpose()?;
     // Find the bore beyond any entry recess, including shallow and through holes.
     let r = val(vals, diameter, Kind::Length)? / 2.0;
-    // A pipe thread's wall must be found: no fallback place on a guessed wall.
-    let pipe = crate::parse_tapped_thread(d).is_some_and(|t| {
-        matches!(
-            t.family,
-            crate::TappedThreadFamily::G | crate::TappedThreadFamily::Rp | crate::TappedThreadFamily::Rc | crate::TappedThreadFamily::Npt
-        )
-    });
+    // A pipe thread's wall (the thread service's pipe and sealing threads) must be found: no
+    // fallback place on a guessed wall.
+    let pipe = crate::read_thread(d).is_ok_and(|t| t.group == crate::thread_forms::ThreadGroup::Pipe);
     let ease = thread::runout(vals, ease_out)?;
     // Everything that can fail is found before anything is cut or listed, so a copy that
     // cannot take the thread is left unthreaded rather than failing the whole feature.
@@ -18440,7 +18467,17 @@ fn hole_threads(
         // of the wall it reaches (#13505).
         let first = walls.first().map_or(0.0, |w| w.0);
         let stop = thread_depth.map(|d| first + d);
-        let ask = thread::ThreadAsk { designation: Some(d), tapped: true, hand: *hand, ..Default::default() };
+        // The modelled thread of a hole of a design saved before modelled threads set their face to
+        // the thread's size is cut from the drill, as it was made.
+        let face_as_drawn = matches!(src.kind, FeatureKind::Hole { face_as_drawn: true, .. });
+        let ask = thread::ThreadAsk {
+            designation: Some(d),
+            class: thread_class.as_deref(),
+            tapped: true,
+            hand: *hand,
+            face_as_drawn,
+            ..Default::default()
+        };
         if *modeled {
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
@@ -18595,9 +18632,7 @@ enum Tapped {
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
-pub use thread::{
-    THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, metric_thread_sizes, parse_metric_thread, suggested_thread, suggested_thread_in,
-};
+pub use thread::{THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, suggested_thread, suggested_thread_in};
 
 /// Height above `plane` (along its normal) of the object at `p` as seen from `centre`: the face
 /// there if it is planar and parallel (its plane), else where a ray from `centre` along the
@@ -20152,14 +20187,15 @@ fn eval_feature_kind(
             if thread_depth.is_some() && thread.is_none() {
                 return Err(DocError::Invalid("thread depth requires a tapped hole".into()));
             }
-            // A class the command would refuse (a hand-edited file) fails the hole, saying why.
-            // An unknown thread fails where the thread is cut, with its own reason.
+            // A class the thread service doesn't give the thread in a hole (a hand-edited file, a
+            // class an older catalogue offered) fails the hole, saying why. An unknown thread
+            // fails where the thread is cut, with its own reason.
             match (thread_class, thread) {
                 (None, _) => {}
                 (Some(_), None) => return Err(DocError::Invalid("a thread class needs a tapped hole".into())),
                 (Some(class), Some(t)) => {
-                    if let Some(tapped) = crate::parse_tapped_thread(t) {
-                        tapped.check_class(class).map_err(DocError::Invalid)?;
+                    if let Ok(tapped) = crate::read_thread(t) {
+                        tapped.check_tapped_class(class).map_err(DocError::Invalid)?;
                     }
                 }
             }

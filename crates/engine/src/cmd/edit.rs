@@ -1846,6 +1846,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_member(&f.kind, &nf.kind, cmd)?;
+    // A modelled thread of a design saved before modelled threads set their face to the thread's
+    // size keeps its face as drawn until it is edited: an edit that changes the Thread or the
+    // tapped Hole makes it as one made now, at the thread's size. No edit sets the mark.
+    if nf.kind != f.kind
+        && let FeatureKind::Thread { face_as_drawn, .. } | FeatureKind::Hole { face_as_drawn, .. } = &mut nf.kind
+    {
+        *face_as_drawn = false;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -3386,7 +3394,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
-    // when it is edited without naming one.
+    // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
+    // or a tapped Hole's) is not carried over: the edited thread sets its face to the thread's size.
     if let FeatureKind::Thread { old_auto_size: true, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
@@ -3409,14 +3418,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
-    // The Hole window sends no tolerance class: an edit that gives none keeps the hole's while its
-    // new thread takes it, and drops it with a size that doesn't (#16336).
+    // An edit that sends no tolerance class keeps the hole's while its new thread takes it (one of
+    // the internal classes the thread service gives it), and drops it with a size that doesn't
+    // (#16336).
     if let FeatureKind::Hole { thread_class: Some(class), .. } = &old.kind
         && cid == "solid.hole"
         && let Some(parameters) = params.as_object_mut()
         && !parameters.contains_key("thread_class")
-        && let Some(tapped) = parameters.get("thread").and_then(Value::as_str).and_then(solidcraft_doc::parse_tapped_thread)
-        && tapped.check_class(class).is_ok()
+        && let Some(thread) = parameters.get("thread").and_then(Value::as_str)
+        && let Ok(tapped) = super::threads::tapped_thread(thread)
+        && tapped.check_class(class, true).is_ok()
     {
         parameters.insert("thread_class".into(), json!(class));
     }

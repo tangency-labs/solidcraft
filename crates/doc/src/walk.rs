@@ -93,7 +93,7 @@ impl Walk for crate::shaft_spline::SplineForm {}
 impl Walk for crate::shaft_spline::SplineMake {}
 impl Walk for crate::shaft_spline::SplineCorner {}
 impl Walk for crate::shaft_spline::SplineMaster {}
-impl Walk for crate::thread_forms::ThreadForm {}
+impl Walk for crate::thread_forms::ThreadItem {}
 impl Walk for crate::thread_forms::ThreadHand {}
 impl Walk for crate::thread_forms::ThreadTip {}
 impl Walk for crate::thread_forms::SteepFlank {}

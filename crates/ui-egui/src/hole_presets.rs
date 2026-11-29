@@ -178,7 +178,7 @@ impl Preset {
         let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
             return Err("hole_presets.invalid_parameters");
         };
-        if opts.tapped && opts.custom_thread.as_ref().is_some_and(|draft| draft.error.is_some()) {
+        if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
             return Err("hole_presets.invalid_parameters");
         }
         let (values, _) = doc.param_values();
@@ -302,12 +302,13 @@ impl Preset {
             || self.clearance.as_ref().and_then(|c| c.diameter.as_deref()).is_some_and(|text| !length(text))
             || (self.extent == Extent::Distance && !length(&self.depth))
             || (self.extent != Extent::All && (self.angled_bottom || self.style == Style::Drilled) && !angle(&self.tip_angle))
-            || (self.tapped && solidcraft_engine::doc::parse_tapped_thread(&self.thread).is_none())
+            || (self.tapped && crate::dialogs_thread::check_hole_thread(&self.thread).is_err())
             || self.thread_options.ease_out.as_deref().is_some_and(|text| !named_runout(text) && !length(text))
-            || self.thread_options.drill.as_deref().is_some_and(|text| {
-                !solidcraft_engine::doc::parse_tapped_thread(&self.thread)
-                    .is_some_and(|t| doc.eval(text, expr::Kind::Length).is_ok_and(|v| t.check_drill(v).is_ok()))
-            })
+            || self
+                .thread_options
+                .drill
+                .as_deref()
+                .is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(|v| crate::dialogs_thread::drill_accepted(&self.thread, v)))
             || (self.tapped && !self.thread_options.full_length && self.thread_options.depth.as_deref().is_none_or(|text| !length(text)))
         {
             return Err("hole_presets.invalid_parameters");
@@ -344,6 +345,8 @@ impl Preset {
         opts.tapped = self.tapped;
         opts.thread.clone_from(&self.thread);
         opts.custom_thread = None;
+        // A custom thread's rows are filled from its designation again.
+        opts.custom_rows = None;
         opts.clearance = self.clearance.is_some();
         opts.head = 0;
         opts.head_filled = None;
@@ -761,8 +764,10 @@ mod tests {
             opts.thread_depth = "8 mm".into();
             opts.modeled = modeled;
             opts.ease_out = ease.clone();
-            // An Rc 1/2 drilled 17.8 mm, inside its 17.6 to 18.48 mm.
-            opts.drill = (thread == "Rc 1/2").then(|| "17.8 mm".to_string());
+            // An Rc 1/2 drilled 18 mm, inside its 17.806 to 18.631 mm: from its minor diameter at
+            // its small end (ISO 7-1: 18.631 - 13.2/16 = 17.806 mm), its drill, to its minor
+            // diameter at the gauge plane (ISO 7-1: 18.631 mm).
+            opts.drill = (thread == "Rc 1/2").then(|| "18 mm".to_string());
             let captured = opts.clone();
             let preset = Preset::capture(&dialog, "Pipe", &doc).unwrap();
             let row = serde_json::to_value(&preset).unwrap();
@@ -791,6 +796,6 @@ mod tests {
         // A drill outside the size's range is no preset to recall.
         preset.thread_options.ease_out = None;
         preset.thread_options.drill = Some("7.5 mm".into());
-        assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 7.14 mm");
+        assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 6.8 mm");
     }
 }
