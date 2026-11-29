@@ -1024,6 +1024,27 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// The rim of a block shelled open at its top, a ring face 1.5 wide, moved down 0.2 (#6575):
+/// the wall below it is 8.5 deep, so the move leaves material, and the room test must find it.
+#[test]
+fn a_thin_rim_moves_in() {
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    shell(&b, &o, &[top(&b, &o)], -1.5).unwrap();
+    let shelled = volume(&b);
+    let o = order(&b);
+    offset_faces(&b, &o, &[top(&b, &o)], -0.2)
+        .unwrap_or_else(|e| panic!("rim moved in 0.2: {e:?}"));
+    let rim = 30.0 * 20.0 - 27.0 * 17.0;
+    assert!(
+        rel(volume(&b), shelled - 0.2 * rim) < 1e-9,
+        "{} vs {}",
+        volume(&b),
+        shelled - 0.2 * rim
+    );
+}
+
 #[test]
 fn the_top_moves_out() {
     all_fixes();
@@ -4925,7 +4946,7 @@ fn a_ringed_countersinks_cone_moves_within_the_ring() {
 fn turned_pad(cx: f64, cy: f64, z: f64, side: f64) -> Body {
     let half = side / 2.0;
     let pad = make_box([cx - half, cy - half, z], [side, side, side]).unwrap();
-    let (s, c) = (PI / 4.0).sin_cos();
+    let (s, c) = det::sin_cos(PI / 4.0);
     pad.transform(&[
         [c, s, 0.0, 0.0],
         [-s, c, 0.0, 0.0],
@@ -4999,7 +5020,7 @@ fn a_pads_corner_on_its_faces_edge_shells_to_its_closed_form() {
                 25.0 - 2.0 * t
             };
             let inner = (4.8_f64 - 2.0 * t).max(0.0);
-            let want = 60000.0 + 4.8_f64.powi(3)
+            let want = 60000.0 + det::powi(4.8_f64, 3)
                 - (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * high
                 - inner * inner * 4.8;
             shells_to(&b, &open, t, want, &format!("pad {gap} from the edge"));
@@ -5024,9 +5045,9 @@ fn a_pads_corner_on_a_cylinders_rim_shells_to_its_closed_form() {
             .unwrap()
             .unwrap();
         let t = 0.05;
-        let want = PI * 2.25 * 4.0 + 0.36_f64.powi(3)
-            - PI * 1.45_f64.powi(2) * 3.9
-            - 0.26_f64.powi(2) * 0.36;
+        let want = PI * 2.25 * 4.0 + det::powi(0.36_f64, 3)
+            - PI * det::powi(1.45_f64, 2) * 3.9
+            - det::powi(0.26_f64, 2) * 0.36;
         shells_to(&b, &[], t, want, &format!("peg pad {gap} from the rim"));
     }
 }
