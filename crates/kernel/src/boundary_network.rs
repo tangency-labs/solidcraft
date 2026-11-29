@@ -1199,13 +1199,19 @@ mod tests {
         assert!(body.is_surface() && body.face_count() == 1);
         let s = face_surface(&body);
         let [[u0, u1], [v0, v1]] = body.record().faces[0].domain;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for i in 0..=10 {
             for j in 0..=10 {
                 let q = s.point([u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0]).unwrap();
                 assert!(q.z.abs() < 1e-9, "{q:?} off the sheet's plane");
                 assert!((20.0 - 1e-6..=40.0 + 1e-6).contains(&q.x) && (20.0 - 1e-6..=40.0 + 1e-6).contains(&q.y), "{q:?} outside the notch");
+                lo = [lo[0].min(q.x), lo[1].min(q.y)];
+                hi = [hi[0].max(q.x), hi[1].max(q.y)];
             }
         }
+        // The grid includes the domain's corners, which are the square's corners: the patch
+        // fills the whole notch, not a smaller square inside it.
+        assert!(lo.iter().all(|c| (c - 20.0).abs() < 1e-6) && hi.iter().all(|c| (c - 40.0).abs() < 1e-6), "sampled extent {lo:?} to {hi:?}");
         let base = face_surface(&sheet);
         for k in 0..=10 {
             let t = 20.0 + 2.0 * k as f64;
