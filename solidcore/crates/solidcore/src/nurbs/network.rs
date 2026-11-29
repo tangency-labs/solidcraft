@@ -73,6 +73,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::geom::spline_space::{embed, Cond, Interpolant, Linear, Monotone, Space};
+use crate::hlr::vec::clamp_to;
 use crate::math::{det, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::CPoint;
@@ -82,19 +83,6 @@ use crate::query::api_queries::point_distance;
 pub mod sources;
 
 const OP: &str = "nurbs::network";
-
-/// `x` held within `[lo, hi]`, a NaN left one, as `f64::clamp` does. An if-chain, not
-/// `f64::clamp`: the panic-site check reads named bounds as unproven.
-#[allow(clippy::manual_clamp)]
-fn hold(x: f64, lo: f64, hi: f64) -> f64 {
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
-}
 
 /// Whether `a > b` (false where either is NaN).
 fn gt(a: f64, b: f64) -> bool {
@@ -503,7 +491,7 @@ fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     } else {
         0.0
     };
-    dist(a + ab * t, p)
+    (a + ab * t).distance(p)
 }
 
 fn array(p: Vec3) -> [f64; 3] {
@@ -588,8 +576,8 @@ impl Piece {
     fn param(&self, s: f64) -> Result<f64> {
         let t = self
             .space
-            .eval(&self.ctrl, hold(s, self.s[0], self.s[1]), 0)?;
-        Ok(hold(t, self.t[0], self.t[1]))
+            .eval(&self.ctrl, clamp_to(s, self.s[0], self.s[1]), 0)?;
+        Ok(clamp_to(t, self.t[0], self.t[1]))
     }
 }
 
@@ -630,7 +618,7 @@ impl<'a> Track<'a> {
         let mut acc = 0.0;
         for w in pts.windows(2) {
             if let [a, b] = w {
-                acc += dist(*a, *b);
+                acc += a.distance(*b);
             }
             s.push(acc);
         }
@@ -835,7 +823,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
     let longest = |p: &[Vec3]| {
         p.windows(2)
             .filter_map(|w| match w {
-                [x, y] => Some(dist(*x, *y)),
+                [x, y] => Some(x.distance(*y)),
                 _ => None,
             })
             .fold(0.0, f64::max)
@@ -884,7 +872,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
         let seg = d.get(m).map_or(0, |x| x.1);
         let (sa, rb) = (a.sample_s(m), (b.sample_s(seg) + b.sample_s(seg + 1)) / 2.0);
         let c = refine(a, b, sa, rb)?;
-        let gap = dist(a.point(c.s)?, b.point(c.r)?);
+        let gap = a.point(c.s)?.distance(b.point(c.r)?);
         if gap <= tol {
             if !found
                 .iter()
@@ -904,7 +892,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
                 a: a.id,
                 b: b.id,
                 gap,
-                at: array(at),
+                at: at.to_array(),
                 tol,
             })
         }
@@ -1385,7 +1373,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         if t.pts
             .first()
             .zip(t.pts.last())
-            .is_some_and(|(a, b)| dist(*a, *b) <= tol.cross)
+            .is_some_and(|(a, b)| a.distance(*b) <= tol.cross)
         {
             return refuse(NetworkRefusal::Closed { curve: t.id });
         }
@@ -1418,7 +1406,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         .fold(None, |acc: Option<(Vec3, Vec3)>, p| {
             Some(acc.map_or((*p, *p), |(lo, hi)| lo_hi(lo, hi, *p)))
         });
-    let size = size.map_or(0.0, |(lo, hi)| dist(lo, hi));
+    let size = size.map_or(0.0, |(lo, hi)| lo.distance(hi));
     match (us.len(), vs.len()) {
         (0, _) | (1, 0) => return refuse(NetworkRefusal::TooFewCurves),
         (1, _) if !conditioned(&us) => return refuse(NetworkRefusal::OneCurve),
@@ -1532,7 +1520,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             let (ps, pe) = (prev.point(0.0)?, prev.point(1.0)?);
             let this = track(&mut us, i)?;
             let (s, e) = (this.point(0.0)?, this.point(1.0)?);
-            if dist(s, ps) + dist(e, pe) > dist(s, pe) + dist(e, ps) {
+            if s.distance(ps) + e.distance(pe) > s.distance(pe) + e.distance(ps) {
                 this.flipped = !this.flipped;
                 if let Some(row) = x.get_mut(i) {
                     for c in row.iter_mut() {
@@ -2407,7 +2395,7 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
     let f = face.frame(p, d1).ok_or_else(|| {
         Stop::Refused(NetworkRefusal::FaceNotEvaluated {
             curve,
-            at: array(p),
+            at: p.to_array(),
         })
     })?;
     let n = unit(f.normal).ok_or(Stop::Refused(NetworkRefusal::FaceNoNormal { curve }))?;
@@ -2532,7 +2520,7 @@ fn chord_params(us: &mut [Track]) -> Step<Vec<f64>> {
             let s = f64::from(k) / 32.0;
             let p = track(us, i - 1)?.point(s)?;
             let q = track(us, i)?.point(s)?;
-            d += dist(p, q) / 33.0;
+            d += p.distance(q) / 33.0;
         }
         if !gt(d, 1e-9) {
             let (a, b) = (track(us, i - 1)?.id, track(us, i)?.id);
@@ -2695,7 +2683,7 @@ mod tests {
             );
         }
         assert!(
-            dist(eval(&s, 0.5, 0.5), p(2.0, 1.5)) < 1e-9,
+            eval(&s, 0.5, 0.5).distance(p(2.0, 1.5)) < 1e-9,
             "the middle of the patch"
         );
         // A plane z = 0.3x + 0.2y + 1 bounded by two arcs bulging out and two lines.
@@ -2765,7 +2753,7 @@ mod tests {
             eval(&s, du[1], dv[1]),
         ];
         assert!(
-            collapsed.iter().filter(|p| dist(**p, c) < 1e-12).count() == 2,
+            collapsed.iter().filter(|p| p.distance(c) < 1e-12).count() == 2,
             "two corners at the apex: {collapsed:?}"
         );
         let tri = area(&s, 200);
@@ -2904,7 +2892,7 @@ mod tests {
                 let p = f(f64::from(k) / 10.0);
                 let d = pts
                     .iter()
-                    .map(|q| dist(*q, p))
+                    .map(|q| q.distance(p))
                     .fold(f64::INFINITY, f64::min);
                 assert!(
                     d < 0.3,
@@ -2950,7 +2938,7 @@ mod tests {
         // It spans to the side across: the top and the arc's far end are on it.
         for p in [b, c] {
             assert!(
-                pts.iter().any(|q| dist(*q, p) < TOL.cross),
+                pts.iter().any(|q| q.distance(p) < TOL.cross),
                 "{p:?} not on the surface"
             );
         }
@@ -2975,7 +2963,7 @@ mod tests {
             let f = ucurve(y);
             // Find the v of this curve by its start point.
             let start = f(0.0);
-            let off = |w: f64| dist(eval(&s, du[0], w), start);
+            let off = |w: f64| eval(&s, du[0], w).distance(start);
             let mut w = (0..=1000)
                 .map(|k| dv[0] + (dv[1] - dv[0]) * f64::from(k) / 1000.0)
                 .min_by(|a, b| off(*a).total_cmp(&off(*b)))

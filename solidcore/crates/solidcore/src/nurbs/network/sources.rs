@@ -37,7 +37,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 
-use super::{dist, dist_to_segment, finite, unit, CrossFace, FaceFrame, NetCurve};
+use super::{dist_to_segment, finite, unit, CrossFace, FaceFrame, NetCurve};
 
 const OP: &str = "nurbs::network::sources";
 
@@ -282,7 +282,7 @@ impl<'k> CurveChain<'k> {
                     let (Some(end), Some(start)) = (along(k, p, 1.0), along(k, q, 0.0)) else {
                         return Ok(Err(SourceRefusal::NotEvaluated));
                     };
-                    if dist(end, start) > SKETCH_GAP {
+                    if end.distance(start) > SKETCH_GAP {
                         return Ok(Err(SourceRefusal::Apart));
                     }
                 }
@@ -323,7 +323,7 @@ impl<'k> CurveChain<'k> {
                     }
                     pts.windows(2)
                         .filter_map(|w| match w {
-                            [a, b] => Some(dist(*a, *b)),
+                            [a, b] => Some(a.distance(*b)),
                             _ => None,
                         })
                         .sum()
@@ -407,7 +407,7 @@ impl Polyline {
             if !finite(*p) {
                 return Ok(Err(SourceRefusal::NotFinite));
             }
-            if clean.last().is_none_or(|q| dist(*q, *p) > 1e-9) {
+            if clean.last().is_none_or(|q| q.distance(*p) > 1e-9) {
                 clean.push(*p);
             }
         }
@@ -418,7 +418,7 @@ impl Polyline {
         let mut params = vec![0.0];
         for w in pts.windows(2) {
             if let [a, b] = w {
-                params.push(params.last().copied().unwrap_or(0.0) + dist(*a, *b));
+                params.push(params.last().copied().unwrap_or(0.0) + a.distance(*b));
             }
         }
         let end = params.last().copied().unwrap_or(0.0);
@@ -454,7 +454,7 @@ fn resample(pts: &[Vec3], max: usize) -> Vec<Vec3> {
     let mut cum = vec![0.0];
     for w in pts.windows(2) {
         if let [a, b] = w {
-            cum.push(cum.last().copied().unwrap_or(0.0) + dist(*a, *b));
+            cum.push(cum.last().copied().unwrap_or(0.0) + a.distance(*b));
         }
     }
     let total = cum.last().copied().unwrap_or(0.0);
@@ -661,7 +661,7 @@ mod tests {
     }
 
     fn near(a: Vec3, b: Vec3, tol: f64) -> bool {
-        dist(a, b) <= tol
+        a.distance(b) <= tol
     }
 
     fn line(k: &Kernel, a: [f64; 3], b: [f64; 3]) -> Piece {
