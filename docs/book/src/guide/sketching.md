@@ -791,8 +791,8 @@ when **Double Esc finishes the sketch** is enabled.
 Click a stroke to select it, **Shift**-click to add strokes, or drag a selection box.
 A selected sketch in the Browser selects all its strokes as a group. Selected strokes turn dark
 blue. Drag a selected stroke to move the whole group in the plane of the view. To rotate the group
-around its center, enable Preferences › Navigation › Mouse › **Rotate with Option/Alt-drag**,
-then hold **Option** (**Alt**) while dragging.
+around its center, enable Preferences › Navigation › Mouse › **Rotate 3D Brush strokes with
+Option/Alt-drag**, then hold **Option** (**Alt**) while dragging a stroke.
 
 Right-click the selection and choose **Edit Stroke** to preview a new color or width. A width
 change gives every selected stroke the same diameter. Use **Scale** to resize the group

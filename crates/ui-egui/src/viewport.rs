@@ -10311,8 +10311,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
     }
-    // Dragging a part moves its free chain or reaches within its joints. Option-drag turns a
-    // free part. A drag from empty space or with selection modifiers draws a selection box.
+    // Dragging a part moves its free chain (outside sketches), or reaches within its joints
+    // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
+    // draws a selection box instead, as a drag from empty space does.
     if app.tool.is_none()
         && !ink_drag
         && app.dialog.is_none()
@@ -10322,21 +10323,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !held
     {
         if resp.drag_started_by(egui::PointerButton::Primary)
-            && (mods.is_none() || rotating)
+            // Physical Ctrl on macOS is not the primary click-selection modifier, but must
+            // still keep a modified drag from moving a part.
+            && !(mods.shift || mods.command || mods.ctrl || mods.alt)
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
+            && !crate::joint_handles::start_drag(app, &proj, a)
+            && !crate::plane_resize::drag_start(app, &proj, a)
+            && !crate::occurrence_drag::start(app, &proj, a)
+            && !crate::joint_drag::start(app, &proj, a)
         {
-            if rotating {
-                crate::occurrence_drag::start(app, &proj, a, true);
-            } else if !crate::joint_handles::start_drag(app, &proj, a)
-                && !crate::plane_resize::drag_start(app, &proj, a)
-                && !crate::occurrence_drag::start(app, &proj, a, false)
-                && !crate::joint_drag::start(app, &proj, a)
-            {
-                crate::drag_extrude::press(app, &proj, a);
-            }
+            crate::drag_extrude::press(app, &proj, a);
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
