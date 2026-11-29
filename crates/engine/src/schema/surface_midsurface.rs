@@ -194,9 +194,10 @@ pub struct MidsurfaceLeftover {
     /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. When
     /// the two are drafted (tilted apart), measured across the wall between them: for
     /// `out_of_range` its thickest (or, for a wall far past the limit, a thickness it is at
-    /// least; or, for drafted faces that share no area or have a face between them, the least
-    /// distance across, an estimate of the gap rather than one wall's thickness), for `too_thin`
-    /// its thinnest, for `no_overlap` the least it would be between the two faces.
+    /// least; for drafted faces that share no area, the least distance across, an estimate of
+    /// the gap; for drafted faces too far apart with a face between them, the greatest distance
+    /// across, which may span more than one wall: neither is one wall's thickness), for
+    /// `too_thin` its thinnest, for `no_overlap` the least it would be between the two faces.
     /// For `too_steep`: the wall's thinnest, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f64>,

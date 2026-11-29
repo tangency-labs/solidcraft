@@ -622,7 +622,7 @@ mod tests {
         let (top, bottom) = wedge(3.0);
         let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
         let g = drafted_thickness_gradient(&k, &top, &bottom).unwrap();
-        let want = 2.0 * (1.5_f64.to_radians()).tan();
+        let want = 2.0 * det::tan(1.5_f64.to_radians());
         assert!((g.length() - want).abs() < 1e-12, "{g:?}");
         assert!(
             g.dot(d.bisector.outward).abs() < 1e-12 && g.dot(d.x).abs() < 1e-12,

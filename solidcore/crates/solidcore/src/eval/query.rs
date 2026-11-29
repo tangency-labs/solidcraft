@@ -1367,6 +1367,45 @@ mod tests {
     }
 
     #[test]
+    fn a_ray_meeting_a_faces_plane_off_its_net_but_inside_the_nets_box_leaves_it_untested() {
+        // A face on z = 1 whose net is a square turned 45 degrees (corners on the axes at 1), so
+        // its box is [-1, 1] by [-1, 1]: the ray up through (0.8, 0.8) meets the plane off the
+        // net (the net's search finds no point within accept) but inside its box, which cannot
+        // rule a point out. That is no proof of a miss: the face is untested, not passed over.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let net = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[0., -1., 1.], [-1., 0., 1.]],
+                vec![[1., 0., 1.], [0., 1., 1.]],
+            ],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(net),
+                surface: Some(plane),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        let o = Vec3::new(0.8, 0.8, 0.);
+        assert_eq!(q.ray_known(o, Vec3::Z, 1e-9, 2.0), (Vec::new(), Some(0)));
+        assert_eq!(q.ray(o, Vec3::Z, 1e-9, 2.0), Err(0));
+        // Outside the box (x = 2), a definite miss.
+        assert_eq!(
+            q.ray_known(Vec3::new(2., 0., 0.), Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
     fn a_face_whose_loop_cannot_be_read_is_untested_where_the_ray_meets_it() {
         // The plane z = 1 with readable parameters, bounded by one loop whose pcurve is no
         // curve the kernel can read (a spline with no knots) along an edge with no curve: the

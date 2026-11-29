@@ -207,8 +207,9 @@ impl<'a> Query<'a> {
     /// The first face the ray cannot meet exactly and cannot rule out: its box (a spline's control
     /// points, a torus's sphere, grown by `accept`) meets the ray within `reach`, or it has none (a
     /// revolution, a blend); or a face whose surface (a plane, a cylinder, any analytic one) the
-    /// ray meets within `reach` where the face cannot say whether the point is on it, its
-    /// parameters or its loops not readable.
+    /// ray meets within `reach` where the face cannot say whether the point is on it: its
+    /// parameters or its loops not readable, or (readable geometry is no guarantee) its
+    /// parameter net's search finding no point there while the net's box does not rule one out.
     pub fn ray(
         &self,
         o: Vec3,

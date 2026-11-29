@@ -882,32 +882,48 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
         // joined to it.
         // Curved edges are compared on chords, which can stand off each other by twice their sag
         // anywhere a curve is, so that much more is taken as touching. An overlap that allowance
-        // dismisses is compared again on chords an eighth as far off, twice: a sliver the chords
-        // made narrows with them, a wall both cover (a straight strip far from any curve) does
-        // not.
-        let compare = |sag: f64| -> std::result::Result<Option<f64>, String> {
+        // dismisses is compared again on chords an eighth as far off, and again, while the
+        // allowance stays within what the region boolean reads robustly (four times its slack,
+        // and no finer than the tolerance): a sliver the chords made narrows with them, a wall
+        // both cover (a straight strip far from any curve) does not. Whatever the last allowance
+        // still dismisses that is wider on average than the drafted readings' own offset plus the
+        // tolerance (dismissed only for the chords) cannot be told from where the walls meet: the
+        // pairs need a decision. Narrower than that, they meet.
+        let compare = |sag: f64| -> std::result::Result<Option<(f64, f64)>, String> {
             let contact = touching_slack(p, r, sag)?;
-            shared_overlap(p, r, slack, sag)?.map(|v| competing_area(&v, contact, tol, slack)).transpose()
+            // Without the chords' share: how far apart the drafted readings alone can stand.
+            let drafted = touching_slack(p, r, 0.0)?;
+            shared_overlap(p, r, slack, sag)?
+                .map(|v| competing_area(&v, contact, tol, slack).map(|a| (a, undecided_area(&v, drafted + tol))))
+                .transpose()
         };
+        let curved = has_curves(p) || has_curves(r);
+        let floor = (4.0 * slack).max(tol);
+        let mut finer = sag;
         let mut outcome = compare(sag);
-        if has_curves(p) || has_curves(r) {
-            let mut finer = sag;
-            for _ in 0..2 {
-                if !matches!(outcome, Ok(Some(area)) if area <= 0.0) {
-                    break;
-                }
-                finer *= 0.125;
-                outcome = compare(finer);
-            }
+        while curved && 2.0 * finer * 0.125 >= floor && matches!(outcome, Ok(Some((area, _))) if area <= 0.0) {
+            finer *= 0.125;
+            outcome = compare(finer);
         }
+        let outcome = outcome.map(|o| {
+            o.map(|(area, undecided)| match (area > 0.0, curved && undecided > 0.0) {
+                (true, _) => Ok(area),
+                (false, true) => Err(undecided),
+                (false, false) => Ok(0.0),
+            })
+        });
         let other = r.faces;
         let note = match outcome {
-            Ok(Some(area)) => {
+            Ok(Some(Ok(area))) => {
                 if area <= 0.0 {
                     continue;
                 }
                 format!("competes with the pair of faces {other:?}: they share {area:.1} mm² of the same wall; choose which to build")
             }
+            Ok(Some(Err(area))) => format!(
+                "may compete with the pair of faces {other:?}: {area:.3} mm² they share cannot be told from where the walls meet (curved edges read on chords within {:.4} mm); choose which to build",
+                finer
+            ),
             Ok(None) => format!("could not be compared with the pair of faces {other:?} (curved edges)"),
             // One comparison refused (past the boolean's segment budget, say) leaves both pairs
             // for a decision; the rest of the body is still analysed.
@@ -1015,6 +1031,18 @@ fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> std::result::Resu
     let Some(theirs) = in_frame(q, &p.frame, sag) else { return Ok(None) };
     let Some(ours) = in_frame(p, &p.frame, sag) else { return Ok(None) };
     planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack).map(Some).map_err(|e| e.to_string())
+}
+
+/// The area of the pieces of an overlap (`pieces`) wider on average than `width` (twice their
+/// area over the length round them): pieces that, taken as where two walls meet, are so only
+/// within the chords' allowance, not within the drafted readings' offset and the tolerance.
+fn undecided_area(pieces: &[Region2], width: f64) -> f64 {
+    pieces
+        .iter()
+        .map(|r| (r.area(), r.loops().flat_map(|l| l.segs.iter()).map(|s| s.length()).sum::<f64>()))
+        .filter(|(a, round)| *round > 0.0 && 2.0 * a / round > width)
+        .map(|(a, _)| a)
+        .sum()
 }
 
 /// The area of the pieces of an overlap (`pieces`) that are a wall both pairs cover, not where
@@ -1416,10 +1444,19 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let (holes_a, holes_b) = (openings(&ra), openings(&rb));
     let mouths = if holes_a.is_empty() || holes_b.is_empty() { Vec::new() } else { boolean(&holes_a, &holes_b, BoolOp::Intersect)? };
     // Inside the wall, `margin` from both faces: the kernel's wedge between them, each face moved
-    // in. Taken from the wall's thinnest, so the wedge is not empty where the wall is thin (one
-    // from its thickest would leave the thin end blind to an edge inside it); never under twice
-    // the tolerance, which keeps the faces' own edges out.
-    let margin = (tol * 100.0).min(thinnest * 0.25).max(tol * 2.0);
+    // in by twice the tolerance, which keeps the faces' own edges (on them within rounding) out
+    // and nothing else: a void a little way in from a face still has its edges inside. The
+    // tolerance's own scale, not the wall's, so its thin end is not blind either.
+    let margin = tol * 2.0;
+    // Where the wall is no thicker than twice the margin (four times the tolerance), the wedge
+    // leaves no room: an edge inside it there cannot be told from the faces' own, and is not
+    // looked for. Said, so the pair is not taken as checked there.
+    if thinnest <= 2.0 * margin {
+        notes.push(format!(
+            "unchecked: the wall is {thinnest:.4} mm thick at its thinnest, under four times the tolerance ({:.4} mm), where an edge inside it cannot be told from its faces' own; that part is not checked for anything between them",
+            4.0 * tol
+        ));
+    }
     let inner = [Wall::Drafted { first: inset(&pa, margin).map_err(ops_err(&what))?, second: inset(&pb, margin).map_err(ops_err(&what))? }];
     // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
     // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
@@ -1458,7 +1495,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // centroids weighed by their areas), and the kernel's gradient gives it everywhere else.
     let mut weighed = Vec2::new(0.0, 0.0);
     for r in &shared {
-        weighed = weighed + r.centroid() * r.area();
+        weighed += r.centroid() * r.area();
     }
     let centroid = weighed * (1.0 / overlap_area);
     let thickness = thickness_at(centroid)?.clamp(thinnest, thickest);
@@ -2820,6 +2857,27 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_narrower_than_the_chords_allowance_but_wider_than_the_tolerance_competes() {
+        // As above, at a tolerance of 0.0005, but the straight overlap only 5 x 0.001: past the
+        // allowance of chords an eighth and a sixty-fourth as far off. Compared on chords as fine
+        // as the region boolean reads robustly, what is left is wider on average than the
+        // tolerance, so it cannot be taken as where they meet: the pairs need a decision (it may
+        // compete, or the boolean could not compare so thin a strip). Never both confident.
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(-50.0, 0.0), 5.0), holes: vec![] };
+        let first = Pair { shared: vec![at(0.0, 0.0, 20.0, 10.0), disc], ..plate.clone() };
+        let second = Pair { faces: [plate.faces[0], 99], shared: vec![at(5.0, 9.999, 10.0, 20.0)], ..plate.clone() };
+        let mut pairs = vec![first, second];
+        rivalries(&mut pairs, 0.0005).unwrap();
+        assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
+    }
+
+    #[test]
     fn a_review_pair_just_past_a_cluster_is_left_out_by_its_suggested_limit() {
         // Slack 0.125: a confident drafted pair 2 to 4, and a pair that needs a decision 4.1875
         // thick, less than twice the slack past it. A limit takes what lies within it plus the
@@ -2835,7 +2893,7 @@ mod tests {
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 3.96875).abs() < 1e-12, "{c:?}");
         let limit = c[0].suggested_limit + a.tolerance;
-        assert!(4.0 <= limit && 4.1875 > limit, "{limit}");
+        assert!((4.0..4.1875).contains(&limit), "{limit}");
     }
 
     #[test]
@@ -3743,13 +3801,31 @@ mod tests {
         // from the thinnest (2 / 4 = 0.5) does: its edges are found, as the same void's are near
         // the thick end.
         let loose = Options { tolerance: 0.03, ..opts(15.0) };
-        for (x0, y0) in [(4.0, 1.0), (54.0, 4.0)] {
+        // And one 0.1 from the bottom face (y 0.1 to 0.3), nearer it than the old margin.
+        for (x0, y0) in [(4.0, 1.0), (54.0, 4.0), (4.0, 0.1)] {
             let body =
                 solidcraft_kernel::boolean(&wedge(60.0, 9.0), &cuboid([x0, y0, 10.0], [x0 + 2.0, y0 + 0.8, 14.0]), BoolOp::Cut).unwrap().unwrap();
             let a = analyze(&body, &loose).unwrap();
             let wall = a.pairs.iter().find(|p| (p.draft - 9.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [30.0, 0.0, 30.0]).unwrap()));
             let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
             assert!(notes.iter().any(|n| n.starts_with("blocked")), "{x0}: {:?}", a.pairs);
+        }
+    }
+
+    #[test]
+    fn a_drafted_wall_thinner_than_four_tolerances_somewhere_is_unchecked_there() {
+        // A wedge 0.1 thick at x = 0 growing at 3 degrees to 3.24 at x = 60, analysed at a
+        // tolerance of 0.03 (four of them 0.12): at its thin end the wedge that keeps the faces'
+        // own edges out leaves no room, so it says so, and the pair needs a decision. The same
+        // wedge from 2 thick is checked everywhere.
+        let loose = Options { tolerance: 0.03, ..opts(10.0) };
+        let t = 3.0_f64.to_radians().tan();
+        for (start, unchecked) in [(0.1, true), (2.0, false)] {
+            let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, start + 60.0 * t), Vec2::new(0.0, start)];
+            let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+            let a = analyze(&body, &loose).unwrap();
+            let wall = a.pairs.iter().find(|p| p.draft > 0.0).unwrap_or_else(|| panic!("{start}: {a:?}"));
+            assert_eq!(wall.notes.iter().any(|n| n.starts_with("unchecked: the wall is")), unchecked, "{start}: {wall:?}");
         }
     }
 
