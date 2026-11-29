@@ -116,11 +116,14 @@ impl Catalog {
         }
     }
 
-    /// Each message text without a placeholder → the ids that have it, in id order.
+    /// Each message text without a placeholder → the ids that have it, in id order. Ids
+    /// under [`READ_BY_ID_ONLY`] are left out.
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            for (id, text) in self.messages().iter().filter(|(_, text)| !text.contains('{')) {
+            let labels =
+                self.messages().iter().filter(|(id, text)| !text.contains('{') && !READ_BY_ID_ONLY.iter().any(|prefix| id.starts_with(prefix)));
+            for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
             ids
@@ -166,6 +169,13 @@ impl Catalog {
         bidi::visual(self.name)
     }
 }
+
+/// Id prefixes of messages the interface reads only by id, never by their English text.
+///
+/// Their words have a narrower meaning than the same English label elsewhere: the weld
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
+/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
+const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
 
 /// The installed catalogs, and the English one among them.
 struct Installed {
@@ -526,8 +536,42 @@ pub fn language() -> &'static str {
 }
 
 /// The message `msg` (from `msg!`; `tr!("id")` says both) in this thread's language.
-pub fn tr(msg: Msg) -> &'static str {
-    locale().tr(msg)
+///
+/// It also still takes an id as a string, `tr("ui.x")`, as it did before `tr!`, so a branch
+/// written then keeps compiling once it takes in `main`; see [`Key`]. New code writes `tr!`
+/// (`cargo xtask ui-text-ids` fails a pull request that adds a string-key call).
+pub fn tr<'a>(msg: impl Key<'a>) -> &'a str {
+    msg.read(locale())
+}
+
+/// What [`tr`] and the app's `tr` take: a checked [`Msg`], or, for code written before `tr!`, an
+/// id as a string, read as [`tr_by_id`] reads it (this language, then English, then the id), so
+/// both find the same text in every build, a release's table-only catalogs included.
+///
+/// Only for branches started before `tr!`: new code writes `tr!("id")`, or `tr_by_id` for an id
+/// built at run time, and `cargo xtask ui-text-ids` fails a pull request that adds a string-key
+/// call. Not `#[deprecated]`, since `clippy -D warnings` would make that the same build error.
+#[doc(hidden)]
+pub trait Key<'a> {
+    fn read(self, locale: Locale) -> &'a str;
+}
+
+impl<'a> Key<'a> for Msg {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.message(self)
+    }
+}
+
+impl<'a> Key<'a> for &'a str {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.text(self)
+    }
+}
+
+impl<'a> Key<'a> for &'a String {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.text(self)
+    }
 }
 
 /// The message with the id `id` in this thread's language, for an id built at run time. An id

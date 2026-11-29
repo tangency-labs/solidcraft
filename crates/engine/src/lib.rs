@@ -5440,6 +5440,7 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
 /// to be decided on here.
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
+        load_warnings: _,
         newer_file: _,
         render,
         format,

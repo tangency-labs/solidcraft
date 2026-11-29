@@ -295,6 +295,57 @@ fn transcendental_maths_and_float_power_come_from_the_host() {
 }
 
 #[test]
+fn number_parsing_works_with_and_without_host_maths() {
+    for profile in [Profile::new(Limits::generator()), Profile::new(Limits::generator()).maths(marker_maths())] {
+        let rt = Runtime::new(profile).unwrap();
+        for (src, expected) in [
+            (r#"parse_int("42")"#, json!(42)),
+            (r#"parse_int(" -7 ")"#, json!(-7)),
+            (r#"parse_int(" ff ", 16)"#, json!(255)),
+            (r#""12".parse_int()"#, json!(12)),
+            (r#"let s = "ff"; s.parse_int(16)"#, json!(255)),
+            (r#"parse_int("101", 2)"#, json!(5)),
+            (r#"parse_int("z", 36)"#, json!(35)),
+            (r#"parse_int("-9223372036854775808")"#, json!(i64::MIN)),
+            (r#"parse_int("9223372036854775807")"#, json!(i64::MAX)),
+            (r#"parse_float(" 1e3 ")"#, json!(1000.0)),
+            (r#""1e3".parse_float()"#, json!(1000.0)),
+            (r#"parse_int("+5")"#, json!(5)),
+            (r#"let r = 0; try { r = parse_int("x"); } catch (e) { r = -1; } r"#, json!(-1)),
+            (r#"let r = 0; try { r = parse_int("1", 37); } catch (e) { r = -2; } r"#, json!(-2)),
+        ] {
+            assert_eq!(rt.run(src, &quiet()).unwrap().value, expected, "{src}");
+        }
+        let value = rt.run(r#"parse_float("0.1")"#, &quiet()).unwrap().value;
+        assert_eq!(value.as_f64().unwrap().to_bits(), 0x3fb9_9999_9999_999a);
+        for src in [
+            r#"parse_int("")"#,
+            r#"parse_int("abc")"#,
+            r#"parse_int("1", 1)"#,
+            r#"parse_int("1", 37)"#,
+            r#"parse_int("1", -9223372036854775808)"#,
+            r#"parse_int("1", 9223372036854775807)"#,
+            r#"parse_int("9999999999999999999999")"#,
+            r#"parse_int("8000000000000000", 16)"#,
+            r#"parse_int("0x10", 16)"#,
+            r#"parse_int("1_000")"#,
+            r#"parse_float("")"#,
+            r#"parse_float("abc")"#,
+            r#"parse_float("nan")"#,
+            r#"parse_float("inf")"#,
+            r#"parse_float("-inf")"#,
+            r#"parse_float("1e999")"#,
+        ] {
+            assert!(matches!(rt.run(src, &quiet()), Err(ScriptError::Runtime { .. })), "{src}");
+        }
+        // Non-finite intermediates follow the existing float helpers; only crossing
+        // the JSON boundary fails.
+        assert_eq!(rt.run(r#"parse_float("nan").is_nan()"#, &quiet()).unwrap().value, json!(true));
+        assert_eq!(rt.run(r#"parse_float("inf").is_infinite()"#, &quiet()).unwrap().value, json!(true));
+    }
+}
+
+#[test]
 fn without_host_maths_nothing_falls_back_to_libm() {
     let rt = Runtime::new(Profile::new(Limits::generator())).unwrap();
     assert!(matches!(rt.run("sin(1.0)", &quiet()), Err(ScriptError::Runtime { .. })));

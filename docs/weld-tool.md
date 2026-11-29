@@ -48,12 +48,12 @@ Values are length expressions, evaluated once and stored in millimetres.
 Tack `n` is a unitless positive integer stored as a number (maximum 100000).
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
-`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, and
-`area`. Each entry is either `{"point":[x,y,z]}`, or
+`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area` and
+`backing` (one face: the backing strip under a butt weld with a backing root). Each entry is either `{"point":[x,y,z]}`, or
 `{"edge":[x,y,z],"body":"Body1","index":0}` (use `face` for a face).
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
-groove/area groups and an edge in the other groups. References must
+groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
@@ -73,7 +73,9 @@ automation target and its tooltip; saving a bead keeps the tool open.
 Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
 or `k`. Only square and V have supported symbols; other grooves save a null
 symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
-(requires `s`). `root` is `as_welded` (default), `melt_through` or `backing_run`.
+(requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
+`backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
+`backing_removable` (taken off after welding, `MR`).
 Root treatment and cap height are shown in the sketch; the geometry symbol
 record cannot express them. `root_gap` is optional, non-negative millimetres;
 `add_fillet` defaults to false. Those settings have no bead-solid effect yet.
