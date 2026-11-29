@@ -389,7 +389,11 @@ solidcraft-cli --keep-plugin-approvals run import.json                          
 ## Menu and ribbon entries
 
 The **Plugins** group on the Model tab lists every installed plugin entry, including entries without
-slots; its label opens the **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+slots, except entries that only serve a docked panel: an entry that a panel in `runtime.ui` names
+(a button, a toolbar item, a form change, a list or table action) is left out of the group and
+the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
+ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
@@ -1406,6 +1410,9 @@ For example, `runtime.ui` can declare a job table whose row action runs the entr
 
 Every action names an entry in `runtime.entries`. Buttons, toolbar items, list selection,
 table selection or editing, and form changes invoke ordinary `<plugin>.<entry>` commands.
+An entry that a panel names stays out of the **Plugins** menu and the Model tab's **Plugins**
+group, unless it also declares a `menu` or `ribbon` slot
+(see [Menu and ribbon entries](#menu-and-ribbon-entries)).
 Panel clicks put the event in the host command envelope's `ui_event` field and pass the same
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
@@ -1414,6 +1421,10 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
+
+A button's event carries in `row` the selection of the table or item list the user picked in last;
+tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
+multi-select table sends its picked row ids joined with commas.
 
 The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text("op1")` and
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
@@ -1445,6 +1456,32 @@ that placement. Changing the allowed zones or initial zone opens a new section i
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
 Lists and tables scroll virtually.
+
+### Panels from the UI kit's own controls (preview)
+
+With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
+controls, drawn by the same functions as the built-in panels. The design is in
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+
+```json
+{"widget": {"controls": {"root":
+  {"control": "column", "id": "setup", "children": [
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
+    {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
+  ]}
+}}}
+```
+
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
+text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
+naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
+Rust plugins can build the tree with the generated `panel!` macro in
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
+16 levels.
 
 ## Commands and permissions
 
@@ -1866,3 +1903,16 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+
+
+## Precompile for repeated CLI imports
+
+Run `solidcraft-cli plugin precompile <plugin>` with an installed plugin's name or id
+before repeated CLI or headless calls. We compile its component with Cranelift into
+the per-user plugin cache and wait until the cache is written, without running plugin
+code. Later calls load that code. The command reports whether it wrote code or found
+it already cached, and refuses if no writable cache folder is configured.
+The desktop app fills this cache in the background by itself; existing call behavior
+does not change. Scripts and control clients can use `plugin.precompile` with
+`{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
+`written`) and elapsed `seconds`.

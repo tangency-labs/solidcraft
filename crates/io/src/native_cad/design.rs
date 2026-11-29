@@ -418,6 +418,7 @@ impl Builder {
                 // FreeCAD two-sided extent is one side each way), no taper, no join apart.
                 second_follows_first: false,
                 through_all_to_corner: through,
+                through_all_by_direction: false,
                 corner: None,
                 to_body_apart: false,
                 through_all2: false,

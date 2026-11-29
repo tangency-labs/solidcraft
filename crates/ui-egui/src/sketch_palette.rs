@@ -320,7 +320,7 @@ fn image_tool_presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
 /// The frame mode as a Feature Options checkbox; whether it was clicked.
 fn frame_mode_row(ui: &mut egui::Ui, framing: bool) -> bool {
     let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-        crate::ui_kit::checkbox_row(ui, "frame_image", solidcraft_ui_text::tr("ui.palette_frame_image"), framing)
+        crate::ui_kit::checkbox_row(ui, "frame_image", tr!("ui.palette_frame_image"), framing)
     });
     section_alias("sketch_palette:feature_fold", "Feature Options");
     section.unwrap_or(false)
@@ -401,6 +401,16 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     if !editing(app) {
         return image_tool_presentation(app);
     }
+    if crate::brush_3d::active(app) {
+        return Some(crate::panel_runtime::PanelPresentation {
+            title: tr!(app, "cmd.sketch.brush_3d").into(),
+            icon: "spline".into(),
+            status: None,
+            attention: false,
+            actions: Vec::new(),
+            menu_heading: None,
+        });
+    }
     let active = app.session.active_sketch?;
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
@@ -408,7 +418,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
-        app.tr("ui.palette_sketch_options").to_owned()
+        tr!(app, "ui.palette_sketch_options").to_owned()
     } else {
         solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&sketch.name)
     };
@@ -431,6 +441,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    if crate::brush_3d::active(app) {
+        let width_range = crate::brush_3d::width_range(app);
+        let done = crate::ui_kit::scope(ui, |ui| {
+            let top = ui.cursor().top();
+            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::palette(app, ui);
+            let done = crate::ui_kit::button(ui, tr!("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &done);
+            crate::panel_runtime::report_content_extent(ui, top, done.rect.bottom() - top, false);
+            done.clicked()
+        });
+        if done {
+            crate::tools::finish(app);
+        }
+        return;
+    }
     let (opts, remaining, solved, total, geometry, open_ends, untied_ends) = {
         let Some(active) = app.session.active_sketch else { return };
         let st = crate::open_meshing::session_world(&app.session);
@@ -448,9 +474,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let status = constraint_status(remaining, solved, geometry);
     let fraction = constrained_fraction(remaining, total, solved && geometry);
     let option_label = |label: &'static str| {
-        if matches!(label, "ui.profile" | "ui.points" | "sketch.show_control_polygons") { solidcraft_ui_text::tr(label) } else { app.tr_label(label) }
+        if matches!(label, "ui.profile" | "ui.points" | "sketch.show_control_polygons") {
+            solidcraft_ui_text::tr_by_id(label)
+        } else {
+            app.tr_label(label)
+        }
     };
-    let more = solidcraft_ui_text::tr("ui.palette_more");
+    let more = tr!("ui.palette_more");
     let shown = |key: &str| match key {
         "grid" => !opts.hide_grid,
         "snap" => !opts.no_snap,
@@ -515,15 +545,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
         if open_ends > 0 {
-            let text = solidcraft_ui_text::format("sketch.open_ends", &[("count", &open_ends.to_string())]);
-            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(app.tr("ui.open_ends_tip"));
+            let text = tr!("sketch.open_ends", count = &open_ends.to_string());
+            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
         }
         if untied_ends > 0 {
             ui.horizontal(|ui| {
-                let text = solidcraft_ui_text::format("sketch.untied_ends", &[("count", &untied_ends.to_string())]);
-                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(app.tr("ui.untied_ends_tip"));
-                let button =
-                    crate::ui_kit::button(ui, app.tr("ui.tie_ends"), crate::ui_kit::Button::Normal).backing_on_hover_text(app.tr("ui.tie_ends_tip"));
+                let text = tr!("sketch.untied_ends", count = &untied_ends.to_string());
+                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
+                let button = crate::ui_kit::button(ui, tr!(app, "ui.tie_ends"), crate::ui_kit::Button::Normal)
+                    .backing_on_hover_text(tr!(app, "ui.tie_ends_tip"));
                 crate::panel_runtime::register_content_focus(ui.ctx(), &button);
                 crate::scenario::publish_handle("sketch_palette:tie_ends", button.rect.center());
                 tie = button.clicked();
@@ -546,17 +576,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let section = ui.vertical(|ui| crate::ui_kit::tool_choices(ui, app.tr_label(family.label), current, &choices));
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
                 if current == "sketch.arc.three_point" {
-                    arc_snap_clicked =
-                        crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", solidcraft_ui_text::tr("ui.palette_arc_tangent_snap"), arc_snap);
+                    arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
                 }
                 // Only for a family whose tools a key starts.
                 if family.commands.iter().any(|id| crate::keymap::display_for(app, id).is_some()) {
-                    listed_clicked = crate::ui_kit::checkbox_row(
-                        ui,
-                        "shortcut_starts_listed_tool",
-                        solidcraft_ui_text::tr("ui.palette_shortcut_starts_listed_tool"),
-                        listed,
-                    );
+                    listed_clicked =
+                        crate::ui_kit::checkbox_row(ui, "shortcut_starts_listed_tool", tr!("ui.palette_shortcut_starts_listed_tool"), listed);
                 }
                 section.inner
             });
@@ -574,11 +599,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // selection a click converts it; without, it picks the mode new curves use.
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
-                let tip = if has_curves {
-                    solidcraft_ui_text::format("sketch.make_selection", &[("linetype", name)])
-                } else {
-                    solidcraft_ui_text::format("sketch.draw_curves", &[("linetype", name)])
-                };
+                let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
                 crate::ui_kit::IconSegment { key, icon, tip }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
@@ -597,20 +618,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 set = Some((key.to_string(), !shown(key)));
             }
         }
-        construction = crate::ui_kit::checkbox_row(
-            ui,
-            "construction_mode",
-            solidcraft_ui_text::tr("ui.palette_construction_mode"),
-            row_types.get(1).copied().unwrap_or(false),
-        );
+        construction =
+            crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
-            toggle_selected_only = crate::ui_kit::checkbox_row(
-                ui,
-                "constraint_glyphs_selected_only",
-                solidcraft_ui_text::tr("ui.palette_constraint_glyphs_selected_only"),
-                selected_only,
-            );
+            toggle_selected_only =
+                crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -620,11 +633,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             // A tool option, not a Preferences row. Face preserves the existing
             // reopen behaviour; remembered cameras are only kept while the design is open.
-            crate::ui_kit::row(ui, solidcraft_ui_text::tr("ui.palette_sketch_open_view"), |ui| {
+            crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
                 let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
-                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr(choice.label_id()));
+                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
                 let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
-                    .backing_on_hover_text(solidcraft_ui_text::tr("ui.palette_sketch_open_view_note"));
+                    .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
                 crate::scenario::publish_target("sketch_palette:open_view", response.rect);
                 if let Some(&choice) = SketchOpenView::ALL.get(selected)
                     && choice != open_view
@@ -639,7 +652,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
         // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
         // stays the only one.
-        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, solidcraft_ui_text::tr("cmd.sketch_cancel"), "Finish Sketch");
+        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
         crate::panel_runtime::register_content_focus(ui.ctx(), &button);
         for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
@@ -653,7 +666,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             "sketch_palette",
             [false, opts.slice],
             [
-                crate::ui_kit::PairButton { key: "look_at", label: solidcraft_ui_text::tr("ui.look_at"), icon: Some("lookat") },
+                crate::ui_kit::PairButton { key: "look_at", label: tr!("ui.look_at"), icon: Some("lookat") },
                 crate::ui_kit::PairButton { key: "slice", label: "Slice", icon: None },
             ],
         );
