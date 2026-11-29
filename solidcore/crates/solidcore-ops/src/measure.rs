@@ -801,6 +801,32 @@ pub fn coaxial_overlap(
     solidcore::query::edge_turn::coaxial_overlap(axis(a), axis(b), dist_tol, turn_tol)
 }
 
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter),
+/// exact for the tiny angles a leaning hole's axis makes with its face's normal
+/// (`query::edge_turn::angle_between_deg`).
+#[must_use]
+pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far point `p` lies from the line through `origin` along the direction `dir`
+/// (`query::edge_turn::distance_to_line`).
+#[must_use]
+pub fn distance_to_line(origin: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_to_line(
+        Vec3::from(origin),
+        Vec3::from(dir),
+        Vec3::from(p),
+    )
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex (`query::edge_turn::cone_radius`).
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    solidcore::query::edge_turn::cone_radius(from_apex, half_angle)
+}
+
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
 /// `(origin_shift_mm, z_angle_deg)`.
 #[must_use]

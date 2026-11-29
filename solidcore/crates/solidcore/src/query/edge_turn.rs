@@ -316,6 +316,26 @@ pub fn frame_z_deviation(before: &[[f64; 4]; 4], after: &[[f64; 4]; 4]) -> (f64,
     (shift, angle_deg)
 }
 
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter):
+/// the arctangent of the cross product's length over the dot product, exact for tiny angles.
+#[must_use]
+pub fn angle_between_deg(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
+}
+
+/// How far point `p` lies from the line through `origin` along `dir`.
+#[must_use]
+pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    line_point_distance(origin, dir, p).0
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex.
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    from_apex * det::tan(half_angle)
+}
+
 /// How far two rigid column-major 4×4 transforms differ: `(translation_mm, rotation_deg)`.
 #[must_use]
 pub fn rigid_pose_delta(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> (f64, f64) {
@@ -431,5 +451,32 @@ mod coaxial_tests {
         for b in [apart, off, tilted, none] {
             assert_eq!(coaxial_overlap(a, b, X.0, X.1), 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod hole_measure_tests {
+    use super::*;
+
+    #[test]
+    fn angles_between_directions_are_exact_for_tiny_leans() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert!(angle_between_deg(z, Vec3::new(0.0, 0.0, 3.0)).abs() < 1e-12);
+        assert!((angle_between_deg(z, Vec3::new(1.0, 0.0, 0.0)) - 90.0).abs() < 1e-12);
+        assert!((angle_between_deg(z, Vec3::new(0.0, 0.0, -2.0)) - 180.0).abs() < 1e-12);
+        let tiny = 1e-6;
+        let got = angle_between_deg(z, Vec3::new(tiny, 0.0, 1.0));
+        assert!((got - tiny * 180.0 / PI).abs() < 1e-12, "{got}");
+    }
+
+    #[test]
+    fn a_point_lies_its_distance_square_to_a_line_and_a_cone_widens_by_its_tangent() {
+        let d = distance_to_line(
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(4.0, 5.0, 9.0),
+        );
+        assert!((d - 5.0).abs() < 1e-12);
+        assert!((cone_radius(5.0, PI / 4.0) - 5.0).abs() < 1e-12);
     }
 }

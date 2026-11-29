@@ -5796,7 +5796,7 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
 
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
-fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
+pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
     let names = crate::frames::picked(p)?;
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| names.iter().any(|n| n == b.definition_name())).map(|b| b.name.clone()).collect();

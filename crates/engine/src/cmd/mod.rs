@@ -67,6 +67,7 @@ mod face;
 mod features;
 mod features_more;
 mod hole_stacks;
+mod holes;
 mod join_pieces;
 mod tab_slot;
 mod thread_engagement;
@@ -709,6 +710,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(holes::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
