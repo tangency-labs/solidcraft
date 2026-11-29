@@ -1,4 +1,4 @@
-//! Tight-corner bridge (tangency-labs/solidcraft#17346 / #2546): a constant circular round of
+//! Tight-corner bridge (tangency-labs/solidcraft#17346 / solidcore#2546): a constant circular round of
 //! radius `R` passing across a tighter same-convexity vertical corner cylinder of radius `r < R`
 //! (either a concave pocket corner or a convex outer corner) between two planar walls square to
 //! the base plane (pocket floor or outer top/bottom face).

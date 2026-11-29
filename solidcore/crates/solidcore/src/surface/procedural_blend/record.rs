@@ -765,11 +765,11 @@ pub enum CornerRecord {
     Setback(SetbackCornerRecord),
     /// A Mixed corner's face.
     Mixed(Box<MixedCornerRecord>),
-    /// A tight-corner bridge patch (#17346 / #2546).
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
     TightCorner(TightCornerRecord),
 }
 
-/// A tight-corner bridge patch (#17346 / #2546): a round of radius `round_radius` (`R >= r`)
+/// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
 /// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
 /// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

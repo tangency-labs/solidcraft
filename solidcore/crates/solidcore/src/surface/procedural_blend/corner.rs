@@ -86,7 +86,7 @@ pub enum CornerKind {
     Setback,
     /// A Mixed corner's face.
     Mixed,
-    /// A tight-corner bridge patch (#17346 / #2546).
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
     TightCorner,
 }
 
@@ -224,7 +224,7 @@ pub struct MixedDefinition {
     pub(crate) tol: f64,
 }
 
-/// A tight-corner bridge patch's definition (#17346 / #2546): a round of radius `R >= r`
+/// A tight-corner bridge patch's definition (#17346 / solidcore#2546): a round of radius `R >= r`
 /// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
 /// outer corner) between two planar walls square to the base plane, represented by the exact
 /// `3 x 3` rational biquadratic Bézier patch derived from `spec`.
@@ -273,7 +273,7 @@ pub enum CornerDefinition {
     Setback(SetbackDefinition),
     /// A Mixed corner's face.
     Mixed(MixedDefinition),
-    /// A tight-corner bridge patch (#17346 / #2546).
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
     TightCorner(TightCornerDefinition),
 }
 
@@ -898,7 +898,7 @@ impl CornerDefinition {
         Ok(Self::Setback(SetbackDefinition { fill, patch }))
     }
 
-    /// A tight-corner bridge patch's definition (#17346 / #2546).
+    /// A tight-corner bridge patch's definition (#17346 / solidcore#2546).
     ///
     /// # Errors
     ///

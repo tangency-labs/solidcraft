@@ -452,7 +452,7 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
     /// those crossings were the check's only refusal; empty otherwise.
     bands_crossing_past_ends: Vec<EdgeId>,
-    /// (not upstream, tangency-labs/solidcraft#17346 / #2546) Active tight-corner bridges where
+    /// (not upstream, tangency-labs/solidcraft#17346 / solidcore#2546) Active tight-corner bridges where
     /// a constant circular round of radius `R` crosses a smaller same-convexity vertical corner
     /// cylinder `r < R` (concave pocket corner or convex outer corner) between two planar walls
     /// square to the base plane.

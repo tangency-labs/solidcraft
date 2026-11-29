@@ -10390,3 +10390,135 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
         }
     }
 }
+
+/// Shell (both inward and outward) of filleted parts crossing `TightCorner` faces (#17346
+/// concave open pocket and convex rounded box): the singular apex `P` on the base plane
+/// must shell cleanly in both directions without invalid topology or volume collapse.
+#[test]
+fn tight_corner_filleted_parts_shell_in_both_directions() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+
+    // 1. Concave #17346 open pocket (40 x 20 x 20 minus 20 x 10 x 10 cut, r = 2, R = 5).
+    let make_concave_17346 = || {
+        let outer = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let cut = make_box([10.0, 0.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let part = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let v_edges = [
+            edge_at(&part, [10.0, 10.0, 15.0]),
+            edge_at(&part, [30.0, 10.0, 15.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let floor_edges = [
+            edge_at(&part, [10.0, 5.0, 10.0]),
+            edge_at(&part, [20.0, 10.0, 10.0]),
+            edge_at(&part, [30.0, 5.0, 10.0]),
+            edge_at(
+                &part,
+                [
+                    10.0 + 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0,
+                ],
+            ),
+            edge_at(
+                &part,
+                [
+                    30.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0,
+                ],
+            ),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &floor_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+
+    for (label, thickness) in [
+        ("concave inward -1.0", -1.0_f64),
+        ("concave outward +1.0", 1.0_f64),
+    ] {
+        let part = make_concave_17346();
+        let whole = part.volume(1e-8).unwrap();
+        let (_, order) = part.to_record().unwrap();
+        let bottom = part
+            .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: check {report}");
+        let wall = part.volume(1e-8).unwrap();
+        assert!(
+            wall > 0.1 * whole && wall < 0.6 * whole,
+            "{label}: unexpected shell volume {wall} (whole {whole})"
+        );
+    }
+
+    // 2. Convex rounded box (40 x 20 x 20, r = 2 vertical corners, R = 5 top perimeter).
+    let make_convex_box = || {
+        let part = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let v_edges = [
+            edge_at(&part, [0.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 20.0, 10.0]),
+            edge_at(&part, [0.0, 20.0, 10.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let top_edges = [
+            edge_at(&part, [20.0, 0.0, 20.0]),
+            edge_at(&part, [40.0, 10.0, 20.0]),
+            edge_at(&part, [20.0, 20.0, 20.0]),
+            edge_at(&part, [0.0, 10.0, 20.0]),
+            edge_at(&part, [d, d, 20.0]),
+            edge_at(&part, [40.0 - d, d, 20.0]),
+            edge_at(&part, [40.0 - d, 20.0 - d, 20.0]),
+            edge_at(&part, [d, 20.0 - d, 20.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &top_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+
+    for (label, thickness) in [
+        ("convex inward -1.0", -1.0_f64),
+        ("convex outward +1.0", 1.0_f64),
+    ] {
+        let part = make_convex_box();
+        let whole = part.volume(1e-8).unwrap();
+        let (_, order) = part.to_record().unwrap();
+        let bottom = part
+            .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: check {report}");
+        let wall = part.volume(1e-8).unwrap();
+        assert!(
+            wall > 0.1 * whole && wall < 0.6 * whole,
+            "{label}: unexpected shell volume {wall} (whole {whole})"
+        );
+    }
+}

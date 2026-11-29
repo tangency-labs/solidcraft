@@ -896,7 +896,7 @@ fn tight_concave_mixed_radii_and_rotated_frame() {
     );
 }
 
-/// Convex-over-convex dual (#2546 / WR-739): 40 x 20 x 20 outer box with `r = 2` vertical
+/// Convex-over-convex dual (solidcore#2546 / WR-739): 40 x 20 x 20 outer box with `r = 2` vertical
 /// corners, then its top perimeter rounded at `R = 2.5, 5.0, 8.0` (> r), plus boundary
 /// refusals for an unjoined single convex arc and `R = 11` (> half-width 10).
 #[test]
@@ -981,7 +981,7 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
         assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
     }
 
-    // Synthetic twin of #2546 `filleted_box.smb` (10-cube, r = 1 vertical rounds): verify
+    // Synthetic twin of solidcore#2546 `filleted_box.smb` (10-cube, r = 1 vertical rounds): verify
     // just-above-r boundary R = 1.01, R = 2.0, R = 3.0 build cleanly and R = 5.5 refuses.
     for big_r in [1.01_f64, 2.0_f64, 3.0_f64] {
         let mut k = kernel();

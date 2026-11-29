@@ -9,7 +9,7 @@
 //!   `big-rad-filleted_box-r*-top-edges`). Its vertical edges are rounded R1: a round of
 //!   the top loop up to 1 builds on the rolling-ball torus/sphere, and a larger round
 //!   `1 < R < 5` bridges each tight vertical corner cleanly with an exact `TightCorner`
-//!   rational biquadratic patch (#17346 / #2546), while `R > 5` is refused.
+//!   rational biquadratic patch (#17346 / solidcore#2546), while `R > 5` is refused.
 //! - `SmFilletEdge::CalcFilletIntSideFace` against the side face's surface:
 //!   `sm_SrfSrfIntersection`'s general intersector makes the face's trimmed cache,
 //!   difftest `stubs4-shell_fillet2-e1-r0.5`.
@@ -19,7 +19,7 @@
 //! the C++ reference's (difftest compares it exactly). The filleted box's top edges r 2
 //! (`big-rad-filleted_box-r2.0-top-edges`), which the pinned 2x2 corner's big-radius
 //! conversion built with self-intersecting spindle-torus corners, previously refused under
-//! `BallIsRegular` (#2546, WR-739) and now build cleanly as non-self-intersecting exact
+//! `BallIsRegular` (solidcore#2546, WR-739) and now build cleanly as non-self-intersecting exact
 //! `TightCorner` biquadratic patches (#17346).
 #![allow(
     clippy::unwrap_used,
@@ -152,7 +152,7 @@ fn cross_section_on_the_original_face_drops_points_with_the_face() {
 
 /// The volume a round of radius `1 < r < 5` takes off the top loop of the 10-cube with R1
 /// vertical corners via the exact `TightCorner` rational biquadratic corner bridge (#17346 /
-/// #2546): four straight strips of length `10 - 2 r` outside the corner squares plus four
+/// solidcore#2546): four straight strips of length `10 - 2 r` outside the corner squares plus four
 /// corners removing `(r / 3) (r^2 - (1 - pi/4) * 1^2)` each. Continuous with
 /// [`top_loop_removed`] at `r = 1`.
 fn top_loop_removed_tight(r: f64) -> f64 {
@@ -162,7 +162,7 @@ fn top_loop_removed_tight(r: f64) -> f64 {
     straight + corners
 }
 
-/// #2546 (WR-739) + #17346: previously a round of the top loop wider than the R1 vertical
+/// solidcore#2546 (WR-739) + #17346: previously a round of the top loop wider than the R1 vertical
 /// rounds was refused (`BallDoesNotFit`, naming 1) because turning the section about each R1
 /// axis would make a self-intersecting spindle torus. With the exact `TightCorner` bridge,
 /// `r in [1.01, 2.0, 3.0]` build valid non-self-intersecting 18-face solids matching the
