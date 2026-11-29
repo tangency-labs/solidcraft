@@ -44,6 +44,63 @@ use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::SolidError;
 
+/// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
+/// means the bounds on the signed area could not establish its sign.
+///
+/// # Errors
+/// Invalid pcurves or cancellation, as in [`crate::mass::loop_area::loop_area_sign`].
+pub fn loop_is_clockwise(
+    k: &crate::Kernel,
+    pcurves: &[(&Curve2, bool)],
+) -> crate::Result<Option<bool>> {
+    use crate::blend::fillet_section::certificate::NurbsCurve;
+    use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
+
+    let mut nurbs = Vec::new();
+    for &(curve, forward) in pcurves {
+        let (u, n, pw) = match curve {
+            Curve2::Spline { knots, points } => (
+                knots,
+                points.len(),
+                points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+            ),
+            Curve2::RationalSpline { knots, homogeneous } => (
+                knots,
+                homogeneous.len(),
+                homogeneous
+                    .iter()
+                    .flat_map(|&[xw, yw, w]| [xw, yw, 0.0, w])
+                    .collect(),
+            ),
+        };
+        let p = u
+            .len()
+            .checked_sub(n)
+            .and_then(|d| d.checked_sub(1))
+            .ok_or_else(|| {
+                SolidError::invalid_input("pcurve::loop_is_clockwise", "pcurve degree")
+            })?;
+        nurbs.push((
+            NurbsCurve {
+                p,
+                n,
+                u: u.clone(),
+                pw,
+            },
+            forward,
+        ));
+    }
+    let curves: Vec<_> = nurbs
+        .iter()
+        .map(|(curve, forward)| (curve, *forward))
+        .collect();
+    Ok(match loop_area_sign(k, &curves)? {
+        LoopAreaSign::Positive(_) => Some(false),
+        LoopAreaSign::Negative(_) => Some(true),
+        LoopAreaSign::Undecided(_) => None,
+    })
+}
+
 /// Why no pcurves: the records are malformed or out of bounds (`Invalid`), no pcurve within
 /// the tolerance was found or the geometry is not supported (`Failed`), or the fit would exceed
 /// its caps (`TooLarge`).
@@ -2147,7 +2204,7 @@ const MAX_KNOTS: usize = 1 << 14;
 
 /// The knot span of `u` for degree `p` and `n` control points: the last non-empty span in
 /// `[p, n − 1]` that starts at or before `u` (`None` outside the domain, past rounding).
-fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
+pub(crate) fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
     if n <= p || knots.len() != n + p + 1 || !u.is_finite() {
         return None;
     }
@@ -2209,6 +2266,35 @@ fn insert_knot(
     ctrl: &[[f64; 4]],
     u: f64,
 ) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
+    insert_knot_with(p, knots, ctrl, u, |lo, u, hi| {
+        let alpha = (u - lo) / (hi - lo);
+        (alpha, 1.0 - alpha)
+    })
+}
+
+/// Boehm insertion with separate knot differences for both blend factors.
+/// This retains the small factor beside a large homogeneous weight.
+pub(crate) fn insert_guide_knot(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    u: f64,
+) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), String> {
+    insert_knot_with(p, knots, ctrl, u, guide_factors).map_err(|error| error.to_string())
+}
+
+fn guide_factors(lo: f64, u: f64, hi: f64) -> (f64, f64) {
+    let span = hi - lo;
+    ((u - lo) / span, (hi - u) / span)
+}
+
+fn insert_knot_with(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    u: f64,
+    factors: impl Fn(f64, f64, f64) -> (f64, f64),
+) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
     let n = ctrl.len();
     if n <= p || knots.len() != n + p + 1 {
         return Err(SegmentError::Input(
@@ -2233,11 +2319,15 @@ fn insert_knot(
         } else if i > k {
             pt(i - 1)
         } else {
-            let den = kn(i + p) - kn(i);
-            let alpha = if den > 0.0 { (u - kn(i)) / den } else { 1.0 };
+            let (lo, hi) = (kn(i), kn(i + p));
+            let (alpha, beta) = if hi > lo {
+                factors(lo, u, hi)
+            } else {
+                (1.0, 0.0)
+            };
             let mut r = [0.0; 4];
             for ((r, x), y) in r.iter_mut().zip(pt(i)).zip(pt(i - 1)) {
-                *r = x * alpha + y * (1.0 - alpha);
+                *r = x * alpha + y * beta;
             }
             r
         });
@@ -2272,6 +2362,37 @@ fn segment_data(
     a: f64,
     b: f64,
 ) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
+    segment_data_with(p, knots, ctrl, a, b, insert_knot)
+}
+
+/// Exact authored tensor-row restriction using separate knot-difference factors.
+/// Shares the existing cut and insertion algorithms without changing native pcurves.
+pub(crate) fn segment_guide(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    a: f64,
+    b: f64,
+) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
+    segment_data_with(p, knots, ctrl, a, b, |p, knots, ctrl, t| {
+        insert_knot_with(p, knots, ctrl, t, guide_factors)
+    })
+    .map_err(|error| error.into_solid("eval::pcurve::segment_guide"))
+}
+
+fn segment_data_with(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    a: f64,
+    b: f64,
+    insert: impl Fn(
+        usize,
+        &[f64],
+        &[[f64; 4]],
+        f64,
+    ) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError>,
+) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
     let n = ctrl.len();
     if n <= p || knots.len() != n + p + 1 {
         return Err(SegmentError::Input(
@@ -2291,7 +2412,7 @@ fn segment_data(
             if k.iter().filter(|&&x| x == t).count() >= p {
                 break;
             }
-            (k, c) = insert_knot(p, &k, &c, t)?;
+            (k, c) = insert(p, &k, &c, t)?;
         }
     }
     let j0 = k
