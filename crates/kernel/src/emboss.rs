@@ -2078,10 +2078,8 @@ mod tests {
     #[test]
     fn touching_profiles_that_share_a_spline_edge_join_without_a_sliver() {
         let (o, e) = (Vec2::new(0., 0.), Vec2::new(4., 0.));
-        let curves = [
-            Seg2::Cubic { p0: o, p1: Vec2::new(1., 2.), p2: Vec2::new(3., 2.), p3: e },
-            Seg2::Conic { a: o, apex: Vec2::new(2., 3.), b: e, w: 0.7 },
-        ];
+        let curves =
+            [Seg2::Cubic { p0: o, p1: Vec2::new(1., 2.), p2: Vec2::new(3., 2.), p3: e }, Seg2::Conic { a: o, apex: Vec2::new(2., 3.), b: e, w: 0.7 }];
         for curve in curves {
             let back = match curve {
                 Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 },
@@ -2100,8 +2098,7 @@ mod tests {
                 },
                 holes: vec![],
             };
-            let numbered: Vec<NumberedRegion> =
-                crate::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
+            let numbered: Vec<NumberedRegion> = crate::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
             let (joined, touched) = join_touching(numbered, 1e-7).unwrap();
             assert!(touched, "{curve:?}");
             assert_eq!(joined.len(), 1, "{curve:?}");
