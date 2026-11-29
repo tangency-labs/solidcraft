@@ -151,6 +151,14 @@ pub enum Lap {
     /// Each panel's metal kept `gap / 2` off the surface halfway between the two, through its
     /// whole thickness: a mitered corner, or a slit `gap` wide through a flat panel.
     Miter { gap: f64 },
+    /// One panel covers the other's thickness, with `gap` between their facing surfaces: a
+    /// lapped corner. `covering_a` says the joint's `a` panel is the one that covers; `None`
+    /// as the amount covers the whole thickness, and so follows the sheet's.
+    Overlap {
+        covering_a: bool,
+        amount: Option<f64>,
+        gap: f64,
+    },
     /// Each panel cut back the given distance from the edge, `(a, b)`, whatever the turn.
     Cut(f64, f64),
 }
@@ -200,6 +208,9 @@ pub enum Relief {
     /// end, cut from `depth` inside the panel's tangent line out through its edge. None is cut
     /// in a panel that runs on less far than that.
     Slot { width: f64, depth: f64 },
+    /// The bend relief of `Slot` with a round inner end: a half round `width` across in place
+    /// of the slot's square end, reaching `depth` inside the panel's tangent line at its deepest.
+    Obround { width: f64, depth: f64 },
     /// Torn tight against a surface across the bend, as where a rip parts the panels beyond a
     /// corner: past the end both panels stop at their tangent lines, as at a notch, and the
     /// zone's end runs from its given end on the `a` panel's tangent line to its given end on
@@ -514,4 +525,27 @@ pub struct BeadOutline {
     pub note_angle: f64,
     /// The unit vector across the note, toward where it stands beside the centreline.
     pub note_side: Vec2,
+}
+
+/// What one perforation hole takes out of a sheet, in the sheet's frame, at unit density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleMass {
+    /// Its volume.
+    pub volume: f64,
+    /// The area its walls add to the body's faces, less the area it opens in them.
+    pub area: f64,
+    /// Its centroid.
+    pub centroid: Vec3,
+    /// Its inertia about its centroid, row by row.
+    pub inertia: [[f64; 3]; 3],
+}
+
+/// A panel a perforation hole may lie on: whether it lies on a plane, and where its chart lies in
+/// space and the flat lays the chart (`None` where either is not known).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HolePanel {
+    /// Whether the panel lies on a plane.
+    pub planar: bool,
+    /// Where its chart lies in space, and where the flat lays the chart.
+    pub place: Option<(Rigid3, Rigid2)>,
 }

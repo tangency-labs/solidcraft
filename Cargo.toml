@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
 # neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.49.0"
+version = "0.52.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -18,11 +18,14 @@ robust = "1.2"
 # internal
 craft-plugin = { path = "crates/craft-plugin" }
 craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
+# the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
+craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 solidcraft-smlib = { path = "crates/smlib" }
@@ -35,6 +38,7 @@ solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
+solidcraft-icon-svg = { path = "crates/icon-svg" }
 solidcraft-engine = { path = "crates/engine" }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
@@ -52,6 +56,7 @@ solidcraft-viewport = { path = "crates/viewport" }
 solidcraft-views = { path = "crates/views" }
 solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
+solidcraft-window-gpu = { path = "crates/window-gpu" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
 solidcraft-mcp = { path = "crates/mcp" }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
@@ -82,6 +87,7 @@ solidcraft-testkit = { path = "crates/testkit" }
 
 # foundation
 thiserror = "2"
+unicode-general-category = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # derive macros (crates/derive); already in the tree through serde_derive
 proc-macro2 = "1"
@@ -108,6 +114,8 @@ ed25519-dalek = { version = "2.1", default-features = false, features = ["std", 
 pgp = { version = "=0.21.1", default-features = false, features = ["wasm"] }
 moxcms = { version = "0.8.1", default-features = false, features = ["extended_range"] }
 semver = "1"
+# Plugin help links are parsed, never hand-split (MIT OR Apache-2.0; already in the lock file).
+url = "2.5"
 
 # constrained Delaunay + Ruppert refinement for trimmed faces (MIT OR Apache-2.0).
 spade = { version = "2.15", default-features = false, features = ["std"] }
@@ -117,6 +125,10 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system"] 
 
 # packages (3MF)
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Blender documents use gzip or Zstandard framing. Both pure-Rust decoders are
+# already transitive dependencies; flate2 (listed with the sheet PDFs below) is
+# MIT/Apache-2.0, ruzstd MIT.
+ruzstd = "0.9"
 quick-xml = "0.41"
 # STEP text in a legacy encoding (GBK, Shift_JIS, …) instead of Part 21 escapes (#2344): detect
 # and decode it. Both MIT OR Apache-2.0 (encoding_rs adds BSD-3-Clause data); encoding_rs is
@@ -165,6 +177,11 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 resvg = { version = "0.50", default-features = false }
 # build scripts: reads the icon palette (MIT OR Apache-2.0)
 toml = "1"
+# the one embedded script language, used only by crates/script (docs/design/scripting.md; MIT OR
+# Apache-2.0, pure Rust, builds for wasm). No clock (it panics on wasm) and no custom syntax.
+# Modules stay on for command namespaces (the engine installs no module resolver and disables
+# `import`), closures for `list.filter(|x| ...)`. Never `unchecked`: the limits need it off.
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_time", "no_custom_syntax"] }
 
 # ui
 # default_fonts: the built-in Hack is the UI's symbol fallback (#2955); 0.37 no longer turns it on.

@@ -19,6 +19,7 @@ struct Snapshot {
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
+    listener_failures: BTreeMap<String, String>,
 }
 struct QueuedAction {
     document: String,
@@ -49,6 +50,15 @@ impl PluginState {
         }
         Ok(())
     }
+    /// Make one declared panel a registered kind, as a workspace layout needs it. Idempotent.
+    pub(crate) fn ensure_registered(&self, runtime: &mut PanelRuntime, plugin: &str, panel: &model::PanelSpec) -> PanelResult<InstanceId> {
+        let id = instance_for(plugin, panel)?;
+        let spec = registration_for(plugin, panel)?;
+        if runtime.layout().registry().get(&spec.kind).is_err() {
+            runtime.register_panel(spec, self.binding(&id.0))?;
+        }
+        Ok(id)
+    }
     fn binding(&self, id: &str) -> ControllerBinding {
         let state = self.clone();
         let id = id.to_owned();
@@ -57,19 +67,28 @@ impl PluginState {
             create: Box::new(move |_, _| Ok(Box::new(PluginController { id: id.clone(), state: state.clone() }))),
         }
     }
+    #[cfg(test)]
+    pub(super) fn queued_entries_for_test(&self) -> Vec<(String, model::EventKind, Option<String>)> {
+        self.0.borrow().actions.iter().map(|a| (a.entry.clone(), a.event.event, a.event.row.clone())).collect()
+    }
 }
 
 fn instance(panel: &PanelSnapshot) -> PanelResult<InstanceId> {
+    instance_for(&panel.plugin, &panel.panel)
+}
+
+/// The panel identity a plugin's declared panel has in every workspace layout.
+pub(crate) fn instance_for(plugin: &str, panel: &model::PanelSpec) -> PanelResult<InstanceId> {
     // Full SHA-256 in base32 keeps two 64-byte manifest ids inside the host's
     // 64-byte id bound. Delimit the two names, so their concatenations cannot alias.
     let mut hash = Sha256::new();
-    hash.update(panel.plugin.as_bytes());
+    hash.update(plugin.as_bytes());
     hash.update([0]);
-    hash.update(panel.panel.id.as_bytes());
+    hash.update(panel.id.as_bytes());
     hash.update([0]);
     // A changed zone contract gets a new legal placement; ordinary updates keep
     // the same identity and the user's workspace placement memory.
-    for zone in &panel.panel.zones {
+    for zone in &panel.zones {
         hash.update([match zone {
             model::DockZone::Left => 0,
             model::DockZone::Right => 1,
@@ -95,8 +114,11 @@ fn instance(panel: &PanelSnapshot) -> PanelResult<InstanceId> {
 }
 
 pub(super) fn registration(panel: &PanelSnapshot) -> PanelResult<PanelSpec> {
+    registration_for(&panel.plugin, &panel.panel)
+}
+
+pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelResult<PanelSpec> {
     let allowed_zones: BTreeSet<_> = panel
-        .panel
         .zones
         .iter()
         .map(|zone| match zone {
@@ -107,7 +129,6 @@ pub(super) fn registration(panel: &PanelSnapshot) -> PanelResult<PanelSpec> {
         .chain([Zone::Floating])
         .collect();
     let default_zone = panel
-        .panel
         .zones
         .first()
         .map(|zone| match zone {
@@ -117,7 +138,7 @@ pub(super) fn registration(panel: &PanelSnapshot) -> PanelResult<PanelSpec> {
         })
         .ok_or_else(|| error(Rule::Placement, "plugin panel requires a dock zone"))?;
     Ok(PanelSpec {
-        kind: PanelKind::new(instance(panel)?.0)?,
+        kind: PanelKind::new(instance_for(plugin, panel)?.0)?,
         title_key: "ui.plugin_panel_badge".into(),
         icon: crate::plugin_images::GENERIC.into(),
         allowed_zones,
@@ -130,6 +151,7 @@ pub(super) fn registration(panel: &PanelSnapshot) -> PanelResult<PanelSpec> {
         features: PanelFeatures { popout: false, ..Default::default() },
         side_height_policy: SideHeightPolicy::Content,
         fixed_bottom_height: None,
+        bottom_always_open: false,
         header_actions: Vec::new(),
         text_heavy: true,
     })
@@ -148,6 +170,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let actions = {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
         snapshot.document = app.session.document_id.clone();
+        snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         std::mem::take(&mut snapshot.actions)
     };
@@ -173,6 +196,10 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let panels = state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?.panels.clone();
     let mut failure = None;
     for (id, panel) in panels {
+        // A plugin workspace shows exactly the panels it places; the others wait for a built-in workspace.
+        if !crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id) {
+            continue;
+        }
         let result = sync_visibility(app, &state, id, panel);
         if failure.is_none() {
             failure = result.err();
@@ -311,6 +338,7 @@ impl PanelController for PluginController {
             status: Some(solidcraft_ui_text::tr("ui.plugin_panel_badge").into()),
             attention: false,
             actions: Vec::new(),
+            menu_heading: None,
         }
     }
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
@@ -322,11 +350,14 @@ impl PanelController for PluginController {
             return Ok(());
         }
         let panel = self.panel()?;
-        if panel.ui_version != model::UI_VERSION {
+        if !(1..=model::UI_VERSION).contains(&panel.ui_version) {
             ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
             return Ok(());
         }
         self.availability(&context.owner, services.models).require()?;
+        if let Some(failure) = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.listener_failures.get(&panel.plugin).cloned()) {
+            ui.label(solidcraft_ui_text::format("prefs.plugin_listener_failed", &[("error", &failure)]));
+        }
         let units = panel.units.as_str();
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
@@ -366,11 +397,16 @@ struct TextDraft {
     submitted: Option<String>,
 }
 
+fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
+    egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
+}
+
 fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::ButtonSpec, actions: &mut Actions) {
     let response = crate::ui_kit::icon_label_action(ui, &spec.label, spec.icon.as_deref(), true, false);
     crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:button:{}", panel.plugin, panel.panel.id, spec.entry), response.rect);
     if response.clicked() {
-        actions.push((spec.entry.clone(), event(panel, model::EventKind::Press, &spec.entry, None, None)));
+        let row = ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten();
+        actions.push((spec.entry.clone(), event(panel, model::EventKind::Press, &spec.entry, row, None)));
     }
 }
 
@@ -393,7 +429,7 @@ fn value_text(value: Option<&model::UiValue>, unit: Option<&str>, units: &str) -
 }
 
 pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mut Actions, units: &str, depth: usize) {
-    if depth == 0 && panel.ui_version != model::UI_VERSION {
+    if depth == 0 && !(1..=model::UI_VERSION).contains(&panel.ui_version) {
         ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
         return;
     }
@@ -449,6 +485,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
             }
             let selected_id = ui.scope_id().with("plugin-list-selection");
             let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(selected_id));
+            let mut picked = false;
             egui::ScrollArea::vertical().id_salt("plugin-list").show_rows(ui, crate::ui_kit::row_height(), rows.len(), |ui, range| {
                 for index in range {
                     if let Some((id, fields)) = rows.get(index) {
@@ -458,12 +495,22 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
                             && let Some(entry) = &spec.on_select
                         {
                             selected = Some(id.clone());
+                            picked = true;
                             actions.push((entry.clone(), event(panel, model::EventKind::Select, &spec.bind, Some(id.clone()), None)));
                         }
                     }
                 }
             });
-            ui.ctx().data_mut(|data| data.insert_temp(selected_id, selected.unwrap_or_default()));
+            ui.ctx().data_mut(|data| {
+                if picked {
+                    data.insert_temp(panel_selection_id(panel), selected.clone());
+                }
+                // Nothing selected stores nothing: an empty row id would have every press of the
+                // panel's buttons refused (#23395).
+                if let Some(selected) = selected {
+                    data.insert_temp(selected_id, selected);
+                }
+            });
         }
         model::Widget::Form(spec) => form(ui, panel, spec, actions, units),
         model::Widget::Text(text) | model::Widget::EmptyState(text) => {
@@ -479,10 +526,63 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
             crate::ui_kit::progress(ui, &format!("plugin_panel:{}:{}", panel.plugin, panel.panel.id), fraction);
             ui.label(format!("{:.0} %", fraction * 100.0));
         }
+        model::Widget::Controls(controls) => kit_controls(ui, panel, controls, actions),
         model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => {
             ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
         }
     });
+}
+
+/// A tree of kit controls (docs/design/plugin-ui.md): the kit checks it against its vocabulary and
+/// draws each node with the kit's own control; presses and changes come back by node id.
+fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::ControlsSpec, actions: &mut Actions) {
+    use crate::ui_kit::plugin_ui;
+    let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
+    let data = |path: &str| panel.data.get(path).map(ui_value_json);
+    let host = plugin_ui::Host { prefix: &prefix, data: &data };
+    // Every `on_*` prop was checked against the manifest's command entries at install.
+    match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
+        Ok(fired) => {
+            for fired in fired {
+                let (kind, row) = match fired.kind {
+                    plugin_ui::EventKind::Press => {
+                        (model::EventKind::Press, ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten())
+                    }
+                    plugin_ui::EventKind::Change => (model::EventKind::Change, None),
+                };
+                let value = fired.value.as_ref().and_then(json_ui_value);
+                actions.push((fired.entry, event(panel, kind, &fired.id, row, value)));
+            }
+        }
+        Err(refusal) => {
+            // Once per refusal, not every frame the panel is drawn.
+            let said = egui::Id::unique(("plugin-controls-refusal", &panel.plugin, &panel.panel.id, refusal.to_string()));
+            if !ui.ctx().data_mut(|data| data.get_temp::<bool>(said)).unwrap_or(false) {
+                log::warn!("plugin {} panel {}: {refusal}", panel.plugin, panel.panel.id);
+                ui.ctx().data_mut(|data| data.insert_temp(said, true));
+            }
+            ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
+        }
+    }
+}
+
+fn ui_value_json(value: &model::UiValue) -> serde_json::Value {
+    match value {
+        model::UiValue::None => serde_json::Value::Null,
+        model::UiValue::Flag(flag) => json!(flag),
+        model::UiValue::Integer(number) => json!(number),
+        model::UiValue::Number(number) => json!(number),
+        model::UiValue::Text(text) | model::UiValue::GeometryRef(text) => json!(text),
+    }
+}
+
+fn json_ui_value(value: &serde_json::Value) -> Option<model::UiValue> {
+    match value {
+        serde_json::Value::Bool(flag) => Some(model::UiValue::Flag(*flag)),
+        serde_json::Value::Number(number) => number.as_f64().map(model::UiValue::Number),
+        serde_json::Value::String(text) => Some(model::UiValue::Text(text.clone())),
+        _ => None,
+    }
 }
 
 pub(super) const TABLE_ROW_INDENT: f32 = 14.0;
@@ -492,6 +592,7 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
     let columns: Vec<_> = spec.columns.iter().map(|column| crate::ui_kit::Column::new(&column.label, 1.0).flex()).collect();
     let selected_id = ui.scope_id().with("plugin-selection");
     let mut selected = ui.ctx().data_mut(|data| data.get_temp::<BTreeSet<String>>(selected_id).unwrap_or_default());
+    let mut picked = false;
     crate::ui_kit::table_custom(
         ui,
         &format!("plugin:{}:{}:{}", panel.plugin, panel.panel.id, spec.bind),
@@ -518,7 +619,9 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                                     if column_index == 0 && indent > 0 {
                                         ui.add_space(indent as f32 * TABLE_ROW_INDENT);
                                     }
-                                    ui.label(value_text(fields.get(&column.key), column.unit.as_deref(), units));
+                                    // Keep cell text non-selectable so clicks and double-clicks over
+                                    // cell labels reach `table.row`'s row interaction (#23396).
+                                    ui.add(egui::Label::new(value_text(fields.get(&column.key), column.unit.as_deref(), units)).selectable(false));
                                 });
                             }
                         });
@@ -531,6 +634,7 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                             if spec.select == model::SelectionMode::Single {
                                 selected.clear();
                             }
+                            picked = true;
                             if !selected.insert(row_id.clone()) {
                                 selected.remove(&row_id);
                             }
@@ -543,7 +647,21 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
             });
         },
     );
-    ui.ctx().data_mut(|data| data.insert_temp(selected_id, selected));
+    let selection_str = if selected.is_empty() {
+        None
+    } else if selected.len() == 1 {
+        selected.iter().next().cloned()
+    } else {
+        Some(selected.iter().cloned().collect::<Vec<_>>().join(","))
+    };
+    ui.ctx().data_mut(|data| {
+        // A button acts on the table or list picked in last, so only a pick writes this: a table
+        // drawn later, with nothing picked in it, leaves it alone (#23397).
+        if picked {
+            data.insert_temp(panel_selection_id(panel), selection_str);
+        }
+        data.insert_temp(selected_id, selected);
+    });
 }
 
 fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, actions: &mut Actions, units: &str) {

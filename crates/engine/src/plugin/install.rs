@@ -2,7 +2,7 @@
 //! the installed plugins and renamed into `plugins/<id>/`. A plugin already installed under that
 //! id is replaced only when the caller says so.
 
-use super::{Manifest, parse_manifest};
+use super::Manifest;
 use craft_plugin::HostError;
 use solidcraft_io::safe_zip;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +26,8 @@ pub enum InstallError {
     NotOnePlugin,
     #[error("the .zip has no {0}, which plugin.json names")]
     MissingModule(String),
+    #[error("the .zip has no {0}, which plugin.json names in themes")]
+    MissingTheme(String),
     /// The module is missing and the .zip holds Rust sources: most likely the "Source code"
     /// archive that GitHub lists beside a release, not the plugin's own .zip (#16736).
     #[error(
@@ -61,8 +63,8 @@ impl Unpacked {
         let Some(runtime) = &self.manifest.runtime else { return Vec::new() };
         craft_plugin::swatches::check(&runtime.entries, |path| {
             let file = self.files.iter().find(|file| file.path == path).ok_or_else(|| "not found in the package".to_string())?;
-            if file.bytes.len() > craft_plugin::swatches::MAX_BYTES {
-                return Err("file is larger than 64 KiB".into());
+            if file.bytes.len() > craft_plugin::swatches::IMAGE_MAX_BYTES {
+                return Err(format!("file is larger than {} KiB", craft_plugin::swatches::IMAGE_MAX_BYTES / 1024));
             }
             Ok(file.bytes.clone())
         })
@@ -119,7 +121,12 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
         .ok()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    let manifest = parse_manifest(text, &id).map_err(|e| match e {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, &id, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        files.iter().find(|f| f.path == file).map(|f| f.bytes.clone()).ok_or_else(|| super::layout_file_error(file, "file not found in the package"))
+    })
+    .map_err(crate::EngineError::from)
+    .and_then(super::validate_manifest)
+    .map_err(|e| match e {
         crate::EngineError::Plugin(e) => InstallError::Manifest(e),
         e => InstallError::Manifest(HostError::InvalidManifest { field: "manifest".into(), reason: e.to_string() }),
     })?;
@@ -152,6 +159,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
     if files.len() + folders.len() > super::MAX_FILES {
         return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "a plugin folder holds at most 1024 files and folders".into() }));
     }
+    check_themes(&manifest, &files)?;
     // Every file but the plugin's component stays within a command component's budget.
     let component_path = manifest.runtime.as_ref().map(|r| r.module.as_str());
     if files.iter().any(|f| Some(f.path.as_str()) != component_path && f.bytes.len() > craft_plugin::MAX_COMPONENT_BYTES) {
@@ -168,7 +176,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
     } else {
         &[]
     };
-    let approval = super::package_hash(text, component);
+    let approval = super::resolved_package_hash(text, component, &manifest);
     Ok(Unpacked { manifest, approval, archive, files })
 }
 
@@ -185,13 +193,49 @@ fn check_shaders(manifest: &Manifest, files: &[safe_zip::File]) -> Result<(), In
         })?;
         craft_plugin::shader::compile(shader, text).map_err(InstallError::Manifest)?;
         for texture in &shader.textures {
-            let picture = file(&texture.file).ok_or_else(|| InstallError::MissingModule(texture.file.clone()))?;
+            // A texture the person chooses may ship no file at all.
+            let Some(name) = &texture.file else { continue };
+            let picture = file(name).ok_or_else(|| InstallError::MissingModule(name.clone()))?;
             if picture.bytes.len() > craft_plugin::shader::MAX_TEXTURE_BYTES {
-                return Err(InstallError::Manifest(HostError::LimitExceeded { limit: format!("{} is over 16 MiB", texture.file) }));
+                return Err(InstallError::Manifest(HostError::LimitExceeded { limit: format!("{name} is over 16 MiB") }));
             }
         }
     }
     Ok(())
+}
+
+/// Each theme's file is in the package and is a theme file (`themes@0.1`); the host reads it again
+/// when it lists the theme.
+fn check_themes(manifest: &Manifest, files: &[safe_zip::File]) -> Result<(), InstallError> {
+    for theme in &manifest.themes {
+        let file = files.iter().find(|f| f.path == theme.source).ok_or_else(|| InstallError::MissingTheme(theme.source.clone()))?;
+        craft_plugin::theme::check_file(&theme.id, &file.bytes).map_err(InstallError::Manifest)?;
+    }
+    Ok(())
+}
+
+/// Record the reviewed source for subsequent updates, binding approvals to the published manifest.
+/// A package naming another repository is refused instead of silently changing its update source.
+pub fn with_repository(mut plugin: Unpacked, repository: &str) -> Result<Unpacked, InstallError> {
+    if let Some(updates) = &plugin.manifest.updates {
+        if !updates.github.eq_ignore_ascii_case(repository) {
+            return Err(InstallError::Manifest(HostError::InvalidInput {
+                field: "url".into(),
+                reason: "the package names a different GitHub repository for updates".into(),
+            }));
+        }
+        return Ok(plugin);
+    }
+    let file = plugin.files.iter_mut().find(|file| file.path == "plugin.json").ok_or(InstallError::MissingManifest)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&file.bytes).map_err(|e| InstallError::Io(e.to_string()))?;
+    let fields = manifest.as_object_mut().ok_or(InstallError::MissingManifest)?;
+    fields.insert("updates".into(), serde_json::json!({"github": repository}));
+    file.bytes = serde_json::to_vec(&manifest).map_err(|e| InstallError::Io(e.to_string()))?;
+    let total = plugin.files.iter().try_fold(0usize, |total, file| total.checked_add(file.bytes.len()));
+    if total.is_none_or(|total| total > MAX_ZIP_BYTES) {
+        return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "the plugin files exceed 80 MiB".into() }));
+    }
+    from_files(plugin.files, plugin.archive)
 }
 
 /// The installed plugin of this id: its name and version, if its folder holds a readable manifest.
@@ -202,7 +246,7 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
         return None;
     }
     let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES);
-    Some(match text.and_then(|t| parse_manifest(&t, id).ok()) {
+    Some(match text.and_then(|t| super::parse_package_manifest(&t, id, &folder).ok()) {
         Some(m) => (m.name, m.version),
         None => (id.to_string(), String::new()),
     })
@@ -213,6 +257,49 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
 pub fn install(plugin: &Unpacked, plugins: &Path, replace: bool) -> Result<PathBuf, InstallError> {
     let _write = write_lock();
     install_locked(plugin, plugins, replace)
+}
+
+/// Whether `e` is Windows refusing to rename or remove a folder because something inside it is open
+/// for a moment: `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32). Windows refuses to rename
+/// a folder while any file or folder in it has an open handle, even one that allows deleting. The
+/// app's plugin-folder watcher, the plugins scan, an antivirus or the search indexer each open files
+/// there briefly (#23591).
+#[cfg(not(target_arch = "wasm32"))]
+fn held_for_a_moment(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Runs `op` until it succeeds, it fails for another reason than `held`, or `tries` attempts have
+/// failed, waiting `pause` between attempts. Returns the last result.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn retry_while_held(
+    mut op: impl FnMut() -> std::io::Result<()>,
+    held: impl Fn(&std::io::Error) -> bool,
+    tries: u32,
+    pause: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(e) if held(&e) && attempt < tries => {
+                attempt += 1;
+                std::thread::sleep(pause);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// How long a rename or a removal in the plugins folder waits for a file that is open for a moment:
+/// 40 attempts 50 ms apart, about 2 s.
+#[cfg(not(target_arch = "wasm32"))]
+const HELD_TRIES: u32 = 40;
+#[cfg(not(target_arch = "wasm32"))]
+const HELD_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_while_held(|| std::fs::rename(from, to), held_for_a_moment, HELD_TRIES, HELD_PAUSE)
 }
 
 /// Writes `plugin` to `plugins/<id>/`. An installed plugin of that id is replaced only when
@@ -252,22 +339,24 @@ pub fn install_locked(plugin: &Unpacked, plugins: &Path, replace: bool) -> Resul
         let _ = std::fs::remove_dir_all(&staging);
         return Err(io(e));
     }
+    // Each step names the folder it could not move, so a refusal says where it happened.
+    let step = |what: &str, folder: &Path, e: std::io::Error| InstallError::Io(format!("{what} ({}): {e}", folder.display()));
     let old = target.exists().then(|| plugins.join(format!(".replaced-{id}-{}-{stamp}", std::process::id())));
     if let Some(old) = &old
-        && let Err(e) = std::fs::rename(&target, old)
+        && let Err(e) = rename_when_free(&target, old)
     {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(io(e));
+        return Err(step("could not move the installed plugin aside", &target, e));
     }
-    if let Err(e) = std::fs::rename(&staging, &target) {
+    if let Err(e) = rename_when_free(&staging, &target) {
         if let Some(old) = &old {
-            let _ = std::fs::rename(old, &target);
+            let _ = rename_when_free(old, &target);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(io(e));
+        return Err(step("could not move the new plugin into place", &target, e));
     }
     if let Some(old) = old {
-        let _ = std::fs::remove_dir_all(old);
+        let _ = retry_while_held(|| std::fs::remove_dir_all(&old), held_for_a_moment, HELD_TRIES, HELD_PAUSE);
     }
     Ok(target)
 }

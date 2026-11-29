@@ -174,13 +174,25 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
         if face >= rec.faces.len() {
             return Err(refuse("selected face"));
         }
+        // Profiles that share an edge are one profile (a cut or a join of touching prisms would
+        // meet along coincident faces).
+        let tol = (body.size() * 1e-7).max(1e-7);
+        let numbered: Vec<NumberedRegion> = crate::numbered::number_regions(regions).iter().map(NumberedRegion::oriented).collect();
+        let (joined, touched) = join_touching(numbered, tol)?;
+        let merged: Vec<Region2>;
+        let regions = if touched {
+            merged = joined.iter().map(NumberedRegion::region).collect();
+            merged.as_slice()
+        } else {
+            regions
+        };
         let d = depth.abs();
         // The slab reaches a little past the face on the side away from the depth, so the pieces
         // overlap the body rather than touch it.
         let overlap = (d * 0.2).clamp(0.1, 2.0);
         let (lo, hi) = if depth > 0.0 { (-overlap, d) } else { (-d, overlap) };
         let mut prisms = Vec::new();
-        let mut through = false;
+        let mut prism_heights = None;
         let slab = if let Some(Surf::Cylinder { o, a, r, convex }) = surf_of(&rec, face) {
             // The prisms below reach at most the radius either side of the wall (further, they
             // would meet the ring's far side), so a deeper slab would be cut short.
@@ -266,26 +278,38 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
             let sheet = crate::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
             let slab = crate::thicken(&sheet, hi - lo, false)?;
             let (h0, h1) = span(slab.exact_bounds()?, plane.origin, plane.normal());
-            prisms = crate::extrude(plane, regions, h0 - d - 1.0, h1 + d + 1.0)?;
-            through = true;
+            let (start, end) = (h0 - d - 1.0, h1 + d + 1.0);
+            prisms = crate::extrude(plane, regions, start, end)?;
+            prism_heights = Some((start, end));
             slab
         };
         // Every region must reach the face: one that misses it would leave its letter out.
         let mut pieces = Vec::new();
         let mut missed = Vec::new();
         for (i, prism) in prisms.iter().enumerate() {
-            match crate::boolean(prism, &slab, crate::BoolOp::Intersect)? {
-                // A prism runs right through the slab: what is left of it is one part above and
-                // one below, unless the slab cuts it short (over the face's edge or a hole),
-                // where the two join round the side.
-                Some(_)
-                    if through && crate::boolean(prism, &slab, crate::BoolOp::Cut)?.map_or(0, |rest| rest.lumps().map_or(0, |l| l.len())) != 2 =>
-                {
-                    missed.push((i + 1).to_string())
+            let Some(mut piece) = crate::boolean(prism, &slab, crate::BoolOp::Intersect)? else {
+                missed.push((i + 1).to_string());
+                continue;
+            };
+            if let Some((start, end)) = prism_heights {
+                // Keep the original intersection whenever cutting the whole slab leaves
+                // exactly two parts, including when the intersection has several patches.
+                let whole_slab_fits = crate::boolean(prism, &slab, crate::BoolOp::Cut)
+                    .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)));
+                if !matches!(whole_slab_fits, Ok(true)) {
+                    // A face can cross the prism on both sides of a closed body. When the
+                    // whole slab does not fit, the picked patch alone must separate the ends.
+                    match nearest_projected_patch(body, face, at, piece.lumps()?)? {
+                        Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => piece = patch,
+                        _ => {
+                            whole_slab_fits?;
+                            missed.push((i + 1).to_string());
+                            continue;
+                        }
+                    }
                 }
-                Some(piece) => pieces.push(piece),
-                None => missed.push((i + 1).to_string()),
             }
+            pieces.push(piece);
         }
         if !missed.is_empty() {
             let which = match missed.split_last() {
@@ -297,6 +321,32 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
         }
         apply_pieces(body, pieces, depth)
     })
+}
+
+/// Resolve separate crossings by distance to the exact picked face point.
+fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body>) -> Result<Option<Body>> {
+    if patches.len() < 2 {
+        return Ok(None);
+    }
+    let Some(pick) = crate::point_closest(at, body, crate::Members::Faces(&[face]))? else { return Ok(None) };
+    let mut ranked = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let faces: Vec<_> = (0..patch.face_count()).collect();
+        let Some(hit) = crate::point_closest(pick.to, &patch, crate::Members::Faces(&faces))? else { return Ok(None) };
+        ranked.push((hit.distance, patch));
+    }
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let [(first, patch), (second, next_patch), ..] = ranked.as_slice() else { return Ok(None) };
+    let tol = body.record().tolerance.max(patch.record().tolerance).max(next_patch.record().tolerance);
+    Ok((second - first > tol).then(|| patch.clone()))
+}
+
+/// Does cutting the prism with just this patch leave one part against each original cap?
+fn patch_separates_ends(prism: &Body, patch: &Body, plane: &Plane, start: f64, end: f64) -> Result<bool> {
+    let Some(rest) = crate::boolean(prism, patch, crate::BoolOp::Cut)? else { return Ok(false) };
+    let parts = rest.lumps()?;
+    let has_cap = |part, h| crate::splitface::has_cap_at(part, plane, h, end - start);
+    Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
 }
 
 /// The heights of a box's corners above `o` along `dir`: lowest and highest.
@@ -598,8 +648,9 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             unoriented.push(Region2 { outer: given.next().ok_or_else(|| fail("profile"))?, holes: given.collect() });
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
-        let numbered: Vec<NumberedRegion> =
-            crate::numbered::number_regions(&unoriented).iter().map(|r| r.oriented().map_loops(split_single)).collect();
+        let oriented: Vec<NumberedRegion> = crate::numbered::number_regions(&unoriented).iter().map(NumberedRegion::oriented).collect();
+        // Profiles that share an edge are one profile.
+        let numbered: Vec<NumberedRegion> = join_touching(oriented, tol)?.0.iter().map(|r| r.map_loops(split_single)).collect();
         let mapped: Vec<Region2> = numbered.iter().map(NumberedRegion::region).collect();
         validate_profiles(&mapped, tol)?;
         if qualify {
@@ -1817,6 +1868,119 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
     Ok(overlaps)
 }
 
+/// Profiles that share an edge made one: where one region's segment runs back over another's (the
+/// same line or arc the other way, or a line along part of another's), the shared pieces are
+/// dropped and what is left chained into outlines and holes. Regions that share nothing are
+/// returned as they are. Every piece keeps the profile segments it ran over.
+fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<NumberedRegion>, bool)> {
+    use crate::numbered::NumberedLoop as NL;
+    let mut pieces: Vec<(Seg2, Vec<usize>)> = Vec::new();
+    for lp in regions.iter().flat_map(NumberedRegion::loops) {
+        pieces.extend(lp.lp.segs.iter().copied().zip(lp.from.iter().cloned()));
+    }
+    if pieces.len() > 8192 {
+        return Ok((regions, false));
+    }
+    // A line is cut where another line along it starts or ends.
+    let ends: Vec<Vec2> = pieces.iter().filter(|(s, _)| matches!(s, Seg2::Line { .. })).flat_map(|(s, _)| [s.start(), s.end()]).collect();
+    let mut cut: Vec<(Seg2, Vec<usize>)> = Vec::with_capacity(pieces.len());
+    for (seg, from) in &pieces {
+        let Seg2::Line { a, b } = *seg else {
+            cut.push((*seg, from.clone()));
+            continue;
+        };
+        let d = b - a;
+        let ts = solidcore_ops::line_split::points_along_segment(a, b, &ends, tol);
+        let mut last = a;
+        for t in ts.into_iter().chain(std::iter::once(1.0)) {
+            let next = if t >= 1.0 { b } else { a + d * t };
+            cut.push((Seg2::Line { a: last, b: next }, from.clone()));
+            last = next;
+        }
+    }
+    let same = |s: &Seg2, t: &Seg2| match (s, t) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) => s.start().dist(t.end()) <= tol && s.end().dist(t.start()) <= tol,
+        (Seg2::Arc { center: c, radius: r, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
+            c.dist(*c2) <= tol && (r - r2).abs() <= tol && s.start().dist(t.end()) <= tol && s.end().dist(t.start()) <= tol
+        }
+        _ => match (curve_controls(s), curve_controls(t)) {
+            // A spline run back over itself: its control points the other way round.
+            (Some((p, w)), Some((q, w2))) => {
+                p.len() == q.len() && (w - w2).abs() <= 1e-9 && p.iter().zip(q.iter().rev()).all(|(a, b)| a.dist(*b) <= tol)
+            }
+            _ => false,
+        },
+    };
+    let mut gone = vec![false; cut.len()];
+    for i in 0..cut.len() {
+        for j in i + 1..cut.len() {
+            if gone[i] || gone[j] {
+                continue;
+            }
+            if let (Some((s, _)), Some((t, _))) = (cut.get(i), cut.get(j))
+                && same(s, t)
+                && let (Some(gi), Some(gj)) = (gone.get(i).copied(), gone.get(j).copied())
+                && !gi
+                && !gj
+            {
+                gone[i] = true;
+                gone[j] = true;
+            }
+        }
+    }
+    if !gone.iter().any(|g| *g) {
+        return Ok((regions, false));
+    }
+    let rest: Vec<(Seg2, Vec<usize>)> = cut.into_iter().zip(gone).filter_map(|(p, g)| (!g).then_some(p)).collect();
+    let mut used = vec![false; rest.len()];
+    let mut loops: Vec<NL> = Vec::new();
+    for k in 0..rest.len() {
+        if used[k] {
+            continue;
+        }
+        used[k] = true;
+        let Some((seg, from)) = rest.get(k) else { continue };
+        let (start, mut end) = (seg.start(), seg.end());
+        let mut lp = NL { lp: Loop2 { segs: vec![*seg] }, from: vec![from.clone()] };
+        while end.dist(start) > tol {
+            let next = (0..rest.len()).find(|j| !used[*j] && rest.get(*j).is_some_and(|(s, _)| s.start().dist(end) <= tol));
+            let Some(j) = next else { return Err(fail("touching profiles do not close into outlines")) };
+            used[j] = true;
+            let Some((s, f)) = rest.get(j) else { continue };
+            end = s.end();
+            lp.lp.segs.push(*s);
+            lp.from.push(f.clone());
+            if lp.lp.segs.len() > 8192 {
+                return Err(fail("touching profiles are too detailed"));
+            }
+        }
+        loops.push(lp.merged_lines(crate::build::continues_straight));
+    }
+    let (outers, holes): (Vec<NL>, Vec<NL>) = loops.into_iter().partition(|l| l.lp.signed_area() > 0.0);
+    let mut joined: Vec<NumberedRegion> = outers.into_iter().map(|outer| NumberedRegion { outer, holes: Vec::new() }).collect();
+    for hole in holes {
+        let probe = hole.lp.segs.first().map(|s| s.start()).ok_or_else(|| fail("empty hole"))?;
+        let owner = joined
+            .iter_mut()
+            .filter(|r| r.outer.lp.contains(probe))
+            .min_by(|a, b| a.outer.lp.signed_area().total_cmp(&b.outer.lp.signed_area()))
+            .ok_or_else(|| fail("a hole of touching profiles lies outside them"))?;
+        owner.holes.push(hole);
+    }
+    Ok((joined, true))
+}
+
+/// The control points of a spline piece (a cubic, a conic or a higher Bezier) and the conic's
+/// weight (1 for the others); `None` for a line or an arc.
+fn curve_controls(s: &Seg2) -> Option<(Vec<Vec2>, f64)> {
+    match *s {
+        Seg2::Cubic { p0, p1, p2, p3 } => Some((vec![p0, p1, p2, p3], 1.0)),
+        Seg2::Conic { a, apex, b, w } => Some((vec![a, apex, b], w)),
+        Seg2::Bezier { n, p } => Some((p.iter().take(usize::from(n) + 1).copied().collect(), 1.0)),
+        _ => None,
+    }
+}
+
 fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
     let loops: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).collect();
     let edges: Vec<_> = loops.iter().enumerate().flat_map(|(l, lp)| lp.segs.iter().enumerate().map(move |(i, s)| (l, i, *s))).collect();
@@ -1908,6 +2072,40 @@ mod tests {
     /// A sketch tangent to [`round_ended`]'s wall at x = -10, its x running towards -y.
     fn on_round_end() -> Plane {
         Plane::new(Vec3::new(-10., 0., 10.), -Vec3::Y, Vec3::Z).unwrap()
+    }
+    /// Two profiles on either side of one cubic or conic edge are one profile: the edge goes, not
+    /// left as a two-piece sliver loop that the extrude refuses.
+    #[test]
+    fn touching_profiles_that_share_a_spline_edge_join_without_a_sliver() {
+        let (o, e) = (Vec2::new(0., 0.), Vec2::new(4., 0.));
+        let curves =
+            [Seg2::Cubic { p0: o, p1: Vec2::new(1., 2.), p2: Vec2::new(3., 2.), p3: e }, Seg2::Conic { a: o, apex: Vec2::new(2., 3.), b: e, w: 0.7 }];
+        for curve in curves {
+            let back = match curve {
+                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 },
+                Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: b, apex, b: a, w },
+                other => other,
+            };
+            let below = Region2 { outer: Loop2 { segs: vec![curve, Seg2::Line { a: e, b: o }] }, holes: vec![] };
+            let above = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line { a: o, b: Vec2::new(0., 5.) },
+                        Seg2::Line { a: Vec2::new(0., 5.), b: Vec2::new(4., 5.) },
+                        Seg2::Line { a: Vec2::new(4., 5.), b: e },
+                        back,
+                    ],
+                },
+                holes: vec![],
+            };
+            let numbered: Vec<NumberedRegion> = crate::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
+            let (joined, touched) = join_touching(numbered, 1e-7).unwrap();
+            assert!(touched, "{curve:?}");
+            assert_eq!(joined.len(), 1, "{curve:?}");
+            let region = &joined[0];
+            assert!(region.holes.is_empty() && region.outer.lp.segs.len() == 4, "{curve:?}: {:?}", region.outer.lp.segs);
+            assert!((region.outer.lp.signed_area() - 20.0).abs() < 1e-9, "{curve:?}");
+        }
     }
     #[test]
     fn a_wrap_carries_on_onto_a_tangent_plane() {
