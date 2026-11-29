@@ -217,6 +217,35 @@ impl Palette {
         self
     }
 
+    /// An entry of its own for `rgba`: a colour that already has an entry gets another one, so
+    /// two bodies of the same colour with different finishes do not share one. The palette looks
+    /// its entries up by colour, so this entry is not found by one: a colour interned later gets
+    /// an entry of its own.
+    ///
+    /// `None` at [`MAX_PALETTE`]: the palette is full, so no entry is given and none is written.
+    /// The caller then draws the colour with the entry it already has, as [`Palette::intern`]
+    /// does, and leaves every entry's finish as it is.
+    pub fn own_entry(&mut self, rgba: [u8; 4]) -> Option<PaletteIndex> {
+        if self.entries.len() >= MAX_PALETTE {
+            return None;
+        }
+        let i = u32::try_from(self.entries.len()).unwrap_or(0);
+        self.entries.push(rgba);
+        Some(PaletteIndex(i))
+    }
+
+    /// An entry's PBR finish (`Material::default()`: none). The list grows to reach the entry, so
+    /// the entries before it have none.
+    pub fn set_material(&mut self, i: PaletteIndex, material: Material) {
+        let at = i.0 as usize;
+        if self.materials.len() <= at {
+            self.materials.resize(at + 1, Material::default());
+        }
+        if let Some(slot) = self.materials.get_mut(at) {
+            *slot = material;
+        }
+    }
+
     /// The PBR materials by palette index.
     pub fn materials(&self) -> &[Material] {
         &self.materials
@@ -6703,6 +6732,31 @@ mod tests {
         assert_eq!(palette.entries(), entries.as_slice());
     }
 
+    /// A palette at its cap gives no entry of its own: the colour is drawn with the entry it
+    /// already has, and no other entry's finish is written.
+    #[test]
+    fn a_full_palette_gives_no_entry_of_its_own() {
+        use super::*;
+        let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
+        // The finish entry 0 already has: the face's own finish is another one.
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        palette.set_material(PaletteIndex(0), held);
+        let before = palette.materials()[0];
+        assert_ne!(before, finish, "the test writes another finish");
+        // Every entry is taken: the palette is at its cap.
+        palette.entries = vec![[0, 0, 0, 255]; MAX_PALETTE];
+        let rgba = [200, 100, 50, 255];
+        // What the capture does with a colour and a finish.
+        let got = palette.own_entry(rgba);
+        if let Some(i) = got {
+            palette.set_material(i, finish);
+        }
+        assert!(got.is_none(), "a full palette gives no entry of its own");
+        assert_eq!(palette.len(), MAX_PALETTE, "the palette did not grow");
+        assert_eq!(palette.materials()[0], before, "entry 0 keeps the finish it had");
+    }
+
     #[test]
     #[ignore = "timing"]
     fn palette_hasher_timing() {
@@ -8855,6 +8909,58 @@ mod glass_tests {
             // frame giving it no lights) and the background white: no red, and something drawn.
             assert!(p.len() == 3 && p[0] < 40, "the near floor (pbr: {pbr}) hides the one behind it: {p:?}");
         }
+    }
+
+    /// A window device (`window_device_request`) asks for 32-bit float depth with stencil so
+    /// close perspective views of large assemblies (`near = 0.001`, `far = 1000.0`) use reversed
+    /// depth and do not let hidden edges behind a solid face bleed through.
+    #[test]
+    fn window_device_hides_edges_behind_faces_at_close_zoom() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else { return };
+        if !adapter.features().contains(crate::FLOAT_DEPTH_STENCIL) {
+            eprintln!("skipping: adapter does not offer FLOAT_DEPTH_STENCIL");
+            return;
+        }
+        let base_limits =
+            if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+        let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+        let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock, ..Default::default() };
+        let request = crate::window_device_request(&adapter, base);
+        let (device, queue) = match pollster::block_on(adapter.request_device(&request)) {
+            Ok(opened) => opened,
+            Err(error) => panic!("window device failed: {error}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(reversed_depth(Some(depth)));
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (near, far) = (0.001f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut sc = GpuScene::default();
+        let (green, black) = (sc.color([0, 200, 0, 255]), sc.color([0, 0, 0, 255]));
+        for p in [
+            [-300.0, -300.0, -200.0],
+            [300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, 300.0, -200.0],
+        ] {
+            sc.tri(p, [0.0, 0.0, 1.0], green);
+        }
+        sc.line([-300.0, 0.0, -205.0], [300.0, 0.0, -205.0], black, 2.0, false);
+        let mut frame = test_frame(sc, 1.0);
+        frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let img = render_frame(&mut renderer, &device, &queue, &frame, true);
+        let at = (32 * 64 + 32) * 4;
+        let p = img.get(at..at + 3).unwrap_or_default();
+        assert!(
+            p.len() == 3 && p[1] > p[0].saturating_add(50) && p[1] > p[2].saturating_add(50),
+            "hidden edge behind solid face bled through at close zoom: {p:?}"
+        );
     }
 
     /// A still view shows the picture it drew last: a reused frame (whose filtered picture is

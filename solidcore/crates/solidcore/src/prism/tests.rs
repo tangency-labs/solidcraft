@@ -5188,7 +5188,10 @@ mod member {
     use crate::eval::Frame;
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
-    use crate::prism::member::{axis, butt, extent, to_plane, End, Member, Refusal, Side};
+    use crate::prism::member::{
+        axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point, End, Member, Refusal,
+        Side,
+    };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
         Frame {
@@ -5381,6 +5384,135 @@ mod member {
             0.0
         )
         .is_none());
+    }
+
+    /// A bar from 0 to 100 along x. A point at (150, 30, 7): its end moves to the plane square to
+    /// it there, x = 150 (148 with a gap of 2). A line through (150, −50) and (250, 50) in z = 0:
+    /// the plane through it nearest square to the bar has normal x less its part along the line,
+    /// (1, −1, 0) / √2, so the cut crosses the bar's middle line at x = 200. A line along the bar
+    /// gives no end; one with no direction is refused.
+    #[test]
+    fn a_trim_to_a_point_or_a_line_cuts_square_or_through_the_line() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let (which, cut) =
+            to_point(&m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
+        assert_eq!(which, 1);
+        assert!(
+            near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0),
+            "{cut:?}"
+        );
+        let along = Vec3::new(1.0, 1.0, 0.0);
+        let (which, cut) = to_line(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(150.0, -50.0, 0.0),
+            along,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(which, 1);
+        let n = Vec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
+        assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
+        // On the cut plane, where it crosses the middle line: (200, 0, 0).
+        assert!(
+            near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0),
+            "{cut:?}"
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::RunsAlong
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::Degenerate
+        );
+    }
+
+    /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of
+    /// the twelve square corners 2 along both of its faces' normals; opposite faces pair up for
+    /// none. Two faces 60° apart (a 120° corner) meet at 2 along each: 2 (a + b) / 1.5.
+    #[test]
+    fn gap_moves_stand_off_each_flat_face_and_fill_the_corners_between_them() {
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let moves = gap_moves(&axes, 2.0);
+        assert_eq!(moves.len(), 6 + 12, "{moves:?}");
+        assert!(
+            moves.contains(&[2.0, 0.0, 0.0]) && moves.contains(&[0.0, -2.0, 2.0]),
+            "{moves:?}"
+        );
+        assert!(!moves.contains(&[0.0, 0.0, 0.0]), "{moves:?}");
+        let (s, c) = (0.75f64.sqrt(), 0.5); // 60°
+        let moves = gap_moves(&[[1.0, 0.0, 0.0], [c, s, 0.0]], 2.0);
+        let m = moves[2];
+        assert!(
+            near(m[0] * 1.0, 2.0) && near(m[0] * c + m[1] * s, 2.0),
+            "{moves:?}"
+        );
+        assert!(gap_moves(&[[f64::NAN, 0.0, 0.0]], 2.0).is_empty());
+    }
+
+    /// A 10 × 10 bar from 0 to 100 along x run on to a box x 200…210: its end, nearer the box,
+    /// runs a section's reach (the diagonal, 10√2) past the box's far side, square; the point
+    /// kept is a reach in from the start, the one the cope must leave out half a reach short of
+    /// the cut. A box behind the start runs the start on, a reach before the box.
+    #[test]
+    fn a_run_on_goes_a_sections_reach_past_the_box() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let reach = 10.0 * std::f64::consts::SQRT_2;
+        let lo = Point3::new(200.0, -50.0, -50.0);
+        let hi = Point3::new(210.0, 50.0, 50.0);
+        let r = run_on(&m, &a, End::Nearer, lo, hi, Vec2::new(0.0, 0.0));
+        assert_eq!(r.which, 1);
+        assert!(
+            near(r.cut.origin.x, 210.0 + reach) && near(r.cut.normal.x, 1.0),
+            "{r:?}"
+        );
+        assert!(
+            near(r.keep.x, reach) && near(r.past.x, 210.0 + reach * 0.5),
+            "{r:?}"
+        );
+        let r = run_on(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(-60.0, -5.0, -5.0),
+            Point3::new(-50.0, 5.0, 5.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert_eq!(r.which, 0);
+        assert!(
+            near(r.cut.origin.x, -60.0 - reach) && near(r.cut.normal.x, -1.0),
+            "{r:?}"
+        );
+        assert!(near(r.keep.x, 100.0 - reach), "{r:?}");
     }
 
     /// A 45 × 45 post along +y at x = 0 (its section's x is world −x, y up) and a rail along +x

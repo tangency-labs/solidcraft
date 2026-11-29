@@ -32,7 +32,8 @@ use solidcore_ops::sweep::{
     Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_with_ends, screw_sweep_with, LoftEnd, ScrewSweepOptions, ScrewWalls,
+    loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
+    ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -591,6 +592,44 @@ fn screw_sweep_joined_walls_are_the_pieces_solid() {
     assert!(rel(vp, vj) < 1e-9, "pieces {vp}, joined {vj}");
 }
 
+/// A screw sweep's faces come with their profile curves: the trapezoid's four segments each
+/// have walls among the body's faces (the trimmed ones included, the turns overlap), and only
+/// the two caps have no index.
+#[test]
+fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
+    let section = polygon(&[
+        [8.0, 0.0, -0.3],
+        [8.0, 0.0, 0.3],
+        [6.0, 0.0, 0.85],
+        [6.0, 0.0, -0.85],
+    ]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Pieces,
+    };
+    let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        curves.len(),
+        body.counts().unwrap()[0],
+        "one entry per face"
+    );
+    assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "the caps");
+    assert!(curves.iter().flatten().all(|&k| k < 4), "{curves:?}");
+    for k in 0..4 {
+        assert!(
+            curves.contains(&Some(k)),
+            "curve {k} has no wall: {curves:?}"
+        );
+    }
+    let plain = screw_sweep_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        plain.counts().unwrap(),
+        body.counts().unwrap(),
+        "the same body"
+    );
+}
+
 /// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)
 /// and come back with them as their labels: a body built from the record writes the very same
 /// record again, and its volume is the sweep's own.
@@ -713,6 +752,52 @@ fn screw_sweep_turns_are_bounded_by_its_spans() {
         ),
         "{refusal:?}"
     );
+}
+
+#[test]
+fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
+    // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
+    let section = polygon(&[
+        [-1.3, 0.0, 8.0],
+        [-0.7, 0.0, 8.0],
+        [-0.15, 0.0, 6.0],
+        [-1.85, 0.0, 6.0],
+    ]);
+    let coil = screw_sweep(
+        &section,
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.6,
+        8.0,
+        None,
+        1.6e-4,
+    )
+    .unwrap();
+    let tube = revolve(
+        &polygon(&[
+            [0.0, 0.0, 7.0],
+            [10.0, 0.0, 7.0],
+            [10.0, 0.0, 12.0],
+            [0.0, 0.0, 12.0],
+        ]),
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(tube, coil, BooleanOp::Subtract).unwrap().unwrap();
+    // The coil's volume per unit of axis in r in [7, 8] is (2 pi / 1.6) times the integral of
+    // its width times r: no two of its turns overlap there.
+    let r_integral = |a: f64, b: f64| {
+        let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+        f(b) - f(a)
+    };
+    let want = PI * 95.0 * 10.0 - (TAU / 1.6) * 10.0 * r_integral(7.0, 8.0);
+    let got = cut.volume(1e-10).unwrap();
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
 
 macro_rules! cases {
@@ -2708,6 +2793,96 @@ fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
     ]));
     let (_, route) = closed_sweep("ring", &profile, &path, 3.0 * length);
     assert_eq!(route, SweepRoute::Segments);
+}
+
+/// tangency-labs/solidcore#3382: a rectangle, 2 to 5 from an axis and 4 along it, turned about
+/// that axis by a partial angle `theta`. Each of its two flat ring faces has the area
+/// `theta / 2 * (5^2 - 2^2)`, and each of their pcurves is the exact drop of its edge: a line's
+/// is of degree 1, an arc's the rational quadratic of the arc. Main fitted the far arc of one
+/// ring face where a control point of its surface of revolution lay outside the face's plane
+/// (120, 135, 240 and 300 degrees, 2 and 4 radians); that fit is a cubic of 73 to 193 control
+/// points, and the face's area estimate was off by 1.7e-7 to 1.1e-6 relative. The other angles
+/// keep every control point inside (30, 45, 60, 90, 180 and 270 degrees). Both about the y axis
+/// through the origin and about an axis of length 3 along (1, 2, 2) through (1000, -200, 50).
+/// The body has one shell, six faces (two rings, two walls, two end caps), twelve edges and
+/// eight vertices, and checks valid.
+///
+/// The area is the integrator's estimate held to `accuracy`, not a proved bound
+/// (`MassPropertiesEstimate`); the exact drops read within 4e-14 and the fits beyond 1e-7, so
+/// 1e-10 tells them apart, and the pcurves' degree is the check that does not rest on it.
+#[test]
+fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
+    use solidcore_record::brep::{Curve2, Loop};
+    rig_fixes();
+    let s5 = 5.0_f64.sqrt();
+    // (base point, axis, unit direction from the axis to the profile)
+    let places: [([f64; 3], [f64; 3], [f64; 3]); 2] = [
+        ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (
+            [1.0e3, -2.0e2, 5.0e1],
+            [1.0, 2.0, 2.0],
+            [2.0 / s5, -1.0 / s5, 0.0],
+        ),
+    ];
+    let accuracy = 1e-10;
+    let degrees = [
+        30.0_f64, 45.0, 60.0, 90.0, 120.0, 135.0, 180.0, 240.0, 270.0, 300.0,
+    ];
+    for (base, axis, out) in places {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let along = axis.map(|a| a / len);
+        let at = |r: f64, h: f64| [0, 1, 2].map(|i| base[i] + r * out[i] + h * along[i]);
+        let profile = polygon(&[at(2.0, 0.0), at(5.0, 0.0), at(5.0, 4.0), at(2.0, 4.0)]);
+        for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
+            let case = format!("base {base:?}, theta {theta}");
+            let body = revolve(&profile, base, axis, theta, true)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(body.counts().unwrap(), [6, 12, 8], "{case}");
+            let (record, order) = body.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "{case}");
+            let exact = theta / 2.0 * (25.0 - 4.0);
+            let mut rings = 0;
+            for f in 0..record.faces.len() {
+                let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
+                    continue;
+                };
+                let across: f64 = (0..3).map(|i| n.value[i] * along[i]).sum();
+                if across.abs() < 0.5 {
+                    continue; // an end cap
+                }
+                rings += 1;
+                for ring in &record.faces[f].loops {
+                    let Loop::Edges { edges } = ring else {
+                        panic!("{case}, face {f}: a vertex loop");
+                    };
+                    for e in edges {
+                        let (exact_drop, what) = match &e.pcurve {
+                            Curve2::Spline { knots, points } => {
+                                (knots.len() == points.len() + 2, "spline")
+                            }
+                            Curve2::RationalSpline { knots, homogeneous } => {
+                                let degree = knots.len() - homogeneous.len() - 1;
+                                (degree == 1 || degree == 2, "rational spline")
+                            }
+                        };
+                        assert!(
+                            exact_drop,
+                            "{case}, face {f}, edge {}: its pcurve is a fitted {what}",
+                            e.edge
+                        );
+                    }
+                }
+                let area = body.face_centroid(&order, f, accuracy).unwrap().area;
+                assert!(
+                    (area - exact).abs() <= accuracy * exact,
+                    "{case}, face {f}: area {area}, exact {exact}, off by {:e}",
+                    (area - exact) / exact
+                );
+            }
+            assert_eq!(rings, 2, "{case}");
+        }
+    }
 }
 
 /// The closed outline of a centred 45 x 26.6 rectangle with R3 corners in z = 90, from

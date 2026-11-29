@@ -77,6 +77,22 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
 }
 
 #[test]
+fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
+    // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
+    // turns (pitch 1.6, eight of them) overlap in the bore. The walls of the middle turns are
+    // trimmed by their neighbours: each keeps the segment it comes from, and no wall is generated.
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = region(Loop2::polygon(&[Vec2::new(8.0, -0.3), Vec2::new(8.0, 0.3), Vec2::new(6.0, 0.85), Vec2::new(6.0, -0.85)]));
+    let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0).unwrap();
+    let mut want = vec![cap(false), cap(true)];
+    want.extend((0..4).map(profile));
+    want.sort();
+    let mut got = origins(&b);
+    got.dedup();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn an_extrusion_of_one_curve_drawn_in_many_pieces_names_every_piece_on_its_wall() {
     // An ellipse in 256 cubic pieces, tangent through each joint, extruded as the one B-spline
     // they are: its one wall comes from every piece, each found on the wall's edge in the sketch
