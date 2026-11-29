@@ -253,6 +253,11 @@ pub enum ProfileSel {
     /// shares the most of those curves on the same sides and lies against none of them. A tie is
     /// an error, never a guess.
     SidedCurves { loops: Vec<Vec<SidedCurve>> },
+    /// Every profile inside the faces these face projections (links of the sketch) outline: the
+    /// whole face a face extrude was made from. Found again from the face on every evaluation,
+    /// whatever curves its outline is drawn with after a change gave the face more or fewer
+    /// edges. An outline that bounds no profile is an error, never a guess.
+    LinkedFaces { links: Vec<String> },
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -2590,10 +2595,27 @@ pub enum FeatureKind {
         corners: Vec<crate::CornerJoinParams>,
         /// How far each bend is moved out past where `position` puts it, away from the panel it
         /// stands on (toward it where negative); the panel grows by the same strip. None is no
-        /// offset. Walked last, so the inputs before it keep their names.
+        /// offset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Offset")]
         offset: Option<Expr>,
+        /// How far each flange, its bend with it, stops short of its edge's start (met first
+        /// walking along the edge with the sheet on the left) and of its end. None is none.
+        /// Walked last, after the offset, so the inputs before them keep their names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start set-back")]
+        start_setback: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End set-back")]
+        end_setback: Option<Expr>,
+        /// How far each flange's flat runs on past its bend's start and end, from the bend's
+        /// tangent line out; the bend stays as long as the edge. None is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start extension")]
+        start_extension: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End extension")]
+        end_extension: Option<Expr>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -5658,6 +5680,11 @@ pub struct Visibility {
     /// once the folder is shown.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// How opaque bodies and placements are drawn in the modelling view (`browser.opacity`),
+    /// apart from their appearances. Shared, so an undo step and a check for a change cost
+    /// nothing.
+    #[serde(skip_serializing_if = "crate::display_opacity::unset")]
+    pub opacity: std::sync::Arc<crate::display_opacity::DisplayOpacity>,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -5706,6 +5733,7 @@ impl Visibility {
             && self.shown_dimensions.is_empty()
             && self.locked_bodies.is_empty()
             && self.hidden_folders.is_empty()
+            && self.opacity.is_empty()
     }
 }
 
@@ -7059,6 +7087,7 @@ impl Document {
                 used.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
             }
         }
+        used.extend(self.assembly.exprs().into_iter().flat_map(|(_, _, e)| expr::references(e)));
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }

@@ -6,7 +6,9 @@
 //! by the router; the refusals are mirrored here.
 
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
@@ -241,6 +243,42 @@ pub enum ContourRefusal {
     ArcTooShort,
 }
 
+/// Why a perforation field's holes have no masses ([`Develop::hole_masses`],
+/// [`Develop::flat_hole_masses`]): an application words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleRefusal {
+    /// The thickness is not a positive number.
+    Thickness,
+    /// A hole's centre or radius is not a number, or its radius is not positive.
+    Hole,
+    /// A hole's centre lies in no panel's material, or on a panel whose place is not known.
+    NoPanel,
+    /// A hole lies on a panel that is not on a plane (a roll), or on a panel the sheet does not
+    /// have: not supported yet.
+    OnRoll,
+    /// A bend's end runs through a hole: not supported yet.
+    AcrossBendEnd,
+    /// Two bends reach one hole: not supported yet.
+    TwoBends,
+    /// A bend's map cannot place a point of a hole in it.
+    Unreadable,
+    /// A hole in a bend has no volume.
+    NoVolume,
+}
+
+/// A bend's zone that perforation holes may reach ([`Develop::hole_masses`]): the zone in the
+/// flat, its bend in space (`B`, the kernel's own form), and the tabs the cuts left of the zone,
+/// each with the panel it lies flat with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleBend<B> {
+    /// The zone in the flat.
+    pub zone: Zone,
+    /// Its bend in space.
+    pub bent: B,
+    /// The tabs, each with its panel.
+    pub tabs: Vec<(Region2, usize)>,
+}
+
 /// A developed sheet folded ([`Develop::fold`]): where each panel's frame and each bend lie in
 /// space, the rings that do not close, and the kernel's own fold for the queries.
 #[derive(Clone, Debug, PartialEq)]
@@ -356,6 +394,20 @@ pub trait Develop: Backend {
     /// `at`, that panel laid in the flat by `place`. `None` when the zone's end has no way or no
     /// corner reaches past `from`.
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]>;
+    /// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
+    /// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
+    fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal>;
+    /// What each perforation hole of a folded sheet, `t` thick, takes out of the body: the holes
+    /// are circles (centre and radius) in the developed flat; `panels` are the sheet's panels by
+    /// index, `material` each panel's material in the flat, and `bends` the bends' zones.
+    fn hole_masses(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<Self::Bent>],
+        holes: &[(Vec2, f64)],
+        t: f64,
+    ) -> Result<Vec<HoleMass>, HoleRefusal>;
     /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
     /// through each.
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2>;

@@ -44,6 +44,13 @@
 //!   the vertex and edge passes have taken, or passed over where an edge's loose box lay
 //!   inside. Upstream solves it, and with it each of the face's edges again. A failure
 //!   only that second solve of an edge would meet is not met.
+//! - **Cone and cylinder faces.** Nor does it solve the tight box of a cone or cylinder
+//!   face whose edges all have curves: such a face's box is its vertices, its edges' boxes
+//!   and the cone's candidate points that classify inside it (#22664), and only those
+//!   points are tested, against the box so far (`query::face::p3::cone_face_into_brep_box`).
+//!   The face's levels along the axis are read from its edges' loose boxes, which give the
+//!   same level for a rim square to the axis. Upstream solves the face's surface, and with
+//!   it each of the face's edges again.
 //! - **Passed-on statuses.** Upstream [`calculate_tight_bounding_box`] ignores the
 //!   statuses of the edge and face boxes and keeps what a failed call leaves. As the
 //!   fork does (60a8a51), the four statuses are passed on instead.
@@ -260,8 +267,9 @@ pub fn calculate_bounding_box<'a>(
 /// `SmBrep::CalculateTightBoundingBox`: the union of the vertex points, then of the
 /// tight box of every edge and face whose loose box is not already inside the box so
 /// far (the locked box is not used, nothing is expanded). A planar face with an edge
-/// curve is not solved: the vertex and edge passes have taken its box (see the module's
-/// deviations). The statuses of the edge and face boxes are ignored (also there).
+/// curve is not solved: the vertex and edge passes have taken its box; nor is a cone or
+/// cylinder face whose edges all have curves, beyond its cone's candidate points (see the
+/// module's deviations). The statuses of the edge and face boxes are ignored (also there).
 ///
 /// # Errors
 ///
@@ -309,6 +317,12 @@ pub fn calculate_tight_bounding_box<'a>(
         // Not upstream: a planar face's box is its vertices' and edges', which the box has
         // already, and solving it would solve each of its curved edges again.
         if qf3::adds_nothing_to_brep_box(k, lb.get(), f)? {
+            continue;
+        }
+        // Not upstream: a cone or cylinder face adds to the box only its cone's candidate
+        // points that classify inside it; its edges' boxes are in the box already, and
+        // solving the face would solve each of its edges again (#23166's hole walls).
+        if qf3::cone_face_into_brep_box(k, &mut lb, f, &mut brep_bbox)? {
             continue;
         }
         qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
