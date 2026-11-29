@@ -15,7 +15,8 @@
 //! those that still disagree are reported.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec3};
@@ -158,9 +159,18 @@ pub enum Snap {
         x: Option<XRef>,
     },
     /// The plane midway between two planar faces of the origin's own component (a slot's walls):
-    /// z along the normal of a deterministically chosen wall, independent of pick order. The origin is the midpoint of the saved picks projected onto the current midplane.
-    /// Both faces are found again by name, so the plane follows them as they move or resize.
-    BetweenFaces { a: FacePick, b: FacePick },
+    /// z along the normal of a deterministically chosen wall, independent of pick order. When
+    /// `snap` is given, its resolved origin on the same component is projected onto the midplane
+    /// (so a hole centre, face centre, edge midpoint, sketch point or vertex stays centred between
+    /// the two walls as the part changes, #22615); otherwise the midpoint of the saved picks is
+    /// projected onto the midplane. Both faces (and `snap`, when present) are found again by
+    /// persistent identity on every solve.
+    BetweenFaces {
+        a: FacePick,
+        b: FacePick,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snap: Option<Box<Snap>>,
+    },
     /// An axis (the side's own origin axis "X"|"Y"|"Z", a construction axis, a placement's origin
     /// datum, or model edge/axis): z along the axis, x square to z (or `x` if given). Origin at
     /// `pick` projected onto the axis line, or the axis origin when `pick` is None.
@@ -246,7 +256,7 @@ pub type SecondaryAxisRef = AlignmentRef;
 impl<'de> Deserialize<'de> for XRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::Error;
-        let value = serde_json::Value::deserialize(d)?;
+        let value = crate::json_budget::deserialize_bounded_value(d, crate::json_budget::MAX_SMALL_VALUE_BYTES)?;
         if value.get("reference").is_some() {
             let typed: SecondaryAlignmentX = serde_json::from_value(value).map_err(D::Error::custom)?;
             return Ok(Self::Reference { reference: typed.reference, reverse: typed.reverse });
@@ -370,6 +380,7 @@ impl Snap {
             | Self::Plane { x, .. }
             | Self::Axis { x, .. }
             | Self::SketchPoint { x, .. } => x,
+            Self::BetweenFaces { snap: Some(inner), .. } => return inner.secondary_axis_feature_mut(),
             _ => return None,
         };
         match x {
@@ -388,22 +399,27 @@ impl Snap {
     pub fn sketch_feature_mut(&mut self) -> Option<&mut u64> {
         match self {
             Self::SketchPoint { sketch, .. } => Some(sketch),
+            Self::BetweenFaces { snap: Some(inner), .. } => inner.sketch_feature_mut(),
             _ => None,
         }
     }
 
     fn strict_alignment(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::FaceCenter { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
-                | Self::CircleCenter { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
-                | Self::Plane { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
-                | Self::Axis { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
-                | Self::SketchPoint { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
-        )
+            | Self::CircleCenter { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
+            | Self::Plane { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
+            | Self::Axis { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. }
+            | Self::SketchPoint { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. } => true,
+            Self::BetweenFaces { snap: Some(inner), .. } => inner.strict_alignment(),
+            _ => false,
+        }
     }
 
     fn helper_alignment(&self) -> bool {
+        if let Self::BetweenFaces { snap: Some(inner), .. } = self {
+            return inner.helper_alignment();
+        }
         let x = match self {
             Self::FaceCenter { x, .. }
             | Self::CircleCenter { x, .. }
@@ -421,6 +437,22 @@ impl Snap {
         )
     }
 
+    /// Whether the snap depends solely on the component's solid bodies (so `ModelState::origin_frames`
+    /// can cache its resolved frame by body identities).
+    fn uses_body_only_cache(&self) -> bool {
+        match self {
+            Snap::FaceCenter { .. } | Snap::Edge { .. } | Snap::CircleCenter { .. } => true,
+            Snap::BetweenFaces { snap: None, .. } => true,
+            Snap::BetweenFaces { snap: Some(inner), .. } => {
+                matches!(
+                    inner.as_ref(),
+                    Snap::FaceCenter { .. } | Snap::Edge { .. } | Snap::CircleCenter { .. } | Snap::Frame { .. } | Snap::Point { .. }
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// The persistent face and edge names the snap refers to (its face, its end's, its x reference's;
     /// an edge origin's edge, face and corner edge).
     pub fn face_names(&self) -> Vec<&String> {
@@ -435,8 +467,11 @@ impl Snap {
         if let Snap::Edge { edge, face, corner, .. } = self {
             out.extend(edge.iter().chain(face.iter()).chain(corner.iter()));
         }
-        if let Snap::BetweenFaces { a, b } = self {
+        if let Snap::BetweenFaces { a, b, snap } = self {
             out.extend([&a.face, &b.face]);
+            if let Some(inner) = snap {
+                out.extend(inner.face_names());
+            }
         }
         if let Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } = self {
             out.extend(x.as_ref().into_iter().flat_map(XRef::geometry_names));
@@ -458,7 +493,12 @@ impl Snap {
                 out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));
             }
             Snap::Edge { edge, face, corner, .. } => out.extend(edge.iter_mut().chain(face.iter_mut()).chain(corner.iter_mut())),
-            Snap::BetweenFaces { a, b } => out.extend([&mut a.face, &mut b.face]),
+            Snap::BetweenFaces { a, b, snap } => {
+                out.extend([&mut a.face, &mut b.face]);
+                if let Some(inner) = snap {
+                    out.extend(inner.face_names_mut());
+                }
+            }
             Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
                 out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));
             }
@@ -476,6 +516,7 @@ impl Snap {
             | Snap::Plane { x: Some(XRef::Dir(d)), .. }
             | Snap::Axis { x: Some(XRef::Dir(d)), .. }
             | Snap::SketchPoint { x: Some(XRef::Dir(d)), .. } => Some(*d),
+            Snap::BetweenFaces { snap: Some(inner), .. } => inner.frame_x(),
             _ => None,
         }
     }
@@ -523,7 +564,11 @@ impl Snap {
             Snap::Point { point, z, x } => point.is_finite() && z.is_none_or(|z| z.is_finite()) && x.is_none_or(|x| x.is_finite()),
             Snap::Edge { pick, axis, .. } => pick.is_finite() && axis.is_none_or(|a| a.dir().is_finite()),
             Snap::Plane { pick, x, .. } | Snap::Axis { pick, x, .. } => pick.is_none_or(|p| p.is_finite()) && x_ok(x),
-            Snap::BetweenFaces { a, b } => a.pick.is_finite() && b.pick.is_finite(),
+            Snap::BetweenFaces { a, b, snap } => {
+                a.pick.is_finite()
+                    && b.pick.is_finite()
+                    && snap.as_ref().is_none_or(|s| !matches!(s.as_ref(), Snap::BetweenFaces { .. }) && s.is_finite())
+            }
             Snap::SketchPoint { sketch, point, x } => *sketch != 0 && !point.is_empty() && point.len() <= 512 && x_ok(x),
         }
     }
@@ -558,6 +603,40 @@ impl JointOrigin {
     /// Every occurrence the origin needs: it is lost when any of them goes.
     pub fn occurrences(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.occurrence).chain(self.inside.iter().copied())
+    }
+}
+
+impl Snap {
+    /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
+    /// face, a between-faces pick's two walls), not those that only turn it.
+    fn own_faces(&self) -> Vec<&String> {
+        match self {
+            Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
+            Snap::BetweenFaces { a, b, snap } => {
+                let mut out = vec![&a.face, &b.face];
+                out.extend(snap.iter().flat_map(|inner| inner.own_faces()));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl ModelState {
+    /// The bodies of this state a joint origin's own faces are on, by name (#23542): what a
+    /// Combine's placement checks its references against. A face whose name no one body has (a
+    /// name several share, or one saved before format 14) adds none; nor does an origin on no
+    /// body's face (a plane, an axis, a sketch point, a frame).
+    pub fn origin_bodies(&self, o: &JointOrigin) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for name in o.snap.own_faces() {
+            if let Some(b) = crate::name_lookup::face_body(self, name)
+                && !out.contains(&b.name.as_str())
+            {
+                out.push(b.name.as_str());
+            }
+        }
+        out
     }
 }
 
@@ -991,7 +1070,7 @@ impl JointExprs {
 }
 
 /// Largest offset or value an expression may give a joint (mm, or radians for an angle).
-const MAX_EXPR_VALUE: f64 = 1e9;
+pub(crate) const MAX_EXPR_VALUE: f64 = 1e9;
 
 /// A design's parameter values, worked out the first time an expression names one and kept for
 /// the next: a pass over the joints works out every joint's expressions again, and each would
@@ -1298,8 +1377,9 @@ pub struct Assembly {
 }
 
 impl Assembly {
-    /// Every expression the joints and motion links keep, with the joint (or the driven joint of
-    /// a link) and what it sets: `offset`, `angle`, a value's name, or a coupling's length.
+    /// Every expression the joints, motion links, traces and motion studies keep, with the joint
+    /// (or the driven joint of a link) and what it sets: `offset`, `angle`, a value's name, a
+    /// coupling's length, a trace bound, or a motion study step.
     pub fn exprs(&self) -> Vec<(u64, String, &str)> {
         let mut out = Vec::new();
         for j in &self.joints {
@@ -1345,6 +1425,15 @@ impl Assembly {
                 }
             }
         }
+        for study in &self.studies {
+            for key in &study.keys {
+                for ((step, _), expr) in key.points.iter().zip(&key.exprs) {
+                    if let Some(e) = expr.as_deref() {
+                        out.push((key.joint, format!("motion study {} step {step}", study.name), e));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -1375,6 +1464,11 @@ impl Assembly {
                         out.push(e);
                     }
                 }
+            }
+        }
+        for study in &mut self.studies {
+            for key in &mut study.keys {
+                out.extend(key.exprs.iter_mut().flatten());
             }
         }
         out
@@ -1589,14 +1683,23 @@ pub fn resolve_axis_ref(doc: &Document, st: &ModelState, occurrence: u64, axis: 
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
 /// origin with occurrences `inside` is resolved on its part and carried up through them).
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
+    resolve_origin_with(doc, st, o, &|comp| component_bodies(doc, st, comp))
+}
+
+fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Result<Mat> {
     if !o.inside.is_empty() {
-        let on_part = resolve_origin(doc, st, &JointOrigin::new(o.part(), o.snap.clone()))?;
+        let on_part = resolve_origin_with(doc, st, &JointOrigin::new(o.part(), o.snap.clone()), bodies_for)?;
         return Ok(mat_mul(&inside_transform(doc, o)?, &on_part));
     }
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same.
-    if matches!(o.snap, Snap::FaceCenter { .. } | Snap::Edge { .. } | Snap::CircleCenter { .. } | Snap::BetweenFaces { .. }) {
-        let kept = origin_key(doc, st, o);
+    if o.snap.uses_body_only_cache() {
+        let kept = origin_key(doc, o, bodies_for);
         if let Some((key, bodies)) = &kept
             && let Some(found) = st.origin_frames.get(key, bodies)
         {
@@ -1615,14 +1718,18 @@ pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Resul
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
 /// body of the component's identity and offset, with the bodies themselves to check a hit
 /// against. `None` when a body has no identity to key by.
-fn origin_key(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
     let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
-    for b in component_bodies(doc, st, comp) {
+    for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         b.name.hash(&mut h);
         doc.model_body_offset(b).iter().flat_map(|m| m.iter().flatten()).for_each(|v| v.to_bits().hash(&mut h));
@@ -1711,7 +1818,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat>
             };
             frame_with_x_policy(origin, n, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
         }
-        Snap::BetweenFaces { a, b } => {
+        Snap::BetweenFaces { a, b, snap } => {
             let comp = component_of(doc, o.occurrence)?;
             // Use a stable wall as the normal source, including for faces parallel only within
             // tolerance. Reversing the pick order must leave the whole joint frame unchanged.
@@ -1729,13 +1836,25 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat>
             }
             let (pa, na) = fa.wall_plane(&a.face)?;
             let (pb, z) = fb.wall_plane(&b.face)?;
-            let at = Vec3::new(a.pick.x.midpoint(b.pick.x), a.pick.y.midpoint(b.pick.y), a.pick.z.midpoint(b.pick.z));
+            let (at, x_axis, strict_x) = match snap {
+                Some(inner) => {
+                    if matches!(inner.as_ref(), Snap::BetweenFaces { .. }) {
+                        return Err(DocError::Invalid("between-faces snap cannot nest another between-faces reference".into()));
+                    }
+                    let inner_origin = JointOrigin::new(o.occurrence, inner.as_ref().clone());
+                    let inner_frame = resolve_snap(doc, st, &inner_origin)?;
+                    let at = Vec3::new(inner_frame[3][0], inner_frame[3][1], inner_frame[3][2]);
+                    let inner_x = Vec3::new(inner_frame[0][0], inner_frame[0][1], inner_frame[0][2]);
+                    (at, Some(inner_x), inner.strict_alignment())
+                }
+                None => (Vec3::new(a.pick.x.midpoint(b.pick.x), a.pick.y.midpoint(b.pick.y), a.pick.z.midpoint(b.pick.z)), None, false),
+            };
             let mid = crate::construct::midway((pa, na), (pb, z), at).ok_or_else(|| {
                 DocError::Invalid(
                     "center takes two parallel faces; for faces that meet at an angle, construct.plane.midplane makes the bisector".into(),
                 )
             })?;
-            frame(mid, z, None).ok_or_else(bad)
+            frame_with_x_policy(mid, z, x_axis, strict_x).ok_or_else(bad)
         }
         Snap::Axis { axis, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -3566,8 +3685,18 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
     // share (a panel face every part sits on) is found once.
     let mut frames: BTreeMap<u64, JointFrames> = BTreeMap::new();
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
+    // Only geometry snaps need body identities. Group bodies once per solve, in model order,
+    // so checking one joint side does not search the timeline for every unrelated body.
+    let by_component = LazyCell::new(|| {
+        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+            groups.entry(owner).or_default().push(body);
+        }
+        groups
+    });
+    let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
-        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin(doc, st, o) };
+        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin_with(doc, st, o, &bodies_for) };
         // A plane or axis side resolves in the world and is mapped into the side's exact
         // occurrence's frame (`in_occurrence`), so its frame depends on the occurrence, not just
         // on the component: two placements of one component whose sides name the same datum must
@@ -3579,7 +3708,7 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
         };
         found
             .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
-            .or_insert_with(|| resolve_origin(doc, st, o).map_err(|e| e.to_string()))
+            .or_insert_with(|| resolve_origin_with(doc, st, o, &bodies_for).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
     };
@@ -3954,6 +4083,9 @@ mod face;
 pub use face::{between_face_pick, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
 #[path = "joints_relations.rs"]
 mod relations;
+
+#[path = "joints_combine.rs"]
+pub mod combine;
 pub use reach::{FrameCarry, REACH_TOL, Reach, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
@@ -3961,12 +4093,20 @@ pub use relations::relation_values;
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 
-/// The rest angle that turns B least as joint `j` is made, as B sits now: none or a half turn
-/// about the joint's z. Origins whose x is chosen for them (a face, a circle, a point without
-/// x) get opposite x when their z are opposite, so two faces that already meet would, at angle
-/// 0, spin B a half turn about their shared normal.
+/// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
+/// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
+/// (a face, a circle, a point without x) get opposite x when their z are opposite, so two faces
+/// that already meet would, at angle 0, spin B a half turn about their shared normal. A new joint
+/// with no angle given (0) gets none or a half turn; a joint given another side keeps the turn
+/// it was given, a half turn round only where its new origin's x would spin B (#22215).
 pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
-    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return 0.0 };
+    let pi = std::f64::consts::PI;
+    // The given turn within a half turn; one a hair under it counts as none.
+    let base = match j.angle.rem_euclid(pi) {
+        b if b.is_finite() && pi - b > 1e-9 => b,
+        _ => 0.0,
+    };
+    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return base };
     let fa = j.offset_frame_a(fa);
     let (ta, tb) = (occurrence_world(doc, j.a.occurrence), occurrence_world(doc, j.b.occurrence));
     let mut q = j.values.clone();
@@ -3976,9 +4116,9 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         let k = Joint { angle, ..j.clone() };
         through(&k, &(fa, fb), &q, true, &ta).map(|m| mismatch(&m, &tb).1)
     };
-    match (turn(0.0), turn(std::f64::consts::PI)) {
-        (Some(none), Some(half)) if half + 1e-9 < none => std::f64::consts::PI,
-        _ => 0.0,
+    match (turn(base), turn(base + pi)) {
+        (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
+        _ => base,
     }
 }
 
@@ -4372,6 +4512,7 @@ mod tests {
         let pattern = doc
             .add_feature(
                 FeatureKind::Pattern {
+                    body_name_template: None,
                     features: Vec::new(),
                     pattern: crate::PatternKind::Rectangular {
                         dir1: crate::Dir(Vec3::X),
@@ -4459,7 +4600,7 @@ mod tests {
                 },
             },
         );
-        assert!(origin_key(&doc, &st, &face).is_none());
+        assert!(origin_key(&doc, &face, &|comp| component_bodies(&doc, &st, comp)).is_none());
         st.construct[0].geom = ConstructGeom::Axis { origin: Vec3::ZERO, dir: Vec3::Z };
         assert!(resolve_origin(&doc, &st, &o).is_err(), "collinear projected X is refused");
         st.construct[0].geom = ConstructGeom::Point(Vec3::ZERO);
@@ -4608,5 +4749,52 @@ mod tests {
         let json_geo = serde_json::to_string(&o_geo).unwrap();
         let decoded_geo: JointOrigin = serde_json::from_str(&json_geo).unwrap();
         assert_eq!(o_geo, decoded_geo);
+    }
+
+    #[test]
+    fn between_faces_snap_serde_backwards_compat_and_nesting_guard() {
+        // v73 JSON without `snap` deserializes identically with `snap: None`, and re-serializes without `snap`.
+        let legacy_json = r#"{"type":"between_faces","a":{"pick":[10.0,0.0,0.0],"face":"F1:-x"},"b":{"pick":[30.0,0.0,0.0],"face":"F1:+x"}}"#;
+        let legacy: Snap = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy,
+            Snap::BetweenFaces {
+                a: FacePick { pick: Vec3::new(10.0, 0.0, 0.0), face: "F1:-x".into() },
+                b: FacePick { pick: Vec3::new(30.0, 0.0, 0.0), face: "F1:+x".into() },
+                snap: None,
+            }
+        );
+        let reserialized = serde_json::to_value(&legacy).unwrap();
+        assert!(reserialized.get("snap").is_none(), "omits snap when None: {reserialized}");
+        assert!(legacy.is_finite());
+
+        // With an inner persistent snap, face_names/face_names_mut include both walls and the inner snap.
+        let mut with_snap = Snap::BetweenFaces {
+            a: FacePick { pick: Vec3::new(10.0, 0.0, 0.0), face: "F1:-x".into() },
+            b: FacePick { pick: Vec3::new(30.0, 0.0, 0.0), face: "F1:+x".into() },
+            snap: Some(Box::new(Snap::CircleCenter {
+                pick: Vec3::new(10.0, 15.0, 20.0),
+                face: Some("F2:bore".into()),
+                end: Some("F1:-x".into()),
+                x: None,
+            })),
+        };
+        assert!(with_snap.is_finite());
+        assert_eq!(with_snap.face_names(), vec!["F1:-x", "F1:+x", "F2:bore", "F1:-x"]);
+        for name in with_snap.face_names_mut() {
+            *name = format!("R:{name}");
+        }
+        assert_eq!(with_snap.face_names(), vec!["R:F1:-x", "R:F1:+x", "R:F2:bore", "R:F1:-x"]);
+
+        let roundtrip: Snap = serde_json::from_str(&serde_json::to_string(&with_snap).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_snap);
+
+        // Nested BetweenFaces is rejected by is_finite.
+        let nested = Snap::BetweenFaces {
+            a: FacePick { pick: Vec3::ZERO, face: "F1:-x".into() },
+            b: FacePick { pick: Vec3::X, face: "F1:+x".into() },
+            snap: Some(Box::new(legacy)),
+        };
+        assert!(!nested.is_finite());
     }
 }

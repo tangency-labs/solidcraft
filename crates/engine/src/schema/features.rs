@@ -24,15 +24,18 @@ use super::types::{
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
 
-/// Add a box primitive.
+/// Add a box primitive. Its corner or centre and its sizes are in world coordinates, also while a
+/// moved component is active: the box goes into that component. In a component turned by other
+/// than quarter turns its sizes lie along the component's own axes; without `corner` or `center`
+/// it sits at the component's origin, along its axes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoxParams {
-    /// Size along X.
+    /// Size along the world X axis.
     pub length: LengthExpr,
-    /// Size along Y.
+    /// Size along the world Y axis.
     pub width: LengthExpr,
-    /// Size along Z.
+    /// Size along the world Z axis.
     pub height: LengthExpr,
     /// The box's minimum corner. Default: the origin. When both `corner` and `center` are given,
     /// `corner` is used.
@@ -147,9 +150,14 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
-    /// extrusion direction; negative: inward, so the far end is smaller).
+    /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
+    /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
     #[serde(default)]
     pub taper: Option<AngleExpr>,
+    /// With `distance2`: the second side's draft angle, from the start plane the same way
+    /// (positive: that side's far end is larger). Default: `taper`.
+    #[serde(default)]
+    pub taper2: Option<AngleExpr>,
     /// Which way to extrude. Default: positive.
     #[serde(default)]
     pub direction: Option<DirectionParam>,
@@ -161,8 +169,9 @@ pub struct ExtrudeParams {
     /// Two Sides: the second side runs through everything in the way instead of `distance2`.
     #[serde(default)]
     pub through_all2: Option<bool>,
-    /// Two Sides: the second side extrudes up to this face, vertex or point (To Object for the
-    /// second side) instead of `distance2`.
+    /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
+    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
+    /// not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToPoint")]
     pub to2: Option<ToPoint>,
@@ -195,6 +204,11 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub to_body_apart: Option<bool>,
+    /// With `to` a face: carry the face's surface on past its edges (a plane without end; a
+    /// cylinder, cone, sphere or torus along its surface), so a profile wider than the face, or
+    /// over a bore in it, ends on it instead of being refused. Default: false.
+    #[serde(default)]
+    pub extend_to_face: Option<bool>,
     /// Start at this face or point (From Object), or at a plane or a construction point,
     /// followed when it moves. On a flat face or a plane at a slant the start follows its slope,
     /// and a distance moves it along the extrusion.
@@ -345,7 +359,8 @@ pub struct NoticeAction {
     pub params: Value,
 }
 
-/// Add a cylinder primitive.
+/// Add a cylinder primitive. `base` and `axis` are in world coordinates, also while a moved
+/// component is active: the cylinder goes into that component.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CylinderParams {
@@ -775,6 +790,13 @@ pub struct CombineParams {
     /// With `offset_edges: round`: the radius of the rounds. Default: the offset's size.
     #[serde(default)]
     pub offset_radius: Option<LengthExpr>,
+    /// Where the one tool goes against the target: 1 to 32 assembly constraints between a
+    /// reference on the target and one on the tool. The boolean uses a copy of the tool moved to
+    /// where they put it, worked out again on every rebuild; the tool body stays where it is.
+    /// Needs exactly one tool. Default: the tool is combined where it is.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub placement: Option<Vec<super::joints::CombineConstraintParam>>,
     /// Move the result into a new component, made for it. Default: false.
     #[serde(default)]
     pub new_component: Option<bool>,
@@ -873,6 +895,9 @@ pub struct CombineResult {
     /// With `new_component`: the id of the component the result went into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// With `placement`: how many degrees of freedom the rules leave the tool (0: fully placed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<usize>,
 }
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a
@@ -1177,6 +1202,9 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1366,6 +1394,9 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1589,6 +1620,9 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -2052,7 +2086,11 @@ pub struct ThreadParams {
     /// ISO 965-1 tolerance class kept in the callout ("M8-6g" on a shaft, "M8-6H" in a hole); unified
     /// "1/4-20 UNC-2A", "#10-32 UNF"; trapezoidal "Tr20x4", "Tr40x14(P7)"; buttress "S20x4"; acme
     /// "1/2-10 ACME"; buttress_asme "2.5-8 BUTT"; bspp "G 1/2"; rp "Rp 1/2"; bspt "R 1/2"
-    /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT"; custom "C10x1.5x90" (major diameter x
+    /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT". Blank text is the same as left out.
+    /// Also accepts a text parameter name or a text expression, as in sketch.text
+    /// (`size_name` or `'M' + number(size, 0)`). Literal designations take precedence.
+    /// The expression is saved and evaluated on every rebuild, including configuration changes.
+    /// An unknown evaluated designation is refused with its evaluated text.
     /// pitch x included angle, mm and degrees, 20° to 90°). Blank text is the same as left out.
     /// Default: the standard size that fits the face: a shaft by its major diameter, a hole by its
     /// nominal diameter (a 12 mm hole is M12), else the size whose tap drill it is.
@@ -2090,9 +2128,15 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "thread_extent")]
     #[schemars(schema_with = "thread_extent_schema")]
     pub extent: Option<String>,
-    /// How far the thread runs, from the end it starts at. Not with `up_to`.
+    /// How far the thread runs, from where it starts (the end it starts at, or `offset` in from it).
+    /// Not with `up_to`.
     #[serde(default)]
     pub length: Option<LengthExpr>,
+    /// How far in from the end it starts at (`from`) the thread starts, leaving that much of the face
+    /// plain; `length` and `up_to` are measured from there. 0 or more, shorter than the face; not
+    /// with `tip: start` or a taper pipe thread. Default: 0, the thread starts at that end.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
     #[serde(default)]
     pub up_to: Option<ThreadUpTo>,
     /// A point near the end of the face the thread starts at, in mm. Default: the face's only free
