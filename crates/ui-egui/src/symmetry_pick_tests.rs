@@ -236,7 +236,7 @@ fn another_sketchs_curve_is_projected_even_when_ids_collide() {
     let circle = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
     h.step(&json!({ "click": circle })).unwrap();
     let status = h.app.status.as_ref().expect("the pick says what it projected");
-    assert_eq!(status.0, h.app.tr("sketch.projected_curve"), "the status names the projection");
+    assert_eq!(status.0, tr!(h.app, "sketch.projected_curve"), "the status names the projection");
     assert!(!status.2, "the projection note is not an error");
     let sid = h.app.session.active_sketch.unwrap();
     let sk = h.app.session.doc.sketch(sid).unwrap();
@@ -262,7 +262,7 @@ fn fix_keeps_the_generic_constraint_hint() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.start("sketch.constraint.fix");
-    assert_eq!(h.app.status.as_ref().unwrap().0, h.app.tr("sketch.hint.constraint.generic"));
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "sketch.hint.constraint.generic"));
 }
 
 /// The axis wins a click it shares with a foreign curve: sketch A's line lies exactly on the

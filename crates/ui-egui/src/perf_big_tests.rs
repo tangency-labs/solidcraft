@@ -352,12 +352,25 @@ fn interactions(h: &mut Harness, scope: &'static str, out: &mut Vec<Timing>) {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("select.clear", json!({})).unwrap();
         h.settle();
-        let start = Instant::now();
-        h.step(&json!({"start": "solid.extrude"})).ok();
         let p = screen(h, [0.0, 0.0, 1200.0]);
+        // The window's frames from Extrude to the profile picked (its longest the stall), then
+        // the wait for the check of what the material joins, which runs beside the window.
+        let start = Instant::now();
         let mut pick = Timing::default();
+        // The start runs as the window runs it (its own time is the window's too), then its frames.
+        let (req, _rx) = crate::control::ControlRequest::new("ui.start", json!({"command": "solid.extrude"}));
+        let began = Instant::now();
+        let _ = crate::control::handle(&mut h.app, &h.ctx, &req);
+        pick.frames.push(ms(began));
+        timed_frames(h, &mut pick, 3);
         queued(h, &mut pick, "ui.click", json!({"x": p[0], "y": p[1]}));
-        t.note = format!("open {:.0} ms", ms(start));
+        let open = ms(start);
+        let checked = Instant::now();
+        while h.app.op_check.busy() && checked.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        t.note = format!("open {open:.0} ms, longest frame {:.0} ms; operation check {:.0} ms after", pick.max(), ms(checked));
         let Some(tip) = crate::scenario::handle_at("arrow") else {
             t.note += ", no arrow";
             return;

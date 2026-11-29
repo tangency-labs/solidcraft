@@ -18,7 +18,7 @@ pub(super) struct Gesture {
 }
 
 fn invalid() -> String {
-    solidcraft_ui_text::tr("forms.translation_snap.invalid").to_owned()
+    tr!("forms.translation_snap.invalid").to_owned()
 }
 fn step(app: &SolveApp) -> Result<Option<f64>, String> {
     if !app.forms_prototype.translation_snap.enabled {
@@ -83,12 +83,12 @@ pub(super) fn apply(gesture: Option<&Gesture>, delta: Vec3, free: bool) -> Resul
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let active = app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some();
     ui.add_enabled_ui(!active, |ui| {
-        let label = app.tr("forms.translation_snap.enabled").to_owned();
-        let help = app.tr("forms.translation_snap.help").to_owned();
+        let label = tr!(app, "forms.translation_snap.enabled").to_owned();
+        let help = tr!(app, "forms.translation_snap.help").to_owned();
         let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.translation_snap.enabled).backing_on_hover_text(help);
         crate::scenario::publish_handle("forms_translation_snap", response.rect.center());
         if app.forms_prototype.translation_snap.enabled {
-            let label = app.tr("forms.translation_snap.increment").to_owned();
+            let label = tr!(app, "forms.translation_snap.increment").to_owned();
             crate::ui_kit::expr_row(ui, &label, &mut app.forms_prototype.translation_snap.increment);
             if let Err(error) = step(app) {
                 ui.colored_label(Tokens::get().warning, error);
