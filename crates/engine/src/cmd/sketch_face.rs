@@ -291,10 +291,10 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 cmd,
                 "this face can't keep an attachment: its history can't tell it apart from other faces (an edit reshaped it, \
                  or more than one face could claim its name). \
-                 Pick another face, or use a fixed plane here (fixed:true), which won't follow later changes to the face",
+                 Pick another face, or use a fixed plane here (add \"fixed\": true to the face pick), which won't follow later changes to the face",
             ));
         }
-        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or explicitly use fixed:true"))),
+        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or add \"fixed\": true to the face pick"))),
     };
     Ok(Ok(PlaneRef::Face { plane, at, name, anchor }))
 }

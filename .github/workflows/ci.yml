@@ -631,8 +631,8 @@ jobs:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
-      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
-      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
@@ -959,8 +959,8 @@ jobs:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
-      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
-      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')

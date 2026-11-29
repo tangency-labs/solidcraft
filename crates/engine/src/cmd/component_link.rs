@@ -2121,6 +2121,11 @@ fn is_linked_copy(name: &str) -> bool {
     linked_stem(name) != name
 }
 
+/// Whether the design holds a material named like a `(linked N)` copy.
+fn has_linked_material_copy(doc: &Document) -> bool {
+    doc.user_materials.iter().any(|m| is_linked_copy(&m.name))
+}
+
 fn same_material_properties(a: &UserMaterial, b: &UserMaterial) -> bool {
     let mut candidate = a.clone();
     candidate.name.clone_from(&b.name);
@@ -2182,6 +2187,12 @@ pub(super) fn prune_unused_linked_materials(doc: &mut Document, candidates: &std
 /// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
 /// left intact.
 fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
+    // design without one has nothing to do, and the walk over every body's material that
+    // `referenced_materials` makes would run once per link for nothing.
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
     let proven = link_inherited_linked_copies(doc);
     let referenced = referenced_materials(doc);
     // First pick one canonical link-proven `(linked N)` entry per (exact linked_stem, properties).
@@ -2266,14 +2277,11 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     Ok(!remap.is_empty() || pruned)
 }
 
-/// Copy a design-owned definition without changing a same-named assembly material.
-fn inherit_material(
-    doc: &mut Document,
-    source: &SourceProperties,
-    previous: Option<&str>,
-    prune_candidates: &std::collections::HashSet<String>,
-) -> Result<String> {
-    let Some(definition) = &source.definition else { return Ok(source.material.clone()) };
+/// The material an inheriting link takes for `source` when the design already holds it, without
+/// changing the design: the source's own name when it has no definition, else an existing material
+/// with the same properties. `None` when a copy has to be made ([`inherit_material`]).
+fn reusable_material(doc: &Document, source: &SourceProperties, previous: Option<&str>) -> Option<String> {
+    let Some(definition) = &source.definition else { return Some(source.material.clone()) };
     let stem = linked_stem(&definition.name);
     let short: String = stem.chars().take(64).collect();
     // Equal density/optics do not make differently named materials interchangeable. Reuse the exact
@@ -2288,10 +2296,24 @@ fn inherit_material(
     for same_name in [&exact as &dyn Fn(&UserMaterial) -> bool, &copy, &prev] {
         for existing in doc.user_materials.iter().filter(|m| same_name(m)) {
             if same_material_properties(definition, existing) {
-                return Ok(existing.name.clone());
+                return Some(existing.name.clone());
             }
         }
     }
+    None
+}
+
+/// Copy a design-owned definition without changing a same-named assembly material.
+fn inherit_material(
+    doc: &mut Document,
+    source: &SourceProperties,
+    previous: Option<&str>,
+    prune_candidates: &std::collections::HashSet<String>,
+) -> Result<String> {
+    if let Some(material) = reusable_material(doc, source, previous) {
+        return Ok(material);
+    }
+    let Some(definition) = &source.definition else { return Ok(source.material.clone()) };
     if doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
         prune_unused_linked_materials(doc, prune_candidates);
     }
@@ -2417,7 +2439,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         return Ok(false);
     }
     let mut prune_candidates = link_inherited_linked_copies(&s.doc);
-    let mut changed = consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    // A write forgets the session's caches (`Session::doc_mut`), so the design is written only
+    // where its content changes: a link that took nothing new leaves the refresh it follows valid.
+    let mut changed = if has_linked_material_copy(&s.doc) { consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)? } else { false };
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let body_slots: Vec<(String, usize)> = {
@@ -2440,8 +2464,8 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     } else {
         Vec::new()
     };
-    if let Some(feature) = s.doc_mut().feature_mut(link.feature)
-        && feature.link_threads != threads
+    if s.doc.feature(link.feature).is_some_and(|f| f.link_threads != threads)
+        && let Some(feature) = s.doc_mut().feature_mut(link.feature)
     {
         feature.link_threads = threads;
         changed = true;
@@ -2461,21 +2485,28 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         };
         let mut next = old.cloned().unwrap_or_default();
         if may_change_material {
-            let material = inherit_material(s.doc_mut(), source, old_material.map(|old| old.material.as_str()), &prune_candidates)?;
+            let previous = old_material.map(|old| old.material.as_str());
+            let material = match reusable_material(&s.doc, source, previous) {
+                Some(material) => material,
+                None => inherit_material(s.doc_mut(), source, previous, &prune_candidates)?,
+            };
             changed |= s.doc.materials.get(name).map_or(solidcraft_doc::DEFAULT_MATERIAL, String::as_str) != material;
-            s.doc_mut().materials.insert(name.clone(), material.clone());
+            if s.doc.materials.get(name) != Some(&material) {
+                s.doc_mut().materials.insert(name.clone(), material.clone());
+            }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
             next.material = material;
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
             changed |= s.doc.appearances.bodies.get(name) != source.appearance.as_ref();
             match &source.appearance {
-                Some(look) => {
+                Some(look) if s.doc.appearances.bodies.get(name) != Some(look) => {
                     s.doc_mut().appearances.bodies.insert(name.clone(), look.clone());
                 }
-                None => {
+                None if s.doc.appearances.bodies.contains_key(name) => {
                     s.doc_mut().appearances.bodies.remove(name);
                 }
+                _ => {}
             }
             next.appearance.clone_from(&source.appearance);
         }
@@ -2486,10 +2517,14 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
             *snapshot = next;
         }
     }
-    if let Some(link) = s.doc_mut().links.get_mut(&component) {
+    if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
+        && let Some(link) = s.doc_mut().links.get_mut(&component)
+    {
         link.inherited = inherited;
     }
-    changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    if has_linked_material_copy(&s.doc) {
+        changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    }
     Ok(changed)
 }
 
@@ -2523,12 +2558,14 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
         }
     }
     let changed = after != before;
-    let d = s.doc_mut();
-    if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
-        c.metadata = after;
-    }
-    if let Some(link) = d.links.get_mut(&component) {
-        link.inherited_metadata = source.clone();
+    if changed || taken != *source {
+        let d = s.doc_mut();
+        if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
+            c.metadata = after;
+        }
+        if let Some(link) = d.links.get_mut(&component) {
+            link.inherited_metadata = source.clone();
+        }
     }
     (changed, warnings)
 }
@@ -2908,7 +2945,7 @@ enum TargetLink {
         link: DesignLink,
         old: ImportSource,
         file: PathBuf,
-        before: Option<solidcraft_doc::ModelState>,
+        before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     },
     Native {
         comp: u64,
@@ -2918,7 +2955,7 @@ enum TargetLink {
         file: PathBuf,
         canonical: PathBuf,
         flat: bool,
-        before: Option<solidcraft_doc::ModelState>,
+        before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     },
 }
 
@@ -2942,7 +2979,7 @@ struct ApplyContext<'a> {
     s: &'a mut Session,
     link_warnings: &'a mut [Vec<String>],
     kept_imports: &'a mut Vec<std::sync::Arc<solidcraft_kernel::StepImport>>,
-    rebind_queue: &'a mut Vec<(usize, u64, Option<solidcraft_doc::ModelState>)>,
+    rebind_queue: &'a mut Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
     tie_queue: &'a mut Vec<(usize, String, Vec<TieNumberedJointSide>)>,
     realigned_features: &'a mut std::collections::HashSet<u64>,
     post_entries: &'a mut Vec<PostRefreshEntry>,
@@ -2987,7 +3024,7 @@ fn apply_evaluated_link(
     link: &DesignLink,
     old: &ImportSource,
     file: &Path,
-    before: Option<solidcraft_doc::ModelState>,
+    before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
     eval: EvaluatedLink,
 ) -> Result<()> {
     ctx.kept_imports.push(eval.import);
@@ -3173,7 +3210,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let old = (old_step.clone(), old_records.clone());
         let file = resolve(own.as_deref(), &link.path);
-        let before = s.model.result(link.feature).map(|r| (*r.state).clone());
+        let before = s.model.result(link.feature).map(|r| r.state.clone());
         if link.importer.is_some() {
             if let Some(error) = importer_file_refusal(s, &file) {
                 if !go_on {
@@ -3354,7 +3391,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
-    let mut rebind_queue: Vec<(usize, u64, Option<solidcraft_doc::ModelState>)> = Vec::new();
+    let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
     let mut tie_queue: Vec<(usize, String, Vec<TieNumberedJointSide>)> = Vec::new();
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
@@ -3586,7 +3623,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if doc != *s.doc {
-            *s.doc_mut() = doc;
+            s.set_doc(doc);
             rebind_modified_doc = true;
         }
     }
@@ -5376,6 +5413,52 @@ mod tests {
         let before = evaluated();
         assert_eq!(run(&mut a, "component.update_links", json!({}))["unchanged"], json!(["plate", "block"]));
         assert_eq!(evaluated(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sibling link whose design did not change is not read or evaluated again when another link
+    /// is updated (one refresh serves the update), while a feature of the assembly that works on the
+    /// updated link's bodies is evaluated again for them (#23896).
+    #[test]
+    fn update_links_evaluates_only_the_changed_link_and_what_depends_on_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-dependents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plate, block, third) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"), dir.join("third.solidcraft"));
+        save_box(&plate, 30.0);
+        save_box(&block, 10.0);
+        save_box(&third, 20.0);
+        let mut a = Session::default();
+        run(&mut a, "component.insert_design", json!({"path": plate}));
+        run(&mut a, "component.insert_design", json!({"path": block, "translate": [50, 0, 0]}));
+        run(&mut a, "component.insert_design", json!({"path": third, "translate": [100, 0, 0]}));
+        // A cut of the assembly through the plate: it depends on the plate link's bodies.
+        run(
+            &mut a,
+            "solid.cylinder",
+            json!({"base": [5, 10, -1], "diameter": 4, "height": 100, "operation": "cut", "targets": ["Plate"], "name": "Bore"}),
+        );
+        let bore = |height: f64| std::f64::consts::PI * 4.0 * height;
+        let total = |plate_height: f64| plate_height * 200.0 + 2000.0 + 4000.0 - bore(plate_height);
+        assert!((volume(&mut a) - total(30.0)).abs() < 0.5, "{}", volume(&mut a));
+        // Only the plate changes: it is the one design evaluated, with one refresh for the update.
+        save_box(&plate, 45.0);
+        EVALUATED.with(|n| n.replace(0));
+        UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+        let r = run(&mut a, "component.update_links", json!({}));
+        assert_eq!((r["updated"].clone(), r["unchanged"].clone()), (json!(["plate"]), json!(["block", "third"])), "{r}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1, "only the plate design is evaluated");
+        assert_eq!(UPDATE_LINKS_REFRESHES.with(std::cell::Cell::get), 1, "the update itself refreshes once");
+        // The bore was evaluated again on the new plate, and the siblings are as they were.
+        assert!((volume(&mut a) - total(45.0)).abs() < 0.5, "{}", volume(&mut a));
+        // Nothing changed since: nothing is evaluated or refreshed.
+        EVALUATED.with(|n| n.replace(0));
+        UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+        let r = run(&mut a, "component.update_links", json!({}));
+        assert_eq!(r["updated"], json!([]), "{r}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(UPDATE_LINKS_REFRESHES.with(std::cell::Cell::get), 0);
+        assert!((volume(&mut a) - total(45.0)).abs() < 0.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
