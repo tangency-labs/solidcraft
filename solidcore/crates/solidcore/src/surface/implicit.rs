@@ -3013,6 +3013,89 @@ impl Rounding {
     }
 }
 
+/// The analytic surface a B-spline or NURBS surface is, within the zone tolerance, as its
+/// implicit equation's data, proved over the whole net and never by sampling: a plane or
+/// cone (a cylinder) by the certified bound on every point's distance from it
+/// ([`off_surface_bound`], every Bernstein coefficient of the equation), a sphere or torus
+/// by [`lies_on`] (the bound-0 proof, within the rounding of computing it).
+/// The candidates are the plane the net spans ([`plane_of_net`], whatever its parametrisation),
+/// then the surface the recognisers find in the form ([`BSplineSurface::recognised_analytic`]),
+/// then a torus ([`AnalyticSupport::derive`]). A candidate the net is not on, and a recogniser
+/// that fails (a degree it does not take, a degenerate net), are no recognition: `None`, the
+/// surface stays a NURBS. A cone whose radius changes by no more than the zone tolerance over
+/// the net's length along its axis is the cylinder of the middle radius, within that
+/// tolerance of the surface.
+#[must_use]
+pub fn recognised_implicit(k: &Kernel, form: &BSplineSurface) -> Option<Implicit> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Ok(Some(plane)) = plane_of_net(form) {
+        candidates.push(plane);
+    }
+    if let Ok(Some(found)) = form.recognised_analytic(k) {
+        candidates.extend(AnalyticSupport::of(&found).map(|a| a.implicit()));
+    }
+    if candidates.is_empty() {
+        candidates.extend(
+            AnalyticSupport::derive(k, SupportKind::Torus, form)
+                .ok()
+                .map(|a| a.implicit()),
+        );
+    }
+    let tol = k.tolerances.zone_tol_3d;
+    // a plane or cone: every point of the surface within the zone tolerance of it, by the
+    // certified bound ([`off_surface_bound`]); a sphere or torus: the net on it ([`lies_on`])
+    let stands = |a: &Implicit| match a {
+        Implicit::Plane { .. } | Implicit::Cone { .. } => matches!(
+            off_surface_bound(form, a, form),
+            Ok(Some(bound)) if bound <= tol
+        ),
+        Implicit::Sphere { .. } | Implicit::Torus { .. } => lies_on(form, a).unwrap_or(false),
+    };
+    for candidate in candidates {
+        let flat = flatten_slight_cone(form, candidate);
+        if flat != candidate && stands(&flat) {
+            return Some(flat);
+        }
+        if stands(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The cylinder of a cone's middle radius over the net's axial extent: within `|t| h / 2` of
+/// the cone, for slope `t` and extent `h` (the caller proves the net within the tolerance of it).
+fn flatten_slight_cone(form: &BSplineSurface, found: Implicit) -> Implicit {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = found
+    else {
+        return found;
+    };
+    let Ok((net, _, _)) = euclidean_net(form) else {
+        return found;
+    };
+    let heights = net.iter().flatten().map(|p| (*p - origin).dot(axis));
+    let (lo, hi) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+        (lo.min(h), hi.max(h))
+    });
+    let mid = 0.5 * (lo + hi);
+    let middle = radius + tan_angle * mid;
+    if middle.is_finite() && middle > 0.0 {
+        Implicit::Cone {
+            origin: origin + axis * mid,
+            axis,
+            radius: middle,
+            tan_angle: 0.0,
+        }
+    } else {
+        found
+    }
+}
+
 const OP_DERIVE: &str = "surface::implicit::AnalyticSupport::derive";
 
 /// The analytic kind of a support, without its parameters (#2388: a record's label beside

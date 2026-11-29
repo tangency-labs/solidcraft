@@ -3,7 +3,7 @@
 
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
-use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
+use solidcore_ops::face_surface::{Analytic, Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
@@ -57,7 +57,7 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.
 pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
-    use solidcore_ops::face_surface::{Analytic, same_surface};
+    use solidcore_ops::face_surface::same_surface;
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let ops = |s: &FaceSurface| match *s {
         FaceSurface::Plane { normal, point } => Analytic::Plane { point: arr(point), normal: arr(normal.vec()) },
@@ -228,12 +228,46 @@ pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
             _ => None,
         };
     }
+    if matches!(b.faces.get(face)?.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }) {
+        return recognised_spline_face(b, face);
+    }
     Some(match surf_of(b, face)? {
         Surf::Plane { n, d } => FaceSurface::Plane { normal: n.unit()?, point: n * d },
         Surf::Cylinder { o, a, r, .. } => FaceSurface::Cylinder { origin: o, axis: a.unit()?, radius: r },
         Surf::Cone { v, a, half, .. } => FaceSurface::Cone { apex: v, axis: a.unit()?, half_angle: half },
         Surf::Sphere { c, r, .. } => FaceSurface::Sphere { center: c, radius: r },
         Surf::Torus { o, a, big, h, r, .. } => FaceSurface::Torus { center: o + a * h, axis: a.unit()?, major: big, minor: r },
+    })
+}
+
+/// The analytic surface a B-spline or NURBS face exactly is (a plane, cylinder, cone, sphere or
+/// torus, [`Exact::Recognised`]: the whole net proved on it), `None` for any other. A plane's
+/// normal is the face's outward one, as for a plane held as one.
+fn recognised_spline_face(b: &Brep, face: usize) -> Option<FaceSurface> {
+    let Exact::Recognised(found) = ExactSurface::of(b, face).ok()?.exact().clone() else {
+        return None;
+    };
+    Some(match found {
+        Analytic::Plane { point, normal } => {
+            let f = b.faces.get(face)?;
+            let out = crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?;
+            // the plane's normal on the side of the NURBS's own normal, turned out with the face
+            let s = ExactSurface::of(b, face).ok()?;
+            let [[u0, u1], [v0, v1]] = s.domain();
+            let own = Vec3::from(s.normal([0.5 * (u0 + u1), 0.5 * (v0 + v1)]).ok()?);
+            let n = Vec3::from(normal).normalized()?;
+            let n = if n.dot(own) < 0.0 { -n } else { n };
+            let n = if out { n } else { -n };
+            FaceSurface::Plane { normal: n.unit()?, point: Vec3::from(point) }
+        }
+        Analytic::Cylinder { origin, axis, radius } => FaceSurface::Cylinder { origin: Vec3::from(origin), axis: Vec3::from(axis).unit()?, radius },
+        Analytic::Cone { apex, axis, half_angle } => FaceSurface::Cone { apex: Vec3::from(apex), axis: Vec3::from(axis).unit()?, half_angle },
+        Analytic::Sphere { centre, radius } => FaceSurface::Sphere { center: Vec3::from(centre), radius },
+        Analytic::Torus { centre, axis, major, minor } => {
+            FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit()?, major, minor }
+        }
+        // (a kind this enum does not name yet)
+        _ => return None,
     })
 }
 
@@ -540,6 +574,65 @@ mod tests {
         assert_eq!(tori.len(), 1, "found: {tori:?}");
         assert!((tori[0].0 - 3.0).abs() < 1e-3, "major radius: {:?}", tori[0].0);
         assert!((tori[0].1 - 2.0).abs() < 1e-3, "minor radius: {:?}", tori[0].1);
+    }
+
+    /// T5 (drawings spec): a side face held as a rational quadratic NURBS cylinder of radius 5
+    /// about the line x = 10, y = 0 is that cylinder; its end face as a bilinear NURBS patch at
+    /// z = 10 is the plane z = 10 with its outward normal +z; a bumped one is neither.
+    #[test]
+    fn a_nurbs_cylinder_and_plane_face_are_reported_as_their_surfaces() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let unit = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, w),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, w),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+        ];
+        let ring = |z: f64| -> Vec<[f64; 4]> { unit.iter().map(|&(x, y, w)| [(10.0 + 5.0 * x) * w, 5.0 * y * w, z * w, w]).collect() };
+        let (lo, hi) = (ring(0.0), ring(10.0));
+        let cyl = crate::cylinder(Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let mut record = cyl.record().clone();
+        let side = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let top = record.faces.iter().position(|f| matches!(&f.surface, Surface::Plane { origin, .. } if origin[2] > 5.0)).unwrap();
+        record.faces[side].nurbs = None;
+        record.faces[side].surface = Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: lo.into_iter().zip(hi).map(|(a, b)| vec![a, b]).collect(),
+        };
+        record.faces[side].domain = [[0.0, 4.0], [0.0, 1.0]];
+        let plane = |bump: f64| Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[5.0, -5.0, 10.0], [5.0, 5.0, 10.0]],
+                vec![[10.0, -5.0, 10.0 + bump], [10.0, 5.0, 10.0 + bump]],
+                vec![[15.0, -5.0, 10.0], [15.0, 5.0, 10.0]],
+            ],
+        };
+        record.faces[top].nurbs = None;
+        record.faces[top].surface = plane(0.0);
+        record.faces[top].domain = [[0.0, 1.0], [0.0, 1.0]];
+        let body = Body::from_record(record.clone()).unwrap();
+        let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(&body, side) else {
+            panic!("not a cylinder: {:?}", face_surface(&body, side));
+        };
+        assert!((radius - 5.0).abs() < 1e-9 && (origin.x - 10.0).abs() < 1e-9 && origin.y.abs() < 1e-9);
+        assert!(axis.vec().x.abs() < 1e-9 && axis.vec().y.abs() < 1e-9 && (axis.vec().z.abs() - 1.0).abs() < 1e-9);
+        let Some(FaceSurface::Plane { normal, point }) = face_surface(&body, top) else {
+            panic!("not a plane: {:?}", face_surface(&body, top));
+        };
+        assert!((point.z - 10.0).abs() < 1e-9 || normal.vec().dot(Vec3::new(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9);
+        assert!((normal.vec().z - 1.0).abs() < 1e-9, "outward normal of the top: {normal:?}");
+        // the middle control row raised 1: no plane
+        record.faces[top].surface = plane(1.0);
+        let bumped = Body::from_record(record).unwrap();
+        assert!(!matches!(face_surface(&bumped, top), Some(FaceSurface::Plane { .. })));
     }
 
     #[test]

@@ -538,3 +538,271 @@ fn hostile_nurbs_are_never_reported_and_never_panic() {
         );
     }
 }
+
+/// A degree-1 net of `n` x `n` control points on the square [0, 10]^2 at height 3, the point
+/// (3, 3) raised by `bump`: the net's own points are the surface's at the knots k / (n - 1).
+fn bumped_plane(n: usize, bump: f64) -> Record {
+    let last = (n - 1) as f64;
+    let knots: Vec<f64> = std::iter::once(0.0)
+        .chain((0..n).map(|i| i as f64 / last))
+        .chain(std::iter::once(1.0))
+        .collect();
+    let (mut record, _) = plate().to_record().unwrap();
+    let face = &mut record.faces[0];
+    face.nurbs = None;
+    face.surface = Surface::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        points: (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        let z = if i == 3 && j == 3 { 3.0 + bump } else { 3.0 };
+                        [10.0 * i as f64 / last, 10.0 * j as f64 / last, z]
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    face.domain = [[0.0, 1.0], [0.0, 1.0]];
+    record
+}
+
+#[test]
+fn a_nurbs_plane_with_a_bump_between_samples_is_not_a_plane() {
+    all_fixes();
+    // control point (3, 3) sits at (u, v) = (3/24, 3/24), where a degree-1 surface is that
+    // control point: z = 3 + bump. Not one of the 7 x 7 or the recogniser's fixed samples.
+    assert!(matches!(
+        recognised(&bumped_plane(25, 0.0)),
+        Some(Analytic::Plane { .. })
+    ));
+    for bump in [1e-3, 1.0] {
+        let record = bumped_plane(25, bump);
+        let s = FaceSurface::of(&record, 0).unwrap();
+        let p = s.point([3.0 / 24.0, 3.0 / 24.0]).unwrap();
+        assert!((p[2] - (3.0 + bump)).abs() <= 1e-9, "{p:?}");
+        assert_eq!(*s.exact(), Exact::Nurbs, "bump {bump}");
+    }
+}
+
+/// A rational face from knots and a homogeneous net, its domain the knots' range.
+fn rational_face(u: Vec<f64>, v: Vec<f64>, net: Net) -> Record {
+    let (mut record, _) = plate().to_record().unwrap();
+    let face = &mut record.faces[0];
+    face.nurbs = None;
+    face.domain = [[u[0], u[u.len() - 1]], [v[0], v[v.len() - 1]]];
+    face.surface = Surface::RationalSpline {
+        u_knots: u,
+        v_knots: v,
+        homogeneous: net,
+    };
+    record
+}
+
+#[test]
+fn a_recogniser_that_fails_leaves_the_face_a_nurbs_not_a_refusal() {
+    all_fixes();
+    let strip = vec![0.0, 0.0, 1.0, 1.0];
+    // a degree-200 freeform strip, and a degree-40 plane strip
+    for (deg, freeform) in [(200usize, true), (40, false)] {
+        let mut u = vec![0.0; deg + 1];
+        u.extend(vec![1.0; deg + 1]);
+        let net: Net = (0..=deg)
+            .map(|i| {
+                let x = i as f64;
+                let z = if freeform { 1e-3 * x * x } else { 0.0 };
+                vec![[x, z, 0.0, 1.0], [x, 5.0, z + 1.0, 1.0]]
+            })
+            .collect();
+        let got =
+            FaceSurface::of(&rational_face(u, strip.clone(), net), 0).map(|s| s.exact().clone());
+        match got {
+            // the degree-40 strip is a plane: either answer, never a refusal
+            Ok(Exact::Nurbs | Exact::Recognised(_)) if !freeform => {}
+            Ok(Exact::Nurbs) => {}
+            other => panic!("degree {deg}: {other:?}"),
+        }
+    }
+    // control points all at one point, and a ring of radius 0
+    let net: Net = (0..9).map(|_| vec![[0.0, 0.0, 0.0, 1.0]; 2]).collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    let got = FaceSurface::of(&rational_face(knots, strip, net), 0).map(|s| s.exact().clone());
+    assert!(matches!(got, Ok(Exact::Nurbs)), "{got:?}");
+}
+
+/// The standard 9 x 9 rational biquadratic torus about the Z axis through (0, 0, 0): the circle
+/// of radius `small` about (`big`, 0) in the (rho, z) plane, revolved.
+fn torus_face(big: f64, small: f64) -> Record {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let net: Net = unit
+        .iter()
+        .map(|&(x, y, wi)| {
+            unit.iter()
+                .map(|&(c, s, wj)| {
+                    let (rho, z, w) = (big + small * c, small * s, wi * wj);
+                    [rho * x * w, rho * y * w, z * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    rational_face(knots.clone(), knots, net)
+}
+
+#[test]
+fn a_nurbs_torus_is_reported_as_its_torus() {
+    all_fixes();
+    for (big, small) in [(10.0, 2.0), (10.0, 1e-3), (2.0, 2.0)] {
+        let record = torus_face(big, small);
+        let Some(Analytic::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        }) = recognised(&record)
+        else {
+            panic!(
+                "R{big} r{small} not a torus: {:?}",
+                FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+            );
+        };
+        assert!(length(centre) <= 1e-9, "centre {centre:?}");
+        assert!(
+            axis[0].abs() <= 1e-9 && axis[1].abs() <= 1e-9 && (axis[2].abs() - 1.0).abs() <= 1e-9
+        );
+        assert!((major - big).abs() <= 1e-9 && (minor - small).abs() <= 1e-9);
+    }
+}
+
+#[test]
+fn a_nurbs_sphere_is_reported_as_its_sphere() {
+    all_fixes();
+    // a sphere of radius 5 about (1, 2, 3): the semicircle profile (rho, z) = 5 (cos t, sin t),
+    // t in [-90, 90] degrees, as two quarter arcs (knots 0 0 0 1 1 2 2 2), revolved about Z
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let profile = [
+        (0.0, -5.0, 1.0),
+        (5.0, -5.0, w),
+        (5.0, 0.0, 1.0),
+        (5.0, 5.0, w),
+        (0.0, 5.0, 1.0),
+    ];
+    let net: Net = unit
+        .iter()
+        .map(|&(x, y, wi)| {
+            profile
+                .iter()
+                .map(|&(rho, z, wj)| {
+                    let w = wi * wj;
+                    [(1.0 + rho * x) * w, (2.0 + rho * y) * w, (3.0 + z) * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    let record = rational_face(
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        net,
+    );
+    let Some(Analytic::Sphere { centre, radius }) = recognised(&record) else {
+        panic!(
+            "not a sphere: {:?}",
+            FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+        );
+    };
+    assert!(length(sub(centre, [1.0, 2.0, 3.0])) <= 1e-9 && (radius - 5.0).abs() <= 1e-9);
+}
+
+#[test]
+fn a_nurbs_plane_in_another_parameterisation_is_its_plane() {
+    all_fixes();
+    let bilinear = |p: [[[f64; 3]; 2]; 2]| {
+        let (mut record, _) = plate().to_record().unwrap();
+        let face = &mut record.faces[0];
+        face.nurbs = None;
+        face.surface = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![p[0][0], p[0][1]], vec![p[1][0], p[1][1]]],
+        };
+        face.domain = [[0.0, 1.0], [0.0, 1.0]];
+        record
+    };
+    // a parallelogram and a trapezoid at z = 3: their corners are coplanar
+    for record in [
+        bilinear([[[0., 0., 3.], [2., 4., 3.]], [[6., 0., 3.], [8., 4., 3.]]]),
+        bilinear([[[0., 0., 3.], [1., 4., 3.]], [[6., 0., 3.], [5., 4., 3.]]]),
+    ] {
+        let Some(Analytic::Plane { point, normal }) = recognised(&record) else {
+            panic!(
+                "not a plane: {:?}",
+                FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+            );
+        };
+        assert!((point[2] - 3.0).abs() <= 1e-9);
+        assert!(
+            normal[0].abs() <= 1e-9
+                && normal[1].abs() <= 1e-9
+                && (normal[2].abs() - 1.0).abs() <= 1e-9
+        );
+    }
+}
+
+#[test]
+fn a_cylinder_with_a_slight_taper_is_a_cylinder_and_a_real_taper_is_a_cone() {
+    all_fixes();
+    // the radius differs by d over 20: the largest distance to the cylinder of radius 5 + d / 2
+    // is d / 2, far below the zone tolerance 1e-5 for d <= 1e-6
+    for d in [1e-12, 1e-9, 1e-7, 1e-6] {
+        let record = nurbs_face([
+            circle_row(0.0, 0.0, 5.0, 5.0, 0.0),
+            circle_row(0.0, 0.0, 5.0 + d, 5.0 + d, 20.0),
+        ]);
+        let Some(Analytic::Cylinder { radius, axis, .. }) = recognised(&record) else {
+            panic!(
+                "d {d}: {:?}",
+                FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+            );
+        };
+        assert!(
+            (radius - (5.0 + d / 2.0)).abs() <= 1e-9 + 1e-12,
+            "d {d} radius {radius}"
+        );
+        assert!(axis[0].abs() <= 1e-9 && axis[1].abs() <= 1e-9);
+    }
+    // 1e-3 over 20 is a cone of half-angle atan(5e-5): 5e-4 from the cylinder of the middle radius
+    let record = nurbs_face([
+        circle_row(0.0, 0.0, 5.0, 5.0, 0.0),
+        circle_row(0.0, 0.0, 5.001, 5.001, 20.0),
+    ]);
+    let Some(Analytic::Cone { half_angle, .. }) = recognised(&record) else {
+        panic!(
+            "{:?}",
+            FaceSurface::of(&record, 0).map(|s| s.exact().clone())
+        );
+    };
+    assert!((half_angle - (5e-5_f64).atan()).abs() <= 1e-9);
+}

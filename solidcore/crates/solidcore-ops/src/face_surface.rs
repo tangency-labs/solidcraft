@@ -9,7 +9,7 @@
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
 use solidcore::surface::face_surface::{face_surface, FaceSurface as KernelFace};
-use solidcore::surface::implicit::AnalyticSupport;
+use solidcore::surface::implicit::{recognised_implicit, AnalyticSupport, Implicit};
 use solidcore::surface::procedural_blend::convert::definition_surface;
 use solidcore::surface::surface::{Surface as KernelSurface, SurfaceKind};
 use solidcore_record::brep::{Brep, Loop, Surface};
@@ -138,7 +138,7 @@ pub enum Exact {
         bound: f64,
     },
     /// A B-spline or NURBS surface that is exactly one of the analytic surfaces (a plane,
-    /// cylinder, cone, sphere or torus, as [`FaceSurface::of`] recognises it): the face's
+    /// cylinder, cone, sphere or torus, its whole net proved on it): the face's
     /// (u, v) stay its NURBS's.
     Recognised(Analytic),
     /// A B-spline or NURBS surface: the face is its NURBS.
@@ -163,27 +163,29 @@ pub struct FaceSurface {
     exact: Exact,
 }
 
-/// The analytic surface a spline face's surface exactly is, within the kernel's tolerance:
-/// the kernel's own recognition ([`solidcore::nurbs::b_spline_surface::BSplineSurface::recognised_analytic`]), taken only where
-/// the analytic surface gives the NURBS's points at the NURBS's own parameters
-/// ([`solidcore::nurbs::b_spline_surface::BSplineSurface::copy_and_add_analytics`]). A surface the kernel already holds as a plane,
-/// cylinder, cone, sphere or torus answers with its own numbers. A surface only near one is
-/// none, as is a revolution or extrusion of any other shape.
-fn recognised(k: &Kernel, surface: &KernelSurface) -> solidcore::error::Result<Option<Analytic>> {
-    let analytic = match surface.kind() {
-        SurfaceKind::BSpline(net) => net.copy_and_add_analytics(k)?,
-        _ => return Ok(analytic_of(surface)),
-    };
-    Ok(analytic_of(&analytic))
+/// The analytic surface a spline face's surface exactly is: the whole net proved on a plane,
+/// cylinder, cone, sphere or torus ([`recognised_implicit`]), not sampled. The face's (u, v)
+/// stay its NURBS's, whatever the analytic surface's own parameters. A surface only near one
+/// is none, as is a revolution or extrusion of any other shape, and a recogniser that fails
+/// is none too: the face stays its NURBS.
+fn recognised(k: &Kernel, surface: &KernelSurface) -> Option<Analytic> {
+    match surface.kind() {
+        SurfaceKind::BSpline(net) => analytic_of_implicit(&recognised_implicit(k, net)?),
+        _ => analytic_of(surface),
+    }
 }
 
 /// The numbers of a surface that is a plane, cylinder, cone, sphere or torus (`None`: any
 /// other, or numbers that are not finite).
 fn analytic_of(surface: &KernelSurface) -> Option<Analytic> {
+    analytic_of_implicit(&AnalyticSupport::of(surface)?.implicit())
+}
+
+/// The numbers of an implicit surface's data (`None`: numbers that are not finite).
+fn analytic_of_implicit(implicit: &Implicit) -> Option<Analytic> {
     use solidcore::query::same_surface::Analytic as K;
     let v = |p: solidcore::Vec3| [p.x, p.y, p.z];
-    let implicit = AnalyticSupport::of(surface)?.implicit();
-    Some(match K::from_implicit(&implicit)? {
+    Some(match K::from_implicit(implicit)? {
         K::Plane { point, normal } => Analytic::Plane {
             point: v(point),
             normal: v(normal),
@@ -310,7 +312,7 @@ impl FaceSurface {
                     }
                 },
                 None if labelled => Exact::Label(surface_label),
-                None => match recognised(k, &made.surface)? {
+                None => match recognised(k, &made.surface) {
                     Some(a) => Exact::Recognised(a),
                     None => Exact::Nurbs,
                 },
