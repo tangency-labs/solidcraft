@@ -1,11 +1,10 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, construct_ref, occurrence_path_of_body, occurrence_paths, plane_value, sels};
+use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, occurrence_path_of_body, occurrence_paths, plane_value, sels};
 use crate::selection::{SelectionExt as _, point_value as pt};
 
 /// The Align dialog's command and its parameters: `solid.align` for bodies, `occurrence.align`

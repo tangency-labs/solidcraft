@@ -5934,8 +5934,8 @@ fn align_a_point_onto_a_plane_tilted_later_moves_without_turning() {
 }
 
 /// The ways the Align of `s` stores for its two sides.
-fn align_ways(s: &Session) -> (Option<solidcore_record::Vec3>, Option<solidcore_record::Vec3>) {
-    let way = |n: &Option<solidcraft_doc::Dir>| n.map(|d| d.0);
+fn align_ways(s: &Session) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
+    let way = |n: &Option<solidcraft_doc::Dir>| n.map(|d| d.0.into());
     let ways = s.doc.features.iter().find_map(|f| match &f.kind {
         solidcraft_doc::FeatureKind::Align { from_normal, to_normal, .. } => Some((way(from_normal), way(to_normal))),
         _ => None,
@@ -5943,8 +5943,8 @@ fn align_ways(s: &Session) -> (Option<solidcore_record::Vec3>, Option<solidcore_
     ways.expect("an Align")
 }
 
-fn assert_way(got: Option<solidcore_record::Vec3>, want: solidcore_record::Vec3) {
-    assert!(got.is_some_and(|n| n.dist(want) < 1e-12), "{got:?}, want {want:?}");
+fn assert_way(got: Option<[f64; 3]>, want: [f64; 3]) {
+    assert!(got.is_some_and(|n| n.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12)), "{got:?}, want {want:?}");
 }
 
 /// The plate and the block, the block's top front edge chamfered 2 (its face at y 20…22, z 8…10).
@@ -5959,18 +5959,18 @@ fn chamfered_block() -> Session {
 /// when `timeline.edit` picks it.
 #[test]
 fn align_face_picks_store_their_exact_normals() {
-    use solidcore_record::Vec3;
-    let tilted = Vec3::new(0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+    let tilted = [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2];
+    let up = [0.0, 0.0, 1.0];
     let mut s = chamfered_block();
     let id = run(&mut s, "solid.align", json!({"bodies": ["Block"], "from_face": [50, 50, 10], "to_face": [14.5, 5, 0]}))["feature"].clone();
     let (from, to) = align_ways(&s);
-    assert_way(from, Vec3::Z);
+    assert_way(from, up);
     assert_eq!(to, None, "the target face is held as its plane");
     let plane = s.doc.features.iter().find_map(|f| match &f.kind {
         solidcraft_doc::FeatureKind::Align { to_plane: Some(solidcraft_doc::PlaneRef::Custom { plane }), .. } => Some(*plane),
         _ => None,
     });
-    assert_way(plane.map(|p| p.normal()), Vec3::Z);
+    assert_way(plane.map(|p| p.normal().into()), up);
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"from_face": [50, 21, 9]}}));
     assert_way(align_ways(&s).0, tilted);
     let mut s = chamfered_block();
