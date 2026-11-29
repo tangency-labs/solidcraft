@@ -464,7 +464,7 @@ fn match_renames<'a>(removed: &[&'a Body], added: &[&'a Body]) -> Vec<Rename<'a>
             }
             used_removed[i] = true;
             used_added[j] = true;
-            out.push(Rename { from: *r, to: added[j], via: if pass == "feature" { "feature" } else { "geometry" } });
+            out.push(Rename { from: r, to: added[j], via: if pass == "feature" { "feature" } else { "geometry" } });
         }
     }
     out
