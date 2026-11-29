@@ -12475,7 +12475,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     // that face, where the axis meets its exact surface (#20741).
     if let Some((q, planar)) = brep_face_start(st, p, dir) {
         // A planar face has no display sag. A forward adjustment there moves a real start.
-        return (q, planar && (q - p).dot(dir) > 0.0);
+        return (q, planar && ahead_of(p, dir, q));
     }
     let targets = hole_targets(st, f);
     let at = if targets.len() == st.bodies.len() {
@@ -12484,7 +12484,12 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
         let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
         hole_on_surface(st, p, dir, &scope)
     };
-    (at, (at - p).dot(dir) > 0.0)
+    (at, ahead_of(p, dir, at))
+}
+
+/// Whether `q` lies ahead of `p` along `dir` (solidcore measures it).
+fn ahead_of(p: Vec3, dir: Vec3, q: Vec3) -> bool {
+    solidcraft_kernel::affine::distance_along([p.x, p.y, p.z], [dir.x, dir.y, dir.z], [q.x, q.y, q.z]) > 0.0
 }
 
 /// Whether `p` lies on a face of a B-rep body, within the body's chord tolerance
