@@ -258,8 +258,8 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
 #[test]
 fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
     let mut s = Session::default();
-    let script: Value =
-        serde_json::from_str(include_str!("../../../../examples/acceptance/midsurface_bulkhead.json")).unwrap_or_else(|e| panic!("{e}"));
+    let script: Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_bulkhead.json")))
+        .unwrap_or_else(|e| panic!("{e}"));
     s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
     let a = s.execute("surface.midsurface_analyze", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
@@ -335,7 +335,8 @@ fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
 fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     let mut s = Session::default();
     let script: Value =
-        serde_json::from_str(include_str!("../../../../examples/acceptance/midsurface_isogrid_drafted.json")).unwrap_or_else(|e| panic!("{e}"));
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_isogrid_drafted.json")))
+            .unwrap_or_else(|e| panic!("{e}"));
     s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
     let a = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();

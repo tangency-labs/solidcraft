@@ -246,7 +246,7 @@ struct Look<'a> {
     opts: &'a Options,
     tol: f64,
     /// The exact points of every edge of the body (each edge's ends and seven between).
-    samples: &'a [[f64; 3]],
+    samples: &'a [([f64; 3], usize)],
 }
 
 /// The nearest face looking back at a face, by how it failed: nearer than the thinnest wall
@@ -677,13 +677,14 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     }
     let tol = slack_of(body, opts);
     let q = Query::new(body.record());
-    // Every edge's exact points, read once: what the blocking test looks for between two faces.
-    let mut samples: Vec<[f64; 3]> = Vec::new();
+    // Every edge's exact points, read once, each with its edge: what the blocking test looks for
+    // between two faces.
+    let mut samples: Vec<([f64; 3], usize)> = Vec::new();
     for e in 0..body.record().edges.len() {
         let Some([t0, t1]) = q.edge_interval(e) else { continue };
         for k in 0..=8 {
             if let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) {
-                samples.push(array(p));
+                samples.push((array(p), e));
             }
         }
     }
@@ -1107,7 +1108,7 @@ fn well_inside(r: &Region2, p: Vec2, margin: f64) -> bool {
 /// `a`'s frame). `mid` is the plane halfway between them; the kernel's wall test reads the two
 /// halves of the wall either side of it, each `margin` short of its face. `None` when there is
 /// none.
-fn edge_between(samples: &[[f64; 3]], a: &Flat, mid: &OutwardPlane, gap: f64, shared: &[Region2], margin: f64) -> Option<[f64; 3]> {
+fn edge_between(samples: &[([f64; 3], usize)], a: &Flat, mid: &OutwardPlane, gap: f64, shared: &[Region2], margin: f64) -> Option<[f64; 3]> {
     let margin = margin.min(gap * 0.25);
     let half = gap * 0.5 - margin;
     let [x, y, z] = mid.outward;
@@ -1116,24 +1117,25 @@ fn edge_between(samples: &[[f64; 3]], a: &Flat, mid: &OutwardPlane, gap: f64, sh
     edge_inside(samples, &a.plane, &halves, shared, margin, &|_| false)
 }
 
-/// The first of `samples` that lies in one of `walls` (the kernel's test, no slack) and well
-/// inside `shared` (read in `frame`), `margin` from its edges, and that `skip` does not pass over.
+/// The first of `samples` (each a point and its edge) that lies in one of `walls` (the kernel's
+/// test, no slack) and well inside `shared` (read in `frame`), `margin` from its edges, and whose
+/// edge `skip` does not pass over.
 fn edge_inside(
-    samples: &[[f64; 3]],
+    samples: &[([f64; 3], usize)],
     frame: &Plane,
     walls: &[Wall],
     shared: &[Region2],
     margin: f64,
-    skip: &dyn Fn(&[f64; 3]) -> bool,
+    skip: &dyn Fn(usize) -> bool,
 ) -> Option<[f64; 3]> {
     let frame = frame_of(frame);
-    samples.iter().copied().find(|s| {
+    samples.iter().filter(|(_, e)| !skip(*e)).map(|(p, _)| *p).find(|s| {
         let inside = walls.iter().any(|w| ms::wall_holds(w, std::slice::from_ref(s), 0.0).unwrap_or(false));
         if !inside {
             return false;
         }
         let Ok([u, v]) = ms::in_frame(&frame, *s) else { return false };
-        shared.iter().any(|r| well_inside(r, Vec2::new(u, v), margin)) && !skip(s)
+        shared.iter().any(|r| well_inside(r, Vec2::new(u, v), margin))
     })
 }
 
@@ -1469,7 +1471,9 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let near_b = borders(faces[1]);
     let straight_through = |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
     let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g) && straight_through(*g)).collect();
-    let on_spanning = |p: &[f64; 3]| spanning.iter().any(|g| q.face_contains(*g, vec3(*p), tol * 10.0));
+    // An edge of a spanning face (a bore's seam, its mouths' rims, an end face's edges) by the
+    // body's topology, not by nearness: an edge of a void beside an end face is still looked at.
+    let on_spanning = |e: usize| q.edge_faces(e).iter().any(|g| spanning.contains(g));
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
@@ -3803,13 +3807,29 @@ mod tests {
         let loose = Options { tolerance: 0.03, ..opts(15.0) };
         // And one 0.1 from the bottom face (y 0.1 to 0.3), nearer it than the old margin.
         for (x0, y0) in [(4.0, 1.0), (54.0, 4.0), (4.0, 0.1)] {
+            // The near-face void ends at y = 0.3, inside the old margin; the others are 0.8 tall.
+            let tall = if y0 < 0.5 { 0.2 } else { 0.8 };
             let body =
-                solidcraft_kernel::boolean(&wedge(60.0, 9.0), &cuboid([x0, y0, 10.0], [x0 + 2.0, y0 + 0.8, 14.0]), BoolOp::Cut).unwrap().unwrap();
+                solidcraft_kernel::boolean(&wedge(60.0, 9.0), &cuboid([x0, y0, 10.0], [x0 + 2.0, y0 + tall, 14.0]), BoolOp::Cut).unwrap().unwrap();
             let a = analyze(&body, &loose).unwrap();
             let wall = a.pairs.iter().find(|p| (p.draft - 9.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [30.0, 0.0, 30.0]).unwrap()));
             let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
             assert!(notes.iter().any(|n| n.starts_with("blocked")), "{x0}: {:?}", a.pairs);
         }
+    }
+
+    #[test]
+    fn a_void_beside_a_drafted_walls_end_face_is_not_taken_for_the_end_faces_own() {
+        // The 3 degree wedge 60 long at a tolerance of 0.03, a box void at x = 0.12 to 0.22 (y 0.8
+        // to 1.1, z 10 to 14), beside the end face x = 0, which spans the wall: every point of
+        // the void's edges is within 0.3 of that face, but none is an edge of it. Only an edge of
+        // a spanning face is passed over, by the body's topology: the void is found.
+        let loose = Options { tolerance: 0.03, ..opts(10.0) };
+        let body = solidcraft_kernel::boolean(&wedge(60.0, 3.0), &cuboid([0.12, 0.8, 10.0], [0.22, 1.1, 14.0]), BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&body, &loose).unwrap();
+        let wall = a.pairs.iter().find(|p| (p.draft - 3.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [30.0, 0.0, 30.0]).unwrap()));
+        let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
+        assert!(notes.iter().any(|n| n.starts_with("blocked")), "{:?}", a.pairs);
     }
 
     #[test]
