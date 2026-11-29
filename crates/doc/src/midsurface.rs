@@ -254,7 +254,8 @@ pub enum JointKind {
 
 /// A round sheet's end at a [`JointKind::Circle`] joint: the round pair and the flat one (indices
 /// into the pairs read), a point on the end's edge of the sheet (its face's edge carried onto the
-/// halfway radius) and how far along the axis the joint's plane lies from it.
+/// halfway radius) and how far along the axis the joint's plane lies from it. An edge between a
+/// face two flat pairs share and the round wall gives one end for each flat pair.
 #[derive(Clone, Copy, Debug)]
 struct RoundEnd {
     round: usize,
@@ -313,9 +314,12 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
                     {
                         let distance = along_axis_to_plane(&pf.mid, array(m), axis).ok().flatten();
                         let at = onto_cylinder(axis_point, axis, radius, array(m)).ok();
+                        // One end per flat wall: two flat pairs sharing the face on this edge (a
+                        // plate stepped underneath) each keep theirs, and the build carries the
+                        // end only to the one its sheet is joined to.
                         if let (Some(distance), Some(at)) = (distance, at)
                             && distance.abs() > tol
-                            && !ends.iter().any(|x| x.round == ri && near(x.at, at, tol * 100.0))
+                            && !ends.iter().any(|x| x.round == ri && x.flat == fi && near(x.at, at, tol * 100.0))
                         {
                             ends.push(RoundEnd { round: ri, flat: fi, at, distance: distance.abs() });
                         }
@@ -1604,6 +1608,99 @@ fn carried_together(mut ends: Vec<RoundEnd>, tol: f64) -> Vec<(f64, Vec<[f64; 3]
     groups
 }
 
+/// Round pair `round`'s sheet `made` with its ends (among `ends`) carried along its axis to the
+/// halfway planes of the flat walls they meet, one extension per distance
+/// ([`carried_together`]): the sheet, its notes, and the flat pairs whose joint with it was not
+/// made on the round side, with why (in words, for the flat sheet's note).
+///
+/// The flat wall an end meets is the one whose sheet was joined to the round wall (`joined_to`:
+/// (flat pair, round pair), the kernel's `join_on_circles` found a loop of that sheet running
+/// round it), never merely the first pair holding the face the wall stands on: a plate stepped
+/// underneath is two flat pairs sharing its top, and only the one under the wall reaches round
+/// it. An end two joined flat walls both claim is carried to neither. An extension is kept only
+/// when the kernel finds an edge of the extended sheet lying on each flat wall's halfway plane
+/// ([`rim_on`]); otherwise the sheet keeps its end and the joint is reported not made.
+fn carry_ends(
+    mut made: Body,
+    ends: &[RoundEnd],
+    pairs: &[Pair],
+    round: usize,
+    joined_to: &[(usize, usize)],
+    tol: f64,
+) -> (Body, Vec<String>, Vec<(usize, String)>) {
+    let mut notes = Vec::new();
+    let mut missed: Vec<(usize, String)> = Vec::new();
+    let Some(Wall::Round { axis, .. }) = pairs.get(round).map(|p| p.wall) else { return (made, notes, missed) };
+    let candidates: Vec<RoundEnd> = ends.iter().filter(|x| x.round == round && joined_to.contains(&(x.flat, round))).copied().collect();
+    let (clear, torn): (Vec<RoundEnd>, Vec<RoundEnd>) =
+        candidates.iter().copied().partition(|x| !candidates.iter().any(|y| y.flat != x.flat && near(y.at, x.at, tol * 100.0)));
+    let mut miss = |flat: usize, why: String| {
+        if !missed.iter().any(|(f, _)| *f == flat) {
+            missed.push((flat, why));
+        }
+    };
+    for x in &torn {
+        miss(
+            x.flat,
+            "the sheets of two flat walls run round the round wall at the same end, so which halfway plane its sheet ends on is not decided (it keeps its own end)".to_string(),
+        );
+    }
+    for (distance, at) in carried_together(clear.clone(), tol) {
+        let mut flats: Vec<usize> = Vec::new();
+        for x in clear.iter().filter(|x| at.contains(&x.at)) {
+            if !flats.contains(&x.flat) {
+                flats.push(x.flat);
+            }
+        }
+        let points: Vec<Vec3> = at.into_iter().map(vec3).collect();
+        let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 };
+        match extend_surface(&made, &points, &opts) {
+            Ok(longer) if flats.iter().all(|f| pairs.get(*f).is_some_and(|p| rim_on(&longer, &p.mid, axis, tol))) => made = longer,
+            Ok(_) => {
+                notes.push(format!(
+                    "a joint with a flat wall was not made: the end carried {distance:.3} mm along the axis does not lie on the flat wall's halfway plane, so it keeps its own end"
+                ));
+                for f in &flats {
+                    miss(
+                        *f,
+                        format!(
+                            "the round sheet's end, carried {distance:.3} mm along its axis, does not lie on this sheet's halfway plane (it keeps its own end)"
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                notes.push(format!(
+                    "a joint with a flat wall was not made: the end could not be carried {distance:.3} mm along the axis to the flat wall's halfway plane ({e})"
+                ));
+                for f in &flats {
+                    miss(
+                        *f,
+                        format!("the round sheet's end could not be carried {distance:.3} mm along its axis to this sheet's halfway plane ({e})"),
+                    );
+                }
+            }
+        }
+    }
+    (made, notes, missed)
+}
+
+/// Whether an open edge of sheet `sheet` (an edge of one face: its rim) lies on `plane`: each of
+/// nine points along it within `tol` of the plane along `axis` (the kernel's
+/// `along_axis_to_plane`).
+fn rim_on(sheet: &Body, plane: &OutwardPlane, axis: [f64; 3], tol: f64) -> bool {
+    let q = Query::new(sheet.record());
+    (0..sheet.record().edges.len()).any(|e| {
+        q.edge_faces(e).len() == 1
+            && q.edge_interval(e).is_some_and(|[t0, t1]| {
+                (0..=8).all(|k| {
+                    let t = t0 + (t1 - t0) * (k as f64 / 8.0);
+                    q.edge_at(e, t).is_some_and(|(p, _)| along_axis_to_plane(plane, array(p), axis).ok().flatten().is_some_and(|d| d.abs() <= tol))
+                })
+            })
+    })
+}
+
 /// The widest a hole is: the largest distance between two points of its outline, whatever way
 /// it is turned (a slot at 45 degrees is as long as the same slot along an axis). Straight edges
 /// are exact; arcs are read at a ten-thousandth of the hole's size.
@@ -1641,9 +1738,12 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
     let mut circled: Vec<(usize, usize)> = Vec::new();
     // The flat sheets' circle joints, made before any round sheet is built: a round sheet's end
     // is not carried to a flat wall that does not reach all the way round it (those are
-    // `partial`: (flat pair, round pair)).
+    // `partial`: (flat pair, round pair)), nor to one whose sheet has no loop round it (two flat
+    // pairs sharing the face the round wall stands on: only the one under the wall is joined).
+    // `joined_to` are the joints made on the flat side: (flat pair, round pair).
     let mut joins: Vec<Option<(Vec<(usize, JointCircle)>, Joined)>> = Vec::with_capacity(pairs.len());
     let mut partial: Vec<(usize, usize)> = Vec::new();
+    let mut joined_to: Vec<(usize, usize)> = Vec::new();
     for (i, p) in pairs.iter().enumerate() {
         if p.round.is_some() {
             joins.push(None);
@@ -1652,8 +1752,12 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
         let circles = joint_circles(pairs, &joints, i)?;
         let made = joined(p, &circles, tol)?;
         partial.extend(made.partial.iter().map(|r| (i, *r)));
+        joined_to.extend(made.rounds.iter().map(|r| (i, *r)));
         joins.push(Some((circles, made)));
     }
+    // The joints whose round side was not made, with why: the flat sheet was moved onto the
+    // circle, but the round sheet's end did not reach the flat wall's halfway plane.
+    let mut missed: Vec<(usize, usize, String)> = Vec::new();
     // One polygon per piece a pair shares.
     let mut built: Vec<(usize, Sheet)> = Vec::new();
     for (i, p) in pairs.iter().enumerate() {
@@ -1672,23 +1776,12 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
             }
             // The sheet face of the round wall, taken halfway into the material: a cylinder stays
             // a cylinder.
-            let mut made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), 1e-3)
+            let made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), 1e-3)
                 .map_err(|e| bad(format!("the round wall of faces {:?}: {e}", p.faces)))?;
-            let mut notes = Vec::new();
             // Its ends at flat walls square to its axis, carried along the axis (the cylinder
-            // continued, exactly) to their halfway planes: one extension per distance
-            // ([`carried_together`]).
-            let mine: Vec<RoundEnd> = ends.iter().filter(|x| x.round == i && !partial.contains(&(x.flat, i))).copied().collect();
-            for (distance, at) in carried_together(mine, tol) {
-                let at: Vec<Vec3> = at.into_iter().map(vec3).collect();
-                let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 };
-                match extend_surface(&made, &at, &opts) {
-                    Ok(longer) => made = longer,
-                    Err(e) => notes.push(format!(
-                        "a joint with a flat wall was not made: the end could not be carried {distance:.3} mm along the axis to the flat wall's halfway plane ({e})"
-                    )),
-                }
-            }
+            // continued, exactly) to their halfway planes ([`carry_ends`]).
+            let (made, notes, not_reached) = carry_ends(made, &ends, pairs, i, &joined_to, tol);
+            missed.extend(not_reached.into_iter().map(|(flat, why)| (flat, i, why)));
             built.push((
                 i,
                 Sheet {
@@ -1857,15 +1950,27 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
     // edge there, and says why; so does the first of two round walls that meet.
     for j in &joints {
         let [flat, round] = j.pairs;
+        // A flat pair sharing its face with another flat pair that was joined to this round wall
+        // (a plate stepped underneath, the wall standing over the other step): the wall stands on
+        // the other pair's part of the face, not on this one's.
+        let elsewhere = || {
+            let Some(mine) = pairs.get(flat) else { return false };
+            circled
+                .iter()
+                .any(|(o, r)| *r == round && *o != flat && pairs.get(*o).is_some_and(|other| other.faces.iter().any(|f| mine.faces.contains(f))))
+        };
         let why = match &j.kind {
             JointKind::Tangent => continue,
-            JointKind::Circle { .. } if circled.contains(&(flat, round)) => continue,
-            JointKind::Circle { .. } if partial.contains(&(flat, round)) => {
-                "the flat wall does not reach all the way round the round wall, so joining would carry this sheet past its own outline (each sheet keeps its own edge there)".to_string()
-            }
-            JointKind::Circle { .. } => {
-                "no loop of this sheet runs whole round the round wall (only a hole or an outline all the way round it is moved onto the joint's circle yet)".to_string()
-            }
+            // Made on both sides only when the round sheet's end reached the flat wall's plane.
+            JointKind::Circle { .. } => match missed.iter().find(|(f, r, _)| *f == flat && *r == round) {
+                Some((_, _, why)) => why.clone(),
+                None if circled.contains(&(flat, round)) => continue,
+                None if partial.contains(&(flat, round)) => {
+                    "the flat wall does not reach all the way round the round wall, so joining would carry this sheet past its own outline (each sheet keeps its own edge there)".to_string()
+                }
+                None if elsewhere() => continue,
+                None => "no loop of this sheet runs whole round the round wall (only a hole or an outline all the way round it is moved onto the joint's circle yet)".to_string(),
+            },
             JointKind::Open(why) => why.clone(),
         };
         let Some(round_faces) = pairs.get(round).map(|p| p.faces) else { continue };
@@ -3575,6 +3680,92 @@ mod tests {
         assert!((total - expected).abs() < expected * 1e-4, "{total} against {expected}");
         let notes = report_chosen(&a, &chosen, &s);
         assert!(notes.iter().any(|n| n.contains("a joint with the round wall") && n.contains("does not reach all the way round")), "{notes:?}");
+    }
+
+    /// A plate 120 x 60 x 4 (x -30..90, z 0..4) stepped underneath: from x = 30 on its bottom is
+    /// at z = 1. Its top is one face, in two flat pairs: 4 thick (halfway plane z = 2) over x
+    /// -30..30 and 3 thick (z = 2.5) over 30..90. A tube of radii 8 and 10 stands on the top at
+    /// `o` up to z = 40, its bore of radius 8 running on through the plate.
+    fn tube_on_stepped_plate(o: Vec2) -> Body {
+        let slab = cuboid([-30.0, -30.0, 0.0], [90.0, 30.0, 4.0]);
+        let step = cuboid([30.0, -31.0, 0.0], [91.0, 31.0, 1.0]);
+        let ring = Region2 { outer: Loop2::circle(o, 10.0), holes: vec![Loop2::circle(o, 8.0)] };
+        let tube = extrude(&Plane::XY, &[ring], 2.0, 40.0).unwrap().pop().unwrap();
+        let bore = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(o, 8.0), holes: vec![] }], -1.0, 41.0).unwrap().pop().unwrap();
+        cut(&union(&cut(&slab, &step), &tube), &bore)
+    }
+
+    #[test]
+    fn a_tube_on_a_stepped_plate_is_carried_to_the_halfway_plane_of_the_step_it_stands_on() {
+        // The tube's foot edge lies between the plate's top and the tube's outside: an end for
+        // each of the two flat pairs holding the top. Only the step under the tube runs round it,
+        // so the tube's sheet is carried to that step's halfway plane, whichever pair comes first:
+        // standing over the 4 thick step, from z = 40 down to 2 (2 pi 9 38 = 684 pi); over the 3
+        // thick one, down to 2.5 (2 pi 9 37.5 = 675 pi). Carried to the other step's plane it
+        // would be 675 pi and 684 pi. Every joint is made and none is reported otherwise.
+        for (o, down_to) in [(Vec2::new(0.0, 0.0), 2.0), (Vec2::new(60.0, 0.0), 2.5)] {
+            let part = tube_on_stepped_plate(o);
+            let a = analyze(&part, &opts(5.0)).unwrap();
+            let flat: Vec<&Pair> = a.pairs.iter().filter(|p| !p.is_round()).collect();
+            assert_eq!(flat.len(), 2, "{:?}", a.pairs);
+            assert_eq!(flat[0].faces.iter().filter(|f| flat[1].faces.contains(f)).count(), 1, "{flat:?}");
+            assert_eq!(a.pairs.iter().filter(|p| p.is_round()).count(), 1, "{:?}", a.pairs);
+            // A circle joint read for each flat pair: the analysis cannot tell which is under it.
+            assert_eq!(a.joints.iter().filter(|j| matches!(j.kind, JointKind::Circle { .. })).count(), 2, "{:?}", a.joints);
+            let expected = 2.0 * PI * 9.0 * (40.0 - down_to);
+            for pairs in [a.pairs.clone(), a.pairs.iter().rev().cloned().collect()] {
+                let s = sheets(&part, &pairs).unwrap();
+                let tube_sheet = s.iter().find(|x| x.body.is_some()).unwrap_or_else(|| panic!("{s:?}"));
+                let m = solidcraft_kernel::measure(tube_sheet.body.as_ref().unwrap()).unwrap();
+                assert!((m.area - expected).abs() < expected * 1e-4, "at {o:?}: {} against {expected}", m.area);
+                let notes = report_chosen(&a, &pairs, &s);
+                assert!(!notes.iter().any(|n| n.contains("a joint")), "at {o:?}: {notes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_end_that_misses_the_flat_walls_plane_is_not_carried_and_the_joint_is_not_made() {
+        // The tube on the plate (`tube_on_plate`): its sheet's foot at z = 4 is 2 from the
+        // plate's halfway plane z = 2. Carried 2, its rim lies on the plane: kept (684 pi), the
+        // joint made. Told to travel 1.5, the extension works but its rim lies at z = 2.5, off
+        // the plane: the sheet keeps its own end (2 pi 9 36 = 648 pi) and the joint is named not
+        // made, with why. An end two joined flat walls both claim is carried to neither.
+        let part = tube_on_plate();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let ri = a.pairs.iter().position(Pair::is_round).unwrap();
+        let fi = a.pairs.iter().position(|p| !p.is_round()).unwrap();
+        let (_, ends) = round_joints(&part, &Query::new(part.record()), &a.pairs);
+        assert!(!ends.is_empty() && ends.iter().all(|x| x.round == ri && x.flat == fi && (x.distance - 2.0).abs() < 1e-9), "{ends:?}");
+        let p = &a.pairs[ri];
+        let sheet = || offset_surface(&part, &[p.round.as_ref().unwrap().sheet_face], -(p.thickness * 0.5), 1e-3).unwrap();
+        let tol = (part.size() * 1e-6).max(1e-6);
+        let area = |b: &Body| solidcraft_kernel::measure(b).unwrap().area;
+        let (made, notes, missed) = carry_ends(sheet(), &ends, &a.pairs, ri, &[(fi, ri)], tol);
+        assert!(notes.is_empty() && missed.is_empty(), "{notes:?} {missed:?}");
+        assert!((area(&made) - 684.0 * PI).abs() < 684.0 * PI * 1e-4, "{}", area(&made));
+        assert!(rim_on(&made, &a.pairs[fi].mid, [0.0, 0.0, 1.0], tol));
+        // Not joined on the flat side: not carried at all.
+        let (made, notes, missed) = carry_ends(sheet(), &ends, &a.pairs, ri, &[], tol);
+        assert!(notes.is_empty() && missed.is_empty(), "{notes:?} {missed:?}");
+        assert!((area(&made) - 648.0 * PI).abs() < 648.0 * PI * 1e-4, "{}", area(&made));
+        assert!(!rim_on(&made, &a.pairs[fi].mid, [0.0, 0.0, 1.0], tol));
+        // Short of the plane.
+        let short: Vec<RoundEnd> = ends.iter().map(|x| RoundEnd { distance: 1.5, ..*x }).collect();
+        let (made, notes, missed) = carry_ends(sheet(), &short, &a.pairs, ri, &[(fi, ri)], tol);
+        assert!((area(&made) - 648.0 * PI).abs() < 648.0 * PI * 1e-4, "{}", area(&made));
+        assert!(notes.iter().any(|n| n.contains("does not lie on the flat wall's halfway plane")), "{notes:?}");
+        assert_eq!(missed.len(), 1, "{missed:?}");
+        assert!(missed[0].0 == fi && missed[0].1.contains("does not lie on this sheet's halfway plane"), "{missed:?}");
+        // Claimed by a second joined flat pair at the same place: carried to neither.
+        let mut both = ends.clone();
+        both.extend(ends.iter().map(|x| RoundEnd { flat: fi + 100, ..*x }));
+        let (made, _, missed) = carry_ends(sheet(), &both, &a.pairs, ri, &[(fi, ri), (fi + 100, ri)], tol);
+        assert!((area(&made) - 648.0 * PI).abs() < 648.0 * PI * 1e-4, "{}", area(&made));
+        let mut flats: Vec<usize> = missed.iter().map(|(f, _)| *f).collect();
+        flats.sort_unstable();
+        assert_eq!(flats, vec![fi, fi + 100], "{missed:?}");
+        assert!(missed.iter().all(|(_, why)| why.contains("not decided")), "{missed:?}");
     }
 
     #[test]

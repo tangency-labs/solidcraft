@@ -284,7 +284,9 @@ pub enum PlaneCylinder {
 /// # Errors
 /// [`SolidError::InvalidInput`] for a plane, axis or radius that is not finite, a radius that is
 /// not positive, a normal or axis of zero length, lines or an ellipse that cannot be placed in
-/// finite numbers (a crossing so shallow that the ellipse overflows).
+/// finite numbers (a crossing so shallow that the ellipse overflows), an ellipse whose centre, as
+/// placed, lies farther from the plane than the zone tolerance (an axis point so far from the
+/// plane that the travel to it rounds the plane's offset away).
 pub fn plane_meets_cylinder(
     kernel: &Kernel,
     plane: &OutwardPlane,
@@ -365,6 +367,15 @@ pub fn plane_meets_cylinder(
     if !(finite(centre) && finite(major)) {
         return Err(bad(
             "the plane crosses the cylinder too shallowly to place the ellipse",
+        ));
+    }
+    // The centre as placed must lie on the plane: an axis given far from where it meets the plane
+    // (the plane z = 1, the axis's point at z = −1e16) carries a travel that rounds away the
+    // plane's own offset, and its centre would miss the plane (z = 0) while every number stays
+    // finite.
+    if centre.distance_along(plane.point, n).abs() > zone {
+        return Err(bad(
+            "the axis's point lies too far from the plane to place the centre on it in floating point",
         ));
     }
     // r·tan θ = r·(sin θ / cos θ), sin θ = |a × n| of the unit vectors: no square of the radius
@@ -1378,6 +1389,33 @@ mod tests {
             along_axis_to_plane(&k, &high, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0)).unwrap(),
             Some(1e308)
         );
+    }
+
+    #[test]
+    fn an_ellipse_whose_centre_would_miss_the_plane_is_refused() {
+        // The plane z = 1 square to the z axis, the axis given through (0, 0, -1e16): the travel
+        // 1e16 + 1 rounds to 1e16 and the centre would land at z = 0, 1 off the plane, with every
+        // number finite. Refused. The same axis given through the origin, or 1e6 below it, puts
+        // the centre at (0, 0, 1) exactly, square.
+        let k = kernel();
+        let floor = plane(v(0.0, 0.0, 1.0), v(0.0, 0.0, 1.0));
+        let far = plane_meets_cylinder(&k, &floor, v(0.0, 0.0, -1e16), v(0.0, 0.0, 1.0), 9.0);
+        assert!(
+            matches!(far, Err(SolidError::InvalidInput { .. })),
+            "{far:?}"
+        );
+        for z in [0.0, -1e6] {
+            let Some(PlaneCylinder::Ellipse {
+                ellipse,
+                square,
+                tilted,
+            }) = plane_meets_cylinder(&k, &floor, v(0.0, 0.0, z), v(0.0, 0.0, 1.0), 9.0).unwrap()
+            else {
+                panic!("no ellipse from z = {z}");
+            };
+            assert_eq!(ellipse.centre, v(0.0, 0.0, 1.0));
+            assert!(square && !tilted);
+        }
     }
 
     #[test]
