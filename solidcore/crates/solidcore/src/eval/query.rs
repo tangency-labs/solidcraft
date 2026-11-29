@@ -316,6 +316,18 @@ impl Query {
             .is_some_and(|uv| self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
     }
 
+    /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
+    /// decides it, or `None` where that cannot be decided: the face's parameters cannot place the
+    /// point, or its loops cannot be read (or refuse, `p` on one within rounding) and `p` is on
+    /// none of its edges.
+    fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
+        let uv = self.face_uv(f, p, accept)?;
+        if self.on_loops(f, p, accept) {
+            return Some(true);
+        }
+        self.inside(f, uv)
+    }
+
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
     /// `p` is from it.
     #[must_use]
@@ -395,7 +407,9 @@ impl Query {
 
     /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
     /// exactly (or rules out by its box), nearest first, and the first face it can neither meet
-    /// exactly nor rule out, if any. The meetings are exact and complete for the faces they cover;
+    /// exactly nor rule out, if any: a freeform face whose box the ray reaches, or a face whose
+    /// surface it meets where the face cannot say whether the point is on it (its parameters or
+    /// its loops cannot be read). The meetings are exact and complete for the faces they cover;
     /// with a face left untested, one of its meetings could come before any of them. A caller
     /// that only needs to know whether some face lies on the ray (a blocker) can take a meeting
     /// it is given as certain, and the untested face as an unknown.
@@ -437,10 +451,12 @@ impl Query {
                 let q = o + d * s;
                 // A face whose parameters cannot be read cannot say whether the meeting is on
                 // it: untested, not passed over.
-                if matches!(self.surfaces.get(f), Some(None)) {
-                    untested = untested.or(Some(f));
-                } else if self.face_contains(f, q, accept) {
-                    out.push((s, f, q));
+                // A meeting the face cannot place (its parameters or its loops cannot be read)
+                // leaves it untested, not passed over.
+                match self.face_holds(f, q, accept) {
+                    Some(true) => out.push((s, f, q)),
+                    Some(false) => {}
+                    None => untested = untested.or(Some(f)),
                 }
             }
         }
@@ -1266,6 +1282,45 @@ mod tests {
             enclosing_box(&torus),
             Some((Vec3::new(-5., -4., -3.), Vec3::new(7., 8., 9.)))
         );
+    }
+
+    #[test]
+    fn a_face_whose_loop_cannot_be_read_is_untested_where_the_ray_meets_it() {
+        // The plane z = 1 with readable parameters, bounded by one loop whose pcurve is no
+        // curve the kernel can read (a spline with no knots) along an edge with no curve: the
+        // ray up from the origin meets the plane well away from any edge, and whether that is
+        // inside the loop cannot be said.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let q = Query::new(Record {
+            edges: vec![super::Edge {
+                curve: None,
+                interval: [0., 1.],
+                faces: vec![0],
+            }],
+            faces: vec![Face {
+                parameters: Some(plane.clone()),
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: vec![super::Loop::Edges(vec![super::Use {
+                    edge: 0,
+                    forward: true,
+                    pcurve: crate::eval::Curve2::Spline {
+                        knots: Vec::new(),
+                        points: Vec::new(),
+                    },
+                }])],
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 5.0),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::ZERO, Vec3::Z, 1e-9, 5.0), Err(0));
     }
 
     #[test]
