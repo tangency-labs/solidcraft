@@ -3418,6 +3418,14 @@ mod tests {
         seams::seam_continuity(definition, &body, Some(&report.patch_roots)).unwrap()
     }
 
+    /// The largest normal angle, degrees, that two equal unit normals can read: the acos of
+    /// their dot product rounded by 8u, `sqrt(2 * 8u)` radians (solidcore's
+    /// `query::continuity::seam_angle_rounding` at 0, its floor), with that floor's `(1 + 8u)`.
+    fn equal_normals_read_deg() -> f64 {
+        let rounding = 8.0 * (f64::EPSILON / 2.0);
+        ((2.0 * rounding).sqrt() * (1.0 + rounding)).to_degrees()
+    }
+
     /// How many cage edges meet at each cage point.
     fn valences(cage: &Cage) -> Vec<usize> {
         let mut edges = std::collections::BTreeSet::new();
@@ -3437,8 +3445,9 @@ mod tests {
     #[test]
     fn a_torus_forms_seams_are_all_regular_and_meet_without_kink_or_curvature_jump() {
         // The torus cage is 4 × 2 by 4 × 2 quads. Every point has four edges, so every patch is
-        // the exact bicubic B-spline of Catmull-Clark and neighbouring patches are C2: no seam has
-        // a normal angle or a curvature jump beyond the evaluation's rounding, far below 1e-6.
+        // the exact bicubic B-spline of Catmull-Clark and neighbouring patches are C2: the normals
+        // agree, so the angle reads no more than their dot product's rounding gives, and the
+        // curvatures agree to far below 1e-6 1/mm.
         let parameters = Parameters { kind: "torus".into(), dimensions: [40.0; 3], segments: [2, 2, 1], ..Default::default() };
         let cage = parameters.build().unwrap();
         assert_eq!(cage.faces.len(), 64);
@@ -3449,7 +3458,7 @@ mod tests {
         // each of the cage's 128 edges is one seam or more
         assert!(row.seams >= 128, "{row:?}");
         assert_eq!((row.over_threshold, row.unmeasured), (0, 0), "{row:?}");
-        assert!(row.max_normal_angle_deg < 1e-6 && row.max_curvature_jump_per_mm < 1e-6, "{row:?}");
+        assert!(row.max_normal_angle_deg <= equal_normals_read_deg() && row.max_curvature_jump_per_mm < 1e-6, "{row:?}");
     }
 
     #[test]
@@ -3470,7 +3479,7 @@ mod tests {
         assert!(ending.max_normal_angle_deg > 10.0 && ending.over_threshold > 0, "{ending:?}");
         let regular = row(&rows, seams::SeamKind::Regular);
         assert_eq!(regular.over_threshold, 0, "{regular:?}");
-        assert!(regular.max_normal_angle_deg < 1e-6 && regular.max_curvature_jump_per_mm < 1e-6, "{regular:?}");
+        assert!(regular.max_normal_angle_deg <= equal_normals_read_deg() && regular.max_curvature_jump_per_mm < 1e-6, "{regular:?}");
         assert!(rows.iter().all(|r| r.unmeasured == 0 && r.kind != seams::SeamKind::Crease), "{rows:?}");
 
         // Crease the three cage edges along one edge of the box: their seams are creases, sharp
