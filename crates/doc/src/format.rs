@@ -1001,6 +1001,22 @@ fn finish_decode(
         }
     }
     for study in &d.assembly.studies {
+        if study.configs.len() > 256 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many configuration keys", study.name)));
+        }
+        if study.params.len() > 1024 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many parameter keys", study.name)));
+        }
+        for cfg in &study.configs {
+            if cfg.config.trim().is_empty() || cfg.config.len() > 128 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid configuration key", study.name)));
+            }
+        }
+        for param in &study.params {
+            if param.name.trim().is_empty() || param.name.len() > 128 || param.value.trim().is_empty() || param.value.len() > 4096 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid parameter key", study.name)));
+            }
+        }
         for key in &study.keys {
             if key.exprs.len() > key.points.len() {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));

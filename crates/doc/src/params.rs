@@ -1411,6 +1411,13 @@ impl Document {
                 }
             }
         }
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                    out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
+                }
+            }
+        }
         for c in &self.components {
             if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
@@ -1648,6 +1655,19 @@ impl Document {
                 let r = rename(e, old, new);
                 if r != *e {
                     *e = r;
+                    n += 1;
+                }
+            }
+        }
+        for study in &mut self.assembly.studies {
+            for pk in &mut study.params {
+                if pk.name == old {
+                    pk.name = new.to_string();
+                    n += 1;
+                }
+                let r = rename(&pk.value, old, new);
+                if r != pk.value {
+                    pk.value = r;
                     n += 1;
                 }
             }

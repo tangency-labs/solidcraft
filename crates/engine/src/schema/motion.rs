@@ -468,11 +468,14 @@ pub struct ContactCollision {
 /// The most keys a motion study takes, and the most points one key takes.
 const MAX_STUDY_KEYS: usize = 1000;
 const MAX_KEY_POINTS: usize = 10_000;
+const MAX_STUDY_CONFIGS: usize = 256;
+const MAX_STUDY_PARAMS: usize = 1024;
 /// A point's step, and a value given as a number, are read only while smaller than this in size.
 const MAX_POINT_MAGNITUDE: f64 = 1e9;
 
 /// Make a motion study, which drives joints along a timeline of steps: each key gives one value of
-/// one joint at some steps, linear in between and held before the first and after the last. With
+/// one joint at some steps, linear in between and held before the first and after the last, with
+/// optional step-keyed configuration switches (`configs`) and parameter overrides (`params`). With
 /// `study`, change that study instead. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -492,6 +495,14 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
+    /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
+    #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "study_configs_schema")]
+    pub configs: Option<Vec<Value>>,
+    /// Step-keyed parameter overrides `[{step, name, value}]`, replacing any the study has.
+    #[serde(default, deserialize_with = "study_params", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "study_params_schema")]
+    pub params: Option<Vec<Value>>,
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its
@@ -705,6 +716,111 @@ fn study_easings_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn parse_timeline_step(v: Option<&Value>, label: &str) -> Result<u32, String> {
+    let Some(s) = v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0 && *x <= 100_000.0 && (*x - x.round()).abs() < 1e-6) else {
+        return Err(format!("{label} `step` must be a whole number from 0 to 100000"));
+    };
+    Ok(s.round() as u32)
+}
+
+/// Parses raw JSON entries of `motion.study`'s `configs`, checking shape, bounds, and types.
+pub(crate) fn parse_study_configs(items: &[Value]) -> Result<Vec<solidcraft_doc::motion::StudyConfigKey>, String> {
+    if items.len() > MAX_STUDY_CONFIGS {
+        return Err("too many configuration keys".into());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err("each entry in `configs` must be `{step, config}`".into());
+        };
+        let step = parse_timeline_step(obj.get("step"), "`configs`")?;
+        let Some(config) = obj.get("config").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
+            return Err("`configs` entry `config` must be a non-empty string up to 128 bytes".into());
+        };
+        out.push(solidcraft_doc::motion::StudyConfigKey { step, config: config.to_string() });
+    }
+    out.sort_by_key(|k| k.step);
+    Ok(out)
+}
+
+/// Parses raw JSON entries of `motion.study`'s `params`, checking shape, bounds, and types.
+pub(crate) fn parse_study_params(items: &[Value]) -> Result<Vec<solidcraft_doc::motion::StudyParamKey>, String> {
+    if items.len() > MAX_STUDY_PARAMS {
+        return Err("too many parameter keys".into());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err("each entry in `params` must be `{step, name, value}`".into());
+        };
+        let step = parse_timeline_step(obj.get("step"), "`params`")?;
+        let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
+            return Err("`params` entry `name` must be a non-empty string up to 128 bytes".into());
+        };
+        let value = match obj.get("value") {
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 4096 => s.trim().to_string(),
+            Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => n.to_string(),
+            _ => return Err("`params` entry `value` must be a finite number or expression string".into()),
+        };
+        out.push(solidcraft_doc::motion::StudyParamKey { step, name: name.to_string(), value });
+    }
+    out.sort_by_key(|k| k.step);
+    Ok(out)
+}
+
+fn study_configs<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Value>>, D::Error> {
+    let Value::Array(items) = Value::deserialize(d)? else {
+        return Err(D::Error::custom(whole("`configs` must be a list")));
+    };
+    if let Err(problem) = parse_study_configs(&items) {
+        return Err(D::Error::custom(whole(problem)));
+    }
+    Ok(Some(items))
+}
+
+fn study_params<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Value>>, D::Error> {
+    let Value::Array(items) = Value::deserialize(d)? else {
+        return Err(D::Error::custom(whole("`params` must be a list")));
+    };
+    if let Err(problem) = parse_study_params(&items) {
+        return Err(D::Error::custom(whole(problem)));
+    }
+    Ok(Some(items))
+}
+
+fn study_configs_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Step-keyed configuration row switches along the study timeline (at most 256).",
+        "type": "array",
+        "maxItems": MAX_STUDY_CONFIGS,
+        "items": {
+            "type": "object",
+            "required": ["step", "config"],
+            "properties": {
+                "step": {"type": "integer", "minimum": 0, "maximum": 100_000},
+                "config": {"type": "string", "minLength": 1, "maxLength": 128}
+            }
+        }
+    })
+}
+
+fn study_params_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Step-keyed parameter overrides along the study timeline (at most 1024).",
+        "type": "array",
+        "maxItems": MAX_STUDY_PARAMS,
+        "items": {
+            "type": "object",
+            "required": ["step", "name", "value"],
+            "properties": {
+                "step": {"type": "integer", "minimum": 0, "maximum": 100_000},
+                "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                "value": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+            }
+        }
+    })
+}
+
 /// What `motion.study` returns: the study made or changed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionStudySaved {
@@ -745,10 +861,31 @@ pub struct MotionStudyInfo {
     pub name: String,
     pub steps: u32,
     pub keys: Vec<MotionStudyKeyInfo>,
+    /// Step-keyed configuration row switches. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<StudyConfigKeyInfo>,
+    /// Step-keyed parameter overrides. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<StudyParamKeyInfo>,
     /// Expressions in this study that could not currently be evaluated. Left out when every
     /// expression evaluates cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+}
+
+/// One step-keyed configuration switch of a motion study.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyConfigKeyInfo {
+    pub step: u32,
+    pub config: String,
+}
+
+/// One step-keyed parameter override of a motion study.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyParamKeyInfo {
+    pub step: u32,
+    pub name: String,
+    pub value: String,
 }
 
 /// One key of a study.

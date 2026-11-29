@@ -7355,6 +7355,12 @@ impl Document {
         }
         used.extend(self.assembly.exprs().into_iter().flat_map(|(_, _, e)| expr::references(e)));
         used.extend(self.assembly.study_curve_exprs().into_iter().flat_map(expr::references).filter(|name| name != "step" && name != "t"));
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                used.push(pk.name.clone());
+                used.extend(expr::references(&pk.value));
+            }
+        }
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }

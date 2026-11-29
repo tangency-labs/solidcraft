@@ -86,7 +86,7 @@ pub(super) fn export_with_budget(
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
     }
     let (palette, transparent) = animation_palette(background.as_ref());
-    let (default, motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
+    let (default, mut motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
         (Some(_), None) => {
             let back = flag("back", false)?;
@@ -192,7 +192,7 @@ pub(super) fn export_with_budget(
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
-                        advance_frame(&mut t1, &motion, k, n, &mut ignored_stop)?;
+                        advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop)?;
                         if sample {
                             let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                             let pic = ctx.render_frame(&t1, &frame_cam)?;
@@ -207,7 +207,7 @@ pub(super) fn export_with_budget(
                 let mut t2 = s.scratch();
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
-                    advance_frame(&mut t2, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t2, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -219,7 +219,7 @@ pub(super) fn export_with_budget(
                 let mut t = s.scratch();
                 t.clear_pending_moves();
                 for k in 0..n {
-                    advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -240,7 +240,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -256,7 +256,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for k in 0..n {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -521,7 +521,7 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 
 fn advance_frame(
     t: &mut Session,
-    motion: &Motion,
+    motion: &mut Motion,
     k: usize,
     n: usize,
     stop: &mut Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)>,

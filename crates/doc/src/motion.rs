@@ -325,6 +325,21 @@ pub fn expressed_study(params: &crate::joints::Params, doc: &crate::Document, st
     Ok(out)
 }
 
+/// A configuration switch keyed on a motion study timeline step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyConfigKey {
+    pub step: u32,
+    pub config: String,
+}
+
+/// A parameter override keyed on a motion study timeline step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyParamKey {
+    pub step: u32,
+    pub name: String,
+    pub value: String,
+}
+
 /// A motion study: a timeline of `steps` steps along which joints follow their keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionStudy {
@@ -332,6 +347,33 @@ pub struct MotionStudy {
     pub name: String,
     pub steps: u32,
     pub keys: Vec<StudyKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<StudyConfigKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<StudyParamKey>,
+}
+
+impl MotionStudy {
+    /// Whether this study keys configuration switches or parameter overrides alongside/instead of joints.
+    pub fn has_model_keys(&self) -> bool {
+        !self.configs.is_empty() || !self.params.is_empty()
+    }
+
+    /// The last configuration key active at `step` (`<= step`), if any.
+    pub fn active_config_at(&self, step: f64) -> Option<&str> {
+        self.configs.iter().rfind(|k| f64::from(k.step) <= step + 1e-9).map(|k| k.config.as_str())
+    }
+
+    /// All parameter overrides active at `step` (`<= step`), last value winning per parameter name.
+    pub fn active_params_at(&self, step: f64) -> Vec<(String, String)> {
+        let mut active = std::collections::BTreeMap::new();
+        for k in &self.params {
+            if f64::from(k.step) <= step + 1e-9 {
+                active.insert(k.name.as_str(), k.value.as_str());
+            }
+        }
+        active.into_iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
 }
 
 /// An exploded view: occurrences moved apart (shown only; the design keeps its placements).
@@ -448,7 +490,7 @@ mod tests {
 
         // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
-        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key] });
+        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key], configs: Vec::new(), params: Vec::new() });
         assert!(doc.rename_param("t", "thick").is_ok());
         assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
         assert!(doc.rename_param("stroke", "travel").is_ok());
@@ -459,5 +501,50 @@ mod tests {
         assert!(doc.rename_param("unused", "t").is_ok());
         assert!(doc.rename_param("t", "step").is_ok());
         assert!(doc.remove_param("travel").is_err(), "study curve still references `travel`");
+    }
+
+    #[test]
+    fn config_and_param_keys_round_trip_resolve_at_steps_and_follow_param_renames() {
+        let legacy = serde_json::json!({"id": 1, "name": "S", "steps": 10, "keys": []});
+        let back: MotionStudy = serde_json::from_value(legacy).unwrap();
+        assert!(back.configs.is_empty());
+        assert!(back.params.is_empty());
+        let saved = serde_json::to_value(&back).unwrap();
+        assert!(saved.get("configs").is_none());
+        assert!(saved.get("params").is_none());
+
+        let study = MotionStudy {
+            id: 2,
+            name: "Modes".into(),
+            steps: 20,
+            keys: Vec::new(),
+            configs: vec![StudyConfigKey { step: 0, config: "Closed".into() }, StudyConfigKey { step: 10, config: "Open".into() }],
+            params: vec![
+                StudyParamKey { step: 0, name: "gap".into(), value: "base * 1".into() },
+                StudyParamKey { step: 5, name: "gap".into(), value: "base * 2".into() },
+                StudyParamKey { step: 15, name: "angle".into(), value: "45 deg".into() },
+            ],
+        };
+        assert_eq!(study.active_config_at(0.0), Some("Closed"));
+        assert_eq!(study.active_config_at(9.5), Some("Closed"));
+        assert_eq!(study.active_config_at(10.0), Some("Open"));
+        assert_eq!(study.active_params_at(0.0), vec![("gap".into(), "base * 1".into())]);
+        assert_eq!(study.active_params_at(10.0), vec![("gap".into(), "base * 2".into())]);
+        assert_eq!(study.active_params_at(20.0), vec![("angle".into(), "45 deg".into()), ("gap".into(), "base * 2".into())]);
+
+        let mut doc = crate::Document::new("test");
+        doc.set_param("base", "10", Some("mm"), None).unwrap();
+        doc.set_param("gap", "10", Some("mm"), None).unwrap();
+        doc.set_param("angle", "10", Some("deg"), None).unwrap();
+        doc.assembly.studies.push(study);
+        assert!(!doc.param_users("base").is_empty());
+        assert!(!doc.param_users("gap").is_empty());
+        assert!(!doc.param_users("angle").is_empty());
+        assert!(doc.remove_param("base").is_err(), "referenced in study.params value");
+        assert!(doc.remove_param("gap").is_err(), "targeted in study.params");
+        assert!(doc.rename_param("base", "root_span").is_ok());
+        assert_eq!(doc.assembly.studies[0].params[0].value, "root_span * 1");
+        assert!(doc.rename_param("gap", "clearance").is_ok());
+        assert_eq!(doc.assembly.studies[0].params[0].name, "clearance");
     }
 }

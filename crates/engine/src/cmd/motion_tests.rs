@@ -2957,3 +2957,107 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
         s.execute("motion.study", &json!({"name": "PlainUnsorted", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 10], [0, 0]]}]}),).is_ok()
     );
 }
+
+#[test]
+fn motion_study_config_and_param_keys_drive_models_export_and_preserve_doc() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Tag"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 10, "height": 10, "corner": [0, 60, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "config.configure", json!({"params": ["stroke", "len"]}));
+    run(&mut s, "config.row", json!({"name": "Compact", "values": {"param:stroke": "12 mm", "param:len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Extended", "values": {"param:stroke": "40 mm", "param:len": "20 mm"}}));
+
+    // Reject bad step, unknown configuration, unknown parameter, and bad expression atomically.
+    for bad_req in [
+        json!({"name": "BadStep", "steps": 10, "configs": [{"step": 11, "config": "Compact"}]}),
+        json!({"name": "BadCfg", "steps": 10, "configs": [{"step": 0, "config": "Missing"}]}),
+        json!({"name": "BadParamStep", "steps": 10, "params": [{"step": 11, "name": "len", "value": "15 mm"}]}),
+        json!({"name": "BadParamName", "steps": 10, "params": [{"step": 0, "name": "nope", "value": "15 mm"}]}),
+        json!({"name": "BadParamExpr", "steps": 10, "params": [{"step": 0, "name": "len", "value": "1 +"}]}),
+    ] {
+        assert!(s.execute("motion.study", &bad_req).is_err(), "{bad_req}");
+    }
+    assert!(s.doc.assembly.studies.is_empty());
+
+    // Combined joint + config + param study (entered out of step order to test sorting).
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Modes",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}],
+            "configs": [{"step": 6, "config": "Extended"}, {"step": 0, "config": "Compact"}],
+            "params": [{"step": 8, "name": "stroke", "value": "55 mm"}, {"step": 3, "name": "len", "value": "30 mm"}]
+        }),
+    );
+
+    // Renaming a configuration row updates study.configs automatically.
+    run(&mut s, "config.row", json!({"name": "Compact", "rename": "Narrow"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["configs"], json!([{"step": 0, "config": "Narrow"}, {"step": 6, "config": "Extended"}]), "{listed}");
+    assert_eq!(
+        listed["studies"][0]["params"],
+        json!([{"step": 3, "name": "len", "value": "30 mm"}, {"step": 8, "name": "stroke", "value": "55 mm"}]),
+        "{listed}"
+    );
+
+    // Step 5: Narrow (stroke = 12, Rail = 6) + len override = 30.
+    run(&mut s, "motion.play", json!({"study": "Modes", "step": 5}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Narrow"));
+    assert_eq!(s.doc.param("len").map(|p| p.expr.as_str()), Some("30 mm"));
+    assert!((b_x(&s) - 16.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Step 10: Extended + stroke override = 55 => Rail = 55 -> b_x = 65.
+    run(&mut s, "motion.play", json!({"study": "Modes", "step": 10}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Extended"));
+    assert_eq!(s.doc.param("stroke").map(|p| p.expr.as_str()), Some("55 mm"));
+    assert!((b_x(&s) - 65.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Export and animation run on a scratch copy without mutating the live document.
+    let before = s.doc.clone();
+    let exported = run(&mut s, "motion.export", json!({"study": "Modes", "samples": 3}));
+    assert_eq!(*s.doc, *before, "motion.export must not mutate live document");
+    let rows = exported["samples"].as_array().unwrap();
+    let x_at = |idx: usize| {
+        rows[idx]["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == "B:1").unwrap()["pose"]["origin"][0].as_f64().unwrap()
+    };
+    assert!((x_at(1) - x_at(0) - 6.0).abs() < 1e-6, "step 5 uses Narrow stroke=12 => dx=6: {} vs {}", x_at(0), x_at(1));
+    assert!((x_at(2) - x_at(0) - 55.0).abs() < 1e-6, "step 10 uses override stroke=55 => dx=55: {} vs {}", x_at(0), x_at(2));
+
+    let dir = out_dir("cfg_anim");
+    let frames = dir.join("frames");
+    super::animation::export_with(
+        &s,
+        &json!({"study": "Modes", "path": frames.to_string_lossy(), "samples": 2, "width": 64, "height": 48}),
+        Some(&cpu),
+    )
+    .unwrap();
+    assert_eq!(*s.doc, *before, "motion.export_animation must not mutate live document");
+    assert_ne!(std::fs::read(frames.join("frame-0001.png")).unwrap(), std::fs::read(frames.join("frame-0002.png")).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Config/param-only study (no joint keys): creates, plays, and exports cleanly.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "ParamOnly",
+            "steps": 10,
+            "keys": [],
+            "configs": [{"step": 0, "config": "Narrow"}, {"step": 10, "config": "Extended"}],
+            "params": [{"step": 5, "name": "len", "value": "45 mm"}]
+        }),
+    );
+    run(&mut s, "motion.play", json!({"study": "ParamOnly", "step": 6}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Narrow"));
+    assert_eq!(s.doc.param("len").map(|p| p.expr.as_str()), Some("45 mm"));
+    run(&mut s, "motion.play", json!({"study": "ParamOnly", "step": 10}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Extended"));
+    let exported_only = run(&mut s, "motion.export", json!({"study": "ParamOnly", "samples": 3}));
+    assert_eq!(exported_only["samples"].as_array().unwrap().len(), 3);
+}
