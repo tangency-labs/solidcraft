@@ -307,6 +307,10 @@ pub fn finish(app: &mut SolveApp) -> bool {
         // The planar tool's curve left the plane: it is the 3D control point spline.
         let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
         let r = app.run("sketch.spline3d.control_point", json!({ "points": q }));
+        // A 3D control point spline is a cubic: the Degree row applies on the plane (#12323).
+        if r.is_ok() && app.tool.as_ref().is_some_and(|t| t.spline_degree != 3) {
+            app.set_status(tr!(app, "ui.spline_degree_3d_cubic"), false);
+        }
         report(app, r);
     }
     // The dedicated 3D tools keep every point as a world point: no on-plane downgrade.

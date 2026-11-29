@@ -1321,21 +1321,33 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
-        } else if kind == Kind::Voids && brep.shells.len() > 1 {
-            // A void's faces face into the cavity, out of the material: it encloses volume of the
-            // opposite sign to the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say
-            // so: some exporters write .F. over a shell already facing into the cavity (#3730),
-            // SolidCraft .T.; read by the flag, such a void added its cavity's volume to the solid's.
+        } else if matches!(kind, Kind::Solid | Kind::Voids) {
+            // The outer shell faces out (encloses positive volume) even where the file writes it
+            // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
+            // into the cavity, out of the material: it encloses volume of the opposite sign to
+            // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
+            // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
+            // .T.; read by the flag, such a void added its cavity's volume to the solid's.
             // Certify each shell's volume sign via the kernel's translation-invariant interval
-            // enclosure instead of world-origin `face_flux` quadrature (#23913).
-            if let Ok(outer_positive) = crate::kernel::shell_volume_positive(&brep, 0) {
-                for shell in 1..brep.shells.len() {
-                    if crate::kernel::shell_volume_positive(&brep, shell).ok() == Some(outer_positive) {
-                        let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
-                        for side in faces {
-                            side.forward = !side.forward;
-                        }
-                        flipped_shells = true;
+            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
+            // sign cannot be certified is left as read, and with it the body where the outer
+            // shell's is not.
+            for shell in 0..brep.shells.len() {
+                let cavity = shell > 0;
+                let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                    if cavity {
+                        continue;
+                    }
+                    break;
+                };
+                if positive == cavity {
+                    let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
+                    for side in faces {
+                        side.forward = !side.forward;
+                    }
+                    flipped_shells = true;
+                    if !cavity {
+                        notes.push("solid turned outward: its shells faced inward".to_string());
                     }
                 }
             }
@@ -1816,8 +1828,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol)
-                        .ok_or_else(|| unsupported(format!("a face that winds {turns:.1} turns about its axis, past the 64 a form takes")))?
+                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                        unsupported(format!(
+                            "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
+                            crate::kernel::form::MAX_WOUND_QUARTERS / 4
+                        ))
+                    })?
                 } else {
                     crate::kernel::form::surface_within(&label, extent, tol).ok_or_else(|| unsupported("a face of more than one turn"))?
                 };
@@ -1982,7 +1998,7 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_within(uv, reach)?.iter().any(|p| *p),
+                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
                 None => false,
             })
         };

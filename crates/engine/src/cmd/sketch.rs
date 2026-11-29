@@ -305,7 +305,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: lines or circles/arcs (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines or circles/arcs], each made equal to the first, in one step", model_operand_doc!())),
+        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step", model_operand_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -4039,8 +4039,39 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
-    let made = constrain(s, p, cmd, |sk| two_curves(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Equal { a, b }))?;
+    let made = constrain(s, p, cmd, |sk| {
+        two_curves(sk, p, cmd)
+            .and_then(|ab| two_different(cmd, ab))
+            .and_then(|ab| equal_kinds(sk, ab, cmd))
+            .map(|(a, b)| ConstraintKind::Equal { a, b })
+    })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
+}
+
+/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
+/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
+/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
+/// was; only a new Equal is refused.
+fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+    #[derive(PartialEq)]
+    enum Size {
+        Length,
+        Radius,
+        HalfAxes,
+    }
+    let size = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
+        Some(CurveKind::Line { .. }) => Some(Size::Length),
+        Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
+        Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        _ => None,
+    };
+    match (size(a), size(b)) {
+        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        _ => {
+            let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+        }
+    }
 }
 
 /// Equal over a list of curves (#4985): each one is made equal to the first, in one edit (one
@@ -4050,7 +4081,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.equal";
     let ids = string_list(cmd, p, "curves")?;
     if !(2..=200).contains(&ids.len()) {
-        return Err(bad(cmd, "`curves` must list 2 to 200 lines or circles/arcs"));
+        return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
     }
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let mut curves: Vec<usize> = Vec::with_capacity(ids.len());
@@ -4064,6 +4095,7 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
+            equal_kinds(sk, (first, c), cmd)?;
             let already =
                 sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
             if !already {
