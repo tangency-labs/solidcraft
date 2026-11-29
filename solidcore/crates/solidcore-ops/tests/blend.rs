@@ -9953,7 +9953,7 @@ fn rib_on_wall_with_rounded_feet() -> (Body, usize) {
 /// fillet's rim on the rib's top starts to widen the top. Up to r = 2.25 the round's rail on the
 /// top (x = 14.5 + r) stays short of that; past it the rail ends on the fillets' rims, and the
 /// round takes off the slivers of the fillets above its surface. Before the fix it failed there
-/// with status 1001 (trim_leaks).
+/// with status 1001 (`trim_leaks`).
 ///
 /// The removed volume is in closed form. The rib's own part is the round's section,
 /// r^2 (1 - pi/4), along the rib's width 1.2. Each fillet's sliver lies over
