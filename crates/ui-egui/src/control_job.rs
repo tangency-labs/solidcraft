@@ -149,6 +149,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.measure",
     "document.inspect",
     "inspect.clearance",
+    "inspect.free_occurrences",
     "inspect.interference",
     "inspect.parameter_variants",
     "inspect.sweep_clearance",

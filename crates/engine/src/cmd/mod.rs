@@ -202,6 +202,7 @@ pub mod frame;
 mod frame_end_cap;
 mod frame_gusset;
 mod frame_rotate_member;
+mod free_occurrences;
 mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
@@ -706,6 +707,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
+    v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());

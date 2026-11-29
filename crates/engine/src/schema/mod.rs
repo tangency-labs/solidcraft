@@ -101,6 +101,7 @@ pub mod file_library;
 pub mod forms_prototype;
 pub mod frame;
 pub mod frame_plate;
+pub mod free_occurrences;
 pub mod gusset;
 pub mod hole_callout;
 pub mod hole_stacks;
