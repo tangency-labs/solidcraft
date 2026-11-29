@@ -201,9 +201,11 @@ star point, or a crease (on a creased cage edge). Each kind gets one row with
 its largest normal angle (G1) and curvature jump (G2), which the kernel measures
 at 33 stations along every seam, its ends included. Seams past 1° or 0.01 1/mm,
 Inspect Continuity's defaults, are counted under their row, as are seams the
-kernel proves to kink past 1° between the stations. Creases are sharp by design
-and are not counted; a sharp cage point (a vertex crease) is not told apart yet,
-so its seams count by their kind.
+kernel proves to kink past 1° between the stations; the gap between the patches
+is not judged here, the fit's tolerance holds it. Creases are sharp by design
+and are not counted. Two cage faces that share a creased and an uncreased edge
+are not told apart by edge, so all their seams are counted by their kind, as
+are the seams of a sharp cage point (a vertex crease).
 
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement

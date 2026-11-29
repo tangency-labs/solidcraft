@@ -4,8 +4,9 @@
 //! The numbers are solidcore's ([`crate::kernel::Body::seam_extremes`]); this module only sorts
 //! the seams. The kinds come from the body's topology and the cage, never from geometry: a star
 //! point is a vertex where other than four seams meet (more than three on an open boundary,
-//! where three is the regular count), and a crease is a seam on a creased cage edge. A sharp cage
-//! point (a vertex crease) is not told apart: its seams keep the kind their vertices give.
+//! where three is the regular count), and a crease is a seam between two cage faces whose shared
+//! cage edges are all creased. A sharp cage point (a vertex crease) is not told apart: its seams
+//! keep the kind their vertices give.
 use super::Definition;
 use crate::{DocError, Result};
 use solidcore_record::brep::Brep;
@@ -23,7 +24,7 @@ pub enum SeamKind {
     BesideStarPoint,
     /// The seam ends at a star point.
     EndingAtStarPoint,
-    /// The seam lies on a creased cage edge, so it is sharp by design and never flagged.
+    /// Between two cage faces whose shared edges are all creased: sharp by design, never flagged.
     Crease,
 }
 
@@ -149,8 +150,11 @@ fn seam_kinds(definition: &Definition, record: &Brep, patch_roots: Option<&[usiz
         .collect())
 }
 
-/// The pairs of cage faces (by their patch-root index, smaller first) that share a creased cage
-/// edge. A hierarchical Form's roots are its layout's faces, as Finish names them.
+/// The pairs of cage faces (by their patch-root index, smaller first) whose shared cage edges
+/// are all creased. A hierarchical Form's roots are its layout's faces, as Finish names them.
+/// Two faces may share more than one edge (Dissolve Edge can leave them so); their seams are not
+/// told apart by edge, so a pair that shares a creased and an uncreased edge is not a crease:
+/// all its seams are judged, and a kink on the uncreased edge is reported, not hidden.
 fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) -> Result<BTreeSet<(usize, usize)>> {
     let key = |a: usize, b: usize| (a.min(b), a.max(b));
     let creases: BTreeSet<(usize, usize)> =
@@ -169,24 +173,23 @@ fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) ->
             }
         }
     }
-    // Each creased edge of the faces to the faces that hold it.
+    // Each edge of the faces to the faces that hold it.
     let mut holders: std::collections::BTreeMap<(usize, usize), Vec<usize>> = std::collections::BTreeMap::new();
     for (index, face) in cage_faces.iter().enumerate() {
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
-            if creased.contains(&key(a, b)) {
-                holders.entry(key(a, b)).or_default().push(index);
-            }
+            holders.entry(key(a, b)).or_default().push(index);
         }
     }
-    let mut pairs = BTreeSet::new();
-    for faces in holders.values() {
+    let (mut pairs, mut smooth) = (BTreeSet::new(), BTreeSet::new());
+    for (edge, faces) in &holders {
+        let into = if creased.contains(edge) { &mut pairs } else { &mut smooth };
         for (i, &a) in faces.iter().enumerate() {
             for &b in faces.iter().skip(i + 1) {
-                pairs.insert(key(a, b));
+                into.insert(key(a, b));
             }
         }
     }
-    Ok(pairs)
+    Ok(pairs.difference(&smooth).copied().collect())
 }
 
 #[cfg(test)]

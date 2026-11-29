@@ -479,7 +479,7 @@ pub enum SeamKind {
     BesideStarPoint,
     /// The seam ends at a star point.
     EndingAtStarPoint,
-    /// The seam lies on a creased cage edge: sharp by design, never flagged.
+    /// Between two cage faces whose shared edges are all creased: sharp by design, never flagged.
     Crease,
 }
 /// One kind of seam: how many there are and how smoothly the patches meet across them.

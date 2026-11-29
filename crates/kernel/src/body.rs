@@ -735,7 +735,8 @@ pub(crate) fn seam_extreme(seam: &solidcore_ops::continuity::SeamReport, toleran
         edge: seam.edge,
         normal_angle_deg: angle.normal_angle_deg,
         curvature_jump_per_mm: jump.curvature_jump_per_mm,
-        smooth_at_stations: seam.order_at_stations.is_some_and(|order| order >= 2) && tolerances.angle_rad.is_finite(),
+        // a value that is not a number fails, as it fails solidcore's order
+        smooth_at_stations: angle.normal_angle_rad <= tolerances.angle_rad && jump.curvature_jump_per_mm <= tolerances.curvature_per_mm,
         kink_proved: seam.g1_all_along == solidcore_ops::continuity::G1AllAlong::NotTangent,
     })
 }
