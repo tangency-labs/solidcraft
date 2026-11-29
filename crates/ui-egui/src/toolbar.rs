@@ -256,11 +256,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let (undo_keys, redo_keys): (Vec<&str>, Vec<&str>) =
                 (undo_keys.iter().map(String::as_str).collect(), redo_keys.iter().map(String::as_str).collect());
             let (save_tip, undo_tip, redo_tip) = (tip("ui.save", &["Ctrl+S"]), tip("ui.undo", &undo_keys), tip("ui.redo", &redo_keys));
-            let prefs_tip = if cfg!(target_os = "macos") {
-                format!("{} (Cmd+,)", tr!(app, "ui.preferences"))
-            } else {
-                format!("{} (Ctrl+,)", tr!(app, "ui.preferences"))
-            };
+            let prefs_tip = format!("{} ({})", tr!(app, "ui.preferences"), crate::ui_kit::chord_label("Ctrl+,"));
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
@@ -724,10 +720,13 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     };
     // Insert, Save and Export act on the design, which Home hides.
     let shown = design_shown(app);
-    let mut rows = vec![row("new", tr!(app, "ui.new_design"), "Ctrl+N", "new", true)];
+    // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
+    let (new_key, open_key, save_key) =
+        (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
+    let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
-    rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), "Ctrl+O", "open", true));
+    rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
         .recent
@@ -746,8 +745,8 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
     }
     rows.push(Item::sep());
-    rows.push(row("save", tr!(app, "ui.save"), "Ctrl+S", "save", shown));
-    let key = |id: &str| crate::keymap::effective(app, id).unwrap_or_default();
+    rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
+    let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
     if app.services.download_design.is_some() {
@@ -3890,6 +3889,19 @@ mod header_report_tests {
         h.frames(3);
         assert!(!h.ctx.data(|data| data.get_temp::<bool>(egui::Id::unique("sc_file_menu"))).unwrap_or(false));
         assert!(h.widget("CAD & 2D").is_none(), "the entire cascade closes after dispatch");
+    }
+
+    #[test]
+    fn file_menu_rows_name_their_keys_as_the_platform_names_them() {
+        // The File menu rows spell their keys the way every other menu does — Cmd on macOS,
+        // Ctrl elsewhere — through the shared chord label, not a literal.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S")];
+        for (id, chord) in want {
+            let row = file_rows(&h.app).into_iter().find(|item| item.id == id).expect("the File menu has the row");
+            assert_eq!(row.shortcut, crate::ui_kit::chord_label(chord), "the {id} row names its key for the platform");
+        }
     }
 
     #[test]
