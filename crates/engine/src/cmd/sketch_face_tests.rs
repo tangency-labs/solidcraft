@@ -1005,33 +1005,34 @@ fn top_of_a_block_with_a_modeled_thread_and_rounded_corners_keeps_its_attachment
 
 #[test]
 fn the_square_end_of_a_modeled_threads_groove_takes_a_sketch_that_follows_the_thread_length() {
-    // A thread shorter than its shaft stops inside the face: its groove ends in a small flat face.
-    // That face is the groove's own end, which the groove's history names exactly (#6578).
+    // A thread shorter than its shaft stops inside the face: its groove ends in a small flat face,
+    // the groove's own end, which the groove's history names exactly (#6578).
+    let groove_end = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let body = world.body("Shaft").unwrap();
+        body.body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some() && face.centroid.z > 1. && face.centroid.z < 29.).unwrap()
+    };
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":4,"height":30,"body_name":"Shaft"}));
     run(&mut s, "solid.thread", json!({"face":[4,0,15],"designation":"M8","length":12,"from":[4,0,30],"modeled":true,"name":"Thread"}));
-    let pick = {
-        let world = s.world_state().unwrap();
-        let body = world.body("Shaft").unwrap();
-        let face = body
-            .body
-            .faces(0.01)
-            .unwrap()
-            .into_iter()
-            .find(|face| face.plane_normal.is_some() && face.centroid.z > 1. && face.centroid.z < 29.)
-            .unwrap();
-        json!({"body":"Shaft","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
-    };
+    let face = groove_end(&s);
+    assert!((face.centroid.z - 18.).abs() < 0.1, "{:?}", face.centroid);
+    let pick = json!({"body":"Shaft","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]});
     let id = run(&mut s, "sketch.create", json!({"name":"GrooveEnd","plane":pick,"project_edges":false}))["sketch"].as_u64().unwrap();
     let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
     let anchor = super::anchor(plane).expect("a durable attachment");
-    assert_eq!(anchor.target.name, "F2:end");
-    assert!((s.model.state().sketch(id).unwrap().plane.origin.z - 18.).abs() < 1e-6);
+    // One of the sweep's caps, whichever end the screw sweep starts from.
+    assert!(matches!(anchor.target.name.as_str(), "F2:start" | "F2:end"), "{}", anchor.target.name);
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    assert!((face.centroid - plane.origin).dot(plane.normal()).abs() < 1e-6, "{plane:?} {:?}", face.centroid);
+    // A shorter thread moves the groove's end up the shaft and round it: the sketch goes with it.
     let length = s.doc.find_feature("Thread").unwrap().param_names[0].clone();
     run(&mut s, "parameters.change", json!({"name":length,"expression":"10 mm"}));
     assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+    let face = groove_end(&s);
+    assert!((face.centroid.z - 20.).abs() < 0.1, "{:?}", face.centroid);
     let plane = s.model.state().sketch(id).unwrap().plane;
-    assert!((plane.origin.z - 20.).abs() < 1e-6 && plane.normal().z.abs() > 1. - 1e-9, "{plane:?}");
+    assert!((face.centroid - plane.origin).dot(plane.normal()).abs() < 1e-6, "{plane:?} {:?}", face.centroid);
 }
 
 #[test]
