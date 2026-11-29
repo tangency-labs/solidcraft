@@ -15,6 +15,104 @@ use solidcore_record::brep::{Brep, Loop, Surface};
 use crate::error::{Error, Result};
 use crate::session::{run, Answer};
 
+/// Whether the natural orientations of two qualified coplanar supports oppose.
+pub fn opposed(
+    face: &solidcore_record::brep::Face,
+    support: &solidcore_record::brep::Face,
+) -> Result<bool> {
+    let evaluator = |surface: &Surface| {
+        let surface = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+        solidcore::eval::SurfaceEval::new(&surface).map_err(|_| Error::Argument)
+    };
+    let a = evaluator(&face.surface)?;
+    let b = evaluator(&support.surface)?;
+    a.opposed_to(face.domain, &b, support.domain)
+        .ok_or(Error::Argument)
+}
+
+/// Give a planar tensor face an analytic support, projecting its existing
+/// boundary curves without changing their intervals or weights.
+pub fn planar_tensor(
+    face: &mut solidcore_record::brep::Face,
+    edges: &[solidcore_record::brep::Edge],
+) -> Result<bool> {
+    use solidcore::eval::planar_tensor::PlanarTensor;
+    let surface = solidcore_convert::surface(&face.surface).map_err(|_| Error::Argument)?;
+    let evaluator = solidcore::eval::SurfaceEval::new(&surface).map_err(|_| Error::Argument)?;
+    let Some(plane) = PlanarTensor::of(&evaluator, face.domain) else {
+        return Ok(false);
+    };
+    let mut loops = face.loops.clone();
+    let mut curves = Vec::new();
+    for boundary in &mut loops {
+        let Loop::Edges { edges: uses } = boundary else {
+            return Err(Error::Argument);
+        };
+        for edge_use in uses {
+            let edge = edges.get(edge_use.edge as usize).ok_or(Error::Argument)?;
+            let curve = solidcore_convert::curve(&edge.curve).map_err(|_| Error::Argument)?;
+            let pcurve = plane.parameter_curve(curve).ok_or(Error::Argument)?;
+            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone());
+            curves.push(pcurve);
+        }
+    }
+    let domain = PlanarTensor::parameter_box(curves.iter()).ok_or(Error::Argument)?;
+    let xyz = |p: solidcore::Vec3| [p.x, p.y, p.z];
+    face.nurbs = None;
+    face.surface = Surface::Plane {
+        origin: xyz(plane.origin),
+        u_axis: xyz(plane.u),
+        v_axis: xyz(plane.v),
+    };
+    face.domain = domain;
+    face.loops = loops;
+    Ok(true)
+}
+
+/// Exact spline evaluator and parameter map for a native surface record.
+pub fn eval_surface(
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+) -> Result<(
+    solidcore::eval::plan::EvalSurface,
+    solidcore::eval::surface_plan::Params,
+)> {
+    let surface = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+    solidcore::eval::surface_plan::eval_surface(&surface, domain).map_err(|error| match error {
+        solidcore::eval::EvalError::Unsupported(_) => {
+            Error::Unsupported("the face has no supported exact evaluator")
+        }
+        other => Error::Record(other.to_string()),
+    })
+}
+
+/// Resolve a point on a qualified chart, retaining the unwrapped branch near a hint.
+pub fn chart_parameters(
+    surface: &solidcore::eval::plan::EvalSurface,
+    point: solidcore_record::Vec3,
+    near: Option<[f64; 2]>,
+    tolerance: f64,
+) -> Option<[f64; 2]> {
+    solidcore::eval::plan::uv::qualified_parameters(
+        surface,
+        solidcore_convert::vec3(point),
+        near,
+        tolerance,
+    )
+}
+
+/// Verify that one outer trim follows all sides of the chart rectangle.
+pub fn rectangular_trim(face: &solidcore_record::brep::Face, span: [[f64; 2]; 2]) -> bool {
+    let [Loop::Edges { edges }] = face.loops.as_slice() else {
+        return false;
+    };
+    let curves: Vec<_> = edges
+        .iter()
+        .map(|edge| solidcore_convert::curve2(&edge.pcurve))
+        .collect();
+    solidcore::eval::planar_tensor::rectangular_trim(&curves, span)
+}
+
 /// What a face's exact surface is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Exact {
@@ -87,7 +185,9 @@ impl FaceSurface {
                 None,
                 Some(solidcore_convert::blend::blend(definition)),
             ),
-            (Surface::Blend { .. }, None) => return Err(Error::Argument),
+            (Surface::Blend { .. } | Surface::Sweep { .. }, None) => return Err(Error::Argument),
+            // A sweep is built on its net (its definition is not yet given back).
+            (Surface::Sweep { .. }, Some(net)) => (conv(net)?, None, None),
             (label, form) => (conv(label)?, form.as_ref().map(conv).transpose()?, None),
         };
         let mut boundary = Vec::new();
@@ -107,7 +207,10 @@ impl FaceSurface {
         let domain = f.domain;
         let labelled = !matches!(
             f.surface,
-            Surface::Spline { .. } | Surface::RationalSpline { .. } | Surface::Blend { .. }
+            Surface::Spline { .. }
+                | Surface::RationalSpline { .. }
+                | Surface::Blend { .. }
+                | Surface::Sweep { .. }
         );
         let surface_label = f.surface.clone();
         run("face_surface::of", move |k: &mut Kernel| {
@@ -197,4 +300,127 @@ impl FaceSurface {
             })
         })
     }
+}
+
+/// An analytic surface by its parameters, for [`same_surface`] (the kernel's
+/// `query::same_surface::Analytic`). Directions need not be unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Analytic {
+    /// The plane through `point` with normal `normal` (either way round).
+    Plane {
+        /// A point of the plane.
+        point: [f64; 3],
+        /// Its normal.
+        normal: [f64; 3],
+    },
+    /// The cylinder of radius `radius` about the line through `origin` along `axis`.
+    Cylinder {
+        /// A point of the axis.
+        origin: [f64; 3],
+        /// The axis's direction (either way round).
+        axis: [f64; 3],
+        /// The radius.
+        radius: f64,
+    },
+    /// The cone with apex `apex`, axis `axis` pointing into the cone, and half-angle
+    /// `half_angle` (radians).
+    Cone {
+        /// The apex.
+        apex: [f64; 3],
+        /// The axis, pointing into the cone.
+        axis: [f64; 3],
+        /// The half-angle, in radians.
+        half_angle: f64,
+    },
+    /// The sphere of radius `radius` about `centre`.
+    Sphere {
+        /// The centre.
+        centre: [f64; 3],
+        /// The radius.
+        radius: f64,
+    },
+    /// The torus about the line through `centre` along `axis`: its ring (major) and tube
+    /// (minor) radii.
+    Torus {
+        /// The centre of the ring.
+        centre: [f64; 3],
+        /// The axis (either way round).
+        axis: [f64; 3],
+        /// The ring's radius.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+    },
+}
+
+impl Analytic {
+    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+        use solidcore::query::same_surface::Analytic as K;
+        let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
+        match self {
+            Self::Plane { point, normal } => K::Plane {
+                point: v(point),
+                normal: v(normal),
+            },
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => K::Cylinder {
+                origin: v(origin),
+                axis: v(axis),
+                radius,
+            },
+            Self::Cone {
+                apex,
+                axis,
+                half_angle,
+            } => K::Cone {
+                apex: v(apex),
+                axis: v(axis),
+                half_angle,
+            },
+            Self::Sphere { centre, radius } => K::Sphere {
+                centre: v(centre),
+                radius,
+            },
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => K::Torus {
+                centre: v(centre),
+                axis: v(axis),
+                major,
+                minor,
+            },
+        }
+    }
+}
+
+/// Whether `a` and `b` are one surface within `tol` inside the box from `min` to `max`
+/// (`solidcore::query::same_surface::same_surface`): cones (a cylinder is one of half-angle
+/// 0), spheres and tori by the definitions the boolean compares them by, planes when every point
+/// of either inside the box surely lies within `tol` of the other; surfaces of two kinds never.
+/// The test whether two faces anywhere on two bodies lie on one surface, with the bodies' box.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a `tol` that is negative or not finite, a box that is empty, not
+/// finite or of no extent, a number that is not finite, a direction of zero length, or a cone's
+/// half-angle of a right angle or more.
+pub fn same_surface(
+    a: Analytic,
+    b: Analytic,
+    tol: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> Result<bool> {
+    let region = solidcore::geom::extent3d::Extent3d::from_bounds(
+        min[0], min[1], min[2], max[0], max[1], max[2],
+    );
+    solidcore::query::same_surface::same_surface(&a.kernel(), &b.kernel(), tol, &region)
+        .map_err(crate::error::status)
 }
