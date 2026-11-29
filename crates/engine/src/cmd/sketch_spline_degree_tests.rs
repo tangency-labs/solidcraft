@@ -31,7 +31,7 @@ fn sketch(s: &Session) -> Sketch {
 /// The degree and closed flag of the sketch's only spline, and how many exact pieces it has.
 fn spline_of(sk: &Sketch) -> (u8, bool, usize) {
     let ci = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Spline { .. })).unwrap();
-    let CurveKind::Spline { degree, control, periodic, .. } = &sk.curves[ci].kind else { unreachable!() };
+    let CurveKind::Spline { degree, control, periodic, .. } = &sk.curves[ci].kind else { panic!() };
     assert!(*control);
     (*degree, *periodic, sk.exact_pieces(ci).len())
 }
