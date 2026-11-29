@@ -794,7 +794,7 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     let saved = s.doc.to_json();
     let v = volume(&mut s);
     let e = s.execute("solid.emboss", &json!({"sketch": "Marks", "profiles": "all", "depth": 1, "face": [20, 20, 20]})).unwrap_err().to_string();
-    assert!(e.contains("not fitting the selected target face") && e.contains("profile 2 of 2 lies off it"), "{e}");
+    assert!(e.contains("profile 2 of 2 lies off the target face: move it over the face"), "{e}");
     assert_eq!(s.doc.to_json(), saved);
     assert_eq!(volume(&mut s), v);
 }
@@ -958,6 +958,80 @@ fn emboss_on_a_picked_round_with_the_profile_on_the_flat_top_beside_it_takes_the
 }
 
 #[test]
+fn emboss_stopped_at_the_edge_of_a_picked_round_trims_at_that_round_not_the_top_beside_it() {
+    // #21423: a pick on a tangent ring stands for the ring (#22845), and the Emboss takes the face
+    // the profile lies on. Stop at face edge trims at the edge of the face picked, so the pick
+    // must stay where it was put: here the round, which nothing of the profile lies over along
+    // the sketch's normal. It is refused by name and the design is left as it was, rather than
+    // trimmed at the flat top the user did not pick.
+    let round = [0.0, 18.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0, 8.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0];
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 20, 10], [0, -20, 10], [30, 0, 10], [-30, 0, 10]], "radius": 2}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -15], "p1": [10, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json();
+    let before = volume(&mut s);
+    let stopped = json!({"sketch": "Label", "depth": 1, "face": round, "direction": "normal_to_face", "stop_at_edge": true});
+    let e = s.execute("solid.emboss", &stopped).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("the middle of the profiles is not over the target face"), "{e}");
+    assert_eq!(s.doc.to_json(), saved);
+    // Without the stop the pick still stands for the ring: the 20 x 30 mm profile is raised 1 mm
+    // from the top it lies on.
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1, "face": round, "direction": "normal_to_face"}));
+    assert!(rel(volume(&mut s) - before, 600.0) < 1e-6, "{}", volume(&mut s) - before);
+}
+
+#[test]
+fn emboss_stopped_at_the_edge_of_a_picked_round_raises_only_the_part_of_a_profile_on_that_round() {
+    // #21423: a profile running from the flat top over its edge onto the round, with the round
+    // picked and Stop at face edge on, is wrapped from the sketch (which touches the round along
+    // the edge at y = 18) and trimmed at the round's edges: only the 1.5 mm of it past y = 18 is
+    // raised, round the round. On a round of radius 2 that is 0.75 rad of the ring from radius 2
+    // to 3, 10 mm long: 0.5 · 0.75 · (3² − 2²) · 10 = 18.75 mm³. The 3 mm on the top is not raised.
+    let round = [0.0, 18.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0, 8.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0];
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 20, 10], [0, -20, 10], [30, 0, 10], [-30, 0, 10]], "radius": 2}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, 15], "p1": [5, 19.5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let done = s.execute("solid.emboss", &json!({"sketch": "Label", "depth": 1, "face": round, "stop_at_edge": true, "name": "E"}));
+    assert!(done.is_ok(), "{:?}", done.err().map(|e| e.to_string()));
+    assert_eq!(measure(&mut s)["body_count"], 1);
+    // The saved face is the round picked, not the top beside it.
+    let at = saved_emboss_face(&s, "E");
+    assert!((((at.y - 18.0).powi(2) + (at.z - 8.0).powi(2)).sqrt() - 2.0).abs() < 1e-9 && at.y > 18.0 + 1e-6, "saved {at:?}");
+    let state = s.model.state();
+    let body = &state.body("Plate").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    drop(state);
+    let added = volume(&mut s) - before;
+    assert!(rel(added, 18.75) < 1e-6, "{added}");
+}
+
+#[test]
+fn emboss_more_faces_refuse_the_top_a_round_pick_was_moved_to() {
+    // #21423: a pick on a round of a tangent ring is moved to the top the profile lies on
+    // (#22845). Naming that top again in `faces` names one face twice, and is refused as for any
+    // face picked twice.
+    let round = [0.0, 18.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0, 8.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0];
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 20, 10], [0, -20, 10], [30, 0, 10], [-30, 0, 10]], "radius": 2}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -15], "p1": [10, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json();
+    let e =
+        s.execute("solid.emboss", &json!({"sketch": "Label", "depth": 1, "face": round, "faces": [[0, 0, 10]]})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("[0, 0, 10] is on a face already picked"), "{e}");
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+#[test]
 fn emboss_with_no_face_on_a_tangent_plane_beside_a_drilled_wall_is_refused_not_raised_flat() {
     // #21195: a wall the wrap cannot take (a hole through it, so not two arcs and two lines) is
     // still the wall the sketch touches. With no flat face under the profile, the emboss is
@@ -1013,6 +1087,39 @@ fn block_logo(p0: [f64; 2], p1: [f64; 2]) -> Session {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
     run(&mut s, "sketch.finish", json!({}));
     s
+}
+
+/// #21423: several target faces: each profile goes on the face it lies over along the sketch's
+/// normal, the picks are named and found again on replay, and a pick off the body is refused.
+#[test]
+fn emboss_onto_several_faces_puts_each_profile_on_the_face_under_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    let lean = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, -3, 12], "x_dir": [1, 0, 0], "y_dir": [0, lean, lean]}, "name": "Lean"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 4], "p1": [1, 6]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -6], "p1": [1, -4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let error = s
+        .execute("solid.emboss", &json!({"sketch": "Lean", "depth": 1, "face": [20, 15, 10], "faces": [[20, 0, 50]], "direction": "normal_to_face"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("lies on no face of the target body"), "{error}");
+    run(
+        &mut s,
+        "solid.emboss",
+        json!({"sketch": "Lean", "depth": 1, "face": [20, 15, 10], "faces": [[20, 0, 5]], "direction": "normal_to_face", "name": "Two Faces"}),
+    );
+    // Each 2 x 2 square laid flat on its face and raised 1.
+    assert!(rel(volume(&mut s), before + 8.) < 1e-9, "{}", volume(&mut s) - before);
+    let feature = s.doc.find_feature("Two Faces").unwrap();
+    assert_eq!(feature.face_names.len(), 2, "{:?}", feature.face_names);
+    assert!(matches!(&feature.kind, solidcraft_doc::FeatureKind::Emboss { more_faces, .. } if more_faces.len() == 1));
+    let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    loaded.refresh();
+    assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);
+    assert!(rel(volume(&mut loaded), before + 8.) < 1e-9, "{}", volume(&mut loaded) - before);
 }
 
 /// #20386: an Emboss places its profiles itself, by a shift along the sketch's x and y, on a
@@ -1242,6 +1349,49 @@ fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
         }
         assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{mode}: {volumes:?}");
     }
+}
+
+/// #21423: Normal to face wraps a sketch drawn off the wall, a width becoming the same arc; Stop
+/// at face edge trims a profile running past the wall's end. Each is saved only when set and
+/// replays, and both need a face.
+#[test]
+fn emboss_normal_to_face_and_the_stop_at_the_edge_build_save_and_replay() {
+    let mut s = cylinder_badge();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,30,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"Far Badge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-7.5,5],"p1":[7.5,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"Tall Badge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-2,15],"p1":[2,25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = exact_cylinder_volume(&s);
+    for (params, need) in [
+        (json!({"sketch":"Far Badge","depth":1,"direction":"normal_to_face","targets":["Sleeve"]}), "Normal to face needs a target face"),
+        (json!({"sketch":"Far Badge","depth":1,"stop_at_edge":true,"targets":["Sleeve"]}), "Stop at face edge needs a target face"),
+    ] {
+        let error = s.execute("solid.emboss", &params).unwrap_err().to_string();
+        assert!(error.contains(need) && error.contains("pick a target face"), "{error}");
+        assert!(!error.contains("give"), "{error}");
+    }
+    run(
+        &mut s,
+        "solid.emboss",
+        json!({"sketch":"Far Badge","face":[0,10,7.5],"depth":1,"direction":"normal_to_face","targets":["Sleeve"],"name":"Wrapped"}),
+    );
+    // 15 of arc is 1.5 rad of the ring from radius 10 to 11, 5 tall; the tall badge keeps the 5
+    // of its 10 on the wall, 0.4 rad wide.
+    let wrapped = 0.5 * 1.5 * 21. * 5.;
+    assert!((exact_cylinder_volume(&s) - before - wrapped).abs() < 0.05, "{}", exact_cylinder_volume(&s) - before);
+    run(&mut s, "solid.emboss", json!({"sketch":"Tall Badge","face":[10,0,3],"depth":1,"stop_at_edge":true,"targets":["Sleeve"],"name":"Stopped"}));
+    let stopped = 0.5 * 0.4 * 21. * 5.;
+    assert!((exact_cylinder_volume(&s) - before - wrapped - stopped).abs() < 0.05, "{}", exact_cylinder_volume(&s) - before);
+    let kind = |s: &Session, name: &str| serde_json::to_string(&s.doc.find_feature(name).unwrap().kind).unwrap();
+    let (w, t) = (kind(&s, "Wrapped"), kind(&s, "Stopped"));
+    assert!(w.contains("\"direction\":\"normal_to_face\"") && !w.contains("stop_at_edge"), "{w}");
+    assert!(t.contains("\"stop_at_edge\":true") && !t.contains("direction"), "{t}");
+    let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    loaded.refresh();
+    assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);
+    assert!((exact_cylinder_volume(&loaded) - exact_cylinder_volume(&s)).abs() < 1e-6);
 }
 
 /// #20386: on a wrap the offset along the sketch's x slides the profile round the wall by that
@@ -5757,4 +5907,43 @@ fn emboss_and_deboss_wrap_onto_a_cylinder_with_a_flat_a_step_or_a_stepped_bore()
     run(&mut bore, "solid.extrude", json!({"distance": 6, "direction": "negative", "operation": "cut"}));
     badge_sketch(&mut bore, "Badge", &[([-2.0, 5.0], [2.0, 10.0])]);
     check_wrapped_badge(bore, 20.0);
+}
+
+/// erlis's cases on #21423: a word wrapped round an r20 drum with its 14 regions listed by index,
+/// and a `D`'s outline and counter on a round end, picked and not.
+#[test]
+fn emboss_regions_by_index_that_touch_wrap_round_a_drum() {
+    let drum = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"radius":20,"height":20,"base":[0,0,0],"name":"drum","body_name":"b"}));
+        run(s, "sketch.create", json!({"plane":{"origin":[0,-20,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"label"}));
+        run(s, "sketch.text", json!({"text":"SolidCraft","at":[-15,7.5],"height":5}));
+        run(s, "sketch.finish", json!({}));
+        json!({"sketch":"label","depth":"0.6 mm","targets":["b"],"face":[0,-20,10],"profiles":(0..14).collect::<Vec<_>>()})
+    };
+    let ends = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":20,"width":30,"height":12,"center":[0,0,6],"name":"core","body_name":"b"}));
+        run(s, "solid.cylinder", json!({"radius":10,"height":12,"base":[0,-15,0],"operation":"join","targets":["b"]}));
+        run(s, "solid.cylinder", json!({"radius":10,"height":12,"base":[0,15,0],"operation":"join","targets":["b"]}));
+        run(s, "sketch.create", json!({"plane":{"origin":[0,25,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"back label"}));
+        run(s, "sketch.text", json!({"text":"D","at":[-4,4],"height":5}));
+        run(s, "sketch.finish", json!({}));
+        json!({"sketch":"back label","depth":"0.2 mm","targets":["b"],"face":[0,25,6],"profiles":[0,1]})
+    };
+    let mut failed = Vec::new();
+    for (name, setup, drop_face) in
+        [("drum", &drum as &dyn Fn(&mut Session) -> Value, false), ("D on the round", &ends, false), ("D, no face", &ends, true)]
+    {
+        let mut s = Session::default();
+        let mut p = setup(&mut s);
+        if drop_face {
+            p.as_object_mut().unwrap().remove("face");
+        }
+        let before = volume(&mut s);
+        match s.execute("solid.emboss", &p) {
+            Ok(_) if volume(&mut s) > before => {}
+            Ok(_) => failed.push(format!("{name}: no volume added")),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }

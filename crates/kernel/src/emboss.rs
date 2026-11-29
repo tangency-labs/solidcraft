@@ -16,8 +16,12 @@
 //! face tangent to it there, as one developable strip ([`chain`], #5358): the plane's part is
 //! laid flat, exactly.
 mod chain;
+mod direction;
 mod flat;
 mod strip;
+
+pub use direction::{EmbossDirection, emboss_on_face, emboss_on_faces};
+pub use solidcore_ops::emboss_direction::EmbossRefusal;
 
 use crate::assemble::{AFace, AUse, Assembly};
 use crate::body::Body;
@@ -34,8 +38,30 @@ use solidcraft_geom::prelude::*;
 fn fail(s: &str) -> KernelError {
     KernelError::Invalid(format!("cylinder emboss: {s}"))
 }
-/// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
-const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
+/// Why an emboss onto a picked face is refused when profiles (numbered from 1, of `of`) run past
+/// its edge (`past`) or lie wholly off it, and the way out.
+fn off_face(past: &[usize], off: &[usize], of: usize) -> String {
+    let named = |list: &[usize], one: &str, many: &str| {
+        let names: Vec<String> = list.iter().map(ToString::to_string).collect();
+        match names.split_last() {
+            Some((last, [])) => format!("profile {last} of {of} {one}"),
+            Some((last, rest)) => format!("profiles {} and {last} of {of} {many}", rest.join(", ")),
+            None => String::new(),
+        }
+    };
+    let mut parts = Vec::new();
+    if !past.is_empty() {
+        parts.push(format!(
+            "{} the edge of the target face: turn on Stop at face edge, or choose Normal to face",
+            named(past, "runs past", "run past")
+        ));
+    }
+    if !off.is_empty() {
+        let it = if off.len() > 1 { "them" } else { "it" };
+        parts.push(format!("{} the target face: move {it} over the face, or pick the face {it} lies over", named(off, "lies off", "lie off")));
+    }
+    parts.join("; ")
+}
 /// A refusal of an emboss onto a picked face.
 fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("emboss: {s}"))
@@ -156,6 +182,34 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
+/// Where each region's inner point lies on `plane`: where a dialog looks for the face a sketch's
+/// profiles lie on (#21423).
+pub fn emboss_inner_points(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
+    regions
+        .iter()
+        .map(|r| {
+            let p = r.interior_point();
+            plane.origin + plane.x * p.x + plane.y * p.y
+        })
+        .collect()
+}
+
+/// Whether two points are one, within the kernel's point tolerance.
+pub fn same_point(a: Vec3, b: Vec3) -> bool {
+    (a - b).len() <= 1e-9 * (1.0 + a.len())
+}
+
+/// Whether `regions` on `plane` lie wholly on the planar face `face` of `body` (picked at `at`),
+/// with the face parallel to the sketch's plane: the projected emboss's own fit test, none past
+/// the edge. It doesn't check the distance between them; the caller picks the face the sketch's
+/// points lie on.
+pub fn emboss_fits_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2]) -> bool {
+    let Some(on) = body.planar_face(face) else { return false };
+    let (n, m) = (on.normal(), plane.normal());
+    let parallel = (n - m).len().min((n + m).len()) < 1e-6;
+    parallel && emboss_project_face(body, face, at, plane, regions, 0.1).is_ok()
+}
+
 /// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
 /// point on it. Each region is cut out of a slab between offsets of the face, so the raised or
 /// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
@@ -250,7 +304,7 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
                         && along.is_none_or(|(zl, zh)| (zl - eps..=zh + eps).contains(&height))
                 })
             };
-            for reg in regions {
+            for (i, reg) in regions.iter().enumerate() {
                 let c = reg.centroid();
                 let (theta, height) = laid(c);
                 // The whole region must lie on the wall, not just its centre: the corners of its
@@ -262,8 +316,11 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
                     .iter()
                     .fold((c, c), |(l, h), p| (Vec2::new(l.x.min(p.x), l.y.min(p.y)), Vec2::new(h.x.max(p.x), h.y.max(p.y))));
                 let corners = [lo2, Vec2::new(hi2.x, lo2.y), hi2, Vec2::new(lo2.x, hi2.y)];
-                if !on_wall((theta, height)) || !corners.into_iter().all(|p| on_wall(laid(p))) {
-                    return Err(refuse(NOT_FITTING));
+                if !on_wall((theta, height)) {
+                    return Err(refuse(&off_face(&[], &[i + 1], regions.len())));
+                }
+                if !corners.into_iter().all(|p| on_wall(laid(p))) {
+                    return Err(refuse(&off_face(&[i + 1], &[], regions.len())));
                 }
                 let radial = radial0 * theta.cos() + tangent0 * theta.sin();
                 let tangent = tangent0 * theta.cos() - radial0 * theta.sin();
@@ -285,10 +342,10 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
         };
         // Every region must reach the face: one that misses it would leave its letter out.
         let mut pieces = Vec::new();
-        let mut missed = Vec::new();
+        let (mut past, mut off) = (Vec::new(), Vec::new());
         for (i, prism) in prisms.iter().enumerate() {
             let Some(mut piece) = crate::boolean(prism, &slab, crate::BoolOp::Intersect)? else {
-                missed.push((i + 1).to_string());
+                off.push(i + 1);
                 continue;
             };
             if let Some((start, end)) = prism_heights {
@@ -303,7 +360,7 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
                         Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => piece = patch,
                         _ => {
                             whole_slab_fits?;
-                            missed.push((i + 1).to_string());
+                            past.push(i + 1);
                             continue;
                         }
                     }
@@ -311,13 +368,8 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
             }
             pieces.push(piece);
         }
-        if !missed.is_empty() {
-            let which = match missed.split_last() {
-                Some((last, [])) => format!("profile {last} of {} lies", prisms.len()),
-                Some((last, rest)) => format!("profiles {} and {last} of {} lie", rest.join(", "), prisms.len()),
-                None => String::new(),
-            };
-            return Err(refuse(&format!("{NOT_FITTING} ({which} off it)")));
+        if !past.is_empty() || !off.is_empty() {
+            return Err(refuse(&off_face(&past, &off, prisms.len())));
         }
         apply_pieces(body, pieces, depth)
     })
@@ -2436,7 +2488,7 @@ mod tests {
             Region2 { outer: Loop2::polygon(&[Vec2::new(15., -5.), Vec2::new(25., -5.), Vec2::new(25., 5.), Vec2::new(15., 5.)]), holes: vec![] };
         for depth in [2., -2.] {
             let e = emboss_project_face(&block, top, at, &sketch, &[square(5.), over.clone()], depth).unwrap_err();
-            assert!(e.to_string().contains("profile 2 of 2 lies off it"), "{e}");
+            assert!(e.to_string().contains("profile 2 of 2 runs past the edge of the target face: turn on Stop at face edge"), "{e}");
         }
     }
 
@@ -2468,7 +2520,7 @@ mod tests {
         let past =
             Region2 { outer: Loop2::polygon(&[Vec2::new(20., -3.), Vec2::new(26., -3.), Vec2::new(26., 3.), Vec2::new(20., 3.)]), holes: vec![] };
         let e = emboss_project_face(&trough, inner, at, &sketch, &[past], -1.).unwrap_err();
-        assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+        assert!(e.to_string().contains("profile 1 of 1 runs past the edge of the target face"), "{e}");
     }
 
     #[test]
@@ -2491,10 +2543,10 @@ mod tests {
         // A profile above the step lies off the wall: it is refused rather than cut into the
         // wider section as a closed cavity.
         let e = emboss_project_face(&shaft, wall, at, &sketch, &[square_at(5.), square_at(15.)], -1.).unwrap_err();
-        assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+        assert!(e.to_string().contains("profile 2 of 2 lies off the target face"), "{e}");
         // So is one whose centre is on the wall (z 9) but whose top (z 11) is past the step.
         let e = emboss_project_face(&shaft, wall, at, &sketch, &[square_at(9.)], -1.).unwrap_err();
-        assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+        assert!(e.to_string().contains("profile 1 of 1 runs past the edge of the target face"), "{e}");
         // Flush with the step (z 6..10) still fits.
         assert!(emboss_project_face(&shaft, wall, at, &sketch, &[square_at(8.)], -1.).is_ok());
         // A depth the prisms cannot reach is refused, not cut short.

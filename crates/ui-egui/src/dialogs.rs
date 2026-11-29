@@ -250,14 +250,26 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"diameter": diameter, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // The offsets and the angle place the profiles on the face without editing the sketch
         // (#20386); each is left out of the command while its field is empty.
-        Emboss("solid.emboss", "EMBOSS", [("Profiles", PROFILES, true), ("Target Face", FACES, false)],
-            FeatureKind::Emboss { depth, deboss, offset_x, offset_y, angle, .. }) {
+        Emboss("solid.emboss", "EMBOSS", [("Profiles", PROFILES, true), ("Target Face", FACES, true)],
+            FeatureKind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge, .. }) {
             depth: String = "1 mm".into() => shown_expr(depth, ValueKind::Length),
             deboss: bool = false => *deboss,
             offset_x: String = String::new() => offset_x.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             offset_y: String = String::new() => offset_y.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             angle: String = String::new() => angle.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
-        } => json!({"depth": depth, "mode": if *deboss { "deboss" } else { "emboss" }});
+            // #21423: 0 Normal to sketch, 1 Normal to face.
+            direction: usize = 0 => usize::from(!direction.is_normal_to_sketch()),
+            stop_at_edge: bool = false => *stop_at_edge,
+        } => {
+            let mut p = json!({"depth": depth, "mode": if *deboss { "deboss" } else { "emboss" }});
+            if *direction == 1 {
+                p["direction"] = json!("normal_to_face");
+            }
+            if *stop_at_edge {
+                p["stop_at_edge"] = json!(true);
+            }
+            p
+        };
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
@@ -829,6 +841,8 @@ pub struct Dialog {
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
     pub(crate) opened: u64,
+    /// What a new Emboss filled its Target Face in from ([`prefill_emboss_face`]).
+    pub(crate) emboss_prefilled: EmbossPrefill,
 }
 
 /// A new [`Dialog::opened`].
@@ -1169,6 +1183,7 @@ impl Dialog {
             new_sketch: false,
             drag_undo: Default::default(),
             opened: next_opened(),
+            emboss_prefilled: Default::default(),
         }
     }
 
@@ -8208,9 +8223,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             need(0, "profiles")?;
             let (sketch, idx) = profiles();
             let mut p = json!({"sketch": sketch, "profiles": idx});
-            if let Some(Sel::Face { body, point, .. }) = sels(d, 1).first() {
-                p["face"] = pt(*point);
+            let mut faces = sels(d, 1).iter().filter_map(|sel| match sel {
+                Sel::Face { body, point, .. } => Some((body, *point)),
+                _ => None,
+            });
+            if let Some((body, point)) = faces.next() {
+                p["face"] = pt(point);
                 p["targets"] = json!([body]);
+                // More target faces (#21423); the command refuses one off this body.
+                let more: Vec<Value> = faces.map(|(_, point)| pt(point)).collect();
+                if !more.is_empty() {
+                    p["faces"] = json!(more);
+                }
             }
             put(&mut p, &[("offset_x", offset_x), ("offset_y", offset_y), ("angle", angle)]);
             ("solid.emboss", p)
@@ -9650,6 +9674,103 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// The Target Face a new Emboss filled in by itself, and what it was filled in from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EmbossPrefill {
+    /// The sketch, its picked profiles and the Offset X, Offset Y and Angle fields last looked at.
+    key: Option<(u64, Vec<usize>, [String; 3])>,
+    /// The face filled in, while it is still the Target Face as filled in.
+    filled: Option<Sel>,
+    /// The face filled in was cleared by hand: none is filled in again for this sketch.
+    declined: bool,
+}
+
+/// A new Emboss whose picked profiles all lie wholly on one planar face of a shown body, with
+/// their offsets and angle, takes that face as its Target Face (#21423). Only the dialog fills it
+/// in: a saved emboss without a face keeps its meaning, and one that runs past the face's edge is
+/// left without, so what builds today still does. The face is checked again whenever the
+/// profiles, their sketch, the offsets or the angle change, and dropped once they no longer fit
+/// it. A face picked by hand is left alone, and an edit is never filled in.
+pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
+    let Kind::Emboss { offset_x, offset_y, angle, .. } = &d.kind else { return };
+    if d.editing.is_some() || d.inputs.len() < 2 {
+        return;
+    }
+    let fields = [offset_x.clone(), offset_y.clone(), angle.clone()];
+    let state = &mut d.emboss_prefilled;
+    if let Some(face) = state.filled.clone() {
+        let target = &mut d.inputs[1].items;
+        if target.is_empty() {
+            state.filled = None;
+            state.declined = true;
+        } else if target.first() != Some(&face) {
+            state.filled = None;
+        } else if target.len() > 1 {
+            // The first face picked by hand takes the filled-in one's place rather than joining it.
+            state.filled = None;
+            target.remove(0);
+            return;
+        }
+    }
+    // The profiles of one sketch, each by its own sketch's index; picks from two sketches fill
+    // nothing in.
+    let mut sketch = None;
+    let mut indices = Vec::new();
+    for item in &d.inputs[0].items {
+        let Sel::Profile { sketch: of, index } = item else { continue };
+        if sketch.is_some_and(|first| first != *of) {
+            indices.clear();
+            break;
+        }
+        sketch = Some(*of);
+        indices.push(*index);
+    }
+    let key = sketch.filter(|_| !indices.is_empty()).map(|sketch| (sketch, indices, fields));
+    if key == state.key {
+        return;
+    }
+    if state.key.as_ref().map(|k| k.0) != key.as_ref().map(|k| k.0) {
+        state.declined = false;
+    }
+    state.key = key.clone();
+    let face = key.as_ref().filter(|_| !state.declined).and_then(|key| emboss_sketch_face(s, key));
+    let target = &mut d.inputs[1].items;
+    if state.filled.take().is_some() {
+        target.clear();
+    }
+    if let Some(face) = face.filter(|_| target.is_empty()) {
+        *target = vec![face.clone()];
+        state.filled = Some(face);
+    }
+}
+
+/// The planar face of a shown body that the profiles `indices` of `sketch`, offset and turned by
+/// the dialog's `fields`, all lie wholly on, if there is one.
+fn emboss_sketch_face(s: &Session, (sketch, indices, fields): &(u64, Vec<usize>, [String; 3])) -> Option<Sel> {
+    use solidcraft_engine::kernel;
+    let st = crate::open_meshing::session_world(s);
+    let ss = st.sketch(*sketch)?;
+    let regions = indices.iter().map(|i| ss.profiles.get(*i).map(|p| p.region.clone())).collect::<Option<Vec<_>>>()?;
+    let read = |text: &str, kind| crate::length_input::eval(&s.doc, text, kind).ok().filter(|v: &f64| v.is_finite()).unwrap_or(0.0);
+    let shift = solidcore_record::Vec2::new(read(&fields[0], ValueKind::Length), read(&fields[1], ValueKind::Length));
+    let regions = solidcraft_engine::doc::emboss_placement(regions, shift, read(&fields[2], ValueKind::Angle)).ok()?;
+    let mut found: Option<(String, usize, Vec3)> = None;
+    for at in kernel::emboss_inner_points(&ss.plane, &regions) {
+        let Some(Sel::Face { body, index, point }) = face_sel_on(s, None, at) else { return None };
+        // A body placed in a component keeps its faces in its own frame: left to a pick.
+        if !kernel::same_point(point, at) || !s.body_visible(&body) {
+            return None;
+        }
+        match &found {
+            Some((b, i, _)) if (b, *i) != (&body, index) => return None,
+            Some(_) => {}
+            None => found = Some((body, index, point)),
+        }
+    }
+    let (body, index, point) = found?;
+    kernel::emboss_fits_face(&st.body(&body)?.body, index, point, &ss.plane, &regions).then_some(Sel::Face { body, index, point })
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {
@@ -11349,7 +11470,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Emboss { sketch, profiles, targets, face, .. } => {
+        FeatureKind::Emboss { sketch, profiles, targets, face, more_faces, .. } => {
             let mut d = start("solid.emboss")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
@@ -11363,6 +11484,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 && let Some(input) = d.inputs.get_mut(1)
             {
                 input.items = vec![emboss_face_sel(s, f.component, face, f.face_names.first()?)?];
+                // The more target faces found again (#21423); one that is not stays out until it
+                // is picked again, and the profiles over it go on another target face their line
+                // meets, or are refused.
+                for (pick, name) in more_faces.iter().zip(f.face_names.iter().skip(1)) {
+                    let more = solidcraft_engine::doc::EmbossFace { at: *pick, ..face.clone() };
+                    input.items.extend(emboss_face_sel(s, f.component, &more, name));
+                }
             }
             d
         }

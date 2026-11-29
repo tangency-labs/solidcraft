@@ -341,13 +341,18 @@ pub use draft_corners::CornerRefusal;
 pub use draft_corners::CornerReport;
 pub use draft_corners::DraftCorner;
 pub use draft_corners::draft_corners;
+pub use emboss::EmbossDirection;
+pub use emboss::EmbossRefusal;
 pub use emboss::cylinder_emboss_anchor;
 pub use emboss::emboss_anchor;
 pub use emboss::emboss_cylinder;
 pub use emboss::emboss_cylinder_at;
+pub use emboss::emboss_on_face;
+pub use emboss::emboss_on_faces;
 pub use emboss::emboss_project_face;
 pub use emboss::has_cylinder_emboss_wall;
 pub use emboss::infer_cylinder_emboss;
+pub use emboss::{emboss_fits_face, emboss_inner_points, same_point};
 pub use eval_geometry::BoundaryEdge;
 pub use eval_geometry::CurveGeometry;
 pub use eval_geometry::FaceGeometry;
@@ -811,6 +816,11 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An emboss raised along a face's normal, stopped at a face's edge or put on several faces
+    /// that does not apply to the face or the profiles (#21423); worded as the emboss's other
+    /// refusals.
+    #[error("invalid input: emboss: {0}")]
+    Emboss(#[from] EmbossRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
     /// largest wall that works where the kernel names one. The same words as an invalid input.
