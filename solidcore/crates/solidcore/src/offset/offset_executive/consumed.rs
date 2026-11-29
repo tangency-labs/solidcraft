@@ -14,11 +14,13 @@ use std::collections::BTreeSet;
 
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
+use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, CPoint, NOW};
+use crate::nurbs::nurbs_crv::crv_split;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::with_nurb;
@@ -30,12 +32,14 @@ use crate::topology::{Brep, FaceId};
 const OP: &str = "offset::offset_executive::consumed";
 
 #[derive(Clone, Copy)]
-pub(super) struct Plane {
-    pub(super) origin: Point3,
-    pub(super) normal: Vec3,
+pub(in crate::offset) struct Plane {
+    pub(in crate::offset) origin: Point3,
+    pub(in crate::offset) normal: Vec3,
 }
 
-fn plane(b: &Brep, id: FaceId) -> Result<Option<Plane>> {
+/// The plane of face `id` with its outward normal (the face use's orientation applied);
+/// `None` for a face on another kind of surface.
+pub(in crate::offset) fn plane(b: &Brep, id: FaceId) -> Result<Option<Plane>> {
     let Some(surface) = b.face(id)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -79,47 +83,84 @@ fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
 }
 
 /// Positive rational hulls enclose the trimmed boundary of a plane, or the entire
-/// parameter rectangle of another analytic face. A blend's fitted net would not
-/// prove containment of its definition and is therefore ineligible.
+/// parameter rectangle of another analytic face or of a B-spline that is its own net.
+/// A blend's fitted net would not prove containment of its definition and is
+/// therefore ineligible.
 pub(super) fn in_slab(k: &Kernel, b: &Brep, f: FaceId, p: Plane, gap: f64) -> Result<bool> {
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(false);
-    };
     let tolerance = b.tolerance();
+    Ok(hull(k, b, f, 1)?.is_some_and(|points| {
+        points
+            .iter()
+            .all(|&point| point_in_slab(point, p, gap, tolerance))
+    }))
+}
+
+/// The most pieces [`within_width`] cuts each curve and each parameter direction into.
+const MAX_PIECES: u32 = 8;
+
+/// The control points whose positive rational hulls enclose face `f` ([`in_slab`]): its
+/// trimmed boundary curves' for a plane, else its surface's net over the face's parameter
+/// rectangle, an analytic surface's or a plain B-spline's (a lofted wall: its net is the
+/// surface, not a fit of a definition, [`crate::surface::surface::Surface::net_is_fitted`]).
+/// Each curve, and the rectangle in each direction, is cut into `pieces` equal parts first,
+/// each enclosed by its own net: the nets close in on the face as the parts shrink. `None`
+/// where no hull proves it: a face of another kind, or a boundary or net that cannot be made.
+fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoint>>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let pieces = pieces.clamp(1, MAX_PIECES);
     if matches!(surface.kind(), SurfaceKind::Plane(_)) {
         // A linear functional on a bounded planar region attains its extrema on
         // the boundary. Enclose the actual trimmed curves: a rotated UV rectangle
         // can extend beyond the face and cannot decide this case tightly.
         let edges = face4::edges(b, f, None, false, None)?;
         if edges.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut points = Vec::new();
         for e in edges {
             let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let CurveKind::BSpline(curve) = curve.kind() else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(net) = curve.gw_nurb() else {
-                return Ok(false);
+                return Ok(None);
             };
-            if net.cpts().is_empty()
-                || !net
-                    .cpts()
-                    .iter()
-                    .all(|&point| point_in_slab(point, p, gap, tolerance))
-            {
-                return Ok(false);
+            if net.cpts().is_empty() {
+                return Ok(None);
             }
+            if pieces == 1 {
+                points.extend_from_slice(net.cpts());
+                continue;
+            }
+            let (Some(&first), Some(&last)) = (net.knots().first(), net.knots().last()) else {
+                return Ok(None);
+            };
+            if !(first < last) {
+                return Ok(None);
+            }
+            let mut rest = net.clone();
+            for i in 1..pieces {
+                let at = first + (last - first) * f64::from(i) / f64::from(pieces);
+                let Ok((piece, after)) = crv_split(&rest, at) else {
+                    return Ok(None);
+                };
+                points.extend_from_slice(piece.cpts());
+                rest = after;
+            }
+            points.extend_from_slice(rest.cpts());
         }
-        return Ok(true);
+        return Ok(Some(points));
     }
-    if !surface.is_analytic()? {
-        return Ok(false);
+    let own_net = matches!(surface.kind(), SurfaceKind::BSpline(_)) && !surface.net_is_fitted();
+    if !(own_net || surface.is_analytic()?) {
+        return Ok(None);
     }
     let Some(nurb) = with_nurb(k, surface)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let domain = face::uv_domain(b, f)?;
     let natural = nurb.natural_uv_domain();
@@ -128,18 +169,87 @@ pub(super) fn in_slab(k: &Kernel, b: &Brep, f: FaceId, p: Plane, gap: f64) -> Re
         && domain.min().y >= natural.min().y
         && domain.max().y <= natural.max().y)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let patch = nurb.copy_sub_patch(&domain)?;
-    let Some(net) = patch.gw_nurb() else {
-        return Ok(false);
-    };
-    for point in net.rows().flatten() {
-        if !point_in_slab(*point, p, gap, tolerance) {
-            return Ok(false);
+    let mut points = Vec::new();
+    let part = |lo: f64, hi: f64, i: u32| lo + (hi - lo) * f64::from(i) / f64::from(pieces);
+    for i in 0..pieces {
+        for j in 0..pieces {
+            let rectangle = if pieces == 1 {
+                domain
+            } else {
+                Extent2d::from_bounds(
+                    part(domain.min().x, domain.max().x, i),
+                    part(domain.min().y, domain.max().y, j),
+                    part(domain.min().x, domain.max().x, i + 1),
+                    part(domain.min().y, domain.max().y, j + 1),
+                )
+            };
+            let patch = nurb.copy_sub_patch(&rectangle)?;
+            let Some(net) = patch.gw_nurb() else {
+                return Ok(None);
+            };
+            points.extend(net.rows().flatten().copied());
         }
     }
-    Ok(true)
+    Ok(Some(points))
+}
+
+/// Whether every face of `faces` lies, by its hulls ([`hull`]), between two planes at most
+/// `width` apart, square to one of the unit `directions` (#22790): the plane through the
+/// faces' lowest hull point along it, and the plane `width` beyond, each point's rounding
+/// bounded as [`in_slab`] bounds it. The faces are cut into 1, 2, 4, then 8 pieces each way
+/// until one direction holds them. `false` for a face without such a hull.
+pub(in crate::offset) fn within_width(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    directions: &[Vec3],
+    width: f64,
+) -> Result<bool> {
+    if !width.is_finite() || directions.is_empty() {
+        return Ok(false);
+    }
+    let tolerance = b.tolerance();
+    let mut pieces = 1;
+    while pieces <= MAX_PIECES {
+        k.check_cancelled(OP)?;
+        let mut points = Vec::new();
+        for &f in faces {
+            let Some(hull) = hull(k, b, f, pieces)? else {
+                return Ok(false);
+            };
+            points.extend(hull);
+        }
+        if points.is_empty()
+            || points
+                .iter()
+                .any(|point| point.w != NOW && !(point.w > 0.0 && point.w.is_finite()))
+        {
+            return Ok(false);
+        }
+        for &direction in directions {
+            let low = points
+                .iter()
+                .map(|point| direction.dot(point.to_euclid()))
+                .fold(f64::INFINITY, f64::min);
+            if !low.is_finite() {
+                continue;
+            }
+            let slab = Plane {
+                origin: direction * low,
+                normal: -direction,
+            };
+            if points
+                .iter()
+                .all(|&point| point_in_slab(point, slab, width, tolerance))
+            {
+                return Ok(true);
+            }
+        }
+        pieces *= 2;
+    }
+    Ok(false)
 }
 
 fn point_in_slab(point: CPoint, p: Plane, gap: f64, tolerance: f64) -> bool {
@@ -163,7 +273,12 @@ fn point_in_slab(point: CPoint, p: Plane, gap: f64, tolerance: f64) -> bool {
 
 /// The protrusion is wholly beyond its shoulder. This distinguishes its short
 /// wall from a persistent wall that also bounds a different concave corner.
-fn beyond_shoulder(k: &Kernel, b: &Brep, group: &[FaceId], shoulder: Plane) -> Result<bool> {
+pub(in crate::offset) fn beyond_shoulder(
+    k: &Kernel,
+    b: &Brep,
+    group: &[FaceId],
+    shoulder: Plane,
+) -> Result<bool> {
     let halfspace = Plane {
         origin: shoulder.origin,
         normal: -shoulder.normal,

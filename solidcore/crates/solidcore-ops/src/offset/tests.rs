@@ -821,6 +821,121 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A neck lofted (degree 1) from a 4 x 4 square to a circle r 2, 16 above it, each square side
+/// ruled to a quarter of the circle, standing on the top of a cylinder r 20, 60 high (its seam
+/// turned 0.6131 rad, as SolidCraft's are) and of a 60 x 40 x 25 block, shelled closed with a
+/// 2.4 wall (#22790). The neck lies between the planes x = -2 and x = 2, 4 apart, so it holds
+/// no cavity and stays solid. On the block the neck is 5 of 11 faces and came off as a
+/// feature; on the cylinder it is 5 of 8, more than half, so it was never tried and the
+/// shell was refused for its folding offset.
+///
+/// The neck: a section at height t is (1 - t) L + t A, so its area is (1 - t)^2 16 +
+/// t^2 4 pi + t (1 - t) times the loop integral of L x A'. Over one side, L = (2, 4s - 2) and A
+/// the rational quarter circle (weight cos 45 degrees on its middle point), that integral is
+/// 4 times the integral of A's x, (sqrt2 + 1) pi / 2 - 2. So the neck is 64 pi (2 + sqrt2) / 3.
+/// The voids: pi 17.6^2 55.2 and 55.2 x 35.2 x 20.2.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_thin_lofted_neck_stays_solid_on_a_cylinder_as_on_a_block() {
+    all_fixes();
+    let corner = |i: usize, z: f64| {
+        let [x, y] = [[2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]][i % 4];
+        [x, y, z]
+    };
+    let neck = |z: f64| {
+        let square = (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: corner(i, z),
+                end: corner(i + 1, z),
+            })
+            .collect::<Vec<_>>();
+        let circle = (0..4u8)
+            .map(|i| crate::sweep::Curve::Arc {
+                center: [0.0, 0.0, z + 16.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: f64::from(i) * PI / 2.0 - PI / 4.0,
+                end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+            })
+            .collect::<Vec<_>>();
+        crate::sweep::loft(&[square, circle], 1, true).unwrap()
+    };
+    let neck_volume = 64.0 * PI * (2.0 + 2f64.sqrt()) / 3.0;
+    assert!(rel(volume(&neck(60.0)), neck_volume) < 1e-9);
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    cylinder
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    for (base, z, whole, void) in [
+        (
+            cylinder,
+            60.0,
+            PI * 400.0 * 60.0,
+            PI * det::powi(17.6_f64, 2) * 55.2,
+        ),
+        (block, 25.0, 60_000.0, 55.2 * 35.2 * 20.2),
+    ] {
+        let b = crate::boolean::boolean(base, neck(z), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(volume(&b), whole + neck_volume) < 1e-9, "{z}");
+        shell(&b, &order(&b), &[], -2.4).unwrap_or_else(|e| panic!("{z}: {e:?}"));
+        let want = whole + neck_volume - void;
+        assert!(rel(volume(&b), want) < 1e-9, "{z}: {} {want}", volume(&b));
+        assert!(b.is_manifold_solid().unwrap(), "{z}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{z}");
+    }
+}
+
+/// The neck of the test above flaring out again, past its circle r 2 at 10 high, to a 12 x 12
+/// square 16 high, on the same cylinder (#22790). Its 9 faces are more than half the body's
+/// 12, and no two planes square to the cylinder's top and 4.8 apart hold it, so it is no
+/// feature the wall fills: the shell is refused for the neck's folding offset, as before, and
+/// the body is left as it was.
+#[test]
+fn a_lofted_neck_flaring_wider_than_twice_the_wall_on_a_cylinder_is_refused() {
+    all_fixes();
+    let square = |h: f64, z: f64| {
+        let p = [[h, -h, z], [h, h, z], [-h, h, z], [-h, -h, z]];
+        (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect::<Vec<_>>()
+    };
+    let circle = (0..4u8)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 70.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: f64::from(i) * PI / 2.0 - PI / 4.0,
+            end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+        })
+        .collect::<Vec<_>>();
+    let neck =
+        crate::sweep::loft(&[square(2.0, 60.0), circle, square(6.0, 76.0)], 1, true).unwrap();
+    let base = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let b = crate::boolean::boolean(base, neck, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    match shell(&b, &order(&b), &[], -2.4) {
+        Err(Error::OffsetRefused { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// A 1200 x 2400 cylinder (r 600) with a 140 x 140 boss (r 70) on its top whose side touches
 /// the top's rim from inside (its axis 530 from the cylinder's: 530 + 70 = 600), shelled
 /// closed with a 72 wall (stress corpus S6050, S0837). The boss's side offset by 72 passes its
