@@ -3049,10 +3049,21 @@ mod prefs_writer_tests {
         assert_eq!(listed["tabs"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["tabs"][0]["document"], json!(b.0.app.session.document_id));
 
-        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({}));
+        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({"include_model_summary": true}));
         assert_ne!(read["isError"], true, "{read}");
         let read: Value = serde_json::from_str(&text(&read)).unwrap();
         assert_eq!((read["items"].clone(), read["failures"].clone()), (json!([]), json!([])), "{read}");
+        assert_eq!((read["model"]["bodies_count"].as_u64(), read["model"]["features_count"].as_u64()), (Some(0), Some(0)), "{read}");
+
+        let wait = solidcraft_mcp::call_tool(&mut b, "assistant_wait", &json!({"timeout_ms": 5_000, "summary_only": true}));
+        assert_ne!(wait["isError"], true, "{wait}");
+        let waited: Value = serde_json::from_str(&text(&wait)).unwrap();
+        assert_eq!(
+            (waited["timed_out"].as_bool(), waited["closed"].as_bool(), waited["items"].clone()),
+            (Some(false), Some(false), json!([])),
+            "{waited}"
+        );
+        assert_eq!(waited["model"]["features_count"], 0, "{waited}");
 
         // No agent is installed or configured here: the start fails, so nothing was sent.
         let sent = solidcraft_mcp::call_tool(&mut b, "assistant_send", &json!({"prompt": "Add a 5 mm hole"}));
@@ -3063,11 +3074,21 @@ mod prefs_writer_tests {
 
         let stop = solidcraft_mcp::call_tool(&mut b, "assistant_stop", &json!({}));
         assert_ne!(stop["isError"], true, "{stop}");
-        // With the Assistant off, all four say so.
+        let reset = solidcraft_mcp::call_tool(&mut b, "assistant_reset", &json!({}));
+        assert_ne!(reset["isError"], true, "{reset}");
+        let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
+        assert_eq!(reset_val["reset"], true, "{reset_val}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        // With the Assistant off, all six say so.
         b.0.app.preferences.ai_features = false;
-        for (tool, args) in
-            [("assistant_list", json!({})), ("assistant_read", json!({})), ("assistant_send", json!({"prompt": "x"})), ("assistant_stop", json!({}))]
-        {
+        for (tool, args) in [
+            ("assistant_list", json!({})),
+            ("assistant_read", json!({})),
+            ("assistant_send", json!({"prompt": "x"})),
+            ("assistant_stop", json!({})),
+            ("assistant_reset", json!({})),
+            ("assistant_wait", json!({})),
+        ] {
             let reply = solidcraft_mcp::call_tool(&mut b, tool, &args);
             assert_eq!(reply["isError"], true, "{tool}: {reply}");
             assert!(text(&reply).contains("turned off"), "{tool}: {reply}");
