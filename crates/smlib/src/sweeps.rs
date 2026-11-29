@@ -283,14 +283,37 @@ impl Brep {
     /// `turns` right-handed turns about it, rising `pitch` (signed) per turn, capped at both ends,
     /// its walls within about `tolerance` of the true screw surfaces.
     pub fn screw_sweep(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> Result<Brep> {
-        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, None, tolerance, false).map(Brep::made_core);
-        trace::made(
+        Self::screw_sweep_faces(profile, origin, direction, pitch, turns, tolerance).map(|(brep, _)| brep)
+    }
+
+    /// [`screw_sweep`](Self::screw_sweep) with the profile curve each face of the result comes
+    /// from: entry `i` is the index into `profile` of the curve that face `i` is a wall of, and
+    /// `None` for a cap.
+    pub fn screw_sweep_faces(
+        profile: &[Curve],
+        origin: [f64; 3],
+        direction: [f64; 3],
+        pitch: f64,
+        turns: f64,
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<Option<usize>>)> {
+        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, false)
+            .map(|(body, faces)| (Brep::made_core(body), faces));
+        trace::call(
             "screw_sweep",
             &[],
             &r,
+            |(brep, _)| vec![brep.id],
             || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance}),
         );
         r
+    }
+
+    /// Whether `profile` lies in one half-plane through the axis (through `origin` along
+    /// `direction`): the test [`screw_sweep`](Self::screw_sweep) makes of its section, so a caller
+    /// judging a section judges it as the sweep does.
+    pub fn screw_section_holds_axis(profile: &[Curve], origin: [f64; 3], direction: [f64; 3]) -> Result<bool> {
+        core::sweep::screw_section_holds_axis(profile, origin, direction)
     }
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile moved off the axis as it turns: at turn

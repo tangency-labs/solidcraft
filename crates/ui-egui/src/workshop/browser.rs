@@ -404,7 +404,7 @@ pub(crate) fn choose(app: &mut SolveApp, kind: catalog::Kind, id: &str) {
 /// newer index may have delisted or revoked from, so it is read again instead.
 pub(crate) fn choose_after(app: &mut SolveApp, kind: catalog::Kind, id: &str, stored: Option<u64>) {
     if app.workshop.job.is_some() || app.workshop.ask.is_some() {
-        app.set_status(tr("workshop.busy").to_string(), true);
+        app.set_status(tr!("workshop.busy").to_string(), true);
         return;
     }
     let (index, fetched_at) = {
@@ -417,7 +417,7 @@ pub(crate) fn choose_after(app: &mut SolveApp, kind: catalog::Kind, id: &str, st
     };
     // A list read a while ago can't show what was blocked since: read it again, ask after.
     if fetched_at.is_none_or(|at| super::unix_now().abs_diff(at) > STALE_SECS) || stored.is_some_and(|s| index.sequence < s) {
-        app.set_status(tr("workshop.stale").to_string(), false);
+        app.set_status(tr!("workshop.stale").to_string(), false);
         refresh(app);
         return;
     }
@@ -430,9 +430,9 @@ pub(crate) fn choose_after(app: &mut SolveApp, kind: catalog::Kind, id: &str, st
 
 fn kind_text(kind: catalog::Kind) -> &'static str {
     tr(match kind {
-        catalog::Kind::Model => "workshop.kind_model",
-        catalog::Kind::Plugin => "workshop.kind_plugin",
-        catalog::Kind::Part => "workshop.kind_part",
+        catalog::Kind::Model => msg!("workshop.kind_model"),
+        catalog::Kind::Plugin => msg!("workshop.kind_plugin"),
+        catalog::Kind::Part => msg!("workshop.kind_part"),
     })
 }
 
@@ -469,14 +469,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let browser = &mut app.workshop.browser;
     let kept = s.kept(&browser.query, browser.kind);
-    let kinds = [tr("workshop.all"), tr("workshop.plugins"), tr("workshop.models"), tr("workshop.parts")];
+    let kinds = [tr!("workshop.all"), tr!("workshop.plugins"), tr!("workshop.models"), tr!("workshop.parts")];
     let mut chosen = None;
     let mut reread = false;
-    let (closed, _) = ui_kit::Window::new(egui::Id::unique("sc_workshop_browser"), "import", tr("workshop.browser_title"))
+    let (closed, _) = ui_kit::Window::new(egui::Id::unique("sc_workshop_browser"), "import", tr!("workshop.browser_title"))
         .fields()
         .actions("", "", None)
         .show(ctx, true, |ui| {
-            ui_kit::search_field(ui, egui::Id::unique("sc_workshop_search"), &mut browser.query, tr("workshop.search_hint"));
+            ui_kit::search_field(ui, egui::Id::unique("sc_workshop_search"), &mut browser.query, tr!("workshop.search_hint"));
             ui.horizontal(|ui| {
                 ui_kit::segmented(
                     ui,
@@ -484,12 +484,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     &kinds,
                     ui_kit::Segments { targets: &["workshop:all", "workshop:plugins", "workshop:models", "workshop:parts"], ..Default::default() },
                 );
-                let again = ui_kit::button(ui, tr("workshop.refresh"), ui_kit::Button::Enabled(!s.loading));
+                let again = ui_kit::button(ui, tr!("workshop.refresh"), ui_kit::Button::Enabled(!s.loading));
                 crate::scenario::publish_handle("workshop:refresh", again.rect.center());
                 reread = again.clicked();
             });
             match s.catalog.state {
-                catalog::State::Empty | catalog::State::Loading => ui_kit::status_line(ui, tr("workshop.loading"), ui_kit::StatusTone::Dim),
+                catalog::State::Empty | catalog::State::Loading => ui_kit::status_line(ui, tr!("workshop.loading"), ui_kit::StatusTone::Dim),
                 catalog::State::Failed => {
                     let error = s.catalog.error.clone().unwrap_or_default();
                     let line = if s.catalog.items.is_empty() { error } else { format("workshop.kept", &[("error", &error)]) };
@@ -501,7 +501,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             };
             if kept.is_empty() && !s.catalog.items.is_empty() {
-                ui_kit::text(ui, tr("workshop.no_match"), ui_kit::Text::Hint("workshop_no_match"));
+                ui_kit::text(ui, tr!("workshop.no_match"), ui_kit::Text::Hint("workshop_no_match"));
             }
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, item) in kept.iter().filter_map(|at| s.catalog.items.get(*at)).take(MAX_ROWS).enumerate() {
@@ -516,7 +516,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             ui_kit::text(ui, &item.summary, ui_kit::Text::Note("workshop_item_summary"));
                         }
                         if let Some(warning) = &item.warning {
-                            let reason = if warning.trim().is_empty() { tr("workshop.no_reason") } else { warning.as_str() };
+                            let reason = if warning.trim().is_empty() { tr!("workshop.no_reason") } else { warning.as_str() };
                             ui_kit::status_line(ui, &format("workshop.warning", &[("reason", reason)]), ui_kit::StatusTone::Warning);
                         }
                         match &item.needs_app {
@@ -524,7 +524,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 ui_kit::status_line(ui, &format("workshop.needs_newer", &[("version", version)]), ui_kit::StatusTone::Dim);
                             }
                             None => {
-                                let label = if item.kind == catalog::Kind::Model { tr("workshop.open_item") } else { tr("workshop.install_item") };
+                                let label = if item.kind == catalog::Kind::Model { tr!("workshop.open_item") } else { tr!("workshop.install_item") };
                                 let button = ui_kit::button(ui, label, ui_kit::Button::Normal);
                                 crate::scenario::publish_handle(&std::format!("workshop:item:{}", item.id), button.rect.center());
                                 if button.clicked() {

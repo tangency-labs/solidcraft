@@ -111,12 +111,17 @@ pub mod network;
 mod numbered;
 mod offset;
 mod offset_backend;
+mod offset_curve;
+#[cfg(test)]
+mod offset_curve_tests;
 mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
 #[cfg(test)]
 mod split_cone_tests;
+#[cfg(test)]
+mod split_curves3d_tests;
 pub use memory::{available_memory_bytes, with_available_memory_for_test};
 pub use par::KERNEL_STACK;
 pub use par::for_each_on_threads;
@@ -177,6 +182,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+pub mod tab_slot;
 mod tangent_edge;
 #[cfg(test)]
 mod thin_face_tests;
@@ -418,6 +424,9 @@ pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::smlib_body;
 pub use offset::with_same_surface;
+pub use offset_curve::FaceOffset;
+pub use offset_curve::OffsetFrom;
+pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
@@ -448,7 +457,7 @@ pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::planar_regions_boolean;
+pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
 pub use prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -563,6 +572,7 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
+pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
@@ -598,15 +608,17 @@ pub use route::trim_keep;
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::profiled;
-pub use splitface::SplitTool;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
+pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_in::HealedBody;
+pub use step_in::ImportCheckProgress;
+pub use step_in::ImportCheckStage;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -630,9 +642,13 @@ pub use step_in::p21::memory_to_spare as step_memory_to_spare;
 pub use step_in::p21::set_max_bytes as set_step_max_bytes;
 pub use step_in::p21::with_memory_to_spare as step_with_memory_to_spare;
 pub use step_in::records::ImportRecords;
+pub use step_in::records::NativeRecordBody;
 pub use step_in::records::RecordBody;
 pub use step_in::records::RecordMesh;
+pub use step_in::records::RecordsDigest;
+pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
@@ -671,6 +687,7 @@ pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
+pub use surface_kind::turns_about;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -790,6 +807,17 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
+    /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
+    /// largest wall that works where the kernel names one. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest))]
+    WallFolds { op: String, largest: Option<f64> },
+}
+
+/// The words of [`KernelError::WallFolds`] after "invalid input: ".
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
+    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
+    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;
