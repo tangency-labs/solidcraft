@@ -894,6 +894,37 @@ fn curvature(s: &Seg2) -> f64 {
     }
 }
 
+/// The piece a loop takes at a corner: of the pieces `leaving` it (each with its tag), the first
+/// clockwise turn from the way back, `back` (the angle of the arriving piece's end tangent run
+/// back), the arriving piece bending `kt` run back and `reach` long. Directions are compared a
+/// short way along each piece (curvature decides between equal tangents, e.g. a line tangent to
+/// an arc, or an arc leaving back along the arriving line). Tangents that [`leave_same_way`] are
+/// equal: a solved tangency leaves them that far apart either way, and the turn the round-off
+/// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
+/// first in `leaving` is taken.
+fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    // (clockwise turn from the way back, curvature, chord, tag)
+    let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
+    for (os, o) in leaving {
+        let k = curvature(&os);
+        let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
+        // Leaving along the way back: just clockwise of it when it bends away to the right of
+        // it, a whole turn round otherwise.
+        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(chord(&os))) {
+            raw = if kt - k > 1e-12 { 0.0 } else { TAU };
+        }
+        turns.push((raw, k, chord(&os), o));
+    }
+    // Of the first turns, the one bending most to the left comes first; between equal bends (two
+    // lines) the tangents decide.
+    let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
+    turns
+        .into_iter()
+        .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
+        .map(|t| t.3)
+}
+
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
@@ -2285,38 +2316,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
-                // First clockwise turn from the way back. Directions are compared a short way
-                // along each segment (curvature decides between equal tangents, e.g. a line tangent
-                // to an arc, or an arc leaving back along the incoming line).
-                // Tangents that [`leave_same_way`] are equal: a solved tangency leaves them that far
-                // apart either way, and the turn the round-off picked lost every region at a corner
-                // where two arcs leave along one line.
                 let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
-                // (clockwise turn from the way back, curvature, chord, half-edge)
-                let mut turns: Vec<(f64, f64, f64, usize)> = Vec::new();
-                for &o in outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]) {
-                    if o == twin {
-                        continue;
-                    }
-                    let Some(os) = course(o) else { continue };
-                    let k = curvature(&os);
-                    let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
-                    // Leaving along the way back: just clockwise of it when it bends away to the
-                    // right of it, a whole turn round otherwise.
-                    if leave_same_way(raw.min(TAU - raw), kt - k, chord(&seg).min(chord(&os))) {
-                        raw = if kt - k > 1e-12 { 0.0 } else { TAU };
-                    }
-                    turns.push((raw, k, chord(&os), o));
-                }
-                // Of the first turns, the one bending most to the left comes first; between equal
-                // bends (two lines) the tangents decide.
-                let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-                let best = turns
-                    .into_iter()
-                    .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
-                    .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
-                    .map(|(d, _, _, o)| (d, o));
-                let Some((_, next)) = best else {
+                let leaving =
+                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
+                let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
                     ok = false;
                     break;
                 };
@@ -3268,21 +3271,15 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 break;
             }
             corner = Some(end);
-            let back = (-seg.end_tangent()).angle();
+            // The turn the profiles take ([`first_turn`]): where a piece leaves tangent to the
+            // way back (a side touching a circle, tangency-labs/solidcore#3448), its bend decides, not
+            // the round-off of the tangents, which went round two regions touching there as one.
             let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-            let mut best_next: Option<(f64, usize)> = None;
-            for &(k, dist) in &nearby {
-                if dist <= next_tol
-                    && let Some(s) = rest.get(k)
-                {
-                    let angle = (back - s.start_tangent().angle()).rem_euclid(TAU);
-                    if best_next.is_none_or(|(ba, bk)| angle.total_cmp(&ba).then_with(|| k.cmp(&bk)).is_lt()) {
-                        best_next = Some((angle, k));
-                    }
-                }
-            }
-            match best_next {
-                Some((_, k)) => cur = k,
+            nearby.retain(|&(_, dist)| dist <= next_tol);
+            nearby.sort_by_key(|&(k, _)| k);
+            let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, k)));
+            match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
+                Some(k) => cur = k,
                 None => break,
             }
         }
