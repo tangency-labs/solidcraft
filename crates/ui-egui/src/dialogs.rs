@@ -4502,7 +4502,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         }
         // Boundary Surface lists a network's curves, not its picks, among its own rows (#24168).
-        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() && !crate::boundary_curves::lists_curves(s, &d.kind, &d.inputs, i) {
+        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() && !crate::boundary_curves::lists_curves(ui.ctx(), s, &d.kind, &d.inputs, i) {
             let rows = d.listed_items(s, i);
             let labels = crate::dialogs_frame::row_labels(s, names, d, i);
             egui::ScrollArea::vertical().id_salt(("picked_items", i)).max_height(t.control_height * 6.5).show(ui, |ui| {
@@ -4521,8 +4521,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
+    let ctx = ui.ctx().clone();
     let ours = |h: &Option<(usize, Sel)>| {
-        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(s, &d.kind, &d.inputs, *i))
+        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(&ctx, s, &d.kind, &d.inputs, *i))
     };
     if hovered.is_some() || ours(&d.list_hover) {
         if d.list_hover != hovered {

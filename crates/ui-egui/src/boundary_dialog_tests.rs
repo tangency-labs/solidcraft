@@ -307,7 +307,8 @@ fn the_continuity_row_leaves_a_curve_its_own() {
 }
 
 /// What a curve's row set is kept on each of its picks, so it stays with the curve when an edge
-/// joins it or one is taken out; curves joined by a new edge take the first one's.
+/// joins it or one is taken out. Curves joined by a new edge take the setting of the one picked
+/// first, or the other's when the first has none (#24168 review).
 #[test]
 fn a_curve_keeps_its_setting_as_its_picks_change() {
     let edge = |x: f64| Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(x, 0.0, 0.0) };
@@ -321,6 +322,157 @@ fn a_curve_keeps_its_setting_as_its_picks_change() {
     assert_eq!(sent(&curves, Continuity::G1, 1, &[&e1]), (Continuity::G1, None), "the same edge across");
     set(&mut curves, 0, &[&e3], None, "2".into());
     assert_eq!(strength(&curves, &[&e1, &e3]), (Continuity::G2, Some("0.5".into())), "joined: the first curve's");
+    let e4 = edge(4.0);
+    assert_eq!(strength(&curves, &[&e4, &e3]), (Continuity::G1, Some("2".into())), "joined to a plain curve picked first: the other's");
+}
+
+/// Whether the last frame painted a text that starts with `text`.
+fn painted_starting(h: &Harness, text: &str) -> bool {
+    let mut found = false;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape {
+                found |= t.galley.text().starts_with(text);
+            }
+        });
+    }
+    found
+}
+
+/// The dialog started with `u` picked as Curves and `v` as Cross curves, previews off.
+fn started(h: &mut Harness, u: Vec<Sel>, v: Vec<Sel>) {
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.boundary"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.preview_enabled = false;
+    d.inputs[0].items = u;
+    d.inputs[1].items = v;
+    h.frames(2);
+}
+
+/// The command's `key` list (`u` or `v`) as the dialog would send it.
+fn sent_list(h: &Harness, key: &str) -> Value {
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Surface(k) = &d.kind else { panic!("{:?}", d.kind) };
+    crate::dialogs_surface::commands(&h.app, k, &d.inputs, &d.extra).unwrap()[0].1[key].clone()
+}
+
+/// Picks that make no curves (one is gone from its sketch) list as picks, as every dialog lists
+/// them, so each can be removed; with it removed the list names curves again (#24168 review).
+#[test]
+fn picks_that_make_no_curves_list_as_picks() {
+    let mut h = Harness::new();
+    let (a, _) = two_sheets(&mut h);
+    let gone = Sel::SketchCurve { id: "gone".into(), sketch: None };
+    started(&mut h, vec![a.clone(), gone], vec![]);
+    click(&mut h, "dialog:list_toggle:Curves");
+    assert!(shown("dialog:list:Curves:0:remove") && shown("dialog:list:Curves:1:remove"), "the picks");
+    assert!(!shown("dialog:list:Curves:U1:remove"), "no curves");
+    click(&mut h, "dialog:list:Curves:1:remove");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![a]);
+    assert!(shown("dialog:list:Curves:U1:remove") && !shown("dialog:list:Curves:0:remove"), "curves again");
+}
+
+/// A strength the command would refuse, a number out of range or text that is not a value, is
+/// outlined and said in words under its row, with the range; a value in range and an empty field
+/// (1) are not (#24168 review).
+#[test]
+fn a_strength_the_command_would_refuse_is_said_in_words() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    started(&mut h, vec![a, b.clone()], vec![]);
+    click(&mut h, "dialog:list_toggle:Curves");
+    let caption = "U2: the tangent strength must be a number from 0.1 to 3";
+    for (typed, flagged) in [("5", true), ("nope", true), ("0.05", true), ("2", false), ("", false), ("1", false)] {
+        if let Some(Kind::Surface(Surf::Boundary { curves, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            set(curves, 0, &[&b], None, typed.into());
+        }
+        h.frames(2);
+        assert_eq!(painted_starting(&h, caption), flagged, "{typed:?}");
+    }
+}
+
+/// A curve on a body's edges among the Cross curves has its own continuity and strength row
+/// too, named V1, and the command gets them on its `v` curve (#24168 review).
+#[test]
+fn a_cross_curve_has_its_own_continuity_and_strength() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    started(&mut h, vec![a], vec![b.clone()]);
+    click(&mut h, "dialog:list_toggle:Cross curves");
+    assert!(shown("dialog:V1 continuity") && shown("dialog:V1 tangent strength"));
+    assert!(!shown("dialog:U1 continuity"), "the Curves list is folded");
+    click(&mut h, "dialog:V1 tangent strength");
+    h.step(&json!({"text": "0.5"})).unwrap();
+    h.frames(2);
+    assert_eq!(sent_list(&h, "v"), json!([{"body": body_of(&b), "edges": [[20.0, 0.0, 5.0]], "continuity": "g1", "strength": "0.5"}]));
+}
+
+/// Curvature chosen in a curve's row keeps its strength field, and the command gets G2 with the
+/// strength for that curve alone (#24168 review).
+#[test]
+fn a_curvature_row_keeps_its_strength() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    started(&mut h, vec![a.clone(), b.clone()], vec![]);
+    click(&mut h, "dialog:list_toggle:Curves");
+    click(&mut h, "dialog:U1 continuity");
+    click(&mut h, "dialog:U1 continuity:ui.continuity_curvature");
+    assert!(shown("dialog:U1 tangent strength"), "a strength at Curvature");
+    click(&mut h, "dialog:U1 tangent strength");
+    h.step(&json!({"text": "2"})).unwrap();
+    h.frames(2);
+    let want = json!([
+        {"body": body_of(&a), "edges": [[10.0, 0.0, 5.0]], "continuity": "g2", "strength": "2"},
+        {"body": body_of(&b), "edges": [[20.0, 0.0, 5.0]], "continuity": "g1"},
+    ]);
+    assert_eq!(sent_list(&h, "u"), want);
+}
+
+/// A strength on a curve that follows the Continuity row: Edit Feature brings the strength back
+/// and leaves the curve following the row, so a new row value reaches it with its strength
+/// (#24168 review).
+#[test]
+fn an_edit_keeps_a_strength_on_a_curve_that_follows_the_row() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    started(&mut h, vec![a.clone(), b.clone()], vec![]);
+    click(&mut h, "dialog:list_toggle:Curves");
+    click(&mut h, "dialog:U2 tangent strength");
+    h.step(&json!({"text": "0.5"})).unwrap();
+    h.frames(2);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let want = |g: &str| {
+        json!([
+            {"body": body_of(&a), "edges": [[10.0, 0.0, 5.0]], "continuity": g},
+            {"body": body_of(&b), "edges": [[20.0, 0.0, 5.0]], "continuity": g, "strength": "0.5"},
+        ])
+    };
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G1, .. })));
+    assert_eq!(sent_list(&h, "u"), want("g1"));
+    if let Some(Kind::Surface(Surf::Boundary { continuity, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *continuity = Continuity::G2;
+    }
+    assert_eq!(sent_list(&h, "u"), want("g2"), "U2 follows the row with its strength");
+}
+
+/// A chain of two edges has its tag halfway along the two together: at the corner where the
+/// two 10 mm edges of the L meet (#24168 review).
+#[test]
+fn a_chains_tag_sits_halfway_along_its_edges() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Ell"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 0], [10, 0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10, 0], [10, 10]],"ids":["l2"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch":"Ell","curves":["l1", "l2"],"distance":10})).unwrap();
+    let top = |x: f64, y: f64| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, 10.0)).unwrap();
+    let (e1, e2) = (top(5.0, 0.0), top(10.0, 5.0));
+    let at = crate::boundary_curves::middle(&h.app.session, &[&e2, &e1]).unwrap();
+    assert!((at.x - 10.0).abs() < 1e-6 && at.y.abs() < 1e-6 && (at.z - 10.0).abs() < 1e-6, "{at:?}");
 }
 
 /// The pieces of a curve, in any order and either way round, run end to end for its tag.
