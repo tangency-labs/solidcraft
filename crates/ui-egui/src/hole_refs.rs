@@ -55,6 +55,10 @@ pub struct Refs {
     focus: Option<usize>,
     /// With a circle or arc as Reference 1 (#18047): the place's offset from its centre, X and Y.
     pub offset: [String; 2],
+    /// The model-space text each offset was measured or saved as, while its field still shows
+    /// the rounded form in `offset_shown`, as for the distances.
+    offset_exact: [Option<String>; 2],
+    offset_shown: [Option<String>; 2],
     circled: Option<Circled>,
     seen_circle: Option<SeenCircle>,
 }
@@ -83,6 +87,25 @@ fn model_text(refs: &Refs, k: usize) -> Option<&str> {
     match (refs.exact.get(k).and_then(Option::as_deref), refs.shown.get(k).and_then(Option::as_deref)) {
         (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some(exact),
         _ => refs.distance.get(k).map(String::as_str),
+    }
+}
+
+/// The text that drives the model for offset `k`: as [`model_text`] for the distances.
+fn offset_text(refs: &Refs, k: usize) -> &str {
+    let typed = refs.offset.get(k).map_or("", |t| t.trim());
+    match (refs.offset_exact.get(k).and_then(Option::as_deref), refs.offset_shown.get(k).and_then(Option::as_deref)) {
+        (Some(exact), Some(shown)) if typed == shown.trim() => exact,
+        _ => typed,
+    }
+}
+
+/// Offset `k` shown at the document's precision, its exact model text kept until it is edited.
+fn set_offset(s: &Session, refs: &mut Refs, k: usize, exact: String, value: f64, decimals: u8) {
+    let shown = crate::prefs::format_length(value, &s.doc.units, decimals);
+    if let (Some(slot), Some(e), Some(sh)) = (refs.offset.get_mut(k), refs.offset_exact.get_mut(k), refs.offset_shown.get_mut(k)) {
+        *slot = shown.clone();
+        *e = Some(exact);
+        *sh = Some(shown);
     }
 }
 
@@ -264,8 +287,9 @@ fn circled(d: &Dialog) -> bool {
 /// The offsets typed, each as a length the model reads (an empty box is 0).
 fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
     let mut out = [0.0; 2];
-    for (v, t) in out.iter_mut().zip(&refs.offset) {
-        *v = if t.trim().is_empty() { 0.0 } else { s.doc.eval(t.trim(), ValueKind::Length).ok()? };
+    for (k, v) in out.iter_mut().enumerate() {
+        let t = offset_text(refs, k);
+        *v = if t.is_empty() { 0.0 } else { s.doc.eval(t, ValueKind::Length).ok()? };
     }
     Some(out)
 }
@@ -273,9 +297,15 @@ fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
 /// Keep a reference circle's offsets and the place in step: a new circle puts the place on its
 /// centre (offsets 0), a typed offset moves the place there, a moved place is measured.
 fn sync_circle(s: &Session, d: &mut Dialog, c: &CircleFrame, at: Vec3, decimals: u8) {
-    // A circle is the only reference.
-    if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == REFERENCES[1]) {
-        inp.items.clear();
+    // A circle is the only reference: Reference 2 is hidden, so a pick that would go there (the
+    // dialog moves on to it after Reference 1) goes to Reference 1 instead.
+    if let Some(second) = d.inputs.iter().position(|i| i.label == REFERENCES[1]) {
+        d.inputs[second].items.clear();
+        if d.active == second
+            && let Some(first) = d.inputs.iter().position(|i| i.label == REFERENCES[0])
+        {
+            d.active = first;
+        }
     }
     let Some(edge) = edges(d)[0] else { return };
     let Some(refs) = refs_mut(d) else { return };
@@ -289,13 +319,18 @@ fn sync_circle(s: &Session, d: &mut Dialog, c: &CircleFrame, at: Vec3, decimals:
             }
         }
         Some(sn) if sn.edge == edge => {
-            for (slot, v) in refs.offset.iter_mut().zip(c.offset_of(at)) {
-                *slot = crate::prefs::format_length(if v.abs() < 1e-9 { 0.0 } else { v }, &s.doc.units, decimals);
+            // The fields show the document's precision; the model keeps the measured offsets
+            // until the user edits a field.
+            for (k, v) in c.offset_of(at).into_iter().enumerate() {
+                let v = if v.abs() < 1e-9 { 0.0 } else { v };
+                set_offset(s, refs, k, crate::length_input::model(&s.doc, v), v, decimals);
             }
         }
         // A new circle: on its centre.
         _ => {
             refs.offset = std::array::from_fn(|_| crate::prefs::format_length(0.0, &s.doc.units, decimals));
+            refs.offset_exact = [None, None];
+            refs.offset_shown = [None, None];
             to = c.centre;
         }
     }
@@ -517,7 +552,7 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
     if circled(d)
         && let Some(p) = edges(d)[0]
     {
-        let offset: Vec<&str> = refs.offset.iter().map(|t| if t.trim().is_empty() { "0" } else { t.trim() }).collect();
+        let offset: Vec<&str> = (0..2).map(|k| offset_text(refs, k)).map(|t| if t.is_empty() { "0" } else { t }).collect();
         return vec![json!({"circle": [p.x, p.y, p.z], "offset": offset})];
     }
     edges(d)
@@ -622,15 +657,20 @@ fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_e
     {
         inp.items = vec![sel];
     }
-    let shown = |e: &solidcraft_engine::doc::Expr| {
+    let Some(refs) = refs_mut(d) else { return };
+    // A literal offset shows at the document's precision; its exact value stays for the model.
+    // An expression stays as written, since rounding it would break its parameters.
+    for (k, e) in [&offset.x, &offset.y].into_iter().enumerate() {
         let t = e.to_string();
         match solidcraft_engine::doc::expr::is_literal(&t).then(|| s.doc.eval(&t, ValueKind::Length).ok()).flatten() {
-            Some(v) => crate::prefs::format_length(v, &s.doc.units, decimals),
-            None => t,
+            Some(v) => set_offset(s, refs, k, t, v, decimals),
+            None => {
+                refs.offset[k] = t;
+                refs.offset_exact[k] = None;
+                refs.offset_shown[k] = None;
+            }
         }
-    };
-    let Some(refs) = refs_mut(d) else { return };
-    refs.offset = [shown(&offset.x), shown(&offset.y)];
+    }
     let to = found.as_ref().and_then(|c| offset_values(s, refs).and_then(|o| c.place(o).ok())).unwrap_or(at);
     if let Some(edge) = picked {
         refs.circled = None;
@@ -673,7 +713,8 @@ pub(crate) fn canvas(
             let arm = 7.0;
             painter.line_segment([m - vec2(arm, 0.0), m + vec2(arm, 0.0)], Stroke::new(1.2, t.dimension));
             painter.line_segment([m - vec2(0.0, arm), m + vec2(0.0, arm)], Stroke::new(1.2, t.dimension));
-            if let Some(b) = proj.to_screen(at).filter(|_| at.dist(c.centre) > 2.0 * px) {
+            // Drawn once the hole is two pixels off the centre on screen.
+            if let Some(b) = proj.to_screen(at).filter(|b| (*b - m).length() > 2.0) {
                 dimension(painter, m, b, t.dimension);
             }
         }

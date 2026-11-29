@@ -492,6 +492,8 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     h.step(&json!({"click": rim})).unwrap();
     h.frames(2);
     assert!(picked_edge(&h, "Reference 1").is_some(), "the boss's top edge is Reference 1");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Reference 1", "the next edge pick goes to Reference 1, not to the hidden Reference 2");
     // The hole jumps onto the centre; the offsets take the place of Distance 1 and Reference 2.
     assert!(place(&h).dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "the hole is on the boss's centre: {:?}", place(&h));
     assert_eq!(offsets(&h), ["0.00 mm", "0.00 mm"]);
@@ -521,4 +523,29 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     }
     h.frames(2);
     assert_eq!(offsets(&h), ["-2.00 mm", "4.00 mm"]);
+}
+
+#[test]
+fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
+    let mut h = plate();
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"position": [23.004, 15, 15], "diameter": 5, "depth": 4, "references": [{"circle": [28, 15, 15], "offset": ["3.004 mm", 0]}]}),
+        )
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    // The field shows the document's precision; the hole stays where the exact offset puts it.
+    assert_eq!(offsets(&h)[0], "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.004, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    // OK without an edit keeps 3.004 mm.
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.004 mm".into()), "{references:?}");
 }

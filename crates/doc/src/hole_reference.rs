@@ -167,8 +167,8 @@ impl CircleFrame {
 
     /// The offset (X, Y) of `p` from the centre.
     pub fn offset_of(&self, p: Vec3) -> [f64; 2] {
-        let d = p - self.centre;
-        [d.dot(self.x), d.dot(self.y)]
+        let along = |axis: Vec3| solidcraft_kernel::affine::distance_along(self.centre.into(), axis.into(), p.into());
+        [along(self.x), along(self.y)]
     }
 }
 
@@ -180,7 +180,7 @@ impl CircleFrame {
 /// the drill. Read from the edge's exact curve.
 pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
     let (p, name) = edge;
-    let down = dir.normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?;
+    let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() || !p.is_finite() {
         return Err(DocError::Invalid("a reference circle needs a finite point".into()));
     }
@@ -200,16 +200,19 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
     let c = crate::kernel::edge_circle(&b.body, index)
         .ok_or_else(|| DocError::Invalid("the reference edge is not a circle or an arc: pick a round edge".into()))?;
     let axis: Vec3 = *c.axis;
-    if axis.dot(down).abs() < 1.0 - 1e-6 {
+    let affine = solidcraft_kernel::affine::distance_along;
+    if affine([0.0; 3], down.into(), axis.into()).abs() < 1.0 - 1e-6 {
         return Err(DocError::Invalid("the reference circle's axis is not along the hole's direction: pick a circle square to it".into()));
     }
     let z = -down;
-    let flat = |v: Vec3| (v - z * v.dot(z)).normalized().filter(|_| (v - z * v.dot(z)).len() > 1e-6);
-    let x = flat(Vec3::new(1.0, 0.0, 0.0))
-        .or_else(|| flat(Vec3::new(0.0, 1.0, 0.0)))
-        .ok_or_else(|| DocError::Invalid("the reference circle's plane".into()))?;
-    let y = z.cross(x);
-    let centre = c.center + z * (at - c.center).dot(z);
+    // The kernel's frame square to `z` with its `y` along world X's part square to `z` (world
+    // Y's where the axis is world X): that `y` is the offset's X, and its `x` turned back is
+    // the offset's Y (`z × X`).
+    let [across, x] = solidcraft_kernel::affine::frame_axes(z.into(), [1.0, 0.0, 0.0])
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(z.into(), [0.0, 1.0, 0.0]))
+        .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
+    let (x, y) = (Vec3::from(x), -Vec3::from(across));
+    let centre = c.center + z * affine(c.center.into(), z.into(), at.into());
     Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, z, radius: c.radius })
 }
 
