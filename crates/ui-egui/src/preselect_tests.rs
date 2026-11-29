@@ -998,6 +998,31 @@ fn emboss_takes_the_face_its_sketch_lies_on_as_the_target_face() {
     }
 }
 
+/// #21423: a profile on the sketch's face that runs past the face's edge gets no Target Face
+/// filled in, so the plain emboss builds as before.
+#[test]
+fn emboss_past_the_edge_of_the_sketch_face_keeps_no_target_face_and_builds() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})).unwrap();
+    let plane = json!({"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 10], "p1": [50, 15]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let volume = |h: &crate::scenario::Harness| {
+        let st = h.app.session.model.state();
+        solidcraft_engine::doc::kernel::measure(&st.body("Block").unwrap().body).unwrap().volume
+    };
+    let before = volume(&h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.emboss");
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "{:?}", h.app.dialog.as_ref().unwrap().inputs[1].items);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    // 20 x 5 raised 1 mm: the plain emboss adds it whole, past the edge too.
+    assert!((volume(&h) - before - 100.0).abs() < 1e-6, "{}", volume(&h) - before);
+}
+
 #[test]
 fn cylinder_emboss_empty_target_face_applies_automatic_wrap_and_deboss() {
     for deboss in [false, true] {

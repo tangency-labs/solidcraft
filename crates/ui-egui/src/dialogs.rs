@@ -9678,9 +9678,10 @@ fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::d
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
 }
 
-/// A new Emboss whose picked profiles all lie on one planar face of a shown body takes that
-/// face as its Target Face (#21423). Only the dialog fills it in: a saved emboss without a face
-/// keeps its meaning. Done once per sketch, and never on an edit.
+/// A new Emboss whose picked profiles all lie wholly on one planar face of a shown body takes
+/// that face as its Target Face (#21423). Only the dialog fills it in: a saved emboss without a
+/// face keeps its meaning, and one that runs past the face's edge is left without, so what builds
+/// today still does. Done once per sketch, and never on an edit.
 pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
     if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
         return;
@@ -9714,12 +9715,18 @@ pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
     let Some(ss) = st.sketch(sketch) else { return };
     let plane = ss.plane;
     let mut found: Option<Sel> = None;
+    let mut regions = Vec::new();
     for item in &d.inputs[0].items {
         let Sel::Profile { index, .. } = item else { continue };
         let Some(profile) = ss.profiles.get(*index) else { return };
+        regions.push(profile.region.clone());
         let p = profile.region.interior_point();
         let world = plane.origin + plane.x * p.x + plane.y * p.y;
         let Some(Sel::Face { body, index, point }) = face_sel_on(s, None, world) else { return };
+        // A body placed in a component keeps its faces in its own frame: left to a pick.
+        if (point - world).len() > 1e-9 {
+            return;
+        }
         let normal = plane.normal();
         let coplanar = planar_face(s, &body, index).is_some_and(|(_, n)| (n - normal).len().min((n + normal).len()) < 1e-6);
         if !coplanar || !s.body_visible(&body) {
@@ -9731,6 +9738,11 @@ pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
             None => found = Some(Sel::Face { body, index, point }),
         }
     }
+    // The emboss's own fit test: every profile wholly on the face, none past its edge.
+    let fits = |body: &str, index: usize, at: Vec3| {
+        st.body(body).is_some_and(|b| solidcraft_engine::kernel::emboss_project_face(&b.body, index, at, &plane, &regions, 0.1).is_ok())
+    };
+    let found = found.filter(|f| matches!(f, Sel::Face { body, index, point } if fits(body, *index, *point)));
     if let (Some(face), Some(input)) = (found, d.inputs.get_mut(1)) {
         input.items = vec![face.clone()];
         d.emboss_prefilled = Some((sketch, Some(face)));
