@@ -192,9 +192,9 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 /// its exact box read there), so the span is the body's own, not the shadow of its world box.
 /// A mesh body has no solidcore form and is refused.
 pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
-    let Some(form) = b.ops_body() else {
-        return Err(crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into()));
-    };
+    let form = b.ops_body_result("the body's reach along the plane's normal", || {
+        crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into())
+    })?;
     let (ops, _) = &*form;
     let (o, x, y) = (plane.origin, plane.x, plane.y);
     ops.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])
@@ -208,6 +208,19 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
 pub fn line_meets_box(b: &Aabb3, o: Vec3, d: Vec3) -> bool {
     let k = |v: Vec3| [v.x, v.y, v.z];
     !b.is_empty() && solidcore_ops::measure::line_meets_box(k(b.min), k(b.max), k(o), k(d), 1e-6).unwrap_or(false)
+}
+
+/// How far `b` runs past `end` along `toward` (mm), its greatest level above the plane through
+/// `end` square to `toward`, as solidcore-ops measures it
+/// ([`solidcore_ops::section_corners::reach_past`]); 0 when none of it lies past. A mesh body has
+/// no solidcore form and is refused.
+pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_record::Vec3) -> Result<f64> {
+    let Some(form) = b.ops_body() else {
+        return Err(crate::KernelError::Failed("how far the body runs past its end: the body has no solidcore form".into()));
+    };
+    let (ops, _) = &*form;
+    solidcore_ops::section_corners::reach_past(ops, end, toward)
+        .map_err(|e| crate::KernelError::Invalid(format!("how far the body runs past its end can't be measured: {e}")))
 }
 
 #[cfg(test)]
@@ -237,7 +250,8 @@ mod tests {
         let exact = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let mut unavailable = exact.clone();
         // A cached refusal is how ops_body represents a B-rep it could not convert.
-        unavailable.ops = std::sync::Arc::new(crate::form_cell::FormCell::refused_for(()));
+        unavailable.ops =
+            std::sync::Arc::new(crate::form_cell::FormCell::refused_for(crate::body::OpsRefusal { why: "test refusal".into(), internal: false }));
         assert!(mesh.is_mesh() && !unavailable.is_mesh());
         for (a, b) in [(&mesh, &unavailable), (&unavailable, &mesh)] {
             assert_eq!(crate::faces_closest(a, &[0], b, &[0]).unwrap(), None);

@@ -1293,6 +1293,85 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
         .collect()
 }
 
+/// `geom` with each spline cut where link `id` holds it in pieces, and `names` with each cut
+/// piece's name repeated for its pieces. A sketch saved before a projected edge was read as one
+/// spline (a fillet's rail was hundreds of Hermite pieces, split by the sketch's control budget)
+/// holds it as two or more splines meeting end to end, and names them from outside the link: a
+/// profile's loop names `s1` and `s2`. The fresh reading is cut at its knot nearest each end the
+/// held pieces meet at (it is the same curve, its knot copies fewer, so a knot is there), within
+/// a thousandth of the spline's size: the saved pieces and everything built on them stay, as a
+/// saved circle's halves do, also after an edit moved the edge a little. `geom` as it is when the
+/// link holds fewer than two splines, when no spline passes through their ends at a knot, and
+/// for a spline that would come out in more pieces than the link holds. With them, which held
+/// curve each cut piece is (held index among the link's curves, piece index in the result): the
+/// held pieces of that edge in order, when there are as many. They share the edge's name, which
+/// alone cannot tell them apart, so they keep their ids by this.
+fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[String]) -> (Vec<LinkGeom>, Vec<String>, Vec<(usize, usize)>) {
+    let held_curves = sk.link_curves(id);
+    let held_names = sk.link(id).map(|l| l.curve_edges.clone()).unwrap_or_default();
+    // The held splines, by their index among the link's curves, with their ends.
+    let held: Vec<(usize, [Vec2; 2])> = held_curves
+        .iter()
+        .enumerate()
+        .filter_map(|(k, ci)| match &sk.curves.get(*ci)?.kind {
+            CurveKind::Spline { pts, control: true, periodic: false, nurbs: Some(_), .. } => {
+                Some((k, [sk.point(*pts.first()?)?, sk.point(*pts.last()?)?]))
+            }
+            _ => None,
+        })
+        .collect();
+    if held.len() < 2 {
+        return (geom, names.to_vec(), Vec::new());
+    }
+    let named = names.len() == geom.len();
+    let mut out = Vec::with_capacity(geom.len());
+    let mut out_names = Vec::with_capacity(names.len());
+    let mut pieces_of = Vec::new();
+    for (i, g) in geom.into_iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or_default();
+        // Only the held pieces of this edge (by its name) cut it: another edge's end near one
+        // of its knots is no place to cut it.
+        let ends: Vec<Vec2> = held.iter().filter(|(k, _)| !name.is_empty() && held_names.get(*k) == Some(&name)).flat_map(|(_, e)| *e).collect();
+        let cut = match &g {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } if ends.len() >= 4 => {
+                let spline = solidcraft_kernel::projection::PlanarSpline {
+                    degree: usize::from(*degree),
+                    knots: n.knots.clone(),
+                    points: pts.clone(),
+                    weights: n.weights.clone(),
+                };
+                solidcraft_kernel::projection::split_spline_at(&spline, &ends, 1e-3).ok().flatten().filter(|pieces| pieces.len() <= held.len())
+            }
+            _ => None,
+        };
+        let Some(pieces) = cut else {
+            out.push(g);
+            out_names.push(name);
+            continue;
+        };
+        // The held pieces of the same edge, in the link's order (the order along the edge the
+        // saved reading cut them in): the cut pieces are those, one for one, when as many.
+        let same_edge: Vec<usize> = held.iter().map(|(k, _)| *k).filter(|k| !name.is_empty() && held_names.get(*k) == Some(&name)).collect();
+        if same_edge.len() == pieces.len() {
+            pieces_of.extend(same_edge.iter().enumerate().map(|(n, k)| (*k, out.len() + n)));
+        }
+        for p in pieces {
+            out.push(LinkGeom::Spline {
+                pts: p.points,
+                control: true,
+                degree: u8::try_from(p.degree).unwrap_or(3),
+                periodic: false,
+                nurbs: Some(solidcraft_sketch::Nurbs { knots: p.knots, weights: p.weights }),
+            });
+            out_names.push(name.clone());
+        }
+    }
+    if !named {
+        out_names = names.to_vec();
+    }
+    (out, out_names, pieces_of)
+}
+
 /// Store the modelling operation's geometric images as document link state.
 fn projection_links(geometry: Vec<solidcraft_kernel::projection::Projection>) -> Result<Vec<LinkGeom>> {
     use solidcraft_kernel::projection::Projection;
@@ -2354,6 +2433,14 @@ pub(crate) fn refresh_sketch_links_with(
                     crate::naming::face_on_body(target, name, *at)
                 }
             });
+            let found = found.or_else(|| {
+                if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
+                    return None;
+                }
+                let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
+                warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
+                Some(hit)
+            });
             let Some((index, p)) = found else {
                 lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
@@ -2467,10 +2554,11 @@ pub(crate) fn refresh_sketch_links_with(
                     let back = m.inverse();
                     geom = geom.iter().map(|g| back.geom(g)).collect();
                 }
+                let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                 // Match a face by its saved model-edge names while retaining the occurrence
                 // motion and the exact list of constraints a rebuild removed.
                 let updated = if l.kind == LinkKind::Project {
-                    sk.update_link_named_detail(&l.id, &geom, &r.edge_names)
+                    sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                 } else {
                     sk.update_link_detail(&l.id, &geom)
                 };
@@ -2523,6 +2611,36 @@ pub(crate) fn refresh_sketch_links_with(
     }
     warn.extend(refresh_wire_targets(doc, vals, st, plane, sk, frame));
     Ok(warn)
+}
+
+/// A face link whose stored `name` finds no face of `body` now, found again as the one face its
+/// saved point `at` lies on, when projecting that face gives exactly the geometry the link holds
+/// (#22919). A name worked out from geometry when the design was saved (an Align that kept no
+/// history named the faces it moved by guesswork, #20308) finds nothing once the same face has
+/// its exact name, although nothing about the face changed. The projected edges being the same
+/// curves at the same places is what proves it the same face: a face that changed shape, moved,
+/// or is not the only face under the point is still lost, and the sketch fails as before. A link
+/// with members left out (`omit_edges`) keeps them by edge names, so it is not re-found this way.
+fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, at: Vec3) -> Option<(usize, Vec3)> {
+    if !l.omit_edges.is_empty() || l.kind == LinkKind::Intersect {
+        return None;
+    }
+    let target = st.body(body)?;
+    let tolerance = (target.body.size() * 1e-6).max(1e-6);
+    let held: Vec<Vec2> = sk.link_points(&l.id).iter().filter_map(|i| sk.points.get(*i).map(|p| p.pos)).collect();
+    if held.is_empty() {
+        return None;
+    }
+    let unchanged = |index: usize, p: Vec3| {
+        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new()) else { return false };
+        let mut probe = sk.clone();
+        let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
+        let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
+        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance)
+    };
+    let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
+    let found = same.next()?;
+    same.next().is_none().then_some(found)
 }
 
 /// A link whose face or edge `name` finds nothing, keeping its geometry. The sketch fails naming
