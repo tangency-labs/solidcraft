@@ -89,18 +89,30 @@ fn lengthen(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refuse
     let Some(depth) = found else {
         return Ok(Err(Refused::Stretch(why)));
     };
-    let mut current = body.copy()?;
-    for pass in s.passes(depth) {
-        let band = slab(&current, &pass.base, &pass.cut)?.ok_or(Error::Empty)?;
-        band.transform(&pass.scale)?;
-        let behind = halves(&current, &pass.base)?.map(|(behind, _)| behind);
-        let ahead = halves(&current, &pass.cut)?
-            .map(|(_, ahead)| ahead)
-            .ok_or(Error::Empty)?;
+    // The body is split once and every pass lengthens its own copy of the original band, laid
+    // end to end: lengthening the last pass's result instead compounds what each scale does to
+    // the band's edges, and a long stretch (800 mm on a 40 mm block) then fails to join.
+    let passes = s.passes(depth);
+    let Some(first) = passes.first() else {
+        return Ok(Ok(body.copy()?));
+    };
+    let band = slab(body, &first.base, &first.cut)?.ok_or(Error::Empty)?;
+    let behind = halves(body, &first.base)?.map(|(behind, _)| behind);
+    let ahead = halves(body, &first.cut)?
+        .map(|(_, ahead)| ahead)
+        .ok_or(Error::Empty)?;
+    let mut pieces: Vec<Body> = behind.into_iter().collect();
+    for (k, pass) in passes.iter().enumerate() {
+        let piece = band.copy()?;
+        piece.transform(&pass.scale)?;
+        for earlier in passes.iter().take(k) {
+            piece.transform(&earlier.shift)?;
+        }
+        pieces.push(piece);
         ahead.transform(&pass.shift)?;
-        current = union_all(behind.into_iter().chain([band, ahead]).collect())?;
     }
-    Ok(Ok(current))
+    pieces.push(ahead);
+    Ok(Ok(union_all(pieces)?))
 }
 
 /// The shrink: the slab in front of the cut taken out, the part ahead moved back.
@@ -346,3 +358,7 @@ mod tests {
         assert!((size(&out)[0] - 50.0).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+#[path = "stretch_tests.rs"]
+mod suite;

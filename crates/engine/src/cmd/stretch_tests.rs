@@ -308,3 +308,85 @@ fn a_stretch_step_reopens_and_changes_through_redefine() {
     assert!((min.x + 34.0).abs() < 1e-6 && (max.x - 40.0).abs() < 1e-6, "{min:?} {max:?}");
     assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Stretch { .. })).count(), 1);
 }
+
+/// A 60 x 30 profile with an arched top (up to y = 40 at x = 30), extruded 20 up z and shelled to
+/// 2 mm walls with its top face open: a part like the wavy shelled one from the field.
+fn arched_shell() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [60, 0], [60, 30]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [60, 30], "end": [0, 30], "through": [30, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Arch", "distance": 20, "body_name": "Block"}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 15, 20]], "thickness": 2}));
+    s
+}
+
+#[test]
+fn a_shelled_arched_part_stretches_along_its_straight_walls_and_up_its_height() {
+    let mut s = arched_shell();
+    let (min0, max0, v0) = size(&s);
+    // Up z every wall runs with the stretch: 10 more adds the floor-less section, so the volume
+    // grows by (v0 - floor) / 18 * 10 for a 2 mm floor; checked by the height and by growth.
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+z", "at": 10, "distance": 10}));
+    let (min, max, v1) = size(&s);
+    assert!((max.z - max0.z - 10.0).abs() < 1e-6 && (min.z - min0.z).abs() < 1e-9, "{min:?} {max:?}");
+    assert!(v1 > v0, "{v1} {v0}");
+    // Along y, a cut at 15 crosses only the straight side walls and the floor.
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+y", "at": 15, "distance": 12}));
+    let (_, max, v2) = size(&s);
+    assert!((max.y - max0.y - 12.0).abs() < 1e-6, "{max:?}");
+    // The section square to y there is two 2 mm walls and the 2 mm floor: (2 + 2) x 30 + 56 x 2.
+    assert!((v2 - v1 - 12.0 * (4.0 * 30.0 + 56.0 * 2.0)).abs() < 1e-4, "{}", v2 - v1);
+}
+
+#[test]
+fn a_cut_across_an_arched_wall_is_refused_by_name_and_changes_nothing() {
+    let mut s = arched_shell();
+    let before = s.doc.to_json();
+    let err = s.execute("solid.stretch", &json!({"body": "Block", "direction": "+x", "at": 20, "distance": 10})).unwrap_err().to_string();
+    assert!(err.contains("The cut plane crosses a round face across the direction"), "{err}");
+    assert!(err.contains("move the plane clear of it"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+#[test]
+fn a_long_stretch_builds_in_one_step() {
+    // 800 mm on a 40 mm block takes many passes; once that failed to join with a kernel error.
+    let mut s = block();
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "at": 20, "distance": "800 mm"}));
+    let (min, max, volume) = size(&s);
+    assert!(min.x.abs() < 1e-9 && (max.x - 840.0).abs() < 1e-6, "{min:?} {max:?}");
+    assert!((volume - 840.0 * 30.0 * 20.0).abs() < 1e-3, "{volume}");
+}
+
+#[test]
+fn a_stretch_step_suppressed_or_deleted_gives_back_the_body() {
+    let mut s = block();
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": 15, "name": "Longer"}));
+    assert!((size(&s).1.x - 55.0).abs() < 1e-6);
+    run(&mut s, "timeline.suppress", json!({"feature": "Longer", "suppressed": true}));
+    assert!((size(&s).1.x - 40.0).abs() < 1e-9);
+    run(&mut s, "timeline.suppress", json!({"feature": "Longer", "suppressed": false}));
+    assert!((size(&s).1.x - 55.0).abs() < 1e-6);
+    run(&mut s, "timeline.delete", json!({"features": ["Longer"]}));
+    assert!((size(&s).1.x - 40.0).abs() < 1e-9);
+    assert_eq!(stretch_steps(&s), 0);
+}
+
+#[test]
+fn features_after_a_stretch_build_on_the_stretched_body_and_follow_it() {
+    let mut s = block();
+    run(&mut s, "parameters.add", json!({"name": "extra", "expression": "15 mm"}));
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": "extra"}));
+    // A hole in the new length, then a round on the far top edge (x = 55).
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 20], "diameter": 6, "name": "Bore"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[55, 15, 20]], "radius": 2, "name": "Round"}));
+    let (_, max, _) = size(&s);
+    assert!((max.x - 55.0).abs() < 1e-6, "{max:?}");
+    // Shorten the stretch: the hole stays where it was drawn and the later steps still build.
+    run(&mut s, "parameters.change", json!({"name": "extra", "expression": "12 mm"}));
+    let (_, max, _) = size(&s);
+    assert!((max.x - 52.0).abs() < 1e-6, "{max:?}");
+}
