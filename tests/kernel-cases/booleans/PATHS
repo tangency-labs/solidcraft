@@ -10,7 +10,6 @@ crates/doc/src/eval_more.rs
 crates/doc/src/eval_surface.rs
 crates/doc/src/hole_reference.rs
 crates/doc/src/project.rs
-crates/doc/src/thread_catalog.rs
 crates/engine/src/cmd/component.rs
 crates/engine/src/cmd/delete.rs
 crates/engine/src/cmd/features_more.rs
@@ -27,6 +26,7 @@ crates/kernel/src/offset.rs
 crates/kernel/src/offset_backend.rs
 crates/kernel/src/polybool.rs
 crates/kernel/src/polyhedron.rs
+crates/kernel/src/route/threads.rs
 crates/kernel/src/sew.rs
 crates/kernel/src/splitface.rs
 crates/kernel/src/surface_extend.rs
