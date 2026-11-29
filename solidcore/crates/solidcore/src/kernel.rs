@@ -38,7 +38,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -140,6 +140,17 @@ pub struct Caches {
     /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
     /// it takes (the kernel stays `Send`; it is not shared between threads).
     pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
+    /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
+    /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
+    /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+    /// changes no result, only speed.
+    pub(crate) trim_move_bounds: RefCell<crate::query::curve_surface_gap::TrimBoundMemo>,
+    /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
+    /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
+    /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
+    /// (a hit returns the exact same gap, so sharing changes no result). Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -161,15 +172,26 @@ pub struct Caches {
     /// their domains. A [`Cell`] so that test can set it through the `&Kernel` it takes.
     /// Crate-private: not a kernel option.
     pub(crate) refit_raising_trims: Cell<bool>,
+    /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
+    /// with a planar generator cover each other past their own sweeps
+    /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
+    /// covering face's part of the turn, as two halves of a split cone are. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_sweep`] takes such splits out; every
+    /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_across_sweeps: Cell<bool>,
 }
 
 impl Default for Caches {
     fn default() -> Self {
         Self {
             curve_analysis: RefCell::default(),
+            trim_move_bounds: RefCell::default(),
+            fit_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: false,
             refit_raising_trims: Cell::new(false),
+            cover_across_sweeps: Cell::new(false),
         }
     }
 }
@@ -182,6 +204,7 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: self.hold_trim_raise,
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+            cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             ..Self::default()
         };
     }
@@ -201,6 +224,7 @@ pub struct WorkCounters {
     face_pairs: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
+    keep_feature_creases: Cell<u64>,
     proto_edge_intersections: Cell<u64>,
     shell_traversal_faces: Cell<u64>,
     proto_vertex_point_solves: Cell<u64>,
@@ -221,15 +245,40 @@ pub struct WorkCounters {
     blends_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
+    line_scratch_boxes: Cell<u64>,
+    line_roots_added: Cell<u64>,
+    line_leaves_not_run: Cell<u64>,
+    line_leaves_finished: Cell<u64>,
+    line_leaves_at_limit: Cell<u64>,
+    line_roots_unshown: Cell<u64>,
+    line_exclusion_boxes: Cell<u64>,
+    line_exclusions_out_of_budget: Cell<u64>,
+    line_solves: Cell<u64>,
+    line_solves_at_limit: Cell<u64>,
+    line_searches_reused: Cell<u64>,
+    line_components: Cell<u64>,
+    line_strips: Cell<u64>,
+    line_strip_boxes: Cell<u64>,
+    line_strips_at_limit: Cell<u64>,
+    line_drop_enclosures: Cell<u64>,
+    line_boxes_dropped: Cell<u64>,
+    line_boxes_dropped_across: Cell<u64>,
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
+    fitted_trim_bisections: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     shells: Cell<u64>,
+    booleans: Cell<u64>,
+    apart_unions: Cell<u64>,
+    volume_sign_decisions: Cell<u64>,
+    move_trim_bisection_pieces: Cell<u64>,
+    edge_tight_box_solves: Cell<u64>,
+    fit_gap_calcs: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -255,6 +304,13 @@ impl WorkCounters {
     #[must_use]
     pub fn wall_body_copies(&self) -> u64 {
         self.wall_body_copies.get()
+    }
+
+    /// Creases keep features computes, each the section of a sheet face of rounds by a
+    /// feature's wall (a planar section, or a surface intersection). Not the fork's.
+    #[must_use]
+    pub fn keep_feature_creases(&self) -> u64 {
+        self.keep_feature_creases.get()
     }
 
     /// Curve intersections a boolean ran to split its proto edges where they cross
@@ -398,6 +454,134 @@ impl WorkCounters {
         self.ball_certified_roots.get()
     }
 
+    /// Parameter boxes the certified pass of the line/surface leaf solve enclosed
+    /// (`surface::surface::certified_line`), over all leaves. Not the fork's.
+    #[must_use]
+    pub fn line_scratch_boxes(&self) -> u64 {
+        self.line_scratch_boxes.get()
+    }
+
+    /// Crossings the certified pass of the line/surface leaf solve added: certified
+    /// roots that the leaf solve's guesses had not found. Not the fork's.
+    #[must_use]
+    pub fn line_roots_added(&self) -> u64 {
+        self.line_roots_added.get()
+    }
+
+    /// Leaves whose certified pass did not run: nothing could be proved of the line or the
+    /// leaf's domain (`certified_line::Stop::NotRun`). Not the fork's.
+    #[must_use]
+    pub fn line_leaves_not_run(&self) -> u64 {
+        self.line_leaves_not_run.get()
+    }
+
+    /// Leaves whose certified pass decided, excluded or left every box
+    /// (`certified_line::Stop::Finished`). Not the fork's.
+    #[must_use]
+    pub fn line_leaves_finished(&self) -> u64 {
+        self.line_leaves_finished.get()
+    }
+
+    /// Leaves whose certified pass stopped at its bound on boxes
+    /// (`certified_line::MAX_SCRATCH_BOXES`) with boxes still to visit
+    /// (`certified_line::Stop::AtLimit`). Not the fork's.
+    #[must_use]
+    pub fn line_leaves_at_limit(&self) -> u64 {
+        self.line_leaves_at_limit.get()
+    }
+
+    /// Certified roots the pass did not report because the gap at the point to report
+    /// was not enclosed within the tolerance. Not the fork's.
+    #[must_use]
+    pub fn line_roots_unshown(&self) -> u64 {
+        self.line_roots_unshown.get()
+    }
+
+    /// Enclosures the exclusion phases of the certified line pass made, over all leaves
+    /// (`certified_line`, "The exclusion phase"). Not the fork's.
+    #[must_use]
+    pub fn line_exclusion_boxes(&self) -> u64 {
+        self.line_exclusion_boxes.get()
+    }
+
+    /// Exclusion phases that stopped at their budget, keeping what they had not decided.
+    /// Not the fork's.
+    #[must_use]
+    pub fn line_exclusions_out_of_budget(&self) -> u64 {
+        self.line_exclusions_out_of_budget.get()
+    }
+
+    /// Line/surface solves the certified pass searched (a solve of a kind whose net is the
+    /// surface, its line not of zero length). Not the fork's.
+    #[must_use]
+    pub fn line_solves(&self) -> u64 {
+        self.line_solves.get()
+    }
+
+    /// Of [`WorkCounters::line_solves`], those with a leaf whose pass stopped at its bound.
+    /// Not the fork's.
+    #[must_use]
+    pub fn line_solves_at_limit(&self) -> u64 {
+        self.line_solves_at_limit.get()
+    }
+
+    /// Line/surface solves that took the certified pass's search their operation had made
+    /// on the same inputs (`certified_line::LinePasses`) instead of searching: not counted
+    /// in [`WorkCounters::line_solves`]. Not the fork's.
+    #[must_use]
+    pub fn line_searches_reused(&self) -> u64 {
+        self.line_searches_reused.get()
+    }
+
+    /// Components of what the certified passes of a solve kept (`certified_line`,
+    /// "Components"), over all solves. Not the fork's.
+    #[must_use]
+    pub fn line_components(&self) -> u64 {
+        self.line_components.get()
+    }
+
+    /// Culled strips the certified line pass enclosed: leaves and subtrees the traversal
+    /// culled by the line's distance or parameter (`certified_line`, "Culled strips"). Not
+    /// the fork's.
+    #[must_use]
+    pub fn line_strips(&self) -> u64 {
+        self.line_strips.get()
+    }
+
+    /// Enclosures the culled strips made, over all strips. Not the fork's.
+    #[must_use]
+    pub fn line_strip_boxes(&self) -> u64 {
+        self.line_strip_boxes.get()
+    }
+
+    /// Culled strips that ran out of their budget, keeping what they left undecided. Not the
+    /// fork's.
+    #[must_use]
+    pub fn line_strips_at_limit(&self) -> u64 {
+        self.line_strips_at_limit.get()
+    }
+
+    /// Side enclosures the solves' drops made (`certified_line`, "The drop"). Not the
+    /// fork's.
+    #[must_use]
+    pub fn line_drop_enclosures(&self) -> u64 {
+        self.line_drop_enclosures.get()
+    }
+
+    /// Boxes with no root the solves' drops proved farther than the tolerance and dropped.
+    /// Not the fork's.
+    #[must_use]
+    pub fn line_boxes_dropped(&self) -> u64 {
+        self.line_boxes_dropped.get()
+    }
+
+    /// Of [`WorkCounters::line_boxes_dropped`], those in sets that read another leaf's
+    /// records across a leaf's border. Not the fork's.
+    #[must_use]
+    pub fn line_boxes_dropped_across(&self) -> u64 {
+        self.line_boxes_dropped_across.get()
+    }
+
     /// Curved intersection pieces classified as running along a face edge
     /// (`CurveClassification::classify_edge_interval`, WR-305): each one certified within the
     /// intersection tolerance of it as a whole (`curve_runs_along`, or the worst-first bound of
@@ -496,6 +680,15 @@ impl WorkCounters {
         self.same_parameter_bisections.get()
     }
 
+    /// Bounds on a trim's distance from its edge as sets
+    /// (`query::curve_surface_gap::trim_image_gap_bound_within`, which the stitch's and a
+    /// move's trim covers take) that the trim's structure did not answer at once, so that
+    /// their bisection ran: the costly ones. Not the fork's.
+    #[must_use]
+    pub fn fitted_trim_bisections(&self) -> u64 {
+        self.fitted_trim_bisections.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -521,11 +714,60 @@ impl WorkCounters {
         self.shells.get()
     }
 
+    /// Booleans of two B-reps run (`boolean::api_brep`'s `merge_boolean_by`, under every
+    /// two-B-rep entry point): a union of many bodies runs one for each pair of operands it
+    /// intersects. Not the fork's.
+    #[must_use]
+    pub fn booleans(&self) -> u64 {
+        self.booleans.get()
+    }
+
+    /// Unions of two solids proved apart made side by side, without a boolean
+    /// (`boolean::apart::union_apart`). Not the fork's.
+    #[must_use]
+    pub fn apart_unions(&self) -> u64 {
+        self.apart_unions.get()
+    }
+
+    /// Signs of a closed body's volume decided from its enclosure: the calls of
+    /// `mass::enclosure::volume_sign`, the step that ends a proof that a body is valid and
+    /// faces out (`topology::brep::valid_and_outward_failure`). Not the fork's.
+    #[must_use]
+    pub fn volume_sign_decisions(&self) -> u64 {
+        self.volume_sign_decisions.get()
+    }
+
+    /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
+    /// (`topology::edgeuse::p3::cover_moved_trims`, through `query::curve_surface_gap`),
+    /// so a far-origin boolean test can catch regressions back to `MAX_PIECES` pole-trim
+    /// bisections or repeated `reparametrisation` work (#22467). Not the fork's.
+    #[must_use]
+    pub fn move_trim_bisection_pieces(&self) -> u64 {
+        self.move_trim_bisection_pieces.get()
+    }
+
+    /// Tight boxes of edge curves solved
+    /// (`query::edge::calculate_tight_bounding_box`, for an edge whose curve's loose box
+    /// is not already inside its vertices' box), so a test can check that a B-rep's tight
+    /// box does not solve an edge again for each planar face on it. Not the fork's.
+    #[must_use]
+    pub fn edge_tight_box_solves(&self) -> u64 {
+        self.edge_tight_box_solves.get()
+    }
+
+    /// Uncached edge/face gap evaluations (`topology::edgeuse::p1::calc_max_edge_face_gap`)
+    /// performed by `topology::edgeuse::p3::fit_tolerance` (#20158). Not the fork's.
+    #[must_use]
+    pub fn fit_gap_calcs(&self) -> u64 {
+        self.fit_gap_calcs.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
+        self.keep_feature_creases.set(0);
         self.proto_edge_intersections.set(0);
         self.shell_traversal_faces.set(0);
         self.proto_vertex_point_solves.set(0);
@@ -542,6 +784,24 @@ impl WorkCounters {
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
         self.ball_certified_roots.set(0);
+        self.line_scratch_boxes.set(0);
+        self.line_roots_added.set(0);
+        self.line_leaves_not_run.set(0);
+        self.line_leaves_finished.set(0);
+        self.line_leaves_at_limit.set(0);
+        self.line_roots_unshown.set(0);
+        self.line_exclusion_boxes.set(0);
+        self.line_exclusions_out_of_budget.set(0);
+        self.line_solves.set(0);
+        self.line_solves_at_limit.set(0);
+        self.line_searches_reused.set(0);
+        self.line_components.set(0);
+        self.line_strips.set(0);
+        self.line_strip_boxes.set(0);
+        self.line_strips_at_limit.set(0);
+        self.line_drop_enclosures.set(0);
+        self.line_boxes_dropped.set(0);
+        self.line_boxes_dropped_across.set(0);
         self.curved_edge_runs.set(0);
         self.blends_recertified.set(0);
         self.vertex_drops.set(0);
@@ -552,9 +812,34 @@ impl WorkCounters {
         self.split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
+        self.fitted_trim_bisections.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.shells.set(0);
+        self.booleans.set(0);
+        self.apart_unions.set(0);
+        self.volume_sign_decisions.set(0);
+        self.move_trim_bisection_pieces.set(0);
+        self.edge_tight_box_solves.set(0);
+        self.fit_gap_calcs.set(0);
+    }
+
+    /// Counts one solve of an edge curve's tight box.
+    pub(crate) fn add_edge_tight_box_solve(&self) {
+        self.edge_tight_box_solves
+            .set(self.edge_tight_box_solves.get().saturating_add(1));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while certifying a moved trim's gap.
+    pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
+        self.move_trim_bisection_pieces
+            .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
+    pub(crate) fn add_fit_gap_calc(&self) {
+        self.fit_gap_calcs
+            .set(self.fit_gap_calcs.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -572,6 +857,23 @@ impl WorkCounters {
     /// Counts one shell of a whole body.
     pub(crate) fn add_shell(&self) {
         self.shells.set(self.shells.get().saturating_add(1));
+    }
+
+    /// Counts one boolean of two B-reps.
+    pub(crate) fn add_boolean(&self) {
+        self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one union of two solids made side by side.
+    pub(crate) fn add_apart_union(&self) {
+        self.apart_unions
+            .set(self.apart_unions.get().saturating_add(1));
+    }
+
+    /// Counts one sign of a closed body's volume decided.
+    pub(crate) fn add_volume_sign_decision(&self) {
+        self.volume_sign_decisions
+            .set(self.volume_sign_decisions.get().saturating_add(1));
     }
 
     /// Counts one UV trim curve built.
@@ -602,6 +904,12 @@ impl WorkCounters {
     pub(crate) fn add_same_parameter_bisection(&self) {
         self.same_parameter_bisections
             .set(self.same_parameter_bisections.get().saturating_add(1));
+    }
+
+    /// Counts one trim bound as sets that runs its bisection.
+    pub(crate) fn add_fitted_trim_bisection(&self) {
+        self.fitted_trim_bisections
+            .set(self.fitted_trim_bisections.get().saturating_add(1));
     }
 
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
@@ -636,6 +944,12 @@ impl WorkCounters {
     pub(crate) fn add_wall_body_copy(&self) {
         self.wall_body_copies
             .set(self.wall_body_copies.get().saturating_add(1));
+    }
+
+    /// Counts one crease keep features computes between a sheet face and a wall.
+    pub(crate) fn add_keep_feature_crease(&self) {
+        self.keep_feature_creases
+            .set(self.keep_feature_creases.get().saturating_add(1));
     }
 
     /// Counts one curve intersection of two proto edges.
@@ -731,6 +1045,101 @@ impl WorkCounters {
     pub(crate) fn add_ball_certified_root(&self) {
         self.ball_certified_roots
             .set(self.ball_certified_roots.get().saturating_add(1));
+    }
+
+    /// Counts one leaf's certified line pass: the boxes it enclosed, the roots it left
+    /// unreported, and how it ended.
+    pub(crate) fn add_line_pass(
+        &self,
+        boxes: u64,
+        unshown: u64,
+        stop: crate::surface::surface::certified_line::Stop,
+    ) {
+        use crate::surface::surface::certified_line::Stop;
+        self.line_scratch_boxes
+            .set(self.line_scratch_boxes.get().saturating_add(boxes));
+        self.line_roots_unshown
+            .set(self.line_roots_unshown.get().saturating_add(unshown));
+        let leaves = match stop {
+            Stop::NotRun => &self.line_leaves_not_run,
+            Stop::Finished => &self.line_leaves_finished,
+            Stop::AtLimit => &self.line_leaves_at_limit,
+        };
+        leaves.set(leaves.get().saturating_add(1));
+    }
+
+    /// Counts one leaf's exclusion phase: the enclosures it made, and whether it stopped
+    /// at its budget.
+    pub(crate) fn add_line_exclusion(&self, boxes: u64, out_of_budget: bool) {
+        self.line_exclusion_boxes
+            .set(self.line_exclusion_boxes.get().saturating_add(boxes));
+        if out_of_budget {
+            self.line_exclusions_out_of_budget
+                .set(self.line_exclusions_out_of_budget.get().saturating_add(1));
+        }
+    }
+
+    /// Counts one culled strip: the enclosures it made, and whether it ran out of its
+    /// budget.
+    pub(crate) fn add_line_strip(
+        &self,
+        boxes: u64,
+        stop: crate::surface::surface::certified_line::Stop,
+    ) {
+        use crate::surface::surface::certified_line::Stop;
+        self.line_strips
+            .set(self.line_strips.get().saturating_add(1));
+        self.line_strip_boxes
+            .set(self.line_strip_boxes.get().saturating_add(boxes));
+        if stop == Stop::AtLimit {
+            self.line_strips_at_limit
+                .set(self.line_strips_at_limit.get().saturating_add(1));
+        }
+    }
+
+    /// Counts one solve's drop: its side enclosures and the boxes it dropped.
+    pub(crate) fn add_line_drops(&self, drops: &crate::surface::surface::certified_line::Drops) {
+        let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+        self.line_drop_enclosures.set(
+            self.line_drop_enclosures
+                .get()
+                .saturating_add(n(drops.enclosures)),
+        );
+        self.line_boxes_dropped.set(
+            self.line_boxes_dropped
+                .get()
+                .saturating_add(n(drops.no_root.saturating_add(drops.edge))),
+        );
+        self.line_boxes_dropped_across.set(
+            self.line_boxes_dropped_across
+                .get()
+                .saturating_add(n(drops.across)),
+        );
+    }
+
+    /// Counts one solve the certified line pass searched: its components, and whether a
+    /// leaf of it stopped at its bound.
+    pub(crate) fn add_line_solve(&self, components: u64, at_limit: bool) {
+        self.line_solves
+            .set(self.line_solves.get().saturating_add(1));
+        self.line_components
+            .set(self.line_components.get().saturating_add(components));
+        if at_limit {
+            self.line_solves_at_limit
+                .set(self.line_solves_at_limit.get().saturating_add(1));
+        }
+    }
+
+    /// Counts one solve that took a kept search of the certified line pass.
+    pub(crate) fn add_line_search_reused(&self) {
+        self.line_searches_reused
+            .set(self.line_searches_reused.get().saturating_add(1));
+    }
+
+    /// Counts one crossing the certified line pass added.
+    pub(crate) fn add_line_root(&self) {
+        self.line_roots_added
+            .set(self.line_roots_added.get().saturating_add(1));
     }
 
     /// Counts one curved piece certified to run along a face edge.
@@ -897,6 +1306,8 @@ pub struct CancelToken {
     /// Not upstream: the polls counted, and the one it turns cancelled at
     /// ([`Self::after_polls`]); `None` for a token that counts nothing.
     polls: Option<Arc<PollCount>>,
+    /// Private query view; ordinary public tokens retain their old polling behavior.
+    proof_observer: Option<crate::geom::context::ProofWork>,
 }
 
 /// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
@@ -1008,6 +1419,63 @@ impl CancelToken {
             })),
             // a poll of the joined token is a poll of self: counted, and cancelling, as self's
             polls: self.polls.clone(),
+            proof_observer: self.proof_observer.clone(),
+        }
+    }
+
+    /// A query-only view of the same real cancellation signals, without polls.
+    /// Its optional allowance is independent of actual geometry's fuel counter.
+    pub(crate) fn observation_only(&self, work: &crate::geom::context::ProofWork) -> Option<Self> {
+        if !work.charge(Some(64)) {
+            return None;
+        }
+        Some(Self {
+            flag: Arc::clone(&self.flag),
+            also: self.also.clone(),
+            polls: self.polls.clone(),
+            proof_observer: Some(work.clone()),
+        })
+    }
+
+    // Visit the original flat chain without incrementing any PollCount. Real
+    // cancellation dominates already-spent fuel, as stopped_error does normally.
+    fn observed_stop(&self, operation: &'static str) -> Option<SolidError> {
+        let work = self.proof_observer.as_ref()?;
+        let mut token = Some(self);
+        let mut fuel = None;
+        let mut counted_stop = false;
+        while let Some(current) = token {
+            if current.flag.load(Ordering::Relaxed) {
+                return Some(SolidError::Cancelled { operation });
+            }
+            if !work.charge(Some(1)) {
+                // Real stop signals remain observable after optional analysis stops.
+                return Some(if current.flagged() {
+                    SolidError::Cancelled { operation }
+                } else {
+                    work.stopped(operation)
+                });
+            }
+            if let Some(polls) = &current.polls {
+                let made = polls.made.load(Ordering::Relaxed);
+                if made >= polls.from {
+                    if polls.fuel && fuel.is_none() {
+                        fuel = Some((made, polls.from.saturating_sub(1)));
+                    } else if !polls.fuel {
+                        counted_stop = true;
+                    }
+                }
+            }
+            token = current.also.as_deref();
+        }
+        match fuel {
+            Some((spent, limit)) => Some(SolidError::OutOfFuel {
+                operation,
+                spent,
+                limit,
+            }),
+            None if counted_stop => Some(SolidError::Cancelled { operation }),
+            None => None,
         }
     }
 
@@ -1026,6 +1494,9 @@ impl CancelToken {
     #[must_use]
     #[inline]
     pub fn is_cancelled(&self) -> bool {
+        if self.proof_observer.is_some() {
+            return self.observed_stop("kernel::optional_proof_poll").is_some();
+        }
         let counted = self.polls.as_deref().is_some_and(PollCount::poll);
         let also = self.also.as_deref().is_some_and(CancelToken::is_cancelled);
         counted || also || self.flag.load(Ordering::Relaxed)
@@ -1041,6 +1512,9 @@ impl CancelToken {
     /// [`SolidError::OutOfFuel`] when the token's fuel ran out.
     #[inline]
     pub fn check(&self, operation: &'static str) -> crate::Result<()> {
+        if self.proof_observer.is_some() {
+            return self.observed_stop(operation).map_or(Ok(()), Err);
+        }
         if self.is_cancelled() {
             return Err(stopped_error(self, operation));
         }
@@ -1075,7 +1549,9 @@ pub struct Kernel {
     /// curve value, and `CoincidenceCheck` a memo of each surface's boundary curves in
     /// the surface value (`true` by default; a caller sets it), and whether
     /// the check's other result-invariant shortcuts are taken (the B-spline curve
-    /// analyses' bounds and memo, #2568; face test 37's winding hulls). The memos and
+    /// analyses' bounds and memo, #2568; face test 37's winding hulls), and whether a
+    /// line solve takes the certified pass's search its operation kept on the same inputs
+    /// (`surface::surface::certified_line::LinePasses`). The memos and
     /// shortcuts never change a result, only the time; `false` builds and runs
     /// everything in full, to check that.
     pub memoize_curve_caches: bool,
@@ -1111,6 +1587,12 @@ pub struct Kernel {
     /// definition is evaluated through `&Kernel`; it is never borrowed across a solve, and
     /// a hit returns what a fresh solve from the same seeds gives.
     pub blend_station_memo: RefCell<crate::blend::fillet_section::definition::StationMemo>,
+    /// Not upstream: the NURBS data of the B-spline surfaces the station solves read last
+    /// ([`crate::blend::fillet_section::station::NurbsMemo`]), so that a support's knots and
+    /// net are gathered once, not at every Newton step of every station. A hit is the data the
+    /// surface's NURB holds now (each is kept with the NURB's own cell, which an edit never
+    /// changes in place while it is shared), so it changes no answer, only the work.
+    pub station_nurbs: RefCell<crate::blend::fillet_section::station::NurbsMemo>,
     /// Not upstream: the arena-identity record map of the last stitch glue or split
     /// (`heal::stitch::p1`) and the B-rep value it was kept for (its progress tag, held
     /// weakly), kept only to reuse its allocation. An edit of another B-rep value starts
@@ -1140,9 +1622,11 @@ pub struct Kernel {
     /// Not upstream: the memo of the procedural blends this kernel recertified as it gave a
     /// record's faces their definitions back
     /// ([`crate::surface::procedural_blend::convert::RecertifyMemo`]), on with
-    /// [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
-    /// certificate, and a hit returns what recertifying the same blend again returns.
-    pub recertify_memo: RefCell<crate::surface::procedural_blend::convert::RecertifyMemo>,
+    /// [`Kernel::memoize_curve_caches`]. Shared through an [`Arc`] (a kernel a boolean
+    /// copies for its workers keeps the certificates the parent finished: a hit returns
+    /// what recertifying the same blend again returns, so sharing it changes no answer),
+    /// and a [`Mutex`], as the copies run on their own threads.
+    pub recertify_memo: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
     /// Not upstream: the fork's `thread_local` count of open blend operation scopes
     /// (`t_lOperationScopes`; [`crate::blend::fillet_section::section::OperationScope`]).
     /// Shared, so that a scope can outlive a borrow of the kernel (a fillet session holds
@@ -1177,7 +1661,7 @@ pub struct Kernel {
     /// Test-only seam of the curved coincident strip's drop ([`StripProbe`]); shared with
     /// the kernel copies an operation makes.
     #[cfg(test)]
-    pub(crate) strip_probe: Arc<std::sync::Mutex<StripProbe>>,
+    pub(crate) strip_probe: Arc<Mutex<StripProbe>>,
 }
 
 /// Test-only seam of `boolean::topology_intersector::curved_strip`
@@ -1218,6 +1702,81 @@ impl Default for Kernel {
 }
 
 impl Kernel {
+    /// The existing read-only cache snapshot, preserving caller settings/seed.
+    /// Notification records, traversal identities and owned caches are local.
+    pub(crate) fn metadata_view(&self, context: &Context) -> Self {
+        let k = self;
+        Kernel {
+            tolerances: k.tolerances,
+            seed: k.seed,
+            caches: Caches {
+                fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                ..Caches::default()
+            },
+            context: context.metadata_copy(),
+            upstream_ub_passed: Vec::new(),
+            memoize_curve_caches: k.memoize_curve_caches,
+            fixes: k.fixes,
+            cancel: k.cancel.clone(),
+            notify_records: crate::topology::topology::NotifyRecords::new(),
+            blend_net_tolerance: Cell::new(k.blend_net_tolerance.get()),
+            blend_counts: Cell::new(k.blend_counts.get()),
+            // (the memo is the kernel's own: a copy starts empty and solves afresh)
+            blend_station_memo: RefCell::default(),
+            // (a cache of the surfaces' own data: a copy starts empty)
+            station_nurbs: RefCell::default(),
+            arena_notify_records: (
+                std::sync::Weak::new(),
+                crate::topology::topology::NotifyRecords::new(),
+            ),
+            blend_w_memo: RefCell::default(),
+            loop_area_memo: RefCell::default(),
+            check_memo: RefCell::default(),
+            // (shared with the parent: a hit returns what recertifying the same blend again
+            // returns, so the certificates the parent finished serve the copy's workers too)
+            recertify_memo: Arc::clone(&k.recertify_memo),
+            // (inside the caller's operation: a scope opened on the copy keeps its memo)
+            blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
+                k.blend_operation_scopes.load(Ordering::Relaxed),
+            )),
+            // (building cache trees does none of the counted work)
+            work_counters: WorkCounters::default(),
+            // (building cache trees makes no blend faces)
+            blend_face_log: None,
+            // (building cache trees makes no corner patches)
+            coons_tangency_log: RefCell::new(None),
+            // (the caller's profiler: the copy's scopes record into its tree)
+            #[cfg(feature = "profile")]
+            profiler: k.profiler.clone(),
+            // (the test seam is shared: the copy's drops are the operation's)
+            #[cfg(test)]
+            strip_probe: k.strip_probe.clone(),
+        }
+    }
+
+    /// A metered query snapshot observes cancellation without spending geometry fuel.
+    pub(crate) fn optional_proof_view(
+        &self,
+        work: &crate::geom::context::ProofWork,
+    ) -> Option<Self> {
+        // A fixed canonical envelope for this existing snapshot's initialized
+        // records and local Arc allocations; no input-sized cache is copied.
+        if !work.charge(Some(4096)) {
+            return None;
+        }
+        let cancel = match &self.cancel {
+            Some(token) => Some(token.observation_only(work)?),
+            None => None,
+        };
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = cancel;
+        view.context.set_proof_work(Some(work.clone()));
+        Some(view)
+    }
+}
+
+impl Kernel {
     /// Creates a kernel from options.
     #[must_use]
     pub fn new(options: &KernelOptions) -> Self {
@@ -1236,6 +1795,7 @@ impl Kernel {
             blend_station_memo: RefCell::new(
                 crate::blend::fillet_section::definition::StationMemo::default(),
             ),
+            station_nurbs: RefCell::default(),
             arena_notify_records: (
                 std::sync::Weak::new(),
                 crate::topology::topology::NotifyRecords::new(),
@@ -1243,7 +1803,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
-            recertify_memo: RefCell::default(),
+            recertify_memo: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,
@@ -1337,6 +1897,17 @@ impl Kernel {
     pub fn check_cancelled(&self, operation: &'static str) -> crate::Result<()> {
         if let Some(token) = &self.cancel {
             return token.check(operation);
+        }
+        Ok(())
+    }
+
+    /// Observes real cancellation flags without spending geometry fuel or optional work.
+    ///
+    /// # Errors
+    /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
+    pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
+        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+            return Err(SolidError::Cancelled { operation });
         }
         Ok(())
     }
@@ -1635,5 +2206,114 @@ mod tests {
         assert_eq!((0..5).map(|_| second.next_u64()).collect::<Vec<_>>(), drawn);
         assert_eq!(Kernel::default().seed, Rng::DEFAULT_SEED);
         assert_ne!(Kernel::default().seeded_rng().next_u64(), drawn[0]);
+    }
+    #[test]
+    fn optional_query_observes_cancellation_without_spending_geometry_fuel() {
+        let original = CancelToken::with_fuel(3);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        for _ in 0..100 {
+            assert!(query.check("query").is_ok());
+        }
+        assert_eq!(original.polls(), Some(0));
+        assert_eq!(original.out_of_fuel(), None);
+        assert!(original.check("geometry").is_ok());
+        assert_eq!(original.polls(), Some(1));
+        assert!(query.check("query").is_ok());
+        assert_eq!(original.polls(), Some(1));
+        original.cancel();
+        assert!(query
+            .check("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(original.polls(), Some(1));
+    }
+
+    #[test]
+    fn optional_query_preserves_joined_real_stop_reasons_without_counting() {
+        let fuel = CancelToken::with_fuel(1);
+        let other = CancelToken::after_polls(2);
+        let original = fuel.either(&other);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        assert!(query.check("query").is_ok());
+        assert_eq!(fuel.polls(), Some(0));
+        assert_eq!(other.polls(), Some(0));
+        assert!(fuel.check("geometry").is_ok());
+        assert!(fuel.check("geometry").is_err_and(|e| e.is_out_of_fuel()));
+        assert!(matches!(
+            query.check("query"),
+            Err(SolidError::OutOfFuel {
+                spent: 2,
+                limit: 1,
+                ..
+            })
+        ));
+        other.cancel();
+        assert!(query
+            .check("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(fuel.polls(), Some(2));
+        assert_eq!(other.polls(), Some(0));
+    }
+
+    #[test]
+    fn optional_query_work_stop_does_not_cancel_or_spend_original_token() {
+        let original = CancelToken::with_fuel(3);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        assert!(!work.charge(None));
+        assert!(query
+            .check("optional proof")
+            .is_err_and(|e| e.is_out_of_fuel()));
+        assert_eq!(original.polls(), Some(0));
+        assert_eq!(original.out_of_fuel(), None);
+        assert!(original.check("geometry").is_ok());
+        assert!(original.observation_only(&work).is_none());
+    }
+    #[test]
+    fn proof_kernel_view_observes_without_spending_original_fuel() {
+        let token = CancelToken::with_fuel(3);
+        let mut original = Kernel::default();
+        original.set_cancel_token(token.clone());
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let view = original.optional_proof_view(&work).unwrap();
+        assert_eq!(view.seed, original.seed);
+        assert_eq!(view.memoize_curve_caches, original.memoize_curve_caches);
+        for _ in 0..100 {
+            assert!(view.check_cancelled("query").is_ok());
+        }
+        assert_eq!(token.polls(), Some(0));
+        token.cancel();
+        assert!(view
+            .check_cancelled("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(token.polls(), Some(0));
+    }
+
+    #[test]
+    fn extracted_ordinary_metadata_view_keeps_its_existing_polling_behavior() {
+        let token = CancelToken::with_fuel(3);
+        let mut original = Kernel::default();
+        original.set_cancel_token(token.clone());
+        let view = original.metadata_view(&original.context);
+        assert!(view.check_cancelled("ordinary cache").is_ok());
+        assert_eq!(token.polls(), Some(1));
+    }
+
+    #[test]
+    fn a_later_real_flag_dominates_a_spent_optional_poll_allowance() {
+        // Owner64 + observation token64 leave exactly0 or1 optional poll unit.
+        for allowance in [128, 129] {
+            let fuel = CancelToken::with_fuel(0);
+            assert!(fuel.check("geometry").unwrap_err().is_out_of_fuel());
+            let flag = CancelToken::new();
+            let joined = fuel.either(&flag);
+            let work = crate::geom::context::ProofWork::new(allowance);
+            let observed = joined.observation_only(&work).unwrap();
+            flag.cancel();
+            let error = observed.check("optional pair").unwrap_err();
+            assert!(matches!(error, SolidError::Cancelled { .. }));
+            assert_eq!(fuel.polls(), Some(1));
+        }
     }
 }
