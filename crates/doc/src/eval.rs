@@ -19084,12 +19084,12 @@ fn replay_planned(
     let record = |previous: &mut Option<(std::collections::HashSet<String>, usize)>,
                   produced: &mut Option<(&mut BTreeMap<String, usize>, usize)>,
                   st: &ModelState| {
-        if let Some((names, instance)) = previous.take() {
-            if let Some((produced, _)) = produced {
-                for body in &st.bodies {
-                    if !names.contains(&body.name) {
-                        produced.insert(body.name.clone(), instance);
-                    }
+        if let Some((names, instance)) = previous.take()
+            && let Some((produced, _)) = produced
+        {
+            for body in &st.bodies {
+                if !names.contains(&body.name) {
+                    produced.insert(body.name.clone(), instance);
                 }
             }
         }
