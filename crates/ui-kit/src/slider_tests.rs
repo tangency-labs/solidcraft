@@ -498,3 +498,80 @@ fn disabled_and_invisible_sliders_keep_native_input_and_paint_suppression() {
     }
     solidcraft_theme::set_dark(previous);
 }
+
+/// Selecting the value box and leaving it, or typing back what it shows, is not an edit: the
+/// shown text is rounded for display, and reading it back would round the value.
+#[test]
+fn leaving_a_slider_value_box_untouched_keeps_the_exact_value() {
+    for finish in ["blur", "enter", "retype"] {
+        let ctx = crate::test_support::context();
+        let start = 0.123_456_789;
+        let mut value: f64 = start;
+        let mut changed = false;
+        let mut draw = |events| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    let response = slider(ui, &mut value, 0.0..=1.0, Slider::default());
+                    changed |= response.changed();
+                    result = Some(response.rect);
+                });
+            });
+            output.textures_delta.clear();
+            result.unwrap()
+        };
+        let rect = draw(vec![]);
+        let at = pos2(rect.right() - 4.0, rect.center().y);
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+        }
+        draw(vec![]);
+        assert!(ctx.text_edit_focused(), "{finish}: the value box is being edited");
+        if finish == "retype" {
+            // Selecting the box selects its text, so typing replaces it.
+            draw(vec![egui::Event::Text("0.12".into())]);
+        }
+        if finish == "blur" {
+            let id = ctx.memory(|m| m.focused()).unwrap();
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            draw(vec![]);
+        } else {
+            draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        }
+        draw(vec![]);
+        assert_eq!((value, changed), (start, false), "{finish}");
+    }
+}
+
+/// Text that was edited is read back, also when it ends as what the box shows.
+#[test]
+fn an_edited_slider_value_box_reads_its_text_back() {
+    let ctx = crate::test_support::context();
+    let mut value: f64 = 0.5;
+    let mut draw = |events| {
+        let mut result = None;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scope(ui, |ui| {
+                result = Some(slider(ui, &mut value, 0.0..=1.0, Slider::default()).rect);
+            });
+        });
+        output.textures_delta.clear();
+        (result.unwrap(), value)
+    };
+    let (rect, _) = draw(vec![]);
+    let at = pos2(rect.right() - 4.0, rect.center().y);
+    for pressed in [true, false] {
+        draw(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    draw(vec![]);
+    assert_eq!(draw(vec![egui::Event::Text("0.123".into())]).1, 0.123);
+    // Deleting the last digit leaves "0.12", which is also how 0.123 is shown.
+    let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    assert_eq!(draw(vec![backspace]).1, 0.12);
+}
