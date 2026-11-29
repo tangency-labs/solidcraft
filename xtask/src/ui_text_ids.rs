@@ -192,7 +192,8 @@ fn with_imports(source: &str) -> Option<String> {
         code.iter().any(|l| {
             let words = || l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
             ((l.starts_with("use ") || l.starts_with("pub use ") || l.starts_with("pub(crate) use ")) && words().any(|w| w == name))
-                || l.contains(&format!("fn {name}(")) || l.contains(&format!("fn {name}<"))
+                || l.contains(&format!("fn {name}("))
+                || l.contains(&format!("fn {name}<"))
         })
     };
     let wanted: Vec<&str> = [("tr", "use solidcraft_ui_text::tr;"), ("trf", "use solidcraft_ui_text::format as trf;")]
