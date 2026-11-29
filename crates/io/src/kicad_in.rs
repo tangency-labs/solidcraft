@@ -1547,9 +1547,11 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
             if let [Seg2::Arc { center: c, radius: r, start, sweep: a }, Seg2::Arc { center: d, radius: t, sweep: b, .. }] = profile.as_slice()
                 && (*c - *d).len() < 1e-9
                 && (r - t).abs() < 1e-9
-                && (a + b).abs() >= std::f64::consts::TAU - 1e-9
+                && ((a + b).abs() - std::f64::consts::TAU).abs() < 1e-9
             {
-                profile = vec![Seg2::Arc { center: *c, radius: *r, start: *start, sweep: a + b }];
+                // Exactly one turn, stored as a canonical signed TAU; pairs that overshoot or fall short keep their
+                // two arcs, and the gap bridging below closes them.
+                profile = vec![Seg2::Arc { center: *c, radius: *r, start: *start, sweep: std::f64::consts::TAU.copysign(a + b) }];
             }
             // Preserve the established joining tolerance by moving line ends to their
             // neighbor's exact endpoint. Circular geometry itself is never distorted.
