@@ -830,12 +830,20 @@ fn is_json_content_type(value: &str) -> bool {
     value.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
+fn accept_range(current: &mut Option<(u8, bool)>, specificity: u8, accepted: bool) {
+    match *current {
+        Some((previous, _)) if previous > specificity => {}
+        Some((previous, was_accepted)) if previous == specificity => *current = Some((specificity, was_accepted || accepted)),
+        _ => *current = Some((specificity, accepted)),
+    }
+}
+
 fn negotiate_post_format(accept: Option<&str>) -> Option<ResponseFormat> {
     let Some(raw) = accept.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(ResponseFormat::Json);
     };
-    let mut accepts_json = false;
-    let mut accepts_sse = false;
+    let mut accepts_json = None;
+    let mut accepts_sse = None;
     for part in raw.split(',') {
         let mut segments = part.split(';');
         let Some(range) = segments.next().map(str::trim) else {
@@ -844,19 +852,24 @@ fn negotiate_post_format(accept: Option<&str>) -> Option<ResponseFormat> {
         let zero_q = segments.any(|param| {
             param.split_once('=').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("q") && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
         });
-        if zero_q {
-            continue;
-        }
-        if range.eq_ignore_ascii_case("application/json") || range.eq_ignore_ascii_case("application/*") || range == "*/*" {
-            accepts_json = true;
-        }
-        if range.eq_ignore_ascii_case("text/event-stream") || range.eq_ignore_ascii_case("text/*") || range == "*/*" {
-            accepts_sse = true;
+        // RFC 9110 section 12.5.1: the most specific matching range sets a type's
+        // quality. Keep exclusions too, so a wildcard cannot undo an explicit q=0.
+        if range == "*/*" {
+            accept_range(&mut accepts_json, 0, !zero_q);
+            accept_range(&mut accepts_sse, 0, !zero_q);
+        } else if range.eq_ignore_ascii_case("application/*") {
+            accept_range(&mut accepts_json, 1, !zero_q);
+        } else if range.eq_ignore_ascii_case("text/*") {
+            accept_range(&mut accepts_sse, 1, !zero_q);
+        } else if range.eq_ignore_ascii_case("application/json") {
+            accept_range(&mut accepts_json, 2, !zero_q);
+        } else if range.eq_ignore_ascii_case("text/event-stream") {
+            accept_range(&mut accepts_sse, 2, !zero_q);
         }
     }
-    if accepts_json {
+    if accepts_json.is_some_and(|(_, accepted)| accepted) {
         Some(ResponseFormat::Json)
-    } else if accepts_sse {
+    } else if accepts_sse.is_some_and(|(_, accepted)| accepted) {
         Some(ResponseFormat::Sse)
     } else {
         None
@@ -1343,6 +1356,46 @@ mod tests {
             server.serve_http_listener(listener, config)
         });
         (addr, stop, handle)
+    }
+
+    #[test]
+    fn accept_exclusions_override_less_specific_wildcards() {
+        for (accept, expected) in [
+            ("application/json;q=0, */*;q=1", Some(ResponseFormat::Sse)),
+            ("*/*;q=1, application/json;q=0", Some(ResponseFormat::Sse)),
+            ("application/*;q=0, */*;q=1", Some(ResponseFormat::Sse)),
+            ("application/json;q=0, application/*;q=1", None),
+            ("application/json;q=0, text/event-stream;q=0, */*;q=1", None),
+            ("*/*;q=1, application/*;q=0, text/*;q=0", None),
+            ("application/*;q=0, application/json;q=1", Some(ResponseFormat::Json)),
+            ("application/json;q=1, application/*;q=0", Some(ResponseFormat::Json)),
+            ("*/*;q=0, text/*;q=1, text/event-stream;q=0", None),
+            ("*/*;q=0, text/*;q=0, text/event-stream;q=1", Some(ResponseFormat::Sse)),
+        ] {
+            assert!(negotiate_post_format(Some(accept)) == expected, "{accept}");
+        }
+    }
+
+    #[test]
+    fn post_does_not_send_an_explicitly_excluded_response_type() {
+        let token = "accept-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}).to_string();
+        let request = |accept: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: {accept}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        let sse = send_raw(addr, request("application/json;q=0, */*;q=1").as_bytes());
+        let refused = send_raw(addr, request("application/json;q=0, text/event-stream;q=0, */*;q=1").as_bytes());
+        stop.stop();
+        handle.join().unwrap().unwrap();
+
+        assert_eq!(sse.status, 200);
+        assert_eq!(sse.header("content-type"), Some("text/event-stream"));
+        assert!(sse.body.starts_with("event: message\ndata: "));
+        assert_eq!(refused.status, 406);
     }
 
     #[test]
