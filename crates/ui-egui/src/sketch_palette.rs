@@ -690,6 +690,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             .auto_shrink([false, true])
             .show(ui, |ui| egui::Frame::NONE.inner_margin(body_inset).show(ui, draw_body));
         crate::scenario::publish_rect("sketch_palette:options", options.inner_rect);
+        crate::scenario::publish_count("sketch_palette:options:scroll_y", f64::from(options.state.offset.y));
+        crate::scenario::publish_count("sketch_palette:options:content_height", f64::from(options.content_size.y));
         crate::panel_runtime::report_content_extent(ui, top, options.content_size.y + footer_height, false);
     });
     if set.is_none() && slice_changed {

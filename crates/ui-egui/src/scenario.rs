@@ -434,7 +434,8 @@ impl Harness {
     /// Accessibility bounds include scrolled-out page content. Reveal that content with
     /// wheel input before using its coordinates; window actions and navigation stay put.
     /// A feature card's scrolling body is revealed the same way, as a user scrolls to a row
-    /// below what the card shows, while the body still has content that way.
+    /// below what the card shows, while the body still has content that way, and so is a
+    /// sketch palette option scrolled under the palette's pinned footer.
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
@@ -449,19 +450,42 @@ impl Harness {
             if menu_action && crate::ui_kit::Menu::contains_point(&self.ctx, at) {
                 return Ok(point);
             }
+            // The sketch palette's options scroll under its pinned footer the same way, but only
+            // rows within the options' own content count, not other cards above or below them.
+            let palette = || {
+                rect_of("sketch_palette:options").filter(|body| {
+                    let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
+                    let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
+                    let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
+                    (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
+                })
+            };
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
             } else {
-                self.app.dialog.is_some().then(|| rect_of("dialog:body:viewport")).flatten().filter(|body| {
+                let dialog = self.app.dialog.is_some().then(|| rect_of("dialog:body:viewport")).flatten().filter(|body| {
                     let (scroll, content) = (count_of("dialog:body:scroll_y").unwrap_or(0.0), count_of("dialog:body:content_height").unwrap_or(0.0));
                     let more_above = scroll > 0.5;
                     let more_below = scroll + f64::from(body.height()) < content - 0.5;
                     (at.y < body.top() && more_above) || (at.y > body.bottom() && more_below) || body.contains(at)
-                })
+                });
+                dialog.or_else(palette)
             };
-            let chrome = ["prefs:ok", "prefs:apply", "prefs:cancel", "prefs:search", "dialog:ok", "dialog:apply", "dialog:cancel"]
-                .iter()
-                .any(|key| handle_at(key) == Some(at));
+            let chrome = [
+                "prefs:ok",
+                "prefs:apply",
+                "prefs:cancel",
+                "prefs:search",
+                "dialog:ok",
+                "dialog:apply",
+                "dialog:cancel",
+                "sketch_palette:finish",
+                "sketch_palette:cancel",
+                "sketch_palette:look_at",
+                "sketch_palette:slice",
+            ]
+            .iter()
+            .any(|key| handle_at(key) == Some(at));
             let Some(page) = page.filter(|page| !chrome && page.x_range().contains(at.x)) else { return Ok(point) };
             if page.contains(at) {
                 return Ok(point);
