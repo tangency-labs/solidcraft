@@ -399,6 +399,34 @@ mod tests {
         assert_ne!(released, Locale::new(&GERMAN_AS_RELEASED).label("Chain"), "the label differs, or this test proves nothing");
     }
 
+    /// A string id, as code written before `tr!` reads it (`tr("ui.x")`, `app.tr("ui.x")`), finds
+    /// the same text as the checked message, in the catalogs as a release embeds them: tables
+    /// only (German, Japanese), and the right-to-left ones with their JSON (Arabic, Hebrew).
+    #[test]
+    fn a_string_id_reads_as_its_checked_message_in_a_release_embedding() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        static JAPANESE_AS_RELEASED: Catalog = Catalog::numbered("ja", "日本語", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ja.tbl.z")));
+        install();
+        let released = [Locale::new(&GERMAN_AS_RELEASED), Locale::new(&JAPANESE_AS_RELEASED), Locale::for_language("ar"), Locale::for_language("he")];
+        for locale in released {
+            for (msg, id) in
+                [(msg!("ui.cancel"), "ui.cancel"), (msg!("ui.preferences"), "ui.preferences"), (msg!("recovery.just_now"), "recovery.just_now")]
+            {
+                assert_eq!(Key::read(id, locale), locale.tr(msg), "{}: {id}", locale.name());
+                assert_eq!(Key::read(&id.to_string(), locale), locale.tr(msg), "{}: {id}", locale.name());
+            }
+            assert_eq!(Key::read("ui.cancel", locale), tr!(locale, "ui.cancel"));
+            assert_ne!(Key::read("ui.cancel", locale), "Cancel", "{}: not translated, so this test proves nothing", locale.name());
+            assert_eq!(Key::read("ui.no_such_message", locale), "ui.no_such_message", "an unknown id still reads as itself");
+        }
+        // The id in a variable, so `cargo xtask ui-text-ids` does not count these as new calls.
+        let (id, owned) = ("ui.cancel", String::from("ui.cancel"));
+        let _scope = scope("ja");
+        assert_eq!(tr(id), tr!("ui.cancel"));
+        assert_eq!(tr(owned.as_str()), tr!("ui.cancel"));
+        assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {
@@ -1134,6 +1162,45 @@ mod tests {
             assert_eq!(locale.label("render.camera_pitch"), locale.text("render.camera_pitch"));
             assert_eq!(locale.label("a custom untranslated caption"), "a custom untranslated caption");
         }
+    }
+
+    /// The weld panel reads its words by their ids. Many of their English texts are also the
+    /// labels of commands and dialogs ("Fillet", "Arc", "Hole"), and as the later ids they took
+    /// those labels' place: the Japanese Fillet command read 「すみ肉」, the fillet weld (#24054),
+    /// and the German Arc tool "Lichtbogen", a welding arc. In every language a label shared
+    /// with the weld panel reads as one of its other entries.
+    #[test]
+    fn weld_panel_words_do_not_replace_the_labels_they_share() {
+        install();
+        let english = ENGLISH.messages();
+        let is_weld = |id: &str| id.starts_with("ui.weld.");
+        let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
+        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+            if !others.is_empty() {
+                shared.entry(text.as_str()).or_insert((id.as_str(), others));
+            }
+        }
+        assert!(shared.len() > 40, "{}", shared.len());
+        for catalog in LOCALES {
+            let locale = Locale::new(catalog);
+            for (text, (weld_id, others)) in &shared {
+                let label = locale.label(text);
+                assert!(
+                    others.iter().any(|other| locale.text(other) == label),
+                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
+                    catalog.id
+                );
+            }
+        }
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Fillet"), "フィレット");
+        assert_eq!(japanese.command("solid.fillet", "Fillet"), "フィレット");
+        let german = Locale::for_language("de");
+        assert_eq!(german.label("Arc"), german.text("ui.arc"));
+        assert_ne!(german.label("Arc"), german.text("ui.weld.process.group.arc"));
+        // the weld panel itself still reads its own words
+        assert_eq!(japanese.text("ui.weld.type.fillet"), "すみ肉");
     }
 
     /// "Quantity" is the number of instances in the pattern dialogs and the plotted value in the

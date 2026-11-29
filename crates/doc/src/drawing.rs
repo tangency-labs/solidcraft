@@ -232,6 +232,9 @@ pub struct Drawing {
     /// Set when a newer SolidCraft saved the file this came from.
     #[serde(skip)]
     pub newer_file: Option<Arc<NewerDrawing>>,
+    /// Repairs made while opening this drawing, prefixed with the sheet name.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
 }
 
 /// The fields a drawing's record has: anything else in a file is a newer build's.
@@ -498,6 +501,7 @@ impl Drawing {
             symbols: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
+            load_warnings: Vec::new(),
             sketches: Vec::new(),
             fills: Vec::new(),
             patterns: Vec::new(),
@@ -507,7 +511,7 @@ impl Drawing {
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
-    /// that breaks a rule of the record is damaged and refused, never patched.
+    /// with inconsistent spline guides is repaired with load warnings; other damage is refused.
     pub fn from_json(s: &str) -> Result<Drawing> {
         Self::from_json_inner(s, true)
     }
@@ -666,6 +670,16 @@ impl Drawing {
         d.fills.sort_by_key(|record| record.id);
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
+        d.validate().map_err(damaged)?;
+        for index in 0..d.sketches.len() {
+            let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
+            let prefix = sheet.map(|sheet| sheet.name.clone()).unwrap_or_default();
+            let record = Arc::make_mut(&mut d.sketches[index]);
+            for note in crate::format::repair_spline_handles(&mut record.sketch).map_err(damaged)? {
+                d.load_warnings.push(format!("{prefix} sketch: {note}"));
+            }
+            record.sketch.validate_spline_handles().map_err(damaged)?;
+        }
         d.validate().map_err(damaged)?;
         d.check_image_files().map_err(damaged)?;
         Ok(d)
@@ -1262,6 +1276,7 @@ impl DrawingWire<'_> {
             fills: self.fills,
             patterns: self.patterns,
             newer_file: None,
+            load_warnings: Vec::new(),
         };
         image::take_back_typed(&mut d, self.images, self.sheet_images, self.image_files, self.placed_images, self.logo_cells).map_err(damaged)?;
         Ok(d)
