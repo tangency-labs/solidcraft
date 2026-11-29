@@ -22,7 +22,7 @@ pub(crate) fn option_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::prefs::Timeline2dUnsuppressMode::{RestoreState, UnsuppressAll};
     use crate::ui_kit::Item;
     let p = &app.preferences;
-    let tr = solidcraft_ui_text::tr;
+    let tr = solidcraft_ui_text::tr_by_id;
     let mode = |mode: crate::prefs::Timeline2dUnsuppressMode, key: &str| {
         let item = Item::action("ui.timeline2dUnsuppress", tr(key), "suppress").with(json!({ "mode": mode }));
         if p.timeline_2d_unsuppress_mode == mode { item.key("current") } else { item }
@@ -252,9 +252,9 @@ mod tests {
         assert_eq!(collapsed_strip_title(true, 200.0, width), Some("Modelovací prvky"));
         assert_eq!(collapsed_strip_title(true, 60.0, width), Some("Modelování"));
         assert_eq!(collapsed_strip_title(true, 30.0, width), None);
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_steps_badge", &[("count", "3")]), "Kroky: 3");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_joints_badge", &[("count", "2")]), "Spoje: 2");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_active_summary", &[("active", "2"), ("total", "3")]), "Aktivní: 2 / 3");
+        assert_eq!(tr!("ui.timeline_2d_steps_badge", count = "3"), "Kroky: 3");
+        assert_eq!(tr!("ui.timeline_2d_joints_badge", count = "2"), "Spoje: 2");
+        assert_eq!(tr!("ui.timeline_2d_active_summary", active = "2", total = "3"), "Aktivní: 2 / 3");
     }
 
     /// A corridor is checked outward from the feature and stops at the first move that fails,
