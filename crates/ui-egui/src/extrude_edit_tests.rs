@@ -765,6 +765,13 @@ fn value_box_hint(h: &Harness) -> String {
 /// A 20 x 20 x 40 box that runs 10 mm above the sketch plane and 30 mm below it, cut by a
 /// circle with `params`, its dialog open on the cut.
 fn open_cut(params: Value) -> Harness {
+    let mut h = build_cut(params);
+    open(&mut h);
+    h
+}
+
+/// [`open_cut`] with the dialog closed.
+fn build_cut(params: Value) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":40,"corner":[0,0,-30],"body_name":"Main"})).unwrap();
@@ -775,7 +782,6 @@ fn open_cut(params: Value) -> Harness {
     cut.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     h.app.run("solid.extrude", cut).unwrap();
     h.frames(4);
-    open(&mut h);
     h
 }
 
@@ -888,6 +894,32 @@ fn with_extent_all_the_second_arrow_points_where_the_second_side_goes() {
     // 30 mm of box below the sketch and 3 mm above it: the second side is above.
     let depth = (16000.0 - volume(&h, "Main")) / (std::f64::consts::PI * 4.0);
     assert!((depth - 33.0).abs() < 0.05, "{depth}");
+}
+
+/// How deep the cut of [`build_cut`] goes: 30 mm below the sketch, 10 mm above it.
+fn cut_depth(h: &Harness) -> f64 {
+    (16000.0 - volume(h, "Main")) / (std::f64::consts::PI * 4.0)
+}
+
+/// A Through All of a design saved before #13207 (`through_all_by_direction`) takes its side from
+/// Direction, whatever the sign of the saved Distance (#13198), and the arrow in the window
+/// points to the side of the cut that was built, through an unchanged OK as well.
+#[test]
+fn an_older_through_all_arrow_points_where_the_cut_goes() {
+    for (direction, distance, side, depth) in
+        [("negative", "-44 mm", -1.0, 30.0), ("positive", "-44 mm", 1.0, 10.0), ("negative", "44 mm", -1.0, 30.0), ("positive", "44 mm", 1.0, 10.0)]
+    {
+        let case = format!("{direction}, {distance}");
+        let mut h = build_cut(json!({"through_all":true,"direction":direction,"distance":distance}));
+        h.app.run("timeline.edit", json!({"feature":"Depth","set":{"extent":{"through_all_by_direction":true}}})).unwrap();
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: the cut is {} deep", cut_depth(&h));
+        open(&mut h);
+        assert_eq!(arrow_side(&mut h, "arrow"), side, "{case}: the arrow");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.session.log);
+        assert!(extent(&h).through_all_by_direction, "{case}: the edit keeps the old side");
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: after OK the cut is {} deep", cut_depth(&h));
+    }
 }
 
 /// With value stepping on, the box that names the extent is an empty box: Up and Down have no
@@ -1960,7 +1992,7 @@ fn floating_extrude_second_field_types_into_its_own_distance() {
 fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     use crate::dialogs::{Kind, apply_commands};
     let shows = |h: &Harness| {
-        let label = solidcraft_ui_text::tr("ui.body_name");
+        let label = tr!("ui.body_name");
         h.output
             .accesskit_update
             .as_ref()

@@ -3684,6 +3684,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
+    // An old design's Through All keeps the side Direction names through an edit that stays
+    // Through All, so the window's preview and arrow show the material that was there (#13198).
+    if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind) {
+        after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
+    }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
         _ => [false; 2],
