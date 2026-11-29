@@ -238,7 +238,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement; a name that is no body is refused); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, so count: 0 is not read as no overlap (checked counts the solid bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
     ),
 ];
 
@@ -268,6 +268,37 @@ fn reexpress(s: &mut Session) {
     if !changed.is_empty() {
         set_reexpressed(s.doc_mut(), changed);
     }
+    reexpress_studies(s);
+}
+
+fn reexpress_studies(s: &mut Session) {
+    let changed = reexpressed_studies(&s.doc);
+    if !changed.is_empty() {
+        let doc = s.doc_mut();
+        for (si, ki, points) in changed {
+            if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
+                key.points = points;
+            }
+        }
+    }
+}
+
+fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
+    if !doc.assembly.studies.iter().any(|m| m.keys.iter().any(solidcraft_doc::motion::StudyKey::has_exprs)) {
+        return Vec::new();
+    }
+    let params = joints::Params::new(doc);
+    let mut out = Vec::new();
+    for (si, study) in doc.assembly.studies.iter().enumerate() {
+        for (ki, key) in study.keys.iter().enumerate().filter(|(_, k)| k.has_exprs()) {
+            let joint = doc.assembly.joints.iter().find(|j| j.id == key.joint);
+            let (points, _) = solidcraft_doc::motion::expressed_key_points_lenient(&params, &study.name, key, joint);
+            if points != key.points {
+                out.push((si, ki, points));
+            }
+        }
+    }
+    out
 }
 
 /// The joints whose expressions now give other offsets, angles, values or limits: (index, new ones).
@@ -614,24 +645,51 @@ pub(crate) fn occurrence_at(s: &Session, p: Vec3) -> Option<u64> {
 /// tie, the smaller path (the earlier occurrences) wins.
 pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
     let st = s.model.state();
-    let placements = s.doc.placements();
+    let placements = s.doc.placements_moved(&s.pending_moves);
     let mut of: BTreeMap<u64, Vec<&(u64, Vec<u64>, solidcraft_doc::Mat)>> = BTreeMap::new();
     for placement in &placements {
         of.entry(placement.0).or_default().push(placement);
     }
-    let mut best: Option<(f64, &Vec<u64>)> = None;
+    let mut candidates = Vec::new();
     for b in &st.bodies {
         // Which body a pick is on is a model decision: its exact box, not its display mesh's.
         let Ok(bb) = b.body.exact_bounds() else { continue };
+        let offset = s.doc.model_body_offset(b);
         for (_, path, t) in of.get(&s.doc.model_body_component(b)).into_iter().flatten() {
+            let bm = match offset {
+                Some(o) => solidcraft_doc::mat_mul(t, o),
+                None => *t,
+            };
             // A placement that can't be undone (a hand-edited file) is skipped, not every pick.
-            let Some(inv) = solidcraft_doc::mat_inverse(t) else { continue };
+            let Some(inv) = solidcraft_doc::mat_inverse(&bm) else { continue };
             let q = solidcraft_doc::apply_point(&inv, p);
             let c = Vec3::new(q.x.clamp(bb.min.x, bb.max.x), q.y.clamp(bb.min.y, bb.max.y), q.z.clamp(bb.min.z, bb.max.z));
-            let d = c.dist(q);
-            if best.is_none_or(|(bd, bp)| d < bd || (d == bd && path < bp)) {
-                best = Some((d, path));
+            candidates.push((c.dist(q), path, b, q));
+        }
+    }
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().map(|(_, path, _, _)| path.clone());
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut best: Option<(f64, &Vec<u64>)> = None;
+    for (bb_d, path, b, q) in candidates {
+        // The exact box distance is a lower bound on the body's exact surface distance.
+        if best.is_some_and(|(bd, _)| bb_d > bd + 1e-9) {
+            break;
+        }
+        let d = if b.body.is_mesh() {
+            bb_d
+        } else {
+            match best {
+                Some((bd, _)) => match b.body.face_and_dist_at(q, bd + 1e-9) {
+                    Some((d, _)) => d,
+                    None => continue,
+                },
+                None => b.body.nearest_face(q).map_or(bb_d, |(d, _)| d),
             }
+        };
+        if best.is_none_or(|(bd, bp)| d < bd || (d == bd && path < bp)) {
+            best = Some((d, path));
         }
     }
     best.map(|(_, path)| path.clone())
@@ -1163,8 +1221,17 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             // The face's name, which it is found by from then on (a circle's is its wall's).
             let face = joints::face_name_at(&s.doc, &st, component, pick, what == "circle");
             let x = x_param(s, v, component, &inv, cmd)?;
-            let round = what == "circle" || face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
-            if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+            // A circle given by its centre, where no face lies (#393): the round end centred
+            // there, by its face's name and its end's, before the nearest wall could take it and
+            // keep only the pick (which would not follow the hole as the part changes).
+            let centred = if what == "circle" && face.is_none() { joints::round_end_at(&s.doc, &st, component, pick) } else { None };
+            match centred {
+                Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
+                _ => {
+                    let round = what == "circle" || face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
+                    if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+                }
+            }
         }
         "faces" => {
             let [wa, wb] = faces.ok_or_else(|| bad(cmd, "`faces` must be two points, one on each face: [[x, y, z], [x, y, z]]"))?;
@@ -1477,7 +1544,7 @@ fn lateral_value(s: &Session, v: &Value, cmd: &str) -> Result<f64> {
 
 /// The expression a number was typed as, kept so the joint follows the parameters it names
 /// (`None` for a plain number, or for text that names no parameter, such as `"5 mm"`).
-fn typed(v: Option<&Value>) -> Option<String> {
+pub(super) fn typed(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(t)) if !solidcraft_doc::expr::references(t).is_empty() => Some(t.trim().to_string()),
         _ => None,
@@ -3194,8 +3261,25 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(x) = bool_(p, "suppressed") {
         suppress_joints(s.doc_mut(), &[id], x);
     }
+    if let Some(k) = kind
+        && k != was_kind
+        && s.doc.assembly.studies.iter().any(|m| {
+            m.keys.iter().any(|key| {
+                key.has_exprs() && key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
+            })
+        })
+    {
+        for study in &mut s.doc_mut().assembly.studies {
+            for key in &mut study.keys {
+                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
+                    key.exprs.clear();
+                }
+            }
+        }
+    }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
-    // is now (a relation's angle is its tilt, which stays; an angle expression keeps driving it).
+    // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
+    // angle is its tilt, which stays; an angle expression keeps driving it.
     if sides
         && p.get("angle").is_none()
         && let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id).filter(|j| !j.kind.is_relation() && j.exprs.angle.is_none()).cloned()
@@ -3275,12 +3359,13 @@ pub(super) fn suppress_joints(doc: &mut solidcraft_doc::Document, ids: &[u64], s
 }
 
 pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
-    let ids: std::collections::BTreeSet<_> = ids.iter().copied().collect();
-    doc.assembly.joints.retain(|joint| !ids.contains(&joint.id));
-    doc.assembly.links.retain(|link| !ids.contains(&link.a) && !ids.contains(&link.b));
+    let ids_set: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+    doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
+    doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
     for group in &mut doc.timeline_groups {
-        group.joints.retain(|id| !ids.contains(id));
+        group.joints.retain(|id| !ids_set.contains(id));
     }
+    doc.remove_configuration_joints(ids);
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3430,6 +3515,12 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// Index pairs `(i, j)`, `i < j`, whose boxes overlap or touch (sort and sweep along X), at most
 /// `limit` of them, plus how many more there were.
 pub(crate) fn overlapping_pairs(boxes: &[Aabb3], limit: usize) -> (Vec<(usize, usize)>, usize) {
+    overlapping_pairs_where(boxes, limit, |_, _| true)
+}
+
+/// As [`overlapping_pairs`], but only the pairs `keep(i, j)` (`i < j`) accepts count: the others
+/// are neither listed nor counted against `limit` or in the number left out.
+pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl Fn(usize, usize) -> bool) -> (Vec<(usize, usize)>, usize) {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&a, &b| match (boxes.get(a), boxes.get(b)) {
         (Some(a), Some(b)) => a.min.x.total_cmp(&b.min.x),
@@ -3447,8 +3538,12 @@ pub(crate) fn overlapping_pairs(boxes: &[Aabb3], limit: usize) -> (Vec<(usize, u
             if b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y || a.max.z < b.min.z || b.max.z < a.min.z {
                 continue;
             }
+            let pair = (i.min(j), i.max(j));
+            if !keep(pair.0, pair.1) {
+                continue;
+            }
             if pairs.len() < limit {
-                pairs.push((i.min(j), i.max(j)));
+                pairs.push(pair);
             } else {
                 skipped += 1;
             }

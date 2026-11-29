@@ -557,7 +557,7 @@ interface storage-provider {
 - An entry can declare `"job": true`. It then runs on a worker and gets a row in the existing operations panel (bottom right, red X to cancel) with the plugin's name and the entry's label. `ui.operations` lists it like any other operation.
 - It uses the `progress(fraction, message)` and `cancelled()` calls #15112 already has. Cancel, or a changed design, means the result isn't adopted. That's the same rule the runtime uses today.
 - A job can push overlay and panel updates while it runs (a toolpath growing on screen), merged to at most 10 per second.
-- Jobs get a separate budget: a 10 minute deadline by default, and a Preferences ceiling like the current fuel and memory fields. Ordinary entries keep the 5 to 30 s limits.
+- Jobs get a separate budget: a 10 minute deadline by default, and a Preferences ceiling like the current fuel and memory fields. Ordinary command entries retain the 5 s guest compute default and 30 s default host ceiling; users can raise that ceiling for an approved request.
 
 ## 7. Worked example: a Manufacturing plugin
 
@@ -674,3 +674,11 @@ memory (a trail that stays where it was drawn).
 A plugin's own ribbon tab (`tools@0.1`), the groundwork for CAM, PCB, manufacturing and simulation
 workspaces, is a separate amendment that builds on the entry slots added by
 [#15609](https://github.com/tangency-labs/solidcraft/pull/15609).
+
+## Amendment 2: the widget vocabulary comes from the UI kit
+
+Section 1's hand-written `widget` list is replaced by a vocabulary generated from the UI kit: a
+plugin names a kit control and its props, and the host draws that exact control. The design, the
+authoring forms (JSON, with a generated `panel!` macro and types), versioning and the migration of `ui_version` 1 panels are in
+[`docs/design/plugin-ui.md`](../design/plugin-ui.md). Data binding, keys, `repeat`,
+`update-layout`, docking and the data limits above are unchanged; the note gives the caps for version 2 trees.

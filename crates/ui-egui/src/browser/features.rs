@@ -110,8 +110,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     }
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(path) };
     // The history opens by default; the Features folder stays closed until opened.
-    let (key, label) =
-        if compact { (format!("{scope}/history"), solidcraft_ui_text::tr("ui.history_title")) } else { (format!("{scope}/features"), "Features") };
+    let (key, label) = if compact { (format!("{scope}/history"), tr!("ui.history_title")) } else { (format!("{scope}/features"), "Features") };
     // "History without a folder": the features are listed straight under the component, where the
     // folder's row would be, with no folder row to fold them.
     let flat = compact && app.preferences.browser_history_without_folder;
@@ -766,7 +765,7 @@ fn marker_row(app: &SolveApp, ui: &mut egui::Ui, depth: usize) -> egui::Response
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    response.backing_on_hover_text(solidcraft_ui_text::tr("ui.history_marker_tip"))
+    response.backing_on_hover_text(tr!("ui.history_marker_tip"))
 }
 
 /// Dragging the marker shows where it lands; letting go rolls the history there, through the
@@ -2181,7 +2180,7 @@ mod tests {
         h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"name":"Block","body_name":"Cube"})).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         h.frames(3);
-        let history = solidcraft_ui_text::tr("ui.history_title").to_string();
+        let history = tr!("ui.history_title").to_string();
         let indent = |label: &str| crate::scenario::handle_at(&format!("indent:{label}")).unwrap_or_else(|| panic!("indent:{label}")).x;
         assert_eq!(count(&history), 1, "off by default: the History folder");
         let (in_folder, origin) = (indent("Block"), indent("Origin"));

@@ -4,7 +4,7 @@ import sys, glob, os, re, tomllib, xml.etree.ElementTree as ET
 import icon_palette
 from pathlib import Path
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-pal = tomllib.load(open(d + '/palette.toml', 'rb'))
+pal = tomllib.load(open(icon_palette.palette_path(d), 'rb'))
 light = {r.get('source', r['light']) for r in pal['roles'].values()}
 cues = {r.get('source', r['light']) for name, r in pal['roles'].items() if name.startswith('cue-')}
 OK_TAGS = {'svg', 'title', 'path', 'circle', 'defs', 'mask', 'clipPath', 'g'}
@@ -16,7 +16,7 @@ files = sorted(glob.glob(d + '/svg/*/*.svg'))
 for path in Path(d).rglob('*'):
     if not path.is_file(): continue
     rel = path.relative_to(d).as_posix()
-    allowed = (rel in {'palette.toml', 'aliases.toml', 'review.json', 'references.toml', 'requested_icons.txt'}
+    allowed = (rel in {'aliases.toml', 'review.json', 'references.toml', 'requested_icons.txt'}
                or path.suffix == '.md'
                or (rel.startswith('svg/') and path.suffix == '.svg')
                or (path.parent in {Path(d) / 'tools', Path(d) / 'tools/author'} and path.suffix == '.py')
@@ -79,7 +79,7 @@ if os.path.exists(references):
         for name in category['icons']:
             if name not in names and name not in al: err(references, name + ': reference artwork is missing')
 for message in icon_palette.validation_errors(pal, names | set(al)):
-    err(d + '/palette.toml', message)
+    err(icon_palette.palette_path(d), message)
 # the review page lies its icons on the real app surfaces: its colours must be the app's tokens
 def app_tokens():
     src = open(os.path.join(d, '..', '..', '..', '..', 'crates', 'theme', 'src', 'palettes.rs'), encoding='utf-8').read()

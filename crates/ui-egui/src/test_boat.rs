@@ -19,7 +19,7 @@ use solidcraft_viewport::Camera;
 use crate::space_mouse::DeviceMotion;
 use solidcraft_theme::Tokens;
 
-const DATA: &[u8] = include_bytes!("../../../assets/models/test_boat.bin");
+const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/models/test_boat.bin"));
 
 /// The model: triangles in millimetres about its centre. Each vertex has its own normal (smooth
 /// where the surface is, split at creases); each triangle has the face normal and centre that the
