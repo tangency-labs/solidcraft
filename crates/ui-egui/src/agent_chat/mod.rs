@@ -523,6 +523,10 @@ pub struct AgentChat {
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
     pub items: Vec<Item>,
+    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
+    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
+    /// dropped items.
+    pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
     pub(crate) times: Vec<times::Stamp>,
@@ -673,6 +677,8 @@ pub struct AgentChat {
     tools_bridged: bool,
     /// The latest completed turn's notice; older notices remain in the transcript.
     turn_warning: Option<String>,
+    /// Latest token / context-window usage reported by the backend (`None` until reported).
+    pub usage: Option<backend::Usage>,
     held: Vec<Held>,
     next_approval: u64,
     /// The chat's control endpoint: the port, and its requests.
@@ -793,6 +799,7 @@ impl AgentChat {
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
         self.clear_config();
+        self.usage = None;
         self.stop_backend(wait);
         if self.state.is_some() {
             self.state = Some(State::Off);
@@ -949,9 +956,11 @@ impl AgentChat {
     }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
-            self.items.drain(..MAX_ITEMS / 10);
+            let drop = MAX_ITEMS / 10;
+            self.items.drain(..drop);
+            self.evicted_items = self.evicted_items.saturating_add(drop as u64);
             self.chips_version += 1;
-            self.times.drain(..self.times.len().min(MAX_ITEMS / 10));
+            self.times.drain(..self.times.len().min(drop));
         }
         // Items added without a time (none are, outside tests) keep their places unknown.
         self.times.resize(self.items.len(), times::Stamp::default());
@@ -1227,6 +1236,14 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
+            Event::Usage(usage) => {
+                if !usage.is_empty() {
+                    match &mut self.usage {
+                        Some(current) => current.merge(usage),
+                        None => self.usage = Some(usage),
+                    }
+                }
+            }
             Event::TurnEnded { reason } => {
                 if self.state() == State::Busy {
                     self.state = Some(State::Ready);
@@ -1252,14 +1269,21 @@ impl AgentChat {
             Event::Error(e) => {
                 self.notice(e, true);
                 match self.state() {
-                    State::Starting | State::Failed => self.state = Some(State::Failed),
-                    s if !s.running() => self.state = Some(State::Exited),
+                    State::Starting | State::Failed => {
+                        self.state = Some(State::Failed);
+                        self.queued = None;
+                    }
+                    s if !s.running() => {
+                        self.state = Some(State::Exited);
+                        self.queued = None;
+                    }
                     _ => {}
                 }
             }
             Event::Exited { tail } => {
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
+                self.queued = None;
                 self.steering = false;
                 for item in &mut self.items {
                     if let Item::Tool { status, .. } = item
@@ -1450,6 +1474,7 @@ pub(crate) fn connect_on(
         None
     };
     let http = services.agent_http.clone();
+    let http_stream = services.agent_http_stream.clone();
     if chat.tools_port.is_none()
         && let Some(start) = starter
     {
@@ -1496,6 +1521,7 @@ pub(crate) fn connect_on(
                         key,
                         allow_insecure_http: entry.allow_insecure_http,
                         http,
+                        http_stream,
                         request_timeout_s: entry.request_timeout_s,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
@@ -1534,6 +1560,7 @@ pub(crate) fn connect_on(
             chat.auth.clear();
             chat.auth_status = None;
             chat.agent.clear();
+            chat.usage = None;
         }
         Err(e) => {
             chat.notice(tr!("ui.agent_chat_failed_start", error = &e), true);
@@ -2320,10 +2347,12 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
     chat.turn_warning = None;
+    chat.usage = None;
     chat.gallery = None;
     chat.chips_version += 1;
     chat.pending.clear();
@@ -3412,6 +3441,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             disconnect(app);
             app.agent_chat.open = false;
         }
+        bridge::poll_waits(app, ctx);
         return;
     }
     take_loaded(app, ctx);
@@ -3493,6 +3523,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.agent_chat.held.is_empty() || app.agent_chat.state() == State::Busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
+    bridge::poll_waits(app, ctx);
 }
 
 /// Look for installed agents in the background (cached; Refresh looks again).
@@ -4112,6 +4143,16 @@ pub fn status(app: &SolveApp) -> Value {
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));
+        state.insert(
+            "usage".into(),
+            c.usage.map_or(Value::Null, |u| {
+                json!({
+                    "inputTokens": u.input_tokens,
+                    "outputTokens": u.output_tokens,
+                    "contextWindow": u.context_window,
+                })
+            }),
+        );
     }
     state
 }

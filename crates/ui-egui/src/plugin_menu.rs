@@ -962,6 +962,13 @@ pub(crate) fn entry_shows_in_model_group(entry: &solidcraft_engine::plugin::Entr
     true
 }
 
+/// Whether the Plugins menu and the Model tab's Plugins group list `entry`. An entry that only a
+/// docked panel of the plugin runs (a panel helper) stays out, unless it also declares a `menu` or
+/// `ribbon` slot (#22060). It remains a `<plugin>.<entry>` command for panels, scripts and MCP.
+fn listed_in_menus(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
+    !plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some()
+}
+
 /// Whether the user has `plugin` turned on in Preferences › Plugins (read live, so turning it off
 /// hides it at once).
 pub(crate) fn shown(app: &SolveApp, plugin: &Listed) -> bool {
@@ -1008,7 +1015,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
-            if (grouped || !entry_shows_in_model_group(entry)) && !individually_pinned(app, plugin, entry) {
+            if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
             let title = command_title(plugin, entry);
@@ -1119,18 +1126,45 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     } else if !app.plugin_menu.listed.iter().any(|p| shown(app, p)) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_all_off"), "").on_if(false));
     }
+    // A plugin turned off in Preferences › Plugins is left out; the others keep their index.
+    // Entries only a docked panel runs are left out (`listed_in_menus`), and so is a plugin that
+    // has no other entry.
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
-        let entries: Vec<Item> = plugin
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(e, entry)| {
-                let icon = if entry.input_schema.get(crate::plugin_images::KEY).is_some() { command_icon(plugin, entry) } else { "" };
-                Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon)
-            })
-            .collect();
+        let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
+            // Keep the menu's unillustrated rows for entries without an annotation.
+            let icon = if entry.input_schema.get(crate::plugin_images::KEY).is_some() { command_icon(plugin, entry) } else { "" };
+            Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon)
+        };
+        // Like the ribbon, the declared groups come first, each a nested submenu named after the
+        // group with its entries in the group's order; entries in no group follow, flat.
+        let mut entries: Vec<Item> = Vec::new();
+        for (g, group) in plugin.ribbon_groups.iter().enumerate() {
+            let children: Vec<Item> = group
+                .entries
+                .iter()
+                .filter_map(|name| plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name))
+                .filter(|(_, entry)| listed_in_menus(plugin, entry))
+                .map(|(e, entry)| row(e, entry))
+                .collect();
+            if !children.is_empty() {
+                entries.push(Item::submenu(&format!("plugin:{p}:group:{g}"), group.label.trim(), "", children));
+            }
+        }
+        entries.extend(
+            plugin
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name)))
+                .filter(|(_, entry)| listed_in_menus(plugin, entry))
+                .map(|(e, entry)| row(e, entry)),
+        );
+        if entries.is_empty() {
+            continue;
+        }
         match <[Item; 1]>::try_from(entries) {
-            Ok([one]) => rows.push(one),
+            Ok([one]) if one.children.is_empty() => rows.push(one),
+            Ok([one]) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", vec![one])),
             Err(entries) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", entries)),
         }
     }
