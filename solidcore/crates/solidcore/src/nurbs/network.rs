@@ -122,10 +122,14 @@
 //!   (Farouki and Rajan), each computed with a bound of its rounding ([`Bounded`]: the
 //!   extraction's knot insertions, the derivatives, every product): all above their bound, `q
 //!   > 0` on the patch; a corner coefficient at or below minus its bound (the value there),
-//!   `q ≤ 0` at that corner. A cheaper sufficient test runs first ([`regular_along`]): with
-//!   `e` the unit normal at the cell's centre, `N·e` above `tol` times a bound of `|S_s|` on the
-//!   whole cell. A patch that is neither is quartered, at most [`FOLD_LEVELS`]
-//!   times. An overhang's normal turns but does not vanish, so its cells are shown regular
+//!   `q ≤ 0` at that corner. A fold across a line has `q ≤ 0` only in a band about
+//!   `tol / |∂_t S_t|` wide, which corners at a fixed level miss, so a cell where `N` turns over
+//!   (`N·e` changes sign between two corners) while its part square to `e` stays within
+//!   `tol |S_s|` everywhere also shows `q ≤ 0`, at the point between ([`folds_across`]). A
+//!   cheaper sufficient test for `q > 0` runs first ([`regular_along`]): with `e` the unit
+//!   normal at the cell's centre, `N·e` above `tol` times a bound of `|S_s|` on the whole cell.
+//!   A patch that is neither shown regular nor shown to fold is quartered, at most
+//!   [`FOLD_LEVELS`] times. An overhang's normal turns but does not vanish, so its cells are shown regular
 //!   once they are small enough. A surface shown regular on every cell builds.
 //!
 //!   A defect strength 1 has too is not the strength's. A three-sided patch is singular at its
@@ -3759,10 +3763,72 @@ fn cell_sign(
         match fold_sign(&fold_q(&n, d, along_u, tol, h, b)?) {
             FoldSign::Regular => {}
             FoldSign::Folds => return Ok(FoldSign::Folds),
+            FoldSign::Open if folds_across(&n, d, along_u, tol, h, b)? => {
+                return Ok(FoldSign::Folds);
+            }
             FoldSign::Open => out = FoldSign::Open,
         }
     }
     Ok(out)
+}
+
+/// Whether the normal turns over inside the cell, which shows `q ≤ 0` at a point no corner
+/// need fall on: a surface that folds across a line has `|N| / |S_s|` within `tol` only in a band
+/// about `tol / |∂_t S_t⊥|` wide, which corners at a fixed level miss. With `e` the unit normal
+/// at the corner where `|N|` is largest: `N·e` above its bound there and at or below minus its
+/// bound at another corner, so `N·e = 0` at some point `m` of the cell (it is continuous and the
+/// cell connected); and `|N × e|² ≤ (tol h_t)² |S_s|²` on the whole cell, from the largest
+/// coefficient of `|N × e|²` and the least of `|S_s|²` with their bounds. At `m`, `N` is all
+/// square to `e`, so `|N|² = |N × e|²`, and `q(m) ≤ 0`. The comparison takes four roundings of
+/// its own sides in its factor.
+fn folds_across(
+    n: &Bounded3,
+    d: &[Bounded3; 2],
+    along_u: bool,
+    tol: f64,
+    h: [f64; 2],
+    b: &Binomials,
+) -> Result<bool> {
+    let [nx, ny, nz] = n;
+    let (du, dv) = nx.f.degrees();
+    let corners = [0, dv, du * (dv + 1), du * (dv + 1) + dv];
+    let at = |i: usize| {
+        let c = |p: &Bounded| p.f.coefficients().get(i).copied().unwrap_or(0.0);
+        Vec3::new(c(nx), c(ny), c(nz))
+    };
+    let Some(top) = corners
+        .iter()
+        .copied()
+        .max_by(|a, b| at(*a).length().total_cmp(&at(*b).length()))
+    else {
+        return Ok(false);
+    };
+    let Some(e) = unit(at(top)) else {
+        return Ok(false);
+    };
+    let ne = nx
+        .scale(e.x)
+        .add(&ny.scale(e.y), b)?
+        .add(&nz.scale(e.z), b)?;
+    let value = |i: usize| ne.f.coefficients().get(i).copied().unwrap_or(f64::NAN);
+    let turns = above(value(top), ne.err) && corners.iter().any(|&i| value(i) + ne.err <= 0.0);
+    if !turns || !ne.is_finite() {
+        return Ok(false);
+    }
+    // `N × e`, its components linear in `N`
+    let side = [
+        ny.scale(e.z).sub(&nz.scale(e.y), b)?,
+        nz.scale(e.x).sub(&nx.scale(e.z), b)?,
+        nx.scale(e.y).sub(&ny.scale(e.x), b)?,
+    ];
+    let off = dot_bounded(&side, &side, b)?;
+    let [du3, dv3] = d;
+    let along = if along_u { du3 } else { dv3 };
+    let speed = dot_bounded(along, along, b)?;
+    let x = tol * if along_u { h[1] } else { h[0] };
+    let most = (off.f.max_coefficient() + off.err) * (1.0 + gamma(4));
+    let least = speed.f.min_coefficient() - speed.err;
+    Ok(off.is_finite() && speed.is_finite() && above(least, 0.0) && most <= x * x * least)
 }
 
 /// A cell of a patch: its rectangle of surface parameters, the patch's widths, its level of
@@ -6499,7 +6565,10 @@ mod tests {
     /// (lines and a constant field are exact in the fit: to 1e-6). At 2 it is 0 at the far line
     /// and at 3 it is 0 at `v = ¾` (the surface runs 1.25 mm past the line and back over
     /// itself): the normal vanishes, both are refused, and the largest strength that fits is 2,
-    /// less the field's tolerance (1e-4 of `σ |D|` in `|S_v|`, so within 2e-3 below 2).
+    /// less the field's tolerance (1e-4 of `σ |D|` in `|S_v|`, so within 2e-3 below 2). At 2.5
+    /// it is 0 at `v = 5/6`, on no corner of the check's cells (multiples of 2^-6 of a patch),
+    /// where `S_v` is within the tolerance (2.5e-3) only in a band 1.7e-4 wide: the normal turns over
+    /// across it, which refuses it too ([`folds_across`]).
     #[test]
     fn a_strength_that_would_fold_a_loft_is_refused() {
         let loft = |sigma: f64| {
@@ -6515,7 +6584,7 @@ mod tests {
         let least = least_along_step(&built(us, vs));
         eprintln!("σ = 1.9: S_v·D̂ at least {least}");
         assert!((least - 1.0).abs() < 1e-6, "{least}");
-        for sigma in [2.0, 3.0] {
+        for sigma in [2.0, 2.5, 3.0] {
             let (us, vs) = loft(sigma);
             let (strength, largest) = folds(refused(us, vs), u_id(0));
             eprintln!("σ = {sigma}: refused, the largest that fits {largest}");
