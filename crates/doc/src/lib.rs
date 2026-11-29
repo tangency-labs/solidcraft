@@ -37,6 +37,7 @@ pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
+mod driven_own;
 pub mod end_cap;
 mod envelope;
 mod eval;
@@ -177,6 +178,7 @@ pub mod weld_spot;
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_tack;
 pub mod weld_tolerance;
 
 pub use assembly::BomType;

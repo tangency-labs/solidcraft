@@ -6687,3 +6687,52 @@ fn mirrored_tabs_join_opposite_curved_wall_of_hollow_cylinder() {
         volume(&via_all)
     );
 }
+
+/// solidcraft#19692 (stress corpus S7991): a ball r 1080 less a cylinder r 235, 960 high from
+/// z = -360, whose axis stands at x = 844.9999 or 844.9998, so its far side is 1e-4 or 2e-4
+/// inside the sphere where the sphere's seam meridian (+X) runs. The surfaces cross there at
+/// about 4.3e-4 or 6.1e-4 rad, on the seam at z = +-sqrt(1080^2 - (c + 235)^2). Every
+/// boundary of a surface crossed at under 6.1e-4 rad (upstream's "2 deg" read as degrees)
+/// passed as tangent to the curve, so that crossing on the seam was taken for a touching
+/// point, and the curve's two pieces either side of the seam stopped short of it, 2e-4 apart:
+/// the difference was refused ("no radial edge use is left after culling"). Turned away from
+/// the seam, or 3e-4 inside, it built.
+///
+/// V = (4/3) pi 1080^3 less the integral over z in [-360, 600] of the lens of the sphere's
+/// section, a disc r sqrt(1080^2 - z^2), and the cylinder's disc r 235 at distance c (the
+/// circles' two segment areas, exact per section, integrated by adaptive quadrature at 30
+/// digits, split at the seam crossings): 154977876.0433787458 for c = 844.9999 and
+/// 154977899.2258393060 for c = 844.9998.
+#[test]
+#[allow(clippy::disallowed_methods)] // the seam's turn places the test body, not ops geometry
+fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
+    all_fixes();
+    let ball = 4.0 / 3.0 * PI * det::powi(1080.0_f64, 3);
+    for (c, cut) in [
+        (844.9999, 154_977_876.043_378_75),
+        (844.9998, 154_977_899.225_839_3),
+    ] {
+        let sphere = make_sphere([0.0; 3], 1080.0).unwrap();
+        let hole = solidcore_ops::make_cylinder([0.0; 3], 235.0, 960.0).unwrap();
+        // the cylinder's seam turned 0.6131 rad about its axis, as SolidCraft's are
+        let (s, k) = det::sin_cos(0.6131_f64);
+        hole.transform(&[
+            [k, s, 0.0, 0.0],
+            [-s, k, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [c, 0.0, -360.0, 1.0],
+        ])
+        .unwrap();
+        let d = boolean(sphere, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{c}: {e}"))
+            .unwrap();
+        let want = ball - cut;
+        assert!(
+            (volume(&d) - want).abs() <= 1e-9 * want,
+            "{c}: {} {want}",
+            volume(&d)
+        );
+        assert!(d.is_manifold_solid().unwrap(), "{c}");
+        assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
+    }
+}
