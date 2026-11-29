@@ -241,26 +241,68 @@ pub fn curve_lies_on(curve: &BSplineCurve, a: &Implicit) -> Result<bool> {
 pub fn plane_of_net(form: &BSplineSurface) -> Result<Option<Implicit>> {
     let (net, _, _) = euclidean_net(form)?;
     let points: Vec<Vec3> = net.into_iter().flatten().collect();
-    let Some(&origin) = points.first() else {
+    let Some(plane) = plane_through(&points) else {
         return Ok(None);
     };
+    Ok(lies_on(form, &plane)?.then_some(plane))
+}
+
+/// The plane through the first of `points`, the farthest from it and the one farthest off
+/// their line (`None`: no points, or all on one line).
+fn plane_through(points: &[Vec3]) -> Option<Implicit> {
+    let &origin = points.first()?;
     let far = |a: &&Vec3, b: &&Vec3| (**a - origin).length().total_cmp(&(**b - origin).length());
-    let Some(&along) = points.iter().max_by(far) else {
-        return Ok(None);
-    };
+    let &along = points.iter().max_by(far)?;
     let chord = along - origin;
     let off = |a: &&Vec3, b: &&Vec3| {
         let (x, y) = (chord.cross(**a - origin), chord.cross(**b - origin));
         x.length().total_cmp(&y.length())
     };
-    let Some(&across) = points.iter().max_by(off) else {
-        return Ok(None);
+    let &across = points.iter().max_by(off)?;
+    let normal = chord.cross(across - origin).unitize().ok()?;
+    Some(Implicit::Plane { origin, normal })
+}
+
+/// The control points of a net past [`CERTIFIED_NET_POINTS`] (or of a degree past
+/// [`CERTIFIED_NET_DEGREE`]) are too many to decompose into Bezier patches and certify one by
+/// one in the time of a window frame (0.9 s at 100 x 100 points, 15 s at 400 x 400; the work
+/// grows with the points and as the degree to the fifth). Past either, only a plane is found,
+/// by a test of the control points alone, linear in their number.
+const CERTIFIED_NET_POINTS: usize = 1024;
+/// See [`CERTIFIED_NET_POINTS`].
+const CERTIFIED_NET_DEGREE: usize = 12;
+
+/// The plane a large net is, by its control points alone: a rational surface with every weight
+/// positive is a convex combination of its control points at every parameter, so a net whose
+/// control points all lie on a plane, to the rounding of finding their distance from it
+/// (`16 ε` of their largest coordinate), is on that plane to that rounding, and within the
+/// zone tolerance of it. `None` where any weight is not positive, a number is not finite, the
+/// points are on a line, or one is off the plane.
+fn plane_of_large_net(k: &Kernel, form: &BSplineSurface) -> Option<Implicit> {
+    let (_, _, cps) = form.control_points().ok()?;
+    let mut points = Vec::with_capacity(cps.len());
+    let mut size = 0.0_f64;
+    for c in &cps {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if !(w > 0.0 && w.is_finite()) {
+            return None;
+        }
+        let p = Vec3::new(c.x, c.y, c.z) * (1.0 / w);
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return None;
+        }
+        size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        points.push(p);
+    }
+    let plane = plane_through(&points)?;
+    let Implicit::Plane { origin, normal } = plane else {
+        return None;
     };
-    let Ok(normal) = chord.cross(across - origin).unitize() else {
-        return Ok(None);
-    };
-    let plane = Implicit::Plane { origin, normal };
-    Ok(lies_on(form, &plane)?.then_some(plane))
+    let slack = (16.0 * f64::EPSILON * size).min(k.tolerances.zone_tol_3d);
+    points
+        .iter()
+        .all(|p| (*p - origin).dot(normal).abs() <= slack)
+        .then_some(plane)
 }
 
 /// The [`Residual`] of `a`'s equation over the Bézier patch of degrees `(p, q)` with
@@ -3027,6 +3069,17 @@ impl Rounding {
 /// tolerance of the surface.
 #[must_use]
 pub fn recognised_implicit(k: &Kernel, form: &BSplineSurface) -> Option<Implicit> {
+    if let Ok((nu, nv, cps)) = form.control_points() {
+        let degree = form
+            .degree(crate::nurbs::b_spline_surface::SurfParamType::U)
+            .max(form.degree(crate::nurbs::b_spline_surface::SurfParamType::V));
+        if nu * nv > CERTIFIED_NET_POINTS
+            || cps.len() > CERTIFIED_NET_POINTS
+            || degree > CERTIFIED_NET_DEGREE
+        {
+            return plane_of_large_net(k, form);
+        }
+    }
     let mut candidates = Vec::with_capacity(3);
     if let Ok(Some(plane)) = plane_of_net(form) {
         candidates.push(plane);
@@ -3049,6 +3102,11 @@ pub fn recognised_implicit(k: &Kernel, form: &BSplineSurface) -> Option<Implicit
             off_surface_bound(form, a, form),
             Ok(Some(bound)) if bound <= tol
         ),
+        // (a torus with a tube wider than its ring, a spindle, is two sheets about the axis: its
+        // inner one is a face the ring torus's parameters, normal and nearest point do not
+        // describe, so a net on it is no torus; a horn, tube equal to ring, is the whole of
+        // one revolved circle and is)
+        Implicit::Torus { major, minor, .. } if *major < *minor * (1.0 - 1e-9) => false,
         Implicit::Sphere { .. } | Implicit::Torus { .. } => lies_on(form, a).unwrap_or(false),
     };
     for candidate in candidates {

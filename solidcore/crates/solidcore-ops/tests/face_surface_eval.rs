@@ -806,3 +806,125 @@ fn a_cylinder_with_a_slight_taper_is_a_cylinder_and_a_real_taper_is_a_cone() {
     };
     assert!((half_angle - (5e-5_f64).atan()).abs() <= 1e-9);
 }
+
+/// A rational biquadratic net of the cylinder about Z whose three rows, at z = 0, 10, 20, have
+/// radii 5, 5 + `b`, 5 (control rows, v knots 0 0 0 1 1 1): a bulged barrel.
+fn barrel_face(b: f64) -> Record {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let net: Net = unit
+        .iter()
+        .map(|&(x, y, w)| {
+            [(5.0, 0.0), (5.0 + b, 10.0), (5.0, 20.0)]
+                .iter()
+                .map(|&(r, z)| [r * x * w, r * y * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    rational_face(u, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], net)
+}
+
+#[test]
+fn a_bulged_barrel_is_not_a_spindle_torus_and_stays_a_nurbs() {
+    all_fixes();
+    // The profile rho(v) is the parabola through the control rows: at v = 1/2 it is
+    // 0.25 * 5 + 0.5 * (5 + b) + 0.25 * 5 = 5 + b / 2, at z = 10, on the u = 0 meridian.
+    for b in [1e-5, 1e-4, 1e-3] {
+        let record = barrel_face(b);
+        let s = FaceSurface::of(&record, 0).unwrap();
+        let p = s.point([0.0, 0.5]).unwrap();
+        assert!(
+            (p[0] - (5.0 + b / 2.0)).abs() <= 1e-9 && p[1].abs() <= 1e-9,
+            "{p:?}"
+        );
+        assert_eq!(*s.exact(), Exact::Nurbs, "b {b}");
+        // and the nearest point of a point on the face is that point, not its mirror
+        let c = s.closest_point(p, [0.0, 0.5]).unwrap();
+        assert!(c.distance <= 1e-9, "b {b}: {c:?}");
+    }
+}
+
+#[test]
+fn an_exact_lemon_is_not_reported_as_a_torus() {
+    all_fixes();
+    // the circle of radius 18.03 about (10, 0) in the (rho, z) plane revolved: major 10 below
+    // minor 18.03, a spindle torus whose inner sheet is a face the ring-torus model has no
+    // nearest point for
+    let record = torus_face(10.0, 18.03);
+    assert_eq!(recognised(&record), None);
+    assert!(matches!(
+        FaceSurface::of(&record, 0).map(|s| s.exact().clone()),
+        Ok(Exact::Nurbs)
+    ));
+}
+
+/// A degree-3 net of `n` x `n` control points on the square [0, 10]^2 at height 3, uniform
+/// knots.
+fn planar_cubic(n: usize) -> Record {
+    let knots = |n: usize| -> Vec<f64> {
+        let spans = (n - 3) as f64;
+        let mut k = vec![0.0; 4];
+        k.extend((1..n - 3).map(|i| i as f64 / spans));
+        k.extend([1.0; 4]);
+        k
+    };
+    let last = (n - 1) as f64;
+    let (mut record, _) = plate().to_record().unwrap();
+    let face = &mut record.faces[0];
+    face.nurbs = None;
+    face.surface = Surface::Spline {
+        u_knots: knots(n),
+        v_knots: knots(n),
+        points: (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| [10.0 * i as f64 / last, 10.0 * j as f64 / last, 3.0])
+                    .collect()
+            })
+            .collect(),
+    };
+    face.domain = [[0.0, 1.0], [0.0, 1.0]];
+    record
+}
+
+#[test]
+fn a_large_planar_net_is_recognised_without_taking_seconds() {
+    all_fixes();
+    let record = planar_cubic(100);
+    let start = std::time::Instant::now();
+    let got = recognised(&record);
+    let took = start.elapsed().as_secs_f64();
+    let Some(Analytic::Plane { point, normal }) = got else {
+        panic!("not a plane: {got:?}");
+    };
+    assert!((point[2] - 3.0).abs() <= 1e-9 && (normal[2].abs() - 1.0).abs() <= 1e-9);
+    // 0.9 s at 100 x 100 when every Bezier patch of the net was decomposed and checked
+    assert!(took < 0.2, "100 x 100 planar net took {took} s");
+    println!("planar 100 x 100: {took} s");
+
+    // 14.9 s at 400 x 400, and a net of that size with one point lifted is no plane
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        recognised(&planar_cubic(400)),
+        Some(Analytic::Plane { .. })
+    ));
+    let took = start.elapsed().as_secs_f64();
+    assert!(took < 1.0, "400 x 400 planar net took {took} s");
+    println!("planar 400 x 400: {took} s");
+    let mut lifted = planar_cubic(100);
+    if let Surface::Spline { points, .. } = &mut lifted.faces[0].surface {
+        points[50][50][2] += 1e-3;
+    }
+    assert_eq!(recognised(&lifted), None);
+}
