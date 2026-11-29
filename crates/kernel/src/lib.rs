@@ -179,6 +179,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+pub mod tab_slot;
 mod tangent_edge;
 #[cfg(test)]
 mod thin_face_tests;
@@ -610,6 +611,8 @@ pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_in::HealedBody;
+pub use step_in::ImportCheckProgress;
+pub use step_in::ImportCheckStage;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -674,6 +677,7 @@ pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
+pub use surface_kind::turns_about;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;

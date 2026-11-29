@@ -9,6 +9,9 @@ pub(crate) mod import;
 #[path = "file_open_steps.rs"]
 pub(crate) mod open_steps;
 
+#[path = "file_split_step.rs"]
+pub(crate) mod split_step;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "file_send.rs"]
 mod send;
@@ -75,6 +78,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
+            "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
+            "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
+            "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -110,7 +116,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
-            "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); ",
+            "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
+            "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
+            "split_folder?: folder path (with `split_to_files`; default: the STEP file's directory); ",
+            "overwrite?: bool (with `split_to_files`; default false: refuse when a target `.sc` already exists); ",
             "name? (the feature's and the component's); ",
             "up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); ",
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
@@ -500,7 +509,8 @@ fn usd_geometry(p: &Value, path: &str, cmd: &str) -> Result<solidcraft_io::UsdGe
 
 /// How a STEP or IGES file comes in beyond its path: which way is up in the file, and what its
 /// bodies are named after.
-struct StepOptions {
+#[derive(Clone)]
+pub(super) struct StepOptions {
     /// `up: "y"`: the file has Y up, so the bodies it brings are turned a quarter turn about X
     /// (Y becomes Z), as the app's "Stand it up" offer does. `z` (the default) keeps the file's axes.
     y_up: bool,
@@ -520,6 +530,12 @@ struct StepOptions {
     /// model; `solidcraft` (the default) is SolidCraft's own STEP or IGES reader (for FreeCAD and
     /// Rhino, of the STEP that cadmpeg's writer restates them as).
     reader: solidcraft_io::StepReader,
+    /// Write each leaf product and each assembly node as its own `.sc` under `split_folder`.
+    split_to_files: bool,
+    /// Destination folder for `split_to_files` (default: the STEP file's directory).
+    split_folder: Option<String>,
+    /// Optional stem for a single-part split (from `name`).
+    split_name: Option<String>,
 }
 
 fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
@@ -559,7 +575,7 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => solidcraft_io::StepReader::default(),
         Some(v) => v.as_str().and_then(solidcraft_io::StepReader::parse).ok_or_else(|| bad(cmd, READER_MESSAGE))?,
     };
-    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader })
+    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader, split_to_files: false, split_folder: None, split_name: None })
 }
 
 /// The warning, logged, for a STEP file that may need more memory than the machine can spare,
@@ -594,7 +610,7 @@ fn exporter_up(import: &solidcraft_kernel::StepImport) -> Option<(&'static str, 
 }
 
 /// A quarter turn about X through the origin: a file's Y up becomes Z up.
-fn quarter_turn_x() -> solidcraft_doc::Mat {
+pub(super) fn quarter_turn_x() -> solidcraft_doc::Mat {
     solidcraft_doc::rigid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, std::f64::consts::FRAC_PI_2)
 }
 
@@ -638,7 +654,7 @@ impl DesignSnapshot {
 /// While the profiler records, the reply's `profile` is the import's share of it (reading,
 /// building the solids in SMLib, placing, meshing and evaluating them), as
 /// `diagnostics.profile` reports it.
-fn add_step(s: &mut Session, path: &str, name: Option<&str>, options: &StepOptions, keep_link: bool) -> Result<Value> {
+pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options: &StepOptions, keep_link: bool) -> Result<Value> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let keep_link = keep_link && !cfg!(target_arch = "wasm32") && super::component_link::is_step_source(path);
     let warning = memory_warning(path);
@@ -807,6 +823,8 @@ fn add_read_step(
         envelope: None,
         profile: profiled.map(|mark| crate::schema::diagnostics::ProfileReport::new(&mark.report(), 20)),
         param_warnings: Vec::new(),
+        split_root: None,
+        split_files: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -958,6 +976,8 @@ fn add_rebuilt(
         envelope: None,
         profile: None,
         param_warnings: Vec::new(),
+        split_root: None,
+        split_files: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1110,6 +1130,9 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         history: false,
         flatten: false,
         reader: solidcraft_io::StepReader::Cadmpeg,
+        split_to_files: false,
+        split_folder: None,
+        split_name: None,
     };
     let mut out = add_read_step(s, path, name, &options, sf, &bytes, profiled)?;
     if origin {
@@ -1292,6 +1315,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(flatten)) => *flatten,
         Some(_) => return Err(bad(cmd, crate::schema::insert_step::FLATTEN_MESSAGE)),
     };
+    let split = split_step::read_split_flags(p, cmd, &mut options)?;
     let placement = match p.get("matrix") {
         None | Some(Value::Null) => None,
         Some(m) => {
@@ -1311,6 +1335,39 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(link)) => *link,
         Some(_) => return Err(bad(cmd, "`link` must be a boolean")),
     };
+    if split {
+        let folder = split_step::split_folder_of(path, &options)?;
+        let overwrite = split_step::read_overwrite(p, cmd)?;
+        let written = split_step::write(path, &options, &folder, overwrite, s.validation())?;
+        let mut out = match split_step::insert_root(s, &written, str_(p, "name"), placement) {
+            Ok(out) => out,
+            Err(e) => return Err(split_step::rollback_after(&written, e)),
+        };
+        if envelope {
+            // Linked insert: envelope around the placed link, when the reply names a component.
+            if out.get("component").and_then(Value::as_u64).is_some() {
+                out["envelope"] = json!(import_envelope(s, &out)?);
+            }
+        }
+        if kept.iter().any(Option::is_some)
+            && let Some(occ) = out["occurrence"].as_u64()
+            && let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occ)
+            && let Some(m) = placement
+        {
+            let at = [m[3][0], m[3][1], m[3][2]];
+            o.expressed_moves.push(solidcraft_doc::ExpressedMove {
+                translate: kept,
+                at,
+                frame: solidcraft_doc::IDENTITY,
+                world: false,
+                origin: Default::default(),
+                origin_at: [0.0; 3],
+                rotation: solidcraft_doc::IDENTITY,
+                grounded_ok: false,
+            });
+        }
+        return Ok(out);
+    }
     let mut out = add_step(s, path, str_(p, "name"), &options, keep_link)?;
     if envelope {
         out["envelope"] = json!(import_envelope(s, &out)?);
@@ -2005,6 +2062,27 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }));
     }
     if solidcraft_io::is_step_path(path) || solidcraft_io::is_mesh_path(path) || solidcraft_io::is_kicad_path(path) {
+        // Split a STEP assembly to linked `.sc` files, then open the top assembly as a design.
+        if split_step::is_step_file(path) {
+            let mut options = step_options(p, "doc.open")?;
+            if split_step::read_split_flags(p, "doc.open", &mut options)? {
+                let folder = split_step::split_folder_of(path, &options)?;
+                let overwrite = split_step::read_overwrite(p, "doc.open")?;
+                let written = split_step::write(path, &options, &folder, overwrite, s.validation())?;
+                let mut open_again = json!({"path": written.root.to_string_lossy()});
+                for key in ["read_only", "verify", "linked_bodies", "new_tab", "tab"] {
+                    if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                        open_again[key] = v.clone();
+                    }
+                }
+                let mut result = match open(s, &open_again) {
+                    Ok(result) => result,
+                    Err(e) => return Err(split_step::rollback_after(&written, e)),
+                };
+                split_step::annotate(&mut result, &written);
+                return Ok(result);
+            }
+        }
         // A new, unsaved design holding the file's bodies.
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
         let (mut fresh, r) = if solidcraft_io::is_kicad_path(path) {
@@ -2077,6 +2155,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
+    // A cache another build computed is shown while this build evaluates the design, when the
+    // caller asked to be given it; it never becomes the model.
+    if let (Some(stale), Some(show)) = (file.stale.as_ref(), s.open_stale.take())
+        && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
+    {
+        provisional = provisional.located_with(Some(path), file.chain.clone());
+        provisional.disk = disk;
+        show(provisional);
+    }
+    drop(file.stale);
     let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), file.chain.clone());
     opened_design(s, opened, path, read_only, disk, verify.then_some(file.report), file.chain, linked)
 }
@@ -5844,6 +5932,105 @@ mod tests {
             reads[4],
             bytes.len()
         );
+    }
+
+    /// A design file whose model cache another build computed (an earlier version, or the same
+    /// one on another platform) is evaluated again by `doc.open`, as before; the caller that asked
+    /// is first given the design as that cache has it, view only: nothing that would change, save
+    /// or export it runs, so a body another build computed is never saved as this build's.
+    #[test]
+    fn a_stale_model_cache_is_shown_view_only_while_the_open_rebuilds_the_design() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let path = dir.path().join("stale.sc");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+        let opening = |path: &std::path::Path| {
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let given = shown.clone();
+            let mut opened = Session {
+                open_stale: Some(Box::new(move |provisional| {
+                    if let Ok(mut slot) = given.lock() {
+                        *slot = Some(provisional);
+                    }
+                })),
+                ..Session::default()
+            };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let provisional = shown.lock().unwrap().take();
+            (opened, provisional)
+        };
+        // This build's own cache is the model: nothing provisional is shown.
+        let (current, provisional) = opening(&path);
+        assert!(provisional.is_none());
+        assert_eq!(current.model.last_recomputed, 0, "a current cache is adopted");
+        // The same file with another build's evaluation key (`change` edits its manifest too).
+        let saved = std::fs::read(&path).unwrap();
+        let restamp = |at: &std::path::Path, change: &dyn Fn(&mut Value)| {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut out);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().unwrap().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == "cache/model.json" {
+                    let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                    manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                    change(&mut manifest);
+                    data = serde_json::to_vec(&manifest).unwrap();
+                }
+                zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+                zip.write_all(&data).unwrap();
+            }
+            zip.finish().unwrap();
+            std::fs::write(at, out.into_inner()).unwrap();
+        };
+        // A version that fingerprints features otherwise: its results are not taken, and its
+        // final state is shown, a model that is never evaluated or kept.
+        let other = dir.path().join("other-fingerprints.sc");
+        restamp(&other, &|manifest| {
+            for feature in manifest["model"]["features"].as_array_mut().unwrap() {
+                feature["fingerprint"] = json!("0000000000000001");
+            }
+        });
+        let (_, shown) = opening(&other);
+        let mut shown = shown.expect("its final state is shown");
+        assert!(shown.provisional && shown.model.is_shown_only());
+        assert_eq!(shown.world_state().unwrap().bodies.len(), 1);
+        assert!(shown.model.saved(&shown.doc).is_none(), "nothing of it is ever kept as a model");
+        shown.refresh();
+        assert!(shown.model.is_shown_only(), "nor evaluated");
+        restamp(&path, &|_| {});
+        let (opened, provisional) = opening(&path);
+        let mut provisional = provisional.expect("the stale model is shown");
+        // The open itself evaluated the design: the stale cache is not its model.
+        assert!(!opened.provisional && !opened.read_only);
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        assert!(file.model.is_none() && file.stale.is_some(), "the stale cache is never the model: the open evaluates the design");
+        assert!(provisional.provisional && provisional.read_only);
+        assert_eq!(provisional.model.last_recomputed, 0, "showing it evaluated nothing");
+        assert_eq!(provisional.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+        let shown = provisional.world_state().unwrap().bodies.len();
+        assert_eq!(shown, opened.world_state().unwrap().bodies.len());
+        assert!(provisional.execute("doc.info", &json!({})).is_ok(), "reading it is fine");
+        let copy = dir.path().join("copy.sc");
+        let stl = dir.path().join("copy.stl");
+        for (command, params) in [
+            ("solid.box", json!({"length": 1, "width": 1, "height": 1})),
+            ("file.save", json!({})),
+            ("file.save_as", json!({"path": copy})),
+            ("file.export", json!({"path": stl})),
+            ("inspect.minimum_radius", json!({})),
+            ("selection.get", json!({})),
+        ] {
+            let refused = provisional.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
+        }
+        assert!(!copy.exists() && !stl.exists());
+        assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }
 
     #[test]
