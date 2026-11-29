@@ -33,10 +33,7 @@ fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
 /// is not finite. The speeds are solidcore's `screw_speed_range`.
 pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64) -> Result<()> {
     let arr = |v: Vec3| [v.x, v.y, v.z];
-    let (tilt, offset) =
-        solidcore_ops::axial_section::line_plane_deviation(arr(plane.origin), arr(plane.x), arr(plane.y), arr(axis_origin), arr(axis))
-            .ok_or_else(|| KernelError::Invalid("the coil's profile plane or axis".into()))?;
-    if tilt <= 1e-9 && offset <= 1e-6 {
+    if region_holds_axis(plane, region, axis_origin, axis)? {
         return Ok(());
     }
     let points: Vec<[f64; 3]> =
@@ -53,13 +50,25 @@ pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_orig
     Ok(())
 }
 
+/// Whether the region's outer loop lies in one half-plane through the axis: solidcore's test on the
+/// curves the sweep is handed, so the kernel's turn check and the sweep's union judge alike.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a profile with no loop, or an axis or plane solidcore refuses.
+fn region_holds_axis(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3) -> Result<bool> {
+    let numbered = crate::numbered::number_regions(std::slice::from_ref(region)).pop().ok_or_else(|| KernelError::Invalid("profile".into()))?;
+    let profile = numbered.outer.oriented(false);
+    crate::smlib_sweeps::screw_holds_axis(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, axis)
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`:
 /// `turns` revolutions (right-handed about `axis`), rising `pitch` per turn. The profile keeps
 /// its attitude relative to the axis, as a screw motion does: SMLib's screw sweep, one wall per
 /// profile segment.
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix");
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns)?;
+    let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
+    check_turns(plane, &profile, axis_origin, k, pitch, turns, true)?;
     crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
 }
 
@@ -79,25 +88,19 @@ pub fn sweep_helix_radial(
     continuous_flanks: bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix_radial");
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns)?;
+    let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
     if !law.windows(2).all(|w| matches!(w, [a, b] if b.0 > a.0))
         || law.iter().any(|(t, o)| !(t.is_finite() && o.is_finite() && *t >= 0.0 && *t <= turns))
     {
         return Err(KernelError::Invalid("helix: the radial law's turns must ascend within the sweep's turns".into()));
     }
+    check_turns(plane, &profile, axis_origin, k, pitch, turns, law.is_empty())?;
     crate::smlib_sweeps::screw_radial(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns, law, continuous_flanks)
 }
 
 /// A helical sweep's axis and profile (the region's outer loop), checked: finite turns and
-/// pitch, an area, and a profile that clears itself after one turn.
-fn helix_profile(
-    plane: &Plane,
-    region: &Region2,
-    axis_origin: Vec3,
-    axis: Vec3,
-    pitch: f64,
-    turns: f64,
-) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
+/// pitch, and an area.
+fn helix_profile(region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
     let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
     if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= MAX_HELIX_TURNS && pitch.abs() < 1e7 && axis_origin.is_finite()) {
         return Err(KernelError::Invalid(format!("helix: turns must be in (0, {MAX_HELIX_TURNS}] and the pitch finite")));
@@ -105,10 +108,30 @@ fn helix_profile(
     if region.area().abs() < 1e-9 {
         return Err(KernelError::Invalid("profile has no area".into()));
     }
-    // The profile must clear itself after one turn. (Only the outer loop is swept.)
     let numbered = crate::numbered::number_regions(std::slice::from_ref(region)).pop().ok_or_else(|| KernelError::Invalid("profile".into()))?;
     let profile = numbered.outer.oriented(false);
-    let lp = &profile.lp;
+    Ok((k, profile))
+}
+
+/// Refuses a profile whose turns overlap. A section in one half-plane of the axis meets its own
+/// turns, and the kernel builds their union, so it is not refused when `may_meet`.
+fn check_turns(
+    plane: &Plane,
+    profile: &crate::numbered::NumberedLoop,
+    axis_origin: Vec3,
+    k: Vec3,
+    pitch: f64,
+    turns: f64,
+    may_meet: bool,
+) -> Result<()> {
+    if may_meet && crate::smlib_sweeps::screw_holds_axis(plane, &crate::smlib_sweeps::pieces([profile]), axis_origin, k)? {
+        return Ok(());
+    }
+    check_turns_clear(plane, &profile.lp, axis_origin, k, pitch, turns)
+}
+
+/// The profile must clear itself after one turn. (Only the outer loop is swept.)
+fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitch: f64, turns: f64) -> Result<()> {
     let radial = |q: Vec2| {
         let w = plane.to_world(q) - axis_origin;
         (w - k * w.dot(k), w.dot(k))
@@ -140,7 +163,7 @@ fn helix_profile(
             "the coil runs into itself: the pitch must exceed the section's extent along the axis ({extent:.3} mm)"
         )));
     }
-    Ok((k, profile))
+    Ok(())
 }
 
 /// A screw sweep of a convex polygon (in `plane`'s coordinates) as a closed triangle mesh,
@@ -183,6 +206,12 @@ pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis
     Ok(mesh)
 }
 
+/// Which side of the section's `plane` a loft to a point's `apex` lies on, `true` along its
+/// normal: solidcore's proof, refused within its distance of the plane.
+fn apex_above(plane: &Plane, apex: Vec3) -> Result<bool> {
+    solidcore_ops::sweep::apex_above(plane, apex).map_err(|_| KernelError::Invalid("the apex lies in the section's plane".into()))
+}
+
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid):
 /// SMLib's loft to a point.
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
@@ -196,11 +225,8 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
     if !apex.is_finite() || lp.segs.is_empty() || lp.segs.len() > 10_000 {
         return Err(KernelError::Invalid("loft to a point: bad section or apex".into()));
     }
-    if ((apex - plane.origin).dot(plane.normal())).abs() < 1e-9 {
-        return Err(KernelError::Invalid("the apex lies in the section's plane".into()));
-    }
     // Wind the base so its normal points away from the apex.
-    let above = (apex - plane.origin).dot(plane.normal()) > 0.0;
+    let above = apex_above(plane, apex)?;
     let base = crate::numbered::number_loops([lp]).pop().ok_or_else(|| KernelError::Invalid("loft to a point: bad section".into()))?.oriented(above);
     Ok(crate::smlib_sweeps::pieces([&base]))
 }
@@ -216,10 +242,7 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
     if !apex.is_finite() || lp.segs.is_empty() || lp.segs.len() > 10_000 {
         return Err(KernelError::Invalid("loft to a point: bad section or apex".into()));
     }
-    if ((apex - plane.origin).dot(plane.normal())).abs() < 1e-9 {
-        return Err(KernelError::Invalid("the apex lies in the section's plane".into()));
-    }
-    let above = (apex - plane.origin).dot(plane.normal()) > 0.0;
+    let above = apex_above(plane, apex)?;
     let base = crate::numbered::number_loops([lp]).pop().ok_or_else(|| KernelError::Invalid("loft to a point: bad section".into()))?.oriented(above);
     crate::smlib_sweeps::loft_to_point_with_rails(plane, &crate::smlib_sweeps::pieces([&base]), apex, rails, fit)
 }
@@ -267,8 +290,75 @@ mod tests {
         assert_eq!(b.face_count(), 3, "one smooth wall and two caps");
         let want = std::f64::consts::PI * 4.0 * std::f64::consts::TAU * 20.0 * 3.0;
         assert!((v - want).abs() / want < 1e-3, "{v} vs {want}");
-        assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).is_err(), "pitch below the section");
+        // The pitch (3) is below the section (4 wide): the turns overlap and the solid is the union of the
+        // three discs 3 apart in every half-plane: one disc, and two crescents (each disc less the lens of
+        // the pair, L = 2R² acos(d/2R) − (d/2)√(4R² − d²) = 8 acos(3/4) − 1.5 √7). Pappus over the turns:
+        // volume = 2π · 20 · union area.
+        let overlapping = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).unwrap();
+        let disc = 4.0 * std::f64::consts::PI;
+        let union_area = disc + 2.0 * (disc - (8.0 * 0.75f64.acos() - 1.5 * 7f64.sqrt()));
+        let want = std::f64::consts::TAU * 20.0 * union_area;
+        let v = crate::measure(&overlapping).unwrap().volume;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
         assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::ZERO, 8.0, 3.0).is_err());
+    }
+
+    /// A section whose plane sits 5e-7 off the axis, with turns that overlap, is refused: the app
+    /// and solidcore judge the plane's offset by the same bound, so the overlap is not built unrefused.
+    #[test]
+    fn a_section_plane_5e7_off_the_axis_judged_like_solidcore_refuses_overlapping_turns() {
+        let off = Plane { origin: Vec3::new(0.0, 5e-7, 0.0), x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+        let err = sweep_helix(&off, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).err();
+        let text = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("runs into itself") || text.contains("overlap"), "built overlapping turns: {text:?}");
+    }
+
+    #[test]
+    fn a_coil_of_half_turns_plus_a_sliver_builds_the_same_volume_as_the_half_turns() {
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]),
+            holes: vec![],
+        };
+        let exact = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 0.5, 3.5).unwrap();
+        let sliver = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 0.5, 3.5 + 1e-8).unwrap();
+        let want = crate::measure(&exact).unwrap().volume;
+        let got = crate::measure(&sliver).unwrap().volume;
+        assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
+    }
+
+    #[test]
+    fn a_radial_law_whose_turns_overlap_is_refused_as_running_into_itself() {
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+        let err = sweep_helix_radial(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0, &[(0.0, 0.0), (3.0, 0.0)], true).err();
+        let text = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("the coil runs into itself"), "{text}");
+    }
+
+    /// A tube (radius 7 to 12, 10 long along X) cut by a coil whose V-section is 1.7 wide at
+    /// radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns: the section is wider than the
+    /// pitch, so its turns overlap and the cut removes their union. In the wall (r in [7, 8]) the
+    /// groove's width is 5 − 0.55 r, so the groove's volume is (2π/1.6) · 10 · ∫₇⁸ (5 − 0.55 r) r dr.
+    #[test]
+    fn a_coil_cut_wider_than_its_pitch_removes_the_union_of_its_turns() {
+        use std::f64::consts::{PI, TAU};
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let tube_section = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 7.0), Vec2::new(10.0, 7.0), Vec2::new(10.0, 12.0), Vec2::new(0.0, 12.0)]),
+            holes: vec![],
+        };
+        let tube = crate::revolve_whole(&pl, &[tube_section], Vec2::ZERO, Vec2::X, TAU).unwrap().pop().unwrap();
+        let coil_section = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-1.3, 8.0), Vec2::new(-0.7, 8.0), Vec2::new(-0.15, 6.0), Vec2::new(-1.85, 6.0)]),
+            holes: vec![],
+        };
+        let coil = sweep_helix(&pl, &coil_section, Vec3::new(-1.0, 0.0, 0.0), Vec3::X, 1.6, 8.0).unwrap();
+        let cut = crate::ops::boolean(&tube, &coil, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = PI * (144.0 - 49.0) * 10.0 - (TAU / 1.6) * 10.0 * (2.5 * (64.0 - 49.0) - (0.55 / 3.0) * (512.0 - 343.0));
+        let got = crate::measure(&cut).unwrap().volume;
+        assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
     }
 
     /// #22577: the issue's thread along a whole rod, a V 1 wide at radius 8.5 with its point at
@@ -288,6 +378,24 @@ mod tests {
         assert_eq!(b.face_count(), 3 * 404 + 2, "three walls in 404 half turns, two caps");
         let want = 0.5 * 1.3 * TAU * (7.2 + 8.5 + 8.5) / 3.0 * turns;
         let bound = pitch * 1e-4 * (1.0 + 2.0 * 0.5f64.hypot(1.3)) * (TAU * 8.5).hypot(pitch) * turns;
+        let got = crate::measure(&b).unwrap().volume;
+        assert!((got - want).abs() <= bound, "{got} vs {want} within {bound}");
+    }
+
+    /// #22577: a 446 mm lead screw coil of 281 turns at pitch 1.5875 along the X axis builds
+    /// through `sweep_helix` (passing the solid result check's certified `volume_sign`) with
+    /// Pappus's volume within the wall tolerance bound.
+    #[test]
+    fn a_lead_screw_coil_of_281_turns_builds() {
+        use std::f64::consts::TAU;
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let v = Loop2::polygon(&[Vec2::new(-1.6, 8.5), Vec2::new(-0.4, 8.5), Vec2::new(-1.0, 7.2)]);
+        let region = Region2 { outer: v, holes: vec![] };
+        let (pitch, turns) = (1.5875, 281.0);
+        let b = sweep_helix(&pl, &region, Vec3::new(-1.0, 0.0, 0.0), Vec3::X, pitch, turns).unwrap();
+        assert_eq!(b.face_count(), 3 * 562 + 2, "three walls in 562 half turns, two caps");
+        let want = 0.5 * 1.2 * 1.3 * TAU * (7.2 + 8.5 + 8.5) / 3.0 * turns;
+        let bound = pitch * 1e-4 * (1.2 + 2.0 * 0.6f64.hypot(1.3)) * (TAU * 8.5).hypot(pitch) * turns;
         let got = crate::measure(&b).unwrap().volume;
         assert!((got - want).abs() <= bound, "{got} vs {want} within {bound}");
     }
