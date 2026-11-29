@@ -1482,5 +1482,11 @@ fn step_and_component_link_schema_keys_and_replies() {
 fn precompile_schema_keys() {
     use crate::schema::plugin::{PrecompileParams, PrecompileResult};
     assert_keys(crate::schema::input_schema_for::<PrecompileParams>(), &["plugin"]);
-    assert_keys(crate::schema::output_schema_for::<PrecompileResult>(), &["cached", "plugin", "seconds", "version"]);
+    // A reply schema lists its own fields (plus the shared ones every reply carries) and is not
+    // closed the way an input is, so check that each field of the result is declared.
+    let output = crate::schema::output_schema_for::<PrecompileResult>();
+    let keys = schema_keys(output.as_value());
+    for field in ["cached", "plugin", "seconds", "version"] {
+        assert!(keys.contains(field), "{field} missing from {keys:?}");
+    }
 }
