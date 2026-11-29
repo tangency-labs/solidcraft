@@ -116,7 +116,11 @@ function Get-DllImports([string] $Path) {
   if (-not $dumpbin) { throw 'cannot check the CLI imports: neither llvm-objdump nor dumpbin was found' }
   return & $dumpbin.FullName /nologo /dependents $Path | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
 }
-foreach ($exe in 'solidcraft-cli.exe') {
+# The real CLI, not the launcher: it is the one that must start without a graphics library. The
+# build phase has it as solidcraft-cli.exe; the staged folder keeps it as solidcraft-cli-full.exe
+# so the launcher can take the solidcraft-cli.exe name.
+$CliFull = if ($Phase -eq 'package') { 'solidcraft-cli-full.exe' } else { 'solidcraft-cli.exe' }
+foreach ($exe in $CliFull) {
   $imports = @(Get-DllImports (Join-Path $CheckDir $exe))
   if ($imports.Count -eq 0) { throw "could not read the DLL imports of $exe" }
   if ($imports -contains 'opengl32.dll') {
@@ -128,7 +132,12 @@ foreach ($exe in 'solidcraft-cli.exe') {
 if ($Phase -ne 'package') {
   Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-  Copy-Item (Join-Path $Bin 'solidcraft.exe'), (Join-Path $Bin 'solidcraft-cli.exe') $Stage
+  Copy-Item (Join-Path $Bin 'solidcraft.exe') $Stage
+  # The package's solidcraft-cli is the launcher (it starts solidcraft.exe as the CLI); the real CLI
+  # is staged under another name for the CLI-only zip. solidcraft.wxs names its files, so the extra
+  # one never reaches the MSI or the portable zip.
+  Copy-Item (Join-Path $Bin 'solidcraft-cli-bundle.exe') (Join-Path $Stage 'solidcraft-cli.exe')
+  Copy-Item (Join-Path $Bin 'solidcraft-cli.exe') (Join-Path $Stage 'solidcraft-cli-full.exe')
   foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
 }
 if ($Phase -eq 'stage') {
@@ -160,11 +169,24 @@ Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Ms
 $Portable = Join-Path $TargetDir "windows-package\solidcraft-$Version-windows-$Arch-portable"
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
-Copy-Item (Join-Path $Stage '*.exe') $Portable
+# The app and the launcher only: solidcraft-cli-full.exe is the CLI-only download below.
+Copy-Item (Join-Path $Stage 'solidcraft.exe'), (Join-Path $Stage 'solidcraft-cli.exe') $Portable
 foreach ($f in 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Portable }
 $Zip = Join-Path $Dist "solidcraft-$Version-windows-$Arch-portable.zip"
 Remove-Item -Force $Zip -ErrorAction SilentlyContinue
 Compress-Archive -Path $Portable -DestinationPath $Zip
+
+# ---- the CLI alone ----------------------------------------------------------------------------
+# Headless use and the Python client (packaging/python/wheels.sh): the package carries the
+# launcher, so the real CLI is published beside it, with the licence files.
+$CliDir = Join-Path $TargetDir "windows-package\solidcraft-cli-$Version-windows-$Arch"
+Remove-Item -Recurse -Force $CliDir -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $CliDir | Out-Null
+Copy-Item (Join-Path $Stage 'solidcraft-cli-full.exe') (Join-Path $CliDir 'solidcraft-cli.exe')
+foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $CliDir }
+$CliZip = Join-Path $Dist "solidcraft-cli-$Version-windows-$Arch.zip"
+Remove-Item -Force $CliZip -ErrorAction SilentlyContinue
+Compress-Archive -Path $CliDir -DestinationPath $CliZip
 
 # ---- debug symbols (separate asset) ------------------------------------------------------------
 # solidcraft.pdb (profile.release debug = "line-tables-only") maps crash offsets to file and line.
@@ -180,7 +202,7 @@ if (-not $PortableOnly) {
 }
 
 # ---- the app as a plain download (x64) ---------------------------------------------------------
-$Outputs += if ($PortableOnly) { @($Zip) } else { @($Msi, $Zip) }
+$Outputs += if ($PortableOnly) { @($Zip, $CliZip) } else { @($Msi, $Zip, $CliZip) }
 if ($Arch -eq 'x64' -and -not $PortableOnly) {
   $Exe = Join-Path $Dist "SolidCraft-$Version-windows-$Arch.exe"
   Copy-Item (Join-Path $Stage 'solidcraft.exe') $Exe

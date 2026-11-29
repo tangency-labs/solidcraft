@@ -196,9 +196,15 @@ pub fn invoked_as_cli() -> bool {
 /// path to run again is that launcher beside the app, not the app's executable, which would open
 /// the window.
 pub fn program() -> Result<std::path::PathBuf, String> {
+    /// The launcher each package installs beside the app.
+    #[cfg(windows)]
+    const LAUNCHER: &str = "solidcraft-cli.exe";
+    #[cfg(not(windows))]
+    const LAUNCHER: &str = "solidcraft-cli";
+
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
     let started_as_cli = std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli");
-    match exe.parent().map(|dir| dir.join("solidcraft-cli")) {
+    match exe.parent().map(|dir| dir.join(LAUNCHER)) {
         Some(launcher) if started_as_cli && launcher.is_file() => Ok(launcher),
         _ => Ok(exe),
     }

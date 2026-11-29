@@ -579,7 +579,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = "target/windows-package/${{ matrix.arch }}"
-          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe') {
+          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe', 'solidcraft-cli-full.exe') {
             $signed = "target/windows-package/signed-exes-${{ matrix.arch }}/$exe"
             # The artifact configuration matches each file optionally, so check that every file
             # actually came back signed rather than trusting the request's success.
@@ -707,12 +707,12 @@ jobs:
       - run: ls -l dist/python
       # Uploaded before the check below installs anything from PyPI, so nothing that check runs
       # can change the files that ship (and that SHA256SUMS.txt lists).
+      # The CLI archives are in the package jobs' artifacts, which hold the packages beside them:
+      # this job only checks them and mirrors them under dist/python.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-python
-          path: |
-            dist/python/*.whl
-            dist/python/solidcraft-cli-*
+          path: dist/python/*.whl
           if-no-files-found: error
       - name: Check the wheel downloads its CLI from these files
         # Installed into a clean environment with no SOLIDCRAFT_CLI and nothing on PATH, so the
