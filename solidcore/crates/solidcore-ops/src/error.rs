@@ -154,6 +154,8 @@ pub enum Error {
     FacesCloseAtBothEnds,
     /// A variable round's radius is larger than its band's room at a station of the edge:
     /// the station (from the start the call named) and the largest radius proved to fit there.
+    /// The kernel's `law_fits_band` refusal; no call of this crate checks a law that way, since
+    /// a round wider than its face is built over the face's far edge.
     RoomRunsOut {
         /// The station, a fraction of the way along the edge.
         at: f64,
