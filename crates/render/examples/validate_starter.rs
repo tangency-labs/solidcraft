@@ -544,7 +544,7 @@ mod tests {
     }
     #[test]
     fn texture_and_normalization_cancellation_keep_source_reusable() -> Result<()> {
-        let bytes = read_bounded(&root()?, &format!("{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
+        let bytes = read_bounded(&root()?, &format!("crates/render/inputs/{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
         let strict = TextureSource::new(bytes.clone(), MapRole::BaseColor)?;
         assert!(strict.decode(|| true).is_err());
         assert_eq!(strict.decode(|| false)?.info().width, 512);
