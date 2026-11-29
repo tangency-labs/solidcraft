@@ -798,6 +798,18 @@ pub(crate) struct PortablePrefs {
     pub(crate) builds: u64,
 }
 
+/// Lost graphics devices replaced in this session without a restart (the desktop host's own
+/// window runner does that; `SolveApp::graphics`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GraphicsRecovery {
+    /// Lost devices replaced so far.
+    pub replaced: u32,
+    /// The session draws on the software renderer since a replacement.
+    pub software: bool,
+    /// `ui.gpu_fixture lose_device`: the host destroys the window's device on its next frame.
+    pub lose_device: bool,
+}
+
 pub struct SolveApp {
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
     pub(crate) panel_runtime: Option<panel_runtime::AppPanelRuntime>,
@@ -1127,6 +1139,9 @@ pub struct SolveApp {
     /// The desktop host's graphics start-up test failed (now or as kept), so this launch draws on
     /// the software renderer; the view says so with Try again ([`safe_graphics`]).
     pub graphics_probe_failed: bool,
+    /// Lost graphics devices replaced in this session, as the desktop host reports them, and the
+    /// `ui.gpu_fixture` test request.
+    pub graphics: GraphicsRecovery,
     /// The safe graphics line (or the start-up test's) was closed for this launch.
     pub safe_graphics_dismissed: bool,
     /// Try full graphics was clicked: the next start uses full graphics (the line offers a restart).
@@ -1455,6 +1470,7 @@ impl SolveApp {
             cpu_meshing: false,
             safe_graphics: false,
             graphics_probe_failed: false,
+            graphics: GraphicsRecovery::default(),
             safe_graphics_dismissed: false,
             safe_graphics_full_next: false,
             safe_graphics_next: false,
@@ -1616,6 +1632,15 @@ impl SolveApp {
         self.viewport.gpu_preparing = false;
         let text = self.tr("starting.view_unavailable").to_owned();
         self.set_status(text, true);
+    }
+
+    /// The window's device was replaced after a loss (the desktop host's own runner): what the
+    /// views uploaded went with the old device, so their scenes are built again now and wait in
+    /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
+    pub fn device_replaced(&mut self) {
+        documents::forget_view_uploads(self);
+        self.view_windows.forget_uploads();
+        self.viewport.gpu_preparing = true;
     }
 
     /// Draw the viewport with pipelines [`Self::build_wgpu_split`] made, perhaps on another thread.
@@ -2221,6 +2246,12 @@ impl SolveApp {
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         self.set_status(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")), false);
+                    }
+                }
+                // A linked design that couldn't be read keeps its bodies without history: say which and why.
+                "component.break_link" => {
+                    if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+                        self.set_status(w.to_string(), false);
                     }
                 }
                 "mesh.reduce" => {

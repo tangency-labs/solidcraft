@@ -25,6 +25,7 @@ pub mod agents;
 mod api_client;
 pub mod attach;
 pub mod backend;
+pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
@@ -1420,8 +1421,26 @@ fn working_dir() -> std::path::PathBuf {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     disconnect(app);
-    let Some(entry) = agents::current(app) else {
-        let chat = &mut app.agent_chat;
+    let entry = agents::current(app);
+    let mut starter = app.agent_chat.control_starter.take();
+    connect_on(&mut app.agent_chat, &mut app.preferences, &app.services, entry, starter.as_mut(), ctx);
+    app.agent_chat.control_starter = starter;
+}
+
+/// [`connect`] for the conversation `chat` of any tab, shown or not (the Assistant bridge starts
+/// the agent of a tab behind the shown one): the agent `entry` the caller picked for it, and the
+/// window's endpoint starter, which a hidden tab's conversation does not hold itself. The caller
+/// has disconnected the conversation first.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn connect_on(
+    chat: &mut AgentChat,
+    preferences: &mut crate::prefs::Prefs,
+    services: &crate::Services,
+    entry: Option<agents::Entry>,
+    starter: Option<&mut ControlStarter>,
+    ctx: &egui::Context,
+) {
+    let Some(entry) = entry else {
         chat.notice(panel::no_agents_message(), true);
         chat.state = Some(State::Failed);
         // The picker lists what to install (and, in the Flatpak, the permissions to grant).
@@ -1430,11 +1449,11 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     };
     // An API agent's key comes from the keychain for this connection only.
     let key = if entry.kind.is_api() && entry.key {
-        match app.services.secrets.as_ref().map(|s| s.get(&entry.id)) {
+        match services.secrets.as_ref().map(|s| s.get(&entry.id)) {
             Some(Ok(k)) => k,
             Some(Err(e)) => {
-                app.agent_chat.notice(trf("ui.ai_keychain_error", &[("error", &e)]), true);
-                app.agent_chat.state = Some(State::Failed);
+                chat.notice(trf("ui.ai_keychain_error", &[("error", &e)]), true);
+                chat.state = Some(State::Failed);
                 return;
             }
             None => None,
@@ -1442,11 +1461,10 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     } else {
         None
     };
-    let http = app.services.agent_http.clone();
-    let http_stream = app.services.agent_http_stream.clone();
-    let chat = &mut app.agent_chat;
+    let http = services.agent_http.clone();
+    let http_stream = services.agent_http_stream.clone();
     if chat.tools_port.is_none()
-        && let Some(start) = chat.control_starter.as_mut()
+        && let Some(start) = starter
     {
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(port) = start(tx.clone()) {
@@ -1466,7 +1484,7 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -1505,12 +1523,12 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     };
     match started {
         Ok(mut b) => {
-            b.set_instructions(&app.preferences.agent_instructions);
+            b.set_instructions(&preferences.agent_instructions);
             let tier = chat.service_tier(&entry);
             if tier != agents::ServiceTier::Default {
                 b.set_service_tier(tier);
             }
-            app.preferences.agent_last = entry.id.clone();
+            preferences.agent_last = entry.id.clone();
             chat.backend = Some(b);
             chat.argv = entry.argv.clone();
             chat.running_id = entry.id.clone();
