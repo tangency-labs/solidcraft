@@ -185,8 +185,9 @@ pub struct MidsurfaceJoint {
     /// wall's halfway cylinder), `tangent` (the faces meet smoothly, as a bend and its leg: the
     /// sheets meet on the tangent line, no joint to make) or `not_joined` (see `why`). This is the
     /// analysis, made before any pairs are chosen: whether a build made the joint is in that
-    /// build's warning (a build that leaves either pair out, or cannot carry the round sheet's
-    /// end to the plane, says the joint was not made).
+    /// build's warning (a build that leaves either pair out, finds that the flat wall does not
+    /// reach all the way round the round wall, or cannot carry the round sheet's end to the plane,
+    /// says the joint was not made).
     pub kind: String,
     /// For `circle`: the proposed joint circle's centre, on the round wall's axis in the flat
     /// wall's halfway plane.

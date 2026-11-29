@@ -41,9 +41,15 @@ pub enum PlaneCylinder {
     Ellipse {
         /// The curve.
         ellipse: Ellipse,
-        /// Whether the ellipse is a circle of the radius within the zone tolerance (its two
-        /// semi-axes differ by no more): only then may a circle-only joint be made on it.
+        /// Whether a circle-only joint may be made on it: the radius times the tangent of the
+        /// plane's tilt from square to the axis is within the zone tolerance, so the circle of the
+        /// radius square to the axis (a round sheet's end) lies within it of the plane and of the
+        /// ellipse.
         square: bool,
+        /// Whether the plane is tilted from square to the axis at all, to working precision (a
+        /// bore so tilted opens a wall's two faces in two ellipses side by side), however small
+        /// the tilt.
+        tilted: bool,
     },
 }
 
@@ -158,13 +164,18 @@ pub fn plane_meets_cylinder(
             KernelPlaneCylinder::Lines(lines) => {
                 PlaneCylinder::Lines(lines.iter().map(line).collect())
             }
-            KernelPlaneCylinder::Ellipse { ellipse, square } => PlaneCylinder::Ellipse {
+            KernelPlaneCylinder::Ellipse {
+                ellipse,
+                square,
+                tilted,
+            } => PlaneCylinder::Ellipse {
                 ellipse: Ellipse {
                     centre: array(ellipse.centre),
                     major: array(ellipse.major),
                     minor: array(ellipse.minor),
                 },
                 square,
+                tilted,
             },
         }))
     })
@@ -247,10 +258,15 @@ mod tests {
             outward: [0.0, 0.0, 1.0],
         };
         let met = plane_meets_cylinder(&half, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 9.0).unwrap();
-        let Some(PlaneCylinder::Ellipse { ellipse, square }) = met else {
+        let Some(PlaneCylinder::Ellipse {
+            ellipse,
+            square,
+            tilted,
+        }) = met
+        else {
             panic!("{met:?}");
         };
-        assert!(square);
+        assert!(square && !tilted);
         assert_eq!(ellipse.centre, [0.0, 0.0, 2.0]);
         let frame = Frame {
             origin: [0.0, 0.0, 2.0],
@@ -273,6 +289,20 @@ mod tests {
         };
         let met = plane_meets_cylinder(&rib, [0.0; 3], [0.0, 0.0, 1.0], 9.0).unwrap();
         assert!(matches!(met, Some(PlaneCylinder::Lines(l)) if l.len() == 2));
+        // A radius-1 bore tilted 1 in 4096: tilted, and no circle (r·tan θ = 1/4096).
+        let bore = OutwardPlane {
+            point: [0.0, 0.0, 2.0],
+            outward: [0.0, 1.0, 4096.0],
+        };
+        let met = plane_meets_cylinder(&bore, [0.0; 3], [0.0, 0.0, 1.0], 1.0).unwrap();
+        assert!(matches!(
+            met,
+            Some(PlaneCylinder::Ellipse {
+                square: false,
+                tilted: true,
+                ..
+            })
+        ));
     }
 
     #[test]

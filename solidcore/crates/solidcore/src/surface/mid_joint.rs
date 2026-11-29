@@ -239,15 +239,24 @@ pub enum PlaneCylinder {
     /// tolerance).
     Lines(Vec<Line3>),
     /// The plane crosses the axis: the exact ellipse, whose minor semi-axis is the radius and
-    /// whose major one is the radius over the cosine of the angle between the plane's normal and
-    /// the axis. `square`: the two semi-axes differ by no more than the zone tolerance, so the
-    /// circle of the radius about the centre lies within the zone tolerance of the ellipse
-    /// everywhere (the most they part is that difference); a circle-only joint may be made on it.
+    /// whose major one is the radius over the cosine of the angle `θ` between the plane's normal
+    /// and the axis. `square`: `r·tan θ` is no more than the zone tolerance, so the circle of the
+    /// radius about the centre square to the axis (a round sheet's end carried to the centre)
+    /// lies within the zone tolerance of the plane along the axis everywhere (it leaves the plane
+    /// by `r·tan θ·cos φ` at the angle `φ` from the major axis), and of the ellipse (the semi-axes
+    /// differ by `r·(1 − cos θ) / cos θ`, no more than `r·tan θ`); a circle-only joint may be made
+    /// on it. `tilted`: the plane's normal and the axis are not parallel to working precision
+    /// (`sin θ` of [`EFF_ZERO`](crate::math::EFF_ZERO) or more), however small the tilt: a bore
+    /// so tilted opens the two faces of a wall in two ellipses side by side, a bore not tilted in
+    /// one circle.
     Ellipse {
         /// The curve.
         ellipse: Ellipse3,
-        /// Whether the curve is a circle of the radius within the zone tolerance.
+        /// Whether a circle-only joint may be made on the curve: `r·tan θ` within the zone
+        /// tolerance.
         square: bool,
+        /// Whether the plane is tilted from square to the axis at all (to working precision).
+        tilted: bool,
     },
 }
 
@@ -333,8 +342,9 @@ pub fn plane_meets_cylinder(
     // The exact ellipse whatever the tilt: the minor semi-axis along a × n, the major across it.
     // Only when a × n has no direction to working precision (the plane square to the axis), any
     // direction in the plane will do, and the ellipse is the circle.
-    let (minor, major) = if let Ok(m) = a.cross(n).unitize() {
-        (m * radius, n.cross(m) * (radius / cosine.abs()))
+    let across = a.cross(n);
+    let (minor, major, tilted) = if let Ok(m) = across.unitize() {
+        (m * radius, n.cross(m) * (radius / cosine.abs()), true)
     } else {
         let other = if n.x.abs() < 0.9 {
             Vec3::new(1.0, 0.0, 0.0)
@@ -342,16 +352,21 @@ pub fn plane_meets_cylinder(
             Vec3::new(0.0, 1.0, 0.0)
         };
         let m = n.cross(other).unitize()?;
-        (m * radius, n.cross(m) * radius)
+        (m * radius, n.cross(m) * radius, false)
     };
     if !(finite(centre) && finite(major)) {
         return Err(bad(
             "the plane crosses the cylinder too shallowly to place the ellipse",
         ));
     }
-    // The circle of the radius parts from the ellipse by at most major − minor (on the major
-    // axis): a circle within the zone tolerance when that is no more.
-    let square = major.length() - radius <= zone;
+    // r·tan θ = r·(sin θ / cos θ), sin θ = |a × n| of the unit vectors: no square of the radius
+    // to overflow (a square cut of any finite radius gives 0). Not tilted: 0 exactly.
+    let spread = if tilted {
+        radius * (across.length() / cosine.abs())
+    } else {
+        0.0
+    };
+    let square = spread <= zone;
     Ok(Some(PlaneCylinder::Ellipse {
         ellipse: Ellipse3 {
             centre,
@@ -359,6 +374,7 @@ pub fn plane_meets_cylinder(
             minor,
         },
         square,
+        tilted,
     }))
 }
 
@@ -384,8 +400,10 @@ pub struct Conic2 {
 /// affine map) give the ellipse `c + U cos t + V sin t`, which those quarters are.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for an ellipse or frame that is not finite, or an ellipse that
-/// is a segment or a point in the frame (its plane at right angles to the frame's).
+/// [`SolidError::InvalidInput`] for an ellipse or frame that is not finite, an ellipse that is a
+/// segment or a point in the frame (its plane at right angles to the frame's), or one so small
+/// for its distance from the frame's origin that its quarters' points, placed in the frame's
+/// coordinates, no longer span it (the area they span off its own by more than a millionth).
 pub fn ellipse_in_frame(frame: &Frame, ellipse: &Ellipse3) -> Result<[Conic2; 4]> {
     if !(finite(ellipse.centre) && finite(ellipse.major) && finite(ellipse.minor)) {
         return Err(SolidError::InvalidInput {
@@ -420,6 +438,19 @@ pub fn ellipse_in_frame(frame: &Frame, ellipse: &Ellipse3) -> Result<[Conic2; 4]
         at(-1.0, 0.0, u, v),
         at(0.0, -1.0, u, v),
     );
+    // The points as placed: the semi-axes they span (half the way between opposite ends) must
+    // still be the ellipse's. Far from the frame's origin, adding a short semi-axis to the centre
+    // rounds it away (a unit circle about (2^54, 0): every end at x = 2^54), and the quarters
+    // would be a point or a segment.
+    let half = |p: [f64; 2], q: [f64; 2]| [0.5 * (p[0] - q[0]), 0.5 * (p[1] - q[1])];
+    let (pu, pv) = (half(e0, e2), half(e1, e3));
+    let placed = pu[0] * pv[1] - pu[1] * pv[0];
+    if !(placed.is_finite() && (placed - turn.abs()).abs() <= turn.abs() * 1e-6) {
+        return Err(SolidError::InvalidInput {
+            operation: CONICS,
+            reason: "the ellipse is too small for its distance from the frame's origin",
+        });
+    }
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let quarter = |a: [f64; 2], apex: [f64; 2], b: [f64; 2]| Conic2 { a, apex, b, w };
     Ok([
@@ -719,12 +750,15 @@ mod tests {
         // A tube's halfway cylinder (radius 9 about z) and a plate's halfway plane z = 2.
         let k = kernel();
         let plane = plane(v(5.0, 7.0, 2.0), v(0.0, 0.0, -1.0));
-        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
-            plane_meets_cylinder(&k, &plane, v(0.0, 0.0, -30.0), v(0.0, 0.0, 3.0), 9.0).unwrap()
+        let Some(PlaneCylinder::Ellipse {
+            ellipse,
+            square,
+            tilted,
+        }) = plane_meets_cylinder(&k, &plane, v(0.0, 0.0, -30.0), v(0.0, 0.0, 3.0), 9.0).unwrap()
         else {
             panic!("no circle");
         };
-        assert!(square);
+        assert!(square && !tilted);
         assert!(
             (ellipse.centre - v(0.0, 0.0, 2.0)).length() < 1e-12,
             "{ellipse:?}"
@@ -743,8 +777,9 @@ mod tests {
         // sin 30° and cos 30°, closed form.
         let (s, c) = (0.5, 3f64.sqrt() / 2.0);
         let tilted = plane(v(0.0, 0.0, 1.0), v(s, 0.0, c));
-        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
-            plane_meets_cylinder(&k, &tilted, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 3.0).unwrap()
+        let Some(PlaneCylinder::Ellipse {
+            ellipse, square, ..
+        }) = plane_meets_cylinder(&k, &tilted, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 3.0).unwrap()
         else {
             panic!("no ellipse");
         };
@@ -903,8 +938,9 @@ mod tests {
         let mut k = kernel();
         k.tolerances.ang_tol_deg = 5.0;
         let rib = plane(v(0.0, 0.0, 0.0), v(20.0, 0.0, 1.0));
-        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
-            plane_meets_cylinder(&k, &rib, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0).unwrap()
+        let Some(PlaneCylinder::Ellipse {
+            ellipse, square, ..
+        }) = plane_meets_cylinder(&k, &rib, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0).unwrap()
         else {
             panic!("no ellipse");
         };
@@ -927,8 +963,9 @@ mod tests {
         // A cut 1 in 20 off square to a radius-10 cylinder, within the angular tolerance too, is
         // the ellipse of semi-axes 10 and 10 √401 / 20, no circle of 10.
         let skew = plane(v(0.0, 0.0, 2.0), v(0.0, 1.0, 20.0));
-        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
-            plane_meets_cylinder(&k, &skew, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0).unwrap()
+        let Some(PlaneCylinder::Ellipse {
+            ellipse, square, ..
+        }) = plane_meets_cylinder(&k, &skew, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0).unwrap()
         else {
             panic!("no ellipse");
         };
@@ -938,17 +975,111 @@ mod tests {
             (ellipse.major.length() - 401f64.sqrt() / 2.0).abs() < 1e-12,
             "{ellipse:?}"
         );
-        // 1 in 10,000 off square: the semi-axes 10 and 10 √(1 + 10^-8) differ by about 5e-8,
-        // within the zone tolerance: a circle.
-        let nearly = plane(v(0.0, 0.0, 2.0), v(0.0, 1e-4, 1.0));
-        let met = plane_meets_cylinder(&k, &nearly, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0);
+        // 1 in 10^6 off square (tan θ = 10^-6): r·tan θ = 9e-6 for radius 9, within the zone
+        // tolerance 1e-5: a circle, and tilted.
+        let nearly = plane(v(0.0, 0.0, 2.0), v(0.0, 1e-6, 1.0));
+        let met = plane_meets_cylinder(&k, &nearly, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 9.0);
         assert!(
             matches!(
                 met.unwrap(),
-                Some(PlaneCylinder::Ellipse { square: true, .. })
+                Some(PlaneCylinder::Ellipse {
+                    square: true,
+                    tilted: true,
+                    ..
+                })
             ),
             "nearly square"
         );
+    }
+
+    #[test]
+    fn a_slight_tilt_is_no_circle_when_the_rim_leaves_the_plane() {
+        // A radius-9 halfway cylinder about z and a plane of slope 1 in 10^4 (normal (0, 10^-4,
+        // 1)): the semi-axes 9 and 9 √(1 + 10^-8) differ by about 4.5e-8, within the zone
+        // tolerance 1e-5, but the end of the round sheet (the circle of 9 square to z) leaves the
+        // plane by up to 9 · 10^-4 along z: no circle.
+        let k = kernel();
+        let slope = plane(v(0.0, 0.0, 2.0), v(0.0, 1e-4, 1.0));
+        let Some(PlaneCylinder::Ellipse {
+            ellipse,
+            square,
+            tilted,
+        }) = plane_meets_cylinder(&k, &slope, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 9.0).unwrap()
+        else {
+            panic!("no ellipse");
+        };
+        assert!(!square && tilted, "{ellipse:?}");
+        assert!(ellipse.major.length() - 9.0 < 1e-7, "{ellipse:?}");
+        // A radius-1 bore tilted 1 in 4096: its semi-axes 1 and √(1 + 2^-24) differ by about
+        // 3e-8, but it is tilted (its two mouths through a 4 mm plate lie 4/4096 apart), and
+        // r·tan θ = 1/4096 is past the zone tolerance.
+        let bore = plane(v(0.0, 0.0, 2.0), v(0.0, 1.0, 4096.0));
+        let met = plane_meets_cylinder(&k, &bore, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0);
+        assert!(
+            matches!(
+                met.unwrap(),
+                Some(PlaneCylinder::Ellipse {
+                    square: false,
+                    tilted: true,
+                    ..
+                })
+            ),
+            "slight bore"
+        );
+    }
+
+    #[test]
+    fn a_square_cut_of_a_huge_radius_is_square() {
+        // r = 1e155 (r² overflows): the plane z = 2 square to the z axis meets it in the circle of
+        // r, square and not tilted; its semi-axes are r long each.
+        let k = kernel();
+        let floor = plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0));
+        let Some(PlaneCylinder::Ellipse {
+            ellipse,
+            square,
+            tilted,
+        }) = plane_meets_cylinder(&k, &floor, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1e155).unwrap()
+        else {
+            panic!("no circle");
+        };
+        assert!(square && !tilted, "{ellipse:?}");
+        assert!(finite(ellipse.major) && finite(ellipse.minor));
+        assert_eq!(ellipse.centre, v(0.0, 0.0, 2.0));
+        // Slanted 1 in 20 at that radius: r·tan θ = 5e153, no circle.
+        let skew = plane(v(0.0, 0.0, 2.0), v(0.0, 1.0, 20.0));
+        let met = plane_meets_cylinder(&k, &skew, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1e155);
+        assert!(matches!(
+            met.unwrap(),
+            Some(PlaneCylinder::Ellipse {
+                square: false,
+                tilted: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_ellipse_its_quarters_cannot_place_is_refused() {
+        // A unit circle about (2^54, 0, 0), read in a frame at the origin: 2^54 ± 1 rounds to
+        // 2^54 (the spacing there is 4), so every end of its quarters would have x = 2^54.
+        // Refused. In a frame centred on it, it is the unit circle's quarters.
+        let far = det::powi(2.0_f64, 54);
+        let circle = Ellipse3 {
+            centre: v(far, 0.0, 0.0),
+            major: v(1.0, 0.0, 0.0),
+            minor: v(0.0, 1.0, 0.0),
+        };
+        let frame = |x: f64| Frame {
+            origin: v(x, 0.0, 0.0),
+            x: v(1.0, 0.0, 0.0),
+            y: v(0.0, 1.0, 0.0),
+        };
+        assert!(ellipse_in_frame(&frame(0.0), &circle).is_err());
+        let quarters = ellipse_in_frame(&frame(far), &circle).unwrap();
+        assert_eq!(quarters[0].a, [1.0, 0.0]);
+        assert_eq!(quarters[0].apex, [1.0, 1.0]);
+        assert_eq!(quarters[0].b, [0.0, 1.0]);
+        assert_eq!(quarters[2].a, [-1.0, 0.0]);
     }
 
     #[test]
