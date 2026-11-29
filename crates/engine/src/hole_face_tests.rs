@@ -1914,16 +1914,18 @@ fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
     assert_eq!(said(&s, "H"), "");
 }
 
-/// A place on a curved face's display facet is corrected onto the exact face: that is not a move
-/// to a face along the axis, so no note says "Start moved".
+/// A place on a curved face's display facet (0.02 mm inside the Ø40 cylinder, within the fixed
+/// 0.025 mm band) is corrected onto the exact face, and the note says how far it moved, on
+/// creation and in the timeline: never a silent move.
 #[test]
-fn a_hole_placed_on_a_display_facet_is_not_reported_as_moved() {
+fn a_hole_placed_on_a_display_facet_says_how_far_it_moved_onto_the_face() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
     let r = run(&mut s, "solid.hole", json!({"position": [19.98, 0, 20], "direction": [-1, 0, 0], "diameter": 6, "depth": 8, "name": "Hole"}));
-    assert!(r["note"].is_null(), "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{r}");
     let t = run(&mut s, "timeline.inspect", json!({"feature": "Hole"}));
-    assert!(t["note"].is_null(), "{t}");
+    assert!(t["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{t}");
+    assert_eq!(said(&s, "Hole"), "");
 }
 
 #[test]
@@ -2590,6 +2592,94 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
         if !tall {
             run(&mut s, "solid.hole", json!({"position": [120, 20, 10], "diameter": 4, "depth": 3}));
             exactly(v0 - volume(&mut s), pi() * 4.0 * 3.0);
+        }
+    }
+}
+
+/// Whether a start is on a face is decided on the exact surface by fixed lengths, the same for
+/// every part size: swept over parts 10 to 5000 across, a plate's top, a cylinder's side, a
+/// cone's side and a sphere, each drilled square into the face by a Ø4 × 3 hole from a start `d`
+/// off the face:
+/// - 1e-7 off either way is within the model's tolerance, on the face: it starts there silently;
+/// - inside a curved face by 1e-4 or 1e-2 mm (within the 0.025 mm band a pick on its display
+///   facets lies in) it starts on the exact surface and its note says it moved `d`; inside the
+///   plate by as little it is in the material and refused;
+/// - inside by 0.5 or 3 mm it is in the material and refused, whatever the size or the face;
+/// - in the air by 1e-3 or 3 mm it is not taken by the band: it moves along the axis to the face
+///   and its note says how far.
+/// Every hole that is made starts on the exact surface and its bore ends 3 deep from there.
+#[test]
+fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
+    let (c25, s25) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    for size in [10.0_f64, 200.0, 1000.0, 5000.0] {
+        let half = size / 2.0;
+        // (kind, the solid, a point on the face, the unit direction square into the material there)
+        let kinds: [(&str, Value, Vec3, Vec3); 4] = [
+            (
+                "plane",
+                json!({"cmd": "solid.box", "length": size, "width": size, "height": size, "corner": [0, 0, 0]}),
+                Vec3::new(half, half, size),
+                Vec3::new(0.0, 0.0, -1.0),
+            ),
+            ("cylinder", json!({"cmd": "solid.cylinder", "radius": half, "height": size}), Vec3::new(half, 0.0, half), Vec3::new(-1.0, 0.0, 0.0)),
+            // Radius size/2 at z = 0 to size/4 at z = size: radius 3 size/8 at mid-height. The
+            // axis is square to the cone's axis, so a start `d` along it from the side is `d`
+            // from where the axis meets the side.
+            (
+                "cone",
+                json!({"cmd": "solid.cone", "radius": half, "top_radius": size / 4.0, "height": size}),
+                Vec3::new(3.0 * size / 8.0, 0.0, half),
+                Vec3::new(-1.0, 0.0, 0.0),
+            ),
+            (
+                "sphere",
+                json!({"cmd": "solid.sphere", "radius": half, "center": [0, 0, 0]}),
+                Vec3::new(c25, 0.0, s25) * half,
+                Vec3::new(-c25, 0.0, -s25),
+            ),
+        ];
+        for (kind, solid, face, dir) in &kinds {
+            let mut solid = solid.clone();
+            let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
+            let curved = *kind != "plane";
+            for (off, expect) in [
+                (1e-7, "on"),
+                (-1e-7, "on"),
+                (1e-4, if curved { "moved" } else { "in" }),
+                (1e-2, if curved { "moved" } else { "in" }),
+                (0.5, "in"),
+                (3.0, "in"),
+                (-1e-3, "moved"),
+                (-3.0, "moved"),
+            ] {
+                let what = format!("{kind} {size} across, start {off} mm inside");
+                let mut s = Session::default();
+                run(&mut s, cmd.as_str().unwrap(), solid.clone());
+                let start = *face + *dir * off;
+                let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
+                match s.execute("solid.hole", &hole) {
+                    Err(e) => {
+                        assert_eq!(expect, "in", "{what}: refused: {e}");
+                        assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
+                    }
+                    Ok(reply) => {
+                        assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
+                        assert_eq!(said(&s, "H"), "", "{what}");
+                        let note = reply["note"].as_str().unwrap_or_default();
+                        if expect == "on" {
+                            assert!(note.is_empty(), "{what}: {reply}");
+                        } else {
+                            assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
+                        }
+                        let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
+                        assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
+                        run(&mut s, "timeline.suppress", json!({"feature": "H"}));
+                        let f = s.doc.find_feature("H").unwrap().clone();
+                        let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
+                        assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
+                    }
+                }
+            }
         }
     }
 }

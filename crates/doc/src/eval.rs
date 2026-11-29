@@ -12589,6 +12589,21 @@ const HOLE_EDGE_BAND: f64 = 1e-4;
 /// ten edge bands, fixed, never scaled by the body.
 const PAST_CONTACT: f64 = 10.0 * HOLE_EDGE_BAND;
 
+/// How far inside the material a start may lie from a curved face (a cylinder, cone, sphere,
+/// torus or freeform face) and still count as on it, in mm: a pick on the face's display mesh
+/// lies on a facet, a chord up to the mesh's sag inside the exact surface, and starts on the
+/// exact surface instead. 0.025 mm is just over the 0.02345 mm sag of a Ø40 cylinder's display
+/// facets, the finest picks the band has to take, and far under any wall or feature a hole is
+/// placed against. It is fixed: never scaled by the part's size or its display tolerance, so a
+/// start 0.5 mm inside a curved face is in the material on a 10 mm part and on a 5 m one alike,
+/// and a larger part's deeper facets are not a licence to move a start further. A start moved
+/// onto the face by more than [`START_MOVE_NOTED`] says so in the hole's note.
+const CURVED_FACE_BAND: f64 = 0.025;
+
+/// A start that moves further than this onto a face (in mm, the model's linear tolerance) says
+/// how far in the hole's note; less is the same place.
+const START_MOVE_NOTED: f64 = 1e-6;
+
 /// What [`hole_free_start`] decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FreeStart {
@@ -12716,9 +12731,11 @@ fn faces_at(body: &Body, q: Vec3) -> usize {
 ///   not past its edge (the notch of an L-shaped face), as solidcore classifies it against the
 ///   face's outer trim loop; nowhere else, at any distance or body size: a start in the air is
 ///   in the air;
-/// - inside the material, within the display chord of a curved face (the body's chord
-///   tolerance, never more than the face's own radius): a pick on that face's display facets,
-///   whose chords lie inside the material of a convex face, starts on the face's exact surface.
+/// - inside the material, within [`CURVED_FACE_BAND`] of a curved face (never more than the
+///   face's own radius): a pick on that face's display facets, whose chords lie inside the
+///   material of a convex face, starts on the face's exact surface and says how far it moved.
+///   The band is a fixed length, the same for every part size; inside a planar face, which has
+///   no display sag, a start is in the material.
 pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
     if !p.is_finite() {
         return false;
@@ -12727,9 +12744,8 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let sag = b.display_tol();
         let tol = b.body.record().tolerance.max(1e-9);
-        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(sag + tol).contains(p)) {
+        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }
         match b.body.classify_point(p) {
@@ -12739,7 +12755,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
                     && matches!(b.body.point_within_face_outline(face, p, tol), Ok(Some(_)))
             }),
             Ok(kernel::PointClass::Inside) => {
-                b.body.faces_within(p, sag).unwrap_or_default().iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
+                b.body.faces_within(p, CURVED_FACE_BAND).unwrap_or_default().iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
                     Some(kernel::FaceSurface::Plane { .. }) => false,
                     Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius,
                     Some(kernel::FaceSurface::Torus { minor, .. }) => d <= minor,
@@ -12807,7 +12823,8 @@ fn on_a_brep_face(st: &ModelState, p: Vec3, scope: &[String]) -> bool {
 
 /// Where a hole at `p` along `dir` starts when `p` lies on a face of a B-rep body within the
 /// body's chord tolerance ([`ModelBody::display_tol`], so the face's mesh is within reach, as a
-/// pick on the display mesh is), `None` when it lies on none. solidcore decides that on the face's
+/// pick on the display mesh is), and never less than [`CURVED_FACE_BAND`] (so every start
+/// [`on_a_face_exactly`] counts as on a curved face is within reach), `None` when it lies on none. solidcore decides that on the face's
 /// surface and trim ([`solidcraft_kernel::Body::point_lies_on_face`]; the mesh only names the
 /// faces to ask), and the start is where the axis meets that face's exact surface within the same
 /// reach ([`solidcraft_kernel::Body::face_line_hit`]), never the facet under `p`, which lies up to
@@ -12815,12 +12832,12 @@ fn on_a_brep_face(st: &ModelState, p: Vec3, scope: &[String]) -> bool {
 /// nearest `p` wins; an axis that meets none of them so near (one grazing the face) keeps `p`.
 /// Also returns whether the exact hit lies on a planar face.
 fn brep_face_start(st: &ModelState, p: Vec3, dir: Vec3) -> Option<(Vec3, bool)> {
-    let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
+    let reach = st.bodies.iter().map(ModelBody::display_tol).fold(CURVED_FACE_BAND, f64::max);
     let mut on = false;
     let mut best: Option<(Vec3, bool)> = None;
     for (_, i, face, _) in faces_near(st, p, reach, &[]) {
         let Some(b) = st.bodies.get(i) else { continue };
-        let tol = b.display_tol();
+        let tol = b.display_tol().max(CURVED_FACE_BAND);
         let Ok(Some(foot)) = b.body.point_lies_on_face(face as usize, p, tol) else { continue };
         on = true;
         // How far the meeting may lie from `p` is bounded across the surface (the same gap the
@@ -12936,7 +12953,13 @@ pub(crate) fn hole_spots<'a>(
                 };
                 // Named face tracking may have already moved a literal position. Report it
                 // only when that new start is also the first face ahead of the authored point.
-                let (entry, snapped) = if authored == p { (start, ahead || advanced) } else { hole_surface_start(st, f, authored, dir) };
+                // A start corrected onto the face it is on (a display facet's pick) moved too, and
+                // says how far once that is more than the model's tolerance.
+                let (entry, snapped) = if authored == p {
+                    (start, ahead || advanced || start.dist(p) > START_MOVE_NOTED)
+                } else {
+                    hole_surface_start(st, f, authored, dir)
+                };
                 (snapped && entry.dist(start) <= 1e-6).then(|| start.dist(authored))
             } else {
                 None
