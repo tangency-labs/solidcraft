@@ -82,8 +82,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_radial, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
+    skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -2874,6 +2874,12 @@ mod imp {
         let body = body_of(brep, "loft to a point")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
         with_history(body, &roles, pieces)
+    }
+
+    /// Whether the section's pieces lie in one half-plane through the axis: [`screw`]'s own test.
+    pub(crate) fn screw_holds_axis(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3) -> Result<bool> {
+        let c = curves(plane, pieces)?;
+        Brep::screw_section_holds_axis(&c, p(origin), p(axis)).map_err(|e| failed("screw sweep", e))
     }
 
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`

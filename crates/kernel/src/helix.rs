@@ -33,7 +33,7 @@ fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
 /// is not finite. The speeds are solidcore's `screw_speed_range`.
 pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64) -> Result<()> {
     let arr = |v: Vec3| [v.x, v.y, v.z];
-    if plane_holds_axis(plane, axis_origin, axis)? {
+    if region_holds_axis(plane, region, axis_origin, axis)? {
         return Ok(());
     }
     let points: Vec<[f64; 3]> =
@@ -50,18 +50,15 @@ pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_orig
     Ok(())
 }
 
-/// Whether `plane` holds the axis: the profile lies in a half-plane through the axis, so each
-/// turn of the screw motion carries it into the next turn's half-plane unchanged. Within
-/// solidcore's `line_plane_deviation` bounds (tilt 1e-9, offset 1e-6).
+/// Whether the region's outer loop lies in one half-plane through the axis: solidcore's test on the
+/// curves the sweep is handed, so the kernel's turn check and the sweep's union judge alike.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a plane or axis that is not finite.
-fn plane_holds_axis(plane: &Plane, axis_origin: Vec3, axis: Vec3) -> Result<bool> {
-    let arr = |v: Vec3| [v.x, v.y, v.z];
-    let (tilt, offset) =
-        solidcore_ops::axial_section::line_plane_deviation(arr(plane.origin), arr(plane.x), arr(plane.y), arr(axis_origin), arr(axis))
-            .ok_or_else(|| KernelError::Invalid("the coil's profile plane or axis".into()))?;
-    Ok(tilt <= 1e-9 && offset <= 1e-6)
+/// [`KernelError::Invalid`] for a profile with no loop, or an axis or plane solidcore refuses.
+fn region_holds_axis(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3) -> Result<bool> {
+    let numbered = crate::numbered::number_regions(std::slice::from_ref(region)).pop().ok_or_else(|| KernelError::Invalid("profile".into()))?;
+    let profile = numbered.outer.oriented(false);
+    crate::smlib_sweeps::screw_holds_axis(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, axis)
 }
 
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`:
@@ -70,8 +67,8 @@ fn plane_holds_axis(plane: &Plane, axis_origin: Vec3, axis: Vec3) -> Result<bool
 /// profile segment.
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix");
-    let meeting_turns_build = plane_holds_axis(plane, axis_origin, axis)?;
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns, meeting_turns_build)?;
+    let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
+    check_turns(plane, &profile, axis_origin, k, pitch, turns, true)?;
     crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
 }
 
@@ -91,28 +88,19 @@ pub fn sweep_helix_radial(
     continuous_flanks: bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix_radial");
-    let meeting_turns_build = plane_holds_axis(plane, axis_origin, axis)? && law.is_empty();
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns, meeting_turns_build)?;
+    let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
     if !law.windows(2).all(|w| matches!(w, [a, b] if b.0 > a.0))
         || law.iter().any(|(t, o)| !(t.is_finite() && o.is_finite() && *t >= 0.0 && *t <= turns))
     {
         return Err(KernelError::Invalid("helix: the radial law's turns must ascend within the sweep's turns".into()));
     }
+    check_turns(plane, &profile, axis_origin, k, pitch, turns, law.is_empty())?;
     crate::smlib_sweeps::screw_radial(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns, law, continuous_flanks)
 }
 
 /// A helical sweep's axis and profile (the region's outer loop), checked: finite turns and
-/// pitch, and an area. Unless the kernel builds the union of meeting turns (`meeting_turns_build`),
-/// a profile that reaches past one pitch along the axis is refused: its turns would overlap.
-fn helix_profile(
-    plane: &Plane,
-    region: &Region2,
-    axis_origin: Vec3,
-    axis: Vec3,
-    pitch: f64,
-    turns: f64,
-    meeting_turns_build: bool,
-) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
+/// pitch, and an area.
+fn helix_profile(region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
     let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
     if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= MAX_HELIX_TURNS && pitch.abs() < 1e7 && axis_origin.is_finite()) {
         return Err(KernelError::Invalid(format!("helix: turns must be in (0, {MAX_HELIX_TURNS}] and the pitch finite")));
@@ -122,10 +110,24 @@ fn helix_profile(
     }
     let numbered = crate::numbered::number_regions(std::slice::from_ref(region)).pop().ok_or_else(|| KernelError::Invalid("profile".into()))?;
     let profile = numbered.outer.oriented(false);
-    if !meeting_turns_build {
-        check_turns_clear(plane, &profile.lp, axis_origin, k, pitch, turns)?;
-    }
     Ok((k, profile))
+}
+
+/// Refuses a profile whose turns overlap. A section in one half-plane of the axis meets its own
+/// turns, and the kernel builds their union, so it is not refused when `may_meet`.
+fn check_turns(
+    plane: &Plane,
+    profile: &crate::numbered::NumberedLoop,
+    axis_origin: Vec3,
+    k: Vec3,
+    pitch: f64,
+    turns: f64,
+    may_meet: bool,
+) -> Result<()> {
+    if may_meet && crate::smlib_sweeps::screw_holds_axis(plane, &crate::smlib_sweeps::pieces([profile]), axis_origin, k)? {
+        return Ok(());
+    }
+    check_turns_clear(plane, &profile.lp, axis_origin, k, pitch, turns)
 }
 
 /// The profile must clear itself after one turn. (Only the outer loop is swept.)
@@ -299,6 +301,17 @@ mod tests {
         let v = crate::measure(&overlapping).unwrap().volume;
         assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
         assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::ZERO, 8.0, 3.0).is_err());
+    }
+
+    /// A section whose plane sits 5e-7 off the axis, with turns that overlap, is refused: the app
+    /// and solidcore judge the plane's offset by the same bound, so the overlap is not built unrefused.
+    #[test]
+    fn a_section_plane_5e7_off_the_axis_judged_like_solidcore_refuses_overlapping_turns() {
+        let off = Plane { origin: Vec3::new(0.0, 5e-7, 0.0), x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+        let err = sweep_helix(&off, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).err();
+        let text = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("runs into itself") || text.contains("overlap"), "built overlapping turns: {text:?}");
     }
 
     #[test]

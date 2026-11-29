@@ -2559,6 +2559,30 @@ pub fn screw_sweep_faces_with(
     Ok((body, curves))
 }
 
+/// Whether the section's curves lie in one half-plane through the axis (through `origin` along
+/// `axis`): the screw sweep's own test, so a caller's check and the sweep judge a plane alike.
+///
+/// # Errors
+/// [`Error::Argument`] for a non-finite origin, or an axis without a usable length; [`Error::Refused`]
+/// for a profile the sweep refuses (on the axis, or a curve it cannot read); [`Error::Empty`] for an
+/// empty profile.
+pub fn screw_section_holds_axis(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Result<bool> {
+    if !coord_ok(&origin) {
+        return Err(Error::Argument);
+    }
+    run("screw_section_holds_axis", |k| {
+        let made = parsed!(parse(k, profile));
+        match screw::holds_axis(&made.curves, v3(origin), v3(axis)) {
+            Ok(holds) => Ok(Ok(holds)),
+            Err(e) => Ok(Err(status(e))),
+        }
+    })?
+}
+
 /// Each of `faces` (the record's face order): the profile curve index of `walls`' entry for it,
 /// or `None` for a face that is no wall (a cap).
 ///

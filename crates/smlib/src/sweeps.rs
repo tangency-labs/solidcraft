@@ -9,7 +9,7 @@
 use serde_json::json;
 
 use crate::trace;
-use crate::{core, Brep, Result};
+use crate::{Brep, Result, core};
 
 /// Screw-sweep topology and its approximation tolerance.
 #[derive(Clone, Copy, Debug)]
@@ -307,6 +307,13 @@ impl Brep {
             || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance}),
         );
         r
+    }
+
+    /// Whether `profile` lies in one half-plane through the axis (through `origin` along
+    /// `direction`): the test [`screw_sweep`](Self::screw_sweep) makes of its section, so a caller
+    /// judging a section judges it as the sweep does.
+    pub fn screw_section_holds_axis(profile: &[Curve], origin: [f64; 3], direction: [f64; 3]) -> Result<bool> {
+        core::sweep::screw_section_holds_axis(profile, origin, direction)
     }
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile moved off the axis as it turns: at turn

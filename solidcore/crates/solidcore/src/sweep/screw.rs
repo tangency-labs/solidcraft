@@ -635,6 +635,18 @@ fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 }
 
 /// The common checks of both entry points; the unit axis.
+/// The axis's unit direction: finite, with a usable length.
+fn unit_axis(axis: Vec3) -> Result<Vec3> {
+    if !(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite()) {
+        return Err(bad("axis is not finite"));
+    }
+    let n = (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).sqrt();
+    if !(n > 1e-12) || !n.is_finite() {
+        return Err(bad("axis has no usable length"));
+    }
+    Ok(Vec3::new(axis.x / n, axis.y / n, axis.z / n))
+}
+
 fn screw_of(origin: Point3, axis: Vec3, pitch: f64, turns: f64, tolerance: f64) -> Result<Screw> {
     let coord_ok =
         |v: Point3| v.x.abs() <= MAX_COORD && v.y.abs() <= MAX_COORD && v.z.abs() <= MAX_COORD;
@@ -649,16 +661,9 @@ fn screw_of(origin: Point3, axis: Vec3, pitch: f64, turns: f64, tolerance: f64) 
     if !in_range {
         return Err(bad("origin, pitch, turns or tolerance out of range"));
     }
-    if !(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite()) {
-        return Err(bad("axis is not finite"));
-    }
-    let n = (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).sqrt();
-    if !(n > 1e-12) || !n.is_finite() {
-        return Err(bad("axis has no usable length"));
-    }
     Ok(Screw {
         o: origin,
-        k: Vec3::new(axis.x / n, axis.y / n, axis.z / n),
+        k: unit_axis(axis)?,
         e: Vec3::ZERO,
         pitch,
         total: TAU * turns,
@@ -895,14 +900,49 @@ fn at<T>(items: &[T], i: usize) -> Result<&T> {
         .ok_or_else(|| bad("an index is outside the section"))
 }
 
+/// The farthest control point of `walls` from the axis (`o`, unit `k`): its distance, and its
+/// offset from the axis (zero when every point is on it).
+fn axis_reach(walls: &[Nurbs], o: Point3, k: Vec3) -> (f64, Vec3) {
+    let mut reach = 0.0;
+    let mut farthest = Vec3::ZERO;
+    for w in walls {
+        for &p in &w.points {
+            let mut v = p - o;
+            v -= k * v.dot(k);
+            if v.length() > reach {
+                reach = v.length();
+                farthest = v;
+            }
+        }
+    }
+    (reach, farthest)
+}
+
+/// Whether the section's curves lie in one half-plane through the axis (through `origin` along
+/// `axis`): the sweep's own test, every control point within `1e-9 (1 + reach)` of the
+/// half-plane along the farthest point's direction. An error for a curve or axis the sweep refuses.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for an axis without a usable length, a curve the sweep cannot
+/// read, or a profile on the axis.
+pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
+    let k = unit_axis(axis)?;
+    let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
+    let (reach, farthest) = axis_reach(&walls, origin, k);
+    if !(reach > 1e-6) {
+        return Err(bad("the profile lies on the axis"));
+    }
+    Ok(plane_nearest(&walls, origin, k, farthest * (1.0 / reach), reach).is_some())
+}
+
 /// The plane's nearest point to the axis along `e`, when every control point of `walls` lies
-/// in the half-plane through the axis along `e` (`None` otherwise).
-fn plane_nearest(walls: &[Nurbs], m: &Screw, e: Vec3, reach: f64) -> Option<f64> {
+/// in the half-plane through the axis along `e` (`None` otherwise). The bound is [`holds_axis`]'s.
+fn plane_nearest(walls: &[Nurbs], o: Point3, k: Vec3, e: Vec3, reach: f64) -> Option<f64> {
     let mut nearest = reach;
     for w in walls {
         for &p in &w.points {
-            let mut v = p - m.o;
-            v -= m.k * v.dot(m.k);
+            let mut v = p - o;
+            v -= k * v.dot(k);
             let along = v.dot(e);
             if !((v - e * along).length() <= 1e-9 * (1.0 + reach) && along >= -1e-9 * (1.0 + reach))
             {
@@ -1256,21 +1296,8 @@ fn sweep(
     // turned exactly, lifted within |pitch| / (2 pi) * lift_error(h) of the screw
     // surface, the spans h no wider than that keeps within `tolerance`, nor than an
     // eighth of a turn.
-    let mut walls = Vec::new();
-    let mut reach = 0.0;
-    let mut farthest = Vec3::ZERO;
-    for curve in profile {
-        let w = nurbs_of(curve)?;
-        for &p in &w.points {
-            let mut v = p - m.o;
-            v -= m.k * v.dot(m.k);
-            if v.length() > reach {
-                reach = v.length();
-                farthest = v;
-            }
-        }
-        walls.push(w);
-    }
+    let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
+    let (reach, farthest) = axis_reach(&walls, m.o, m.k);
     if !(reach > 1e-6) {
         return Err(bad("the profile lies on the axis"));
     }
@@ -1278,7 +1305,7 @@ fn sweep(
     // in the one the farthest of them spans with the axis, and stay off the axis moved.
     if !m.offsets.is_empty() {
         m.e = farthest * (1.0 / reach);
-        let nearest = plane_nearest(&walls, m, m.e, reach)
+        let nearest = plane_nearest(&walls, m.o, m.k, m.e, reach)
             .ok_or_else(|| bad("the profile is not within one half-plane of the axis"))?;
         for &d in &m.offsets {
             if !(nearest + d > 1e-6) {
@@ -1308,7 +1335,7 @@ fn sweep(
     // The section's turns meet only with no radial law, in one half-plane of the axis.
     let meeting = if m.offsets.is_empty() {
         let e = farthest * (1.0 / reach);
-        if plane_nearest(&walls, m, e, reach).is_some() {
+        if plane_nearest(&walls, m.o, m.k, e, reach).is_some() {
             overlap::arrange(k, profile, m.o, m.k, e, m.pitch, m.turns, tol_b)?
         } else {
             None
