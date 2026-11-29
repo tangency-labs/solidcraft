@@ -893,6 +893,50 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
+/// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
+/// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
+/// tolerance (1e-5), at it too, the walls touch along one line and the coplanar caps' rims at
+/// one point (docs/booleans.md §6). At exactly 1e-5 each cylinder's rim point at the touch lies
+/// the tolerance inside the other's cap, a rounding past it: the face classification took it
+/// for a point inside that cap, each cap got an isolated vertex at its own rim vertex, and the
+/// union failed the check (`SmFace` tests 32 and 39). The point is on the rim, as the contact
+/// says, and the union is the two valid solids touching along the line, of the two volumes
+/// 2 · π · 5² · 60 (the lens they share is under 6e-6 mm³).
+#[test]
+fn two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching() {
+    all_fixes();
+    let want = 2.0 * PI * 25.0 * 60.0;
+    for eps in [1e-7, 5e-6, 1e-5] {
+        let pairs = [
+            (
+                solidcore_ops::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                solidcore_ops::make_cylinder([36.0 - eps, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                [7, 8, 4],
+            ),
+            (
+                round_tripped(&rod([26.0, 0.0, -30.0], 5.0, 60.0)),
+                round_tripped(&rod([36.0 - eps, 0.0, -30.0], 5.0, 60.0)),
+                [6, 10, 6],
+            ),
+        ];
+        for (a, b, counts) in pairs {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 2, "{eps}");
+            assert_eq!(u.counts().unwrap(), counts, "{eps}");
+            assert!(
+                near(volume(&u), want),
+                "{eps}: {}, closed form {want}",
+                volume(&u)
+            );
+        }
+    }
+}
+
 /// Two equal holes of radius 0.9 crossing at right angles in a 25 x 20.9 x 4.5 block, one
 /// along z, the other along y with its axis `d` off the first's along x
 /// (tangency-labs/solidcraft#18475). At d = 0 the walls cross in two ellipses; for nonzero d
@@ -4783,6 +4827,40 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_at_its_seam_joins() 
     }
 }
 
+/// tangency-labs/solidcraft#18235: a half torus of radii 30 and 8 (cut flat at z = 0), and
+/// two pins of radius 0.95 and height 1.9 joined in turn under its flat face at x = 36.4,
+/// their axes 1.9 − ε apart so that they overlap by ε, all through their records as SolidCraft
+/// hands them on. At ε = 1e-5, exactly the contact tolerance, the second join failed the check
+/// (`SmFace` tests 32 and 39), as the two cylinders of
+/// `two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching` did: each pin's rim
+/// point at the touch lay the tolerance inside the other's bottom, and each bottom got an
+/// isolated vertex there. The join is one valid solid of the volumes added,
+/// π² · 30 · 8² + 2 · π · 0.95² · 1.9 (the pins' lens is under 1e-7 mm³).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn two_pins_overlapping_by_the_tolerance_join_under_a_half_torus() {
+    all_fixes();
+    let want = PI * PI * 30.0 * 64.0 + 2.0 * PI * 0.95 * 0.95 * 1.9;
+    for eps in [5e-6, 1e-5] {
+        let torus = round_tripped(&torus_above(30.0, 8.0, 0.0));
+        let first = round_tripped(&rod([36.4, -0.95 + eps / 2.0, -1.9], 0.95, 1.9));
+        let one = boolean(torus, first, BooleanOp::Union).unwrap().unwrap();
+        let second = round_tripped(&rod([36.4, 0.95 - eps / 2.0, -1.9], 0.95, 1.9));
+        let two = boolean(round_tripped(&one), second, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+            .unwrap();
+        let report = two.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{eps}: {}", report.text);
+        assert_eq!(two.solid_count().unwrap(), 1, "{eps}");
+        assert_eq!(two.counts().unwrap(), [6, 13, 8], "{eps}");
+        assert!(
+            near(volume(&two), want),
+            "{eps}: {}, closed form {want}",
+            volume(&two)
+        );
+    }
+}
+
 /// Stress corpus S2170: a boss of radius 0.12 and height 0.24 joined on the top face (z = 3,
 /// a rim of radius 1) of a frustum of radii 2 and 1, at x = 0.88001, so that it overhangs the
 /// rim by exactly the contact tolerance (1e-5); the operands through their records, as
@@ -6020,6 +6098,83 @@ fn a_fitted_loft_insert_with_a_knife_on_the_floor_gets_through_imprint_and_relat
                 "{e:?}: {detail}"
             );
         }
+    }
+}
+
+/// Cutting a pocket whose top face is coplanar with the target and whose boundary has two
+/// parallel edges separated by `d in (1e-5, 2e-5]` must not split the pocket's own edge at
+/// unrelated vertices across the gap during coincident face-pair classification, regardless of
+/// whether either operand was round-tripped through `to_record`/`from_record` (which puts the
+/// coplanar cap face first in canonical order).
+#[test]
+fn coplanar_pocket_with_narrow_gap_cuts_cleanly_across_record_roundtrip() {
+    all_fixes();
+    let d = 1.3169768e-5;
+    let b1 = make_box([-16.5, -47.5, -102.25], [33.0, 95.0, 102.25]).unwrap();
+    // Build a C-shaped pocket at 10x scale so the narrow wall (10*d > 2e-5) is cleanly
+    // preserved by the setup cut, then scale by 0.1 so the two parallel edges on z = 0 are
+    // separated by d = 1.3169768e-5 (in (1e-5, 2e-5]).
+    let s = 10.0;
+    let b2_outer = make_box(
+        [-14.625 * s, -45.375 * s, -100.5 * s],
+        [29.25 * s, 90.75 * s, 100.5 * s],
+    )
+    .unwrap();
+    let notch = make_box(
+        [-20.0 * s, 37.875 * s, -101.0 * s],
+        [(34.625 - d) * s, 2.0 * s, 102.0 * s],
+    )
+    .unwrap();
+    let b2 = boolean(b2_outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .expect("non-empty pocket");
+    let inv = 1.0 / s;
+    b2.transform(&[
+        [inv, 0.0, 0.0, 0.0],
+        [0.0, inv, 0.0, 0.0],
+        [0.0, 0.0, inv, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    assert_eq!(
+        b2.counts().unwrap(),
+        [10, 24, 16],
+        "pocket must keep its narrow wall"
+    );
+    // Closed-form volume: b1 (33 * 95 * 102.25) - (b2_outer (29.25 * 90.75 * 100.5) - notch
+    // ((29.25 - d) * 2 * 100.5)) = 59662.03125 - 201 * d. The narrow wall's volume is
+    // 201 * d ~= 2.65e-3, so a 1e-4 bound catches wall loss.
+    let expected_vol = 59662.03125 - 201.0 * d;
+    let (rec1, _) = b1.to_record().unwrap();
+    let (rec2, _) = b2.to_record().unwrap();
+    let (b1_rt, _) = Body::from_record(&rec1, true).unwrap();
+    let (b2_rt, _) = Body::from_record(&rec2, true).unwrap();
+    for (name, a, b) in [
+        ("native_native", b1.copy().unwrap(), b2.copy().unwrap()),
+        ("rt_native", b1_rt.copy().unwrap(), b2.copy().unwrap()),
+        ("native_rt", b1.copy().unwrap(), b2_rt.copy().unwrap()),
+        ("rt_rt", b1_rt, b2_rt),
+    ] {
+        let r = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .expect("non-empty cut");
+        let rep = r.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{name}: {}", rep.text);
+        assert!(r.is_manifold_solid().unwrap(), "{name}: not manifold solid");
+        let vol = volume(&r);
+        assert!(
+            (vol - expected_vol).abs() < 1e-4,
+            "{name}: got {vol}, want {expected_vol} (b2_counts={:?}, r_counts={:?})",
+            b2.counts(),
+            r.counts()
+        );
+        // 6 outer faces + 1 pocket floor + 8 C-shaped pocket walls = 15 faces, 36 edges, 24 verts.
+        assert_eq!(
+            r.counts().unwrap(),
+            [15, 36, 24],
+            "{name}: unexpected counts (b2_counts={:?})",
+            b2.counts()
+        );
     }
 }
 

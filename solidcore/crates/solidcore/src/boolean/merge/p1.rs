@@ -380,6 +380,25 @@ fn eligible_mated_regions(
     }))
 }
 
+/// Whether `make_faceuse` cannot make the face of `other_faceuse` in `region`: the face has no
+/// mate yet, its already-mated edges share primary regions, and `region` is none of them.
+pub(crate) fn region_cannot_take_face(
+    brep: &Brep,
+    other: &Brep,
+    other_faceuse: FaceuseId,
+    relations: &Relations,
+    region: RegionId,
+) -> Result<bool> {
+    if eu::faceuse_face(other, other_faceuse)?.is_some_and(|f| relations.faces.primary(f).is_some())
+    {
+        return Ok(false);
+    }
+    let edges = eu::faceuse_edgeuses(other, other_faceuse, false, None)?;
+    let mates = relations.edges.other_to_primary();
+    Ok(eligible_mated_regions(brep, other, &edges, mates, None)?
+        .is_some_and(|shared| !shared.contains(&region)))
+}
+
 /// [`find_brep_region_of_other_face`] constrained to regions bordered by every already-mated
 /// edge of `other_faceuse` and, when `required_void` is given, matching the operation's kept
 /// void/solid side of `brep`. A face can only be built in a region bordered by all of its

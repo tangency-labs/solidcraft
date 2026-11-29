@@ -30,6 +30,7 @@ pub mod drawing_view;
 pub mod easyprint;
 mod edit_start;
 mod failure_codes;
+pub mod forms_prototype;
 pub mod frames;
 pub mod fuzz;
 #[cfg(not(target_arch = "wasm32"))]
@@ -785,6 +786,8 @@ pub struct ComputedCommands {
     computed: Session,
     steps: Vec<ComputedCommand>,
     editor_original: Option<Arc<Document>>,
+    /// The editor's own document: the steps the editor session recorded hold it.
+    editor_rollback: Option<Arc<Document>>,
 }
 
 struct ComputedCommand {
@@ -797,6 +800,29 @@ struct ComputedCommand {
 }
 
 impl ComputedCommands {
+    /// Read-only Forms feedback from this exact, still-unaccepted transaction.
+    /// Displaying it does not change the source design or its recovery journal.
+    pub fn form_preview(&self) -> Option<&forms_prototype::Form> {
+        self.computed.forms_prototype.as_deref()
+    }
+
+    /// Exact logical seam IDs from this still-unaccepted Form Insert Loop.
+    pub fn form_loop_seams(&self) -> Result<Vec<[usize; 2]>> {
+        let [step] = self.steps.as_slice() else { return Err(EngineError::Other("expected one Form Insert Loop transaction".into())) };
+        if step.id != "form.prototype.insert_loop" {
+            return Err(EngineError::Other("expected a Form Insert Loop transaction".into()));
+        }
+        if let Some(seams) = step.reply.get("loop_seams") {
+            return serde_json::from_value(seams.clone()).map_err(|error| EngineError::Other(error.to_string()));
+        }
+        let before = self.source.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
+        let after = self.computed.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
+        let (Some(before), Some(after)) = (before, after) else {
+            return Err(EngineError::Other("Insert Loop lost its original or edited hierarchy".into()));
+        };
+        after.inserted_loop_edges(before).map_err(|error| EngineError::Other(error.to_string()))
+    }
+
     /// Collapse all undo snapshots produced by this multi-command batch into one undo step
     /// restoring the source state before the first command (including pending moves/joints).
     pub fn coalesce_undo(&mut self, label: &str) {
@@ -886,6 +912,8 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>)>;
 
 pub struct Session {
+    /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
+    pub forms_prototype: Option<Box<forms_prototype::Form>>,
     pub doc: Arc<Document>,
     pub model: Model,
     pub undo: Vec<Snapshot>,
@@ -963,12 +991,24 @@ pub struct Session {
     /// One-shot display-only notification during doc.open, before authoritative evaluation.
     /// Interactive loaders may show it provisionally; it never becomes model state.
     pub open_preview: Option<Box<dyn Fn(solidcraft_io::DesignPreview) + Send + Sync>>,
+    /// One-shot during `doc.open` of a design whose file keeps a model cache another build
+    /// computed ([`solidcraft_io::CacheStanding::Stale`]): it is given the design as that cache
+    /// has it, a [`Session::provisional`] one, before this build evaluates the design. An
+    /// interactive loader shows it until the evaluated design takes its place.
+    pub open_stale: Option<Box<dyn Fn(Session) + Send + Sync>>,
+    /// Shows a model another build computed, while this build evaluates the design
+    /// ([`Session::open_stale`]): view only. Commands that would change the design, save it or
+    /// export from it are refused ([`PROVISIONAL_REFUSAL`]), so a body that build computed is
+    /// never saved or exported as this build's. Not copied by [`Session::scratch`] into a
+    /// session that is not provisional itself.
+    pub provisional: bool,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
     /// Increments on every document change (views use it to refresh).
     pub revision: u64,
-    /// Revision increments caused only by what is shown ([`Session::refresh_display`]).
+    /// Revision increments caused only by what is shown ([`Session::refresh_display`]
+    /// and [`Session::invalidate_view`]), including jumps when switching document tabs.
     /// Comparing both counters proves that every intervening increment left an editor's
     /// document and model untouched.
     visibility_revision: u64,
@@ -1200,12 +1240,14 @@ pub struct LiveEdit {
     pub report: solidcraft_sketch::SolveReport,
 }
 
-/// The design, active sketch, open drawing, pending positions, undo history and section at an `edit.checkpoint`.
-#[derive(Clone, Debug)]
+/// The design, editing sessions, open drawing, pending positions, undo history and section at an `edit.checkpoint`.
+#[derive(Clone)]
 pub(crate) struct Checkpoint {
     pub id: u64,
     pub document_id: String,
     pub doc: Arc<Document>,
+    // Absent until a Form command needs to preserve this checkpoint's editor.
+    form: Option<Arc<Option<Box<forms_prototype::Form>>>>,
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
     /// Temporary editor position to finalize if its former view has since closed.
@@ -1223,6 +1265,27 @@ pub(crate) struct Checkpoint {
     pub redo: Vec<Snapshot>,
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
+}
+
+/// Written out because a Form editor is not `Debug`: its cage and history are large. The
+/// checkpoint says only whether it holds an editor.
+impl std::fmt::Debug for Checkpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checkpoint")
+            .field("id", &self.id)
+            .field("doc", &self.doc)
+            .field("form", &self.form.as_ref().map(|form| form.is_some()))
+            .field("active_sketch", &self.active_sketch)
+            .field("active_sheet_sketch", &self.active_sheet_sketch)
+            .field("open_drawing", &self.open_drawing)
+            .field("pending_moves", &self.pending_moves)
+            .field("visibility", &self.visibility)
+            .field("undo", &self.undo)
+            .field("redo", &self.redo)
+            .field("redo_watch", &self.redo_watch)
+            .field("section", &self.section)
+            .finish()
+    }
 }
 
 /// A way of shading the model's faces to judge their shape (view state, not part of the design).
@@ -1414,6 +1477,9 @@ impl SurfaceAnalysis {
     }
 }
 
+/// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
+pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
+
 const MAX_UNDO: usize = 200;
 /// Checkpoints kept (the oldest go first).
 const MAX_CHECKPOINTS: usize = 16;
@@ -1466,6 +1532,50 @@ impl Session {
         Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
     }
 
+    /// `doc` as the model cache another build computed for it (`stale`) has it, without
+    /// evaluating anything: a [`Session::provisional`] design, read only, to show while this
+    /// build evaluates `doc`. Every feature's saved result when this build takes them (the same
+    /// fingerprints), else only the model's final state ([`Model::showing`]: a version that
+    /// fingerprints features otherwise). `None` when neither can be read, or showing it would
+    /// need an evaluation first.
+    pub fn provisional_from(mut doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+            return None;
+        }
+        solidcraft_io::vfs::install_checks();
+        let visibility = std::mem::take(&mut doc.visibility);
+        let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
+        let doc = Arc::new(doc);
+        let model = match Model::adopt(&doc, stale) {
+            Ok(model) => model,
+            Err(e) => {
+                log::info!("the stale model's features are not taken ({e}); its final state is shown");
+                Model::showing(&doc, stale.final_state().map_err(|e| log::info!("the stale model is not shown: {e}")).ok()?)
+            }
+        };
+        // Settling fold sides evaluates: not for a picture of the saved model.
+        if doc.with_fold_sides(&model).is_some() {
+            return None;
+        }
+        let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
+        session.provisional = true;
+        session.read_only = true;
+        Some(session)
+    }
+
+    /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run.
+    /// Only looking at it runs: the view's commands, what the document says of itself, and the
+    /// commands that put another design in its place. Everything else (an edit, a save, an
+    /// export, a pick, a measurement, a plugin) would act on bodies this build did not compute.
+    pub(crate) fn provisional_refusal(&self, spec: &CommandSpec) -> Option<EngineError> {
+        if !self.provisional {
+            return None;
+        }
+        let looks = spec.id.starts_with("view.")
+            || matches!(spec.id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover");
+        (!looks).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
+    }
+
     /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.
     /// A model evaluated with the tolerance heal preference ([`solidcraft_kernel::heals_tolerance_defects`])
     /// set the other way holds other results (its imports healed or as read, Repair healing first
@@ -1502,6 +1612,7 @@ impl Session {
             is_copy: false,
             background_checks: false,
             saved: doc.clone(),
+            forms_prototype: None,
             doc,
             model,
             undo: Vec::new(),
@@ -1537,6 +1648,8 @@ impl Session {
             signing_allowed: false,
             user_named: false,
             open_preview: None,
+            open_stale: None,
+            provisional: false,
             log: Vec::new(),
             revision: 1,
             visibility_revision: 0,
@@ -1637,6 +1750,9 @@ impl Session {
         if !self.is_copy {
             self.stop_computing();
         }
+        if self.forms_prototype.is_some() || fresh.forms_prototype.is_some() {
+            self.remember_form_at_checkpoints();
+        }
         let auto_project = self.auto_project;
         let project_construction = self.project_construction;
         let validation = self.validation();
@@ -1736,7 +1852,7 @@ impl Session {
 
     /// Ask the host's check, if any, whether `spec` may run with `params`. A check that panics
     /// refuses the command as an internal error instead of taking the session down.
-    pub(crate) fn check_command(&self, spec: &CommandSpec, params: &Value) -> Result<()> {
+    pub fn check_command(&self, spec: &CommandSpec, params: &Value) -> Result<()> {
         let Some(check) = &self.command_check else { return Ok(()) };
         // The check sees the parameters as the command will (no parameters: an empty object).
         let empty = Value::Object(Default::default());
@@ -1751,7 +1867,13 @@ impl Session {
     /// The design has changes not in its file: in the document, in what is hidden, or a
     /// component moved and not captured yet (#9736).
     pub fn is_dirty(&self) -> bool {
-        self.document_differs() || self.visibility != self.saved_visibility || self.moved_uncaptured()
+        self.forms_prototype.is_some() || self.document_differs() || self.visibility != self.saved_visibility || self.moved_uncaptured()
+    }
+
+    /// A replay also needs pending Form tool commands. Autosave describes
+    /// the accepted draft, while the current editor includes the tool preview.
+    fn form_replay_revision(&self) -> Option<((u64, u64), [u64; 3], bool)> {
+        self.forms_prototype.as_ref().map(|form| (form.source_revision(), forms_prototype::draft::revision(form), form.has_tool_preview()))
     }
 
     /// The design is a STEP, IGES or mesh file just opened (`doc.open`) and not changed since:
@@ -2468,7 +2590,7 @@ impl Session {
     pub fn refresh(&mut self) {
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
-        let _ = self.refresh_with_joint_report();
+        let _ = self.refresh_with_joint_report(false);
         if token_current {
             self.follow_design_token();
         }
@@ -2636,7 +2758,7 @@ impl Session {
     }
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
-    fn refresh_with_joint_report(&mut self) -> Option<solidcraft_doc::joints::Solution> {
+    fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
@@ -2683,17 +2805,23 @@ impl Session {
             // A solve that moves parts changes what features reading where a part is placed
             // (a mirror of a placed body) make: the model is evaluated again for the placements
             // the design now holds, and the joints solved for that model, a few times at most.
+            let mut evaluated_after_solve = false;
             for _ in 0..3 {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {
                     solved = Some(solution);
                 }
                 if Arc::ptr_eq(&before, &self.doc) || before.occurrences == self.doc.occurrences {
+                    evaluated_after_solve = false;
                     break;
                 }
                 self.model.evaluate(&self.doc);
                 self.evaluations = self.evaluations.saturating_add(1);
                 self.sync_capture_position_state();
+                evaluated_after_solve = true;
+            }
+            if want_joint_report && evaluated_after_solve {
+                solved = Some(solidcraft_doc::joints::solve(&self.doc, &self.model.state()));
             }
         }
         cmd::motion::associative::refresh(self);
@@ -2831,8 +2959,8 @@ impl Session {
     /// later counted bodies once).
     ///
     /// Skipped when nothing the pass reads changed since the last one: the features (with the
-    /// names they pin), the reserved names and the model's results. A joint drag frame changes
-    /// only where occurrences are and the joints' values; walking every feature's result for it
+    /// names they pin), the reserved names, configuration table and the model's results. A joint
+    /// drag frame changes only where occurrences are and the joints' values; walking every feature's result for it
     /// took 40 ms a frame in a 5,484-feature assembly. The model is compared by allocation: the
     /// weak reference keeps the allocation, so a later model can't be mistaken for it.
     pub(crate) fn pin_body_names(&mut self) {
@@ -2842,7 +2970,10 @@ impl Session {
         let state = self.model.state();
         let unchanged = self.names_pinned.as_ref().is_some_and(|(doc, model)| {
             std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
-                && (Arc::ptr_eq(doc, &self.doc) || (doc.features == self.doc.features && doc.reserved_body_names == self.doc.reserved_body_names))
+                && (Arc::ptr_eq(doc, &self.doc)
+                    || (doc.features == self.doc.features
+                        && doc.reserved_body_names == self.doc.reserved_body_names
+                        && doc.configs == self.doc.configs))
         });
         if unchanged {
             return;
@@ -2855,9 +2986,74 @@ impl Session {
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
+    // Only a table that proves mutual exclusion may keep a requested name through overlap.
+    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+
+        let table = &self.doc.configs;
+        let driven = |id| {
+            table.columns.contains(&Column::Suppress(id))
+                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
+        };
+        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+            return false;
+        }
+        if table.rules.is_empty() {
+            let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
+            let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
+            return table.rows.iter().all(|row| {
+                let suppressed = |index: usize| row.cells.get(index).and_then(|cell| suppression_cell(cell.as_str()).ok());
+                matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
+            });
+        }
+        // Rules can override table cells; use the same effective suppression as activation.
+        table.rows.iter().all(|row| {
+            let mut trial = self.doc.as_ref().clone();
+            trial.apply_configuration(row.id).is_ok()
+                && matches!((trial.feature(first), trial.feature(second)), (Some(a), Some(b)) if a.suppressed || b.suppressed)
+        })
+    }
+
+    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
+    /// Include suppressed features: their next activation must request the shared name too.
+    fn restore_configuration_body_names(&mut self) {
+        let mut restored = Vec::new();
+        for feature in &self.doc.features {
+            if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
+                continue;
+            }
+            let mut names = feature.body_names.clone();
+            for (index, slot) in names.iter_mut().enumerate() {
+                let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
+                if self.doc.features.iter().any(|other| {
+                    other.id != feature.id
+                        && other.body_names.iter().any(|name| name == base)
+                        && self.configuration_alternatives(feature.id, other.id)
+                }) {
+                    *slot = base.to_string();
+                }
+            }
+            if names != feature.body_names {
+                restored.push((feature.id, names));
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        for (id, names) in restored {
+            if let Some(feature) = self.doc_mut().feature_mut(id) {
+                feature.body_names = names;
+            }
+        }
+        // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
+        // the old fingerprints, so downstream features see the restored names immediately.
+        self.refresh();
+    }
+
     /// The pass of [`Session::pin_body_names`] over every feature's result, run when something
     /// it reads changed.
     fn pin_body_names_pass(&mut self) {
+        self.restore_configuration_body_names();
         // With no body left and no feature holding a stored name, nothing the reserved numbers
         // guard is left, so the next body starts again at `Body1`.
         if !self.doc.reserved_body_names.is_empty()
@@ -2920,7 +3116,10 @@ impl Session {
                     names.resize(made.len(), String::new());
                 }
                 for (slot, &name) in names.iter_mut().zip(&made) {
-                    if *slot != name {
+                    let requested_is_taken = !matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })
+                        && !slot.trim().is_empty()
+                        && r.state.body(slot).is_some_and(|holder| self.configuration_alternatives(f.id, holder.feature));
+                    if *slot != name && !requested_is_taken {
                         *slot = name.to_string();
                     }
                 }
@@ -3170,6 +3369,7 @@ impl Session {
         self.settle_value_edit_with_joints(solved_before).map(|_| ())
     }
 
+    /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
@@ -3203,7 +3403,12 @@ impl Session {
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
             *self.doc_mut().sketch_mut(id)? = sketch;
         }
-        let joint_solution = self.refresh_with_joint_report();
+        self.sketch_finish_pending = false;
+        let token_current = self.design_token_is_current();
+        let solved = self.refresh_with_joint_report(true);
+        if token_current {
+            self.follow_design_token();
+        }
         for r in &self.model.results {
             // A value a 3D dimension or point of this sketch cannot take (#10608) is refused like
             // one that conflicts; an error from upstream is not the edit's to refuse.
@@ -3280,7 +3485,7 @@ impl Session {
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches(Arc::make_mut(&mut self.doc));
         }
-        Ok(joint_solution)
+        Ok(solved)
     }
 
     /// Install the host's validated live view registry without orphaning the current edit.
@@ -3342,6 +3547,9 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+        if let Some(refusal) = self.provisional_refusal(spec) {
+            return Err(refusal);
+        }
         self.check_command(spec, params)?;
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
@@ -3425,6 +3633,12 @@ impl Session {
         }
         spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // Before anything changes: a refusal leaves the session exactly as it was.
+        let form_before = (spec.id.starts_with("form.")
+            && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
+        .then(|| self.forms_prototype.clone());
+        if let Some(form) = &form_before {
+            self.remember_form_at_checkpoints_from(form);
+        }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
         let mut before = Snapshot {
@@ -3475,6 +3689,8 @@ impl Session {
         };
         let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
+        let journal_form = outermost && self.crash_journal && crash::enabled();
+        let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
         if outermost {
             crash::command_begin(self, spec.id, given);
         }
@@ -3568,6 +3784,7 @@ impl Session {
                 || self.open_drawing != open_drawing
                 || self.active_component != active_before.0
                 || self.active_occurrence_path != active_before.1
+                || journal_form && self.form_replay_revision() != form_replay_before
                 || spec.id.starts_with("select.");
             Some((before.doc.clone(), changed, failed, ids.seed()))
         } else {
@@ -3662,6 +3879,11 @@ impl Session {
                 Ok(v)
             }
             Err(e) => {
+                if let Some(form) = form_before {
+                    self.forms_prototype = form;
+                    self.active_component = active_before.0;
+                    self.active_occurrence_path = active_before.1.clone();
+                }
                 // A returned save error has already renamed the history back. Keep its coherent
                 // entry bindings while restoring every other entry field below. Unproven failure
                 // paths (including a panic before rename-back) use the ordinary rollback.
@@ -3833,7 +4055,29 @@ impl Session {
         v
     }
 
-    /// Remember the design, active sketch, open drawing, pending positions, undo history and
+    // Every checkpoint since the last Form edit can share the same snapshot.
+    // A document-only batch never copies a Form's cage, display or edit history.
+    fn remember_form_at_checkpoints(&mut self) {
+        if self.checkpoints.last().is_none_or(|checkpoint| checkpoint.form.is_some()) {
+            return;
+        }
+        self.store_form_at_checkpoints(self.forms_prototype.clone());
+    }
+
+    fn remember_form_at_checkpoints_from(&mut self, form: &Option<Box<forms_prototype::Form>>) {
+        if self.checkpoints.last().is_some_and(|checkpoint| checkpoint.form.is_none()) {
+            self.store_form_at_checkpoints(form.clone());
+        }
+    }
+
+    fn store_form_at_checkpoints(&mut self, form: Option<Box<forms_prototype::Form>>) {
+        let form = Arc::new(form);
+        for checkpoint in self.checkpoints.iter_mut().rev().take_while(|checkpoint| checkpoint.form.is_none()) {
+            checkpoint.form = Some(form.clone());
+        }
+    }
+
+    /// Remember the design, editing sessions, open drawing, pending positions, undo history and
     /// section; returns the checkpoint's id.
     pub fn checkpoint(&mut self) -> u64 {
         let id = self.next_checkpoint;
@@ -3842,6 +4086,7 @@ impl Session {
             id,
             document_id: self.document_id.clone(),
             doc: self.doc.clone(),
+            form: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             sketch_restore_marker: self.sketch_restore_marker(),
@@ -3866,6 +4111,11 @@ impl Session {
     /// Go back to checkpoint `id` as if nothing since had happened (the undo history too). It
     /// and later checkpoints are used up.
     pub fn restore_checkpoint(&mut self, id: u64) -> Result<()> {
+        self.restore_checkpoint_with_form(id).map(|_| ())
+    }
+
+    /// Also tell the window whether to reattach the Form editor or discard its cached preview.
+    pub(crate) fn restore_checkpoint_with_form(&mut self, id: u64) -> Result<bool> {
         let missing = || {
             EngineError::Other(format!(
                 "no checkpoint {id} (used up by restoring it or an earlier one, or by forgetting it, or dropped: only the last {MAX_CHECKPOINTS} are kept)"
@@ -3874,6 +4124,11 @@ impl Session {
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
         let Some(c) = self.checkpoints.drain(i..).next() else { return Err(missing()) };
         let before = Snapshot::of(self, "");
+        let restored_form = c.form.is_some_and(|form| {
+            let restored = form.is_some() || self.forms_prototype.is_some();
+            self.forms_prototype = Arc::unwrap_or_clone(form);
+            restored
+        });
         self.doc = c.doc;
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
@@ -3918,9 +4173,11 @@ impl Session {
             || self.pending_joint_bases != before.pending_joint_bases
         {
             self.refresh();
+        } else if restored_form {
+            self.invalidate_view(self.revision);
         }
         self.follow_design_token();
-        Ok(())
+        Ok(restored_form)
     }
 
     /// Forget checkpoint `id` without going back. Later checkpoints stay: a batch forgets the
@@ -3939,6 +4196,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             doc: self.doc.clone(),
             model: self.model.clone(),
@@ -3975,6 +4233,8 @@ impl Session {
             signing_allowed: false,
             user_named: self.user_named,
             open_preview: None,
+            open_stale: None,
+            provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),
             revision: self.revision,
@@ -4139,7 +4399,12 @@ impl Session {
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
         }
-        self.compute_commands_inner(commands, Some(original.doc.marker), Some(original), base)
+        let mut computed = self.compute_commands_inner(commands, Some(original.doc.marker), Some(original), base)?;
+        // The editor's own document: the steps the editor session recorded hold it, and a step
+        // the user made before the editor opened holds another document with the same content
+        // (#9223).
+        computed.editor_rollback = Some(source.doc.clone());
+        Ok(computed)
     }
 
     fn compute_commands_inner(
@@ -4202,6 +4467,7 @@ impl Session {
             let active_sheet_sketch = computed.active_sheet_sketch.clone();
             let open_drawing = computed.open_drawing;
             let pending_moves = computed.pending_moves.clone();
+            let form_replay_before = computed.form_replay_revision();
             let pending_move_records = computed.pending_move_records.clone();
             let pending_joint_bases = computed.pending_joint_bases.clone();
             let reply = computed.execute(id, params)?;
@@ -4211,6 +4477,7 @@ impl Session {
                 || active_sheet_sketch != computed.active_sheet_sketch
                 || open_drawing != computed.open_drawing
                 || pending_moves != computed.pending_moves
+                || computed.form_replay_revision() != form_replay_before
                 || pending_move_records != computed.pending_move_records
                 || pending_joint_bases != computed.pending_joint_bases
                 || id.starts_with("select.");
@@ -4218,7 +4485,7 @@ impl Session {
         }
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
-        Ok(ComputedCommands { source: self, computed, steps, editor_original })
+        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.
@@ -4248,7 +4515,11 @@ impl Session {
             prepared.computed.plugin_state.publish_user_settings()?;
         }
         if let Some(original) = &prepared.editor_original {
-            self.restore_editor_history(&prepared.source.doc, original);
+            // The editor's own document: the steps the editor session recorded hold it. The
+            // live document is the editor's rollback plus the parameters the design gained
+            // since, so it is no use for telling the two apart (#9223).
+            let rollback = prepared.editor_rollback.as_ref().unwrap_or(&prepared.source.doc);
+            self.restore_editor_history(rollback, original);
         }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
@@ -4317,6 +4588,11 @@ impl Session {
             && self.active_component == source.active_component
             && self.active_occurrence_path == source.active_occurrence_path
             && self.pending_moves == source.pending_moves
+            && match (&self.forms_prototype, &source.forms_prototype) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_authoring_source(b),
+                _ => false,
+            }
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
     }
@@ -4428,7 +4704,17 @@ impl Session {
             source.clone()
         };
         for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
-            if is_editor_rollback(&snapshot.doc, &rolled) {
+            // The editor's own document, by pointer: a step the editor session recorded holds
+            // it. A step the user made before the editor opened holds another document with the
+            // same content, and that one is the user's own (#9223).
+            let editor_rollback = Arc::ptr_eq(&snapshot.doc, source)
+                // A step taken after the design gained a parameter holds it: no step the user
+                // made before the editor opened can hold a parameter the design did not have
+                // yet. The step's own parameters are what counts: a redo step is a snapshot
+                // taken before an undo, so it holds the parameters the design had then, which
+                // the undo can take away again (#9223).
+                || (holds_gained_parameter(&snapshot.doc, pinned) && is_editor_rollback(&snapshot.doc, &rolled));
+            if editor_rollback {
                 snapshot.doc = restored_editor_document(original, &snapshot.doc);
             }
         }
@@ -4438,7 +4724,15 @@ impl Session {
     /// already prepared world-space geometry. This does not change the document.
     pub fn invalidate_view(&mut self, previous_revision: u64) {
         let old = self.revision;
-        self.revision = old.max(previous_revision) + 1;
+        self.revision = old.max(previous_revision).saturating_add(1);
+        self.visibility_revision += self.revision - old;
+    }
+
+    /// The document/model revision with display-only refreshes and tab-switch jumps
+    /// removed. A worker must also compare document identity, draft and authoring
+    /// context, as [`ComputedCommands::is_current`] does; this is not a source key alone.
+    pub fn authoring_revision(&self) -> u64 {
+        self.revision.saturating_sub(self.visibility_revision)
     }
 
     /// Offer what a copy of this session evaluated ahead for the commands about to run
@@ -4508,6 +4802,15 @@ impl Session {
             computed.follow_design_token();
         } else {
             computed.commit_design_token();
+        }
+        if self.checkpoints.last().is_some_and(|checkpoint| checkpoint.form.is_none())
+            && match (&self.forms_prototype, &computed.forms_prototype) {
+                (None, None) => false,
+                (Some(before), Some(after)) => !before.same_authoring_source(after),
+                _ => true,
+            }
+        {
+            self.remember_form_at_checkpoints();
         }
         let previous_revision = self.revision;
         // Audited direct-mutation callers edit one current owner without commands.
@@ -4583,6 +4886,7 @@ impl Session {
         self.model = computed.model;
         self.release_left();
         self.world_cache = computed.world_cache;
+        self.forms_prototype = computed.forms_prototype;
         let replaces = |part| {
             Some(part) == implicit_part
                 || computed.redo_watch.as_ref().and_then(|watch| watch.get(&part)).copied().unwrap_or(false)
@@ -4611,7 +4915,10 @@ impl Session {
             self.selection = computed.selection;
             self.selection_all_bodies = computed.selection_all_bodies;
         }
+        // These counters describe the same computed history. Adopt them as a pair
+        // before accounting for the view jump past the live tab's last revision.
         self.revision = computed.revision;
+        self.visibility_revision = computed.visibility_revision;
         self.invalidate_view(previous_revision);
         self.active_component = computed.active_component;
         self.active_occurrence_path = computed.active_occurrence_path;
@@ -5064,6 +5371,15 @@ fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>) -> bool 
     let mut design = (**document).clone();
     design.params.truncate(rolled.params.len());
     design == **rolled
+}
+
+/// Whether the step holds a parameter the design did not have when the editor was opened: the
+/// design gained it while the editor was open (#9223), and only a step the editor session
+/// recorded can hold one. The step's own parameters are what counts, not the design's live ones:
+/// an undo can take a parameter away again, and the step that holds it was still taken while the
+/// editor was open.
+fn holds_gained_parameter(document: &Arc<Document>, pinned: usize) -> bool {
+    document.params.get(pinned..).is_some_and(|extra| !extra.is_empty())
 }
 
 /// The design a step of the editor's history is restored to: the design as it was when the

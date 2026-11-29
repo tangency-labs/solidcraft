@@ -431,7 +431,6 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `SelectionBar`, `SelectionAction`, `SelectionBarResponse` | Selection count, labelled actions and clear control inside the owning card. | `selected_bg`, `form_primary/ink`, `control_*`, `radius_lg`, `space_*` |
 | `Panel::feature_with_left` | Scrolling feature body and pinned bottom actions with a left footer slot, for forms that keep a live-apply control alongside Cancel/OK. | Shared feature and footer tokens |
 | `segmented_icons`, `IconSegment` | Equal icon choices and mixed states | segment tokens, icon palette |
-| `icon_choices`, `IconChoice` | Left-aligned square icon buttons for a choice or toggles (plugin dialogs); the selected one has the accent fill and the artwork for its ink; `None` when the row does not fit | `control_height/radius`, `control_*`, `hover`, `TabAccent`, icon palette |
 | `checkbox`, `checkbox_indeterminate`, `checkbox_icon`, `checkbox_row`, `checkbox_grid`, `options` | One box/tick painter for inline, mixed, full-row, grid and menu choices; `checkbox_icon` adds a command icon between box and label (Customize Toolbar) | `space_14/3/2`, `space_16`, `radius_sm`, `control_fill/border`, `form_primary/ink`, `hover`, `on_accent` |
 | `text_emphasis` | Bold/italic with translated accessible names | form control/font tokens |
 | `tool_choices`, `ToolChoice`, `toggle_icon` | Wrapped command modes or independent icon toggles | sketch mode/icon tokens, `accent` |
@@ -483,8 +482,11 @@ altering the design or opening dialogs.
 | `Text::Heading(key)` | Semibold body heading; retains `dialog:report:KEY` |
 | `Text::NameCell(strong)` | Medium/semibold clipped clickable name; retains `dialog:cell:TEXT` |
 | `Text::MonoCell`, `Text::Value(key, error)` | Monospace unit/value cells; clipped to one row with full tooltips. Value/error cells retain `dialog:report:KEY`. |
-| `Text::Inline` | Native truncated label; rect/handle `dialog:inline:TEXT` |
+| `Text::Inline`, `Text::MonoInline` | Native truncated label with text selection and copying, optionally monospace for tabular numbers; rect/handle `dialog:inline:TEXT` |
 | `Text::Cell` | Fixed-height clipped clickable cell with tooltip; rect/handle `dialog:cell:TEXT` |
+
+`table_min_width(ui, columns)` measures the minimum card width with the renderer's own
+column sizing. Omit low-priority columns until it fits, keeping essential columns visible.
 
 `name_cell_with_hint(ui, name, strong, hint)` keeps the name cell's allocation and
 scenario identity, but owns its single tooltip: the action hint alone when the
