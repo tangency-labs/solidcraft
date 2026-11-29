@@ -1085,6 +1085,16 @@ pub enum FeatureKind {
     NewerFileFeature {
         raw: crate::newer_file::RawFeature,
     },
+    /// Editable subdivision source and its fitted CAD result.
+    Form {
+        definition: Box<crate::forms::Definition>,
+        #[walk(length = "Fit tolerance")]
+        tolerance: Expr,
+        #[serde(default)]
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<BodyName>,
+    },
     /// A recorded timeline ownership boundary. Geometry is converted from its
     /// current local frame into the destination component frame exactly once.
     BodyTransfer {
@@ -1355,6 +1365,10 @@ pub enum FeatureKind {
     /// along a path). The copied features are named by id (#1134). Component copies are named by
     /// component id; the occurrence ids they make are kept so a count change keeps survivors (#12116).
     Pattern {
+        /// Optional template for copy names; the original keeps its name. The saved key
+        /// differs from the feature's legacy list of pinned body names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_template: Option<String>,
         features: Vec<FeatureId>,
         pattern: PatternKind,
         /// Copy these bodies (as new bodies) instead of replaying features.
@@ -1428,6 +1442,9 @@ pub enum FeatureKind {
         /// A cosmetic thread in the holes (e.g. "M6x1").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
+        /// Follow the evaluated thread's tap drill instead of the saved initial diameter.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_thread_diameter: bool,
         /// Threaded depth from the cylindrical wall's entry; `None` = its full useful length.
         /// Independent of the drill depth and excluding the drill point and entry recess.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1688,8 +1705,9 @@ pub enum FeatureKind {
         def: PointDef,
     },
     /// Split faces (at the given points) where a tool meets them, the solid unchanged: a plane,
-    /// a face of a body (`tool`, its surface extended) or a sketch's curves (`sketch`, swept
-    /// along its normal). The pieces are named after the face (`#k`).
+    /// a face of a body (`tool`, its surface extended), a sketch's curves (`sketch`, swept
+    /// along its normal) or a sketch's 3D curves (`wires`, swept along `direction` or the
+    /// faces' normal at each curve). The pieces are named after the face (`#k`).
     SplitFace {
         faces: Vec<FacePick>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1703,6 +1721,17 @@ pub enum FeatureKind {
         /// only. Off (each curve on its own, an open one extended past its ends) in older designs.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         loops: bool,
+        /// With `sketch`: the ids of its 3D curves that split, each on its own (an open one
+        /// extended past its ends along its end tangents), instead of its planar curves. Empty
+        /// (as in older designs): the planar curves, or every 3D curve of a sketch that has no
+        /// planar curves.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wires: Vec<String>,
+        /// With `sketch`: the direction the curves are swept along. None (as in older designs):
+        /// a planar curve along the sketch's normal, a 3D curve along the mean normal of the
+        /// faces at it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<Dir>,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
@@ -2836,6 +2865,9 @@ pub enum FeatureKind {
         #[serde(default = "zero_expr")]
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
     },
     /// Surface bodies thickened into solids along their normals (by half each way when
     /// `symmetric`).
@@ -2845,6 +2877,14 @@ pub enum FeatureKind {
         thickness: Expr,
         #[serde(default)]
         symmetric: bool,
+        /// Construction chosen at authoring, in source body order. A true slot
+        /// builds two half walls. Older documents did not record that choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_half_walls: Option<Vec<bool>>,
+        /// A true slot retains the exact planar skin and sweeps its boundary
+        /// curves instead of offsetting the fitted surface in the kernel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_planar_walls: Option<Vec<bool>>,
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
@@ -4479,6 +4519,7 @@ impl FeatureKind {
             FeatureKind::NewerFileFeature { .. } => "NewerFileFeature",
             FeatureKind::BodyTransfer { .. } => "BodyTransferFeature",
             FeatureKind::Sketch { .. } => "Sketch",
+            FeatureKind::Form { .. } => "FormFeature",
             FeatureKind::Extrude { .. } => "ExtrudeFeature",
             FeatureKind::Revolve { .. } => "RevolveFeature",
             FeatureKind::Fillet { .. } => "FilletFeature",
@@ -4586,6 +4627,7 @@ impl FeatureKind {
     pub fn kind_key(&self) -> &'static str {
         match self {
             FeatureKind::NewerFileFeature { .. } => "newer_file_feature",
+            FeatureKind::Form { .. } => "form",
             FeatureKind::BodyTransfer { .. } => "body_transfer",
             FeatureKind::Sketch { .. } => "sketch",
             FeatureKind::Extrude { .. } => "extrude",
@@ -4693,6 +4735,7 @@ impl FeatureKind {
         Some(match name {
             "BodyTransferFeature" => "body_transfer",
             "Sketch" => "sketch",
+            "FormFeature" => "form",
             "ExtrudeFeature" => "extrude",
             "RevolveFeature" => "revolve",
             "FilletFeature" => "fillet",
@@ -4892,6 +4935,7 @@ impl FeatureKind {
             FeatureKind::SurfaceUntrim { .. } => "Untrim",
             FeatureKind::Import { .. } => "Import",
             FeatureKind::MeshImport { .. } => "Mesh",
+            FeatureKind::Form { .. } => "Form",
             FeatureKind::MeshConvert { .. } => "ConvertMesh",
             FeatureKind::MeshReduce { .. } => "ReduceMesh",
             FeatureKind::Repair { .. } => "Repair",
@@ -6590,6 +6634,7 @@ impl Document {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
+        self.check_form_pattern_order(&kind)?;
         let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
@@ -6642,6 +6687,7 @@ impl Document {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
+        self.check_form_pattern_order(&f.kind)?;
         if f.id == 0 {
             f.id = self.next_id.max(1);
         } else if f.id > MAX_FEATURE_ID {
@@ -6693,6 +6739,19 @@ impl Document {
         self.params.extend(params.into_iter().map(|p| Param { model: true, ..p }));
         self.place_feature(f);
         Ok(id)
+    }
+
+    fn check_form_pattern_order(&self, kind: &FeatureKind) -> Result<()> {
+        if let (Some(marker), FeatureKind::Pattern { features, .. }) = (self.marker, kind)
+            && self
+                .features
+                .iter()
+                .skip(marker)
+                .any(|source| matches!(source.kind, FeatureKind::Form { .. }) && features.iter().any(|id| id.0 == source.id))
+        {
+            return Err(DocError::Invalid("put the Form before its pattern in the timeline".into()));
+        }
+        Ok(())
     }
 
     /// Put a feature at the marker (or the end), in the timeline folder that spans that slot,

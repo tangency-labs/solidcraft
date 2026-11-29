@@ -171,8 +171,8 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
     let tau = std::f64::consts::TAU;
     let circle = through(65, |t| {
         Vec3::new(
-            10.0 + 4.0 * (tau * t).cos(),
-            5.0 + 4.0 * (tau * t).sin(),
+            10.0 + 4.0 * det::cos(tau * t),
+            5.0 + 4.0 * det::sin(tau * t),
             0.0,
         )
     });
@@ -183,7 +183,7 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
             geodesic_offset(&k, &s, &dom, &circle, &ivl, 3.0, *side, 1e-5).is_ok_and(|o| {
                 along(&k, &o.curve)
                     .iter()
-                    .all(|p| ((p.x - 10.0).hypot(p.y - 5.0) - 1.0).abs() < 1e-4)
+                    .all(|p| (det::hypot(p.x - 10.0, p.y - 5.0) - 1.0).abs() < 1e-4)
             })
         })
         .expect("one side runs inward");
@@ -213,7 +213,7 @@ fn a_helix_round_a_cylinder_offsets_to_the_far_side_without_folding() {
     let lo = pi + 0.2;
     let helix = through(65, |t| {
         let th = lo + quarter * t;
-        Vec3::new(th.cos(), th.sin(), th / 2.0 - 1.0)
+        Vec3::new(det::cos(th), det::sin(th), th / 2.0 - 1.0)
     });
     let ivl = helix.natural_interval();
     let d = pi * 5f64.sqrt();
@@ -226,9 +226,9 @@ fn a_helix_round_a_cylinder_offsets_to_the_far_side_without_folding() {
     assert_eq!(up.len(), 1, "{both:?}");
     let tau = std::f64::consts::TAU;
     for p in along(&k, &up[0].curve) {
-        assert!((p.x.hypot(p.y) - 1.0).abs() <= 1e-5, "{p:?}");
+        assert!((det::hypot(p.x, p.y) - 1.0).abs() <= 1e-5, "{p:?}");
         // the offset point's own angle θ' = θ − π, so z = (θ' + π)/2 − 1 + 2π
-        let th = p.y.atan2(p.x);
+        let th = det::atan2(p.y, p.x);
         assert!((0.2 - 1e-5..=quarter + 0.2 + 1e-5).contains(&th), "{p:?}");
         assert!((p.z - ((th + pi) / 2.0 - 1.0 + tau)).abs() <= 1e-5, "{p:?}");
     }
@@ -256,7 +256,7 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     let tau = std::f64::consts::TAU;
     let helix = through(65, |t| {
         let th = tau - 0.5 + 0.5 * t;
-        Vec3::new(th.cos(), th.sin(), th / 2.0 - 2.0)
+        Vec3::new(det::cos(th), det::sin(th), th / 2.0 - 2.0)
     });
     let ivl = helix.natural_interval();
     // back: θ' = θ − 0.2 in [2π − 0.7, 2π − 0.2], z = θ'/2 − 1.5; on: θ' = θ + 0.2 in
@@ -265,8 +265,8 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
         along(&k, &o.curve).iter().all(|p| {
             // the angle taken within half a turn of the range's middle
             let mid = lo + 0.25;
-            let th = mid + (p.y.atan2(p.x) - mid + 0.5 * tau).rem_euclid(tau) - 0.5 * tau;
-            (p.x.hypot(p.y) - 1.0).abs() <= 1e-5
+            let th = mid + (det::atan2(p.y, p.x) - mid + 0.5 * tau).rem_euclid(tau) - 0.5 * tau;
+            (det::hypot(p.x, p.y) - 1.0).abs() <= 1e-5
                 && (lo - 1e-5..=lo + 0.5 + 1e-5).contains(&th)
                 && (p.z - (th / 2.0 + rise)).abs() <= 1e-5
         })
@@ -346,9 +346,9 @@ fn an_offset_winding_too_often_round_a_cylinder_is_refused() {
     let ivl = up.natural_interval();
     let o = geodesic_offset(&k, &s, &dom, &up, &ivl, 2.0, Side::Left, 1e-5).unwrap();
     for p in along(&k, &o.curve) {
-        let turn = (p.y.atan2(p.x) - std::f64::consts::FRAC_PI_2).abs();
+        let turn = (det::atan2(p.y, p.x) - std::f64::consts::FRAC_PI_2).abs();
         assert!(
-            (p.x.hypot(p.y) - 5.0).abs() <= 1e-5 && (turn - 0.4).abs() <= 1e-5,
+            (det::hypot(p.x, p.y) - 5.0).abs() <= 1e-5 && (turn - 0.4).abs() <= 1e-5,
             "{p:?}"
         );
     }

@@ -393,9 +393,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     detached.swap(&mut app);
     assert!(app.panel_runtime().is_none());
     let mut remembered = None;
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert_ne!(live.environment().window, root);
@@ -411,9 +413,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     assert_eq!(app.panel_runtime().unwrap().environment().window, root);
     let mut reopened = PopOutPanels::default();
     reopened.swap(&mut app);
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert!(live.layout().layout().section(&browser).unwrap().collapsed);
@@ -14781,6 +14785,59 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
     );
     frame(&panel, vec![egui::Event::Text("b".into())]);
     assert_eq!(actions.last().unwrap().1.value, Some(UiValue::Text("b".into())), "the next edit starts from the newer empty draft");
+}
+
+#[test]
+fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/edit".into(),
+            fields: vec![Field {
+                key: "kind".into(),
+                label: "Kind".into(),
+                kind: FieldKind::Choice,
+                choices: vec!["A".into(), "B".into()],
+                on_change: Some("set_kind".into()),
+            }],
+        }),
+    }];
+    panel.data.set_data(&[Datum { path: "/edit/kind".into(), value: UiValue::Text("A".into()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::ui_kit::test_support::frame(&ctx, events, |ui| super::plugin::draw(ui, &panel, 0, actions, "in", 0));
+    };
+    frame(&mut actions, Vec::new());
+    let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(trigger, true));
+    frame(&mut actions, crate::test_support::pointer(trigger, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "opening a choice dropdown must not emit a change event");
+
+    let option_a = crate::scenario::rect_of("dialog:Kind:A").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_a, true));
+    frame(&mut actions, crate::test_support::pointer(option_a, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "picking the already-selected option must not emit a change event");
+
+    if crate::scenario::rect_of("dialog:Kind:B").is_none() {
+        let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+        frame(&mut actions, crate::test_support::pointer(trigger, true));
+        frame(&mut actions, crate::test_support::pointer(trigger, false));
+        frame(&mut actions, Vec::new());
+    }
+    let option_b = crate::scenario::rect_of("dialog:Kind:B").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_b, true));
+    frame(&mut actions, crate::test_support::pointer(option_b, false));
+    assert_eq!(actions.len(), 1, "picking a different choice must dispatch one on_change action");
+    let (entry, event) = &actions[0];
+    assert_eq!(entry, "set_kind");
+    assert_eq!(event.event, EventKind::Change);
+    assert_eq!(event.path, "/edit/kind");
+    assert_eq!(event.value, Some(UiValue::Text("B".into())));
 }
 
 #[test]
