@@ -6292,6 +6292,41 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// Extrude From a cylinder's side (#24031): the start follows the surface, z(y) = 18 - sqrt(49 - y²),
+/// and so does the end, 5 higher. Each end has area 3 * 14 * asin(2/7); translation by 5 leaves
+/// volume 3 * 4 * 5 and mean z = mean(z(y)) + 2.5.
+#[test]
+fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6, "{lo}");
+    assert!((hi - (23.0 - 45.0_f64.sqrt())).abs() < 1e-6, "{hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+    let angle = (2.0_f64 / 7.0).asin();
+    let expected_area = 42.0 * angle;
+    let faces = run(&mut s, "model.faces", json!({"body": "Probe"}));
+    let curved = faces["faces"].as_array().unwrap().iter().filter(|f| f["area"].as_f64().is_some_and(|a| (a - expected_area).abs() < 1e-5)).count();
+    assert_eq!(curved, 2, "{faces}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Probe"]}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["face_types"]["plane"], json!(4), "{body}");
+    let c = &body["center_of_mass"];
+    let expected_z = 20.5 - (2.0 * 45.0_f64.sqrt() + 49.0 * angle) / 4.0;
+    for (axis, expected) in [4.5, 0.0, expected_z].iter().enumerate() {
+        assert!((c[axis].as_f64().unwrap() - expected).abs() < 1e-5, "{body}");
+    }
+    let err = s
+        .execute("solid.extrude", &json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "taper": 3, "operation": "new"}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("From face") && err.contains("taper"), "{err}");
+}
+
 /// A wedge 40 long and 20 deep whose top slopes from z 30 at x 0 to z 10 at x 40: z = 30 - x / 2.
 fn slanted_wedge(s: &mut Session) {
     run(s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));

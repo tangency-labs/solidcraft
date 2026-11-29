@@ -14058,6 +14058,62 @@ fn feature_tools_with_constructor(
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
             };
+            // Reuse To Object's exact on-face section test at both translated ends.
+            // Subtracting the two sections leaves the swept surface, with no planar cap.
+            if let Some((bi, fi)) = from_face
+                && let Some(target) = tst.bodies.get(bi)
+                && !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Plane { .. }))
+            {
+                let face_label = from_name.unwrap_or(&target.name);
+                let refusal = |why: &str| DocError::Invalid(format!("From face {face_label}: {why}"));
+                if tapered
+                    || extent.to.is_some()
+                    || extent.through_all
+                    || extent.through_all2
+                    || extent.to2.is_some()
+                    || extent.distance2.is_some()
+                    || extent.direction == crate::Direction::Symmetric
+                {
+                    return Err(refusal("a curved start currently requires a one-sided Distance without taper"));
+                }
+                let shift = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                let distance = if extent.direction == crate::Direction::Negative { -d } else { d };
+                if distance.abs() < 1e-9 {
+                    return Err(refusal("extrude distance is zero"));
+                }
+                let low = shift.min(shift + distance);
+                let high = shift.max(shift + distance);
+                let moved = |h: f64| kernel::transform(&target.body, n * h, Vec3::ZERO, Vec3::Z, 0.0);
+                let lower = moved(low)?;
+                let upper = moved(high)?;
+                let bb = target.body.exact_bounds()?;
+                let [bottom, top] = solidcraft_kernel::affine::span_along(bb.min.into(), bb.max.into(), ss.plane.origin.into(), n.into())
+                    .map_err(|e| refusal(&e.to_string()))?;
+                let margin = target.body.size() * 0.05 + 1.0;
+                let start = bottom + low - margin;
+                let far = top + high + margin;
+                extrude_within_reach([start, far])?;
+                let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
+                let mut out = Vec::new();
+                for region in &regions {
+                    for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                        let section = |body: &Body, h: f64| -> Result<Vec<Body>> {
+                            kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
+                                .map_err(|e| refusal(&e.to_string()))?
+                                .filter(|parts| !parts.is_empty())
+                                .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
+                        };
+                        let below = section(&lower, low)?;
+                        for mut part in section(&upper, high)? {
+                            for cut in &below {
+                                part = kernel::boolean(&part, cut, BoolOp::Cut)?.ok_or_else(|| refusal("the surface sections leave no solid"))?;
+                            }
+                            out.push(Traced::step(part, &[&tool, &trim_operand(target)]));
+                        }
+                    }
+                }
+                return Ok(out);
+            }
             // A taper of 0 is a straight extrusion (the dialog stores one, and designs carry it);
             // the tapered path refuses a profile with holes without a draft (#13188). A second
             // side's taper (`taper2`, Two Sides only) is the first's when absent, as the two
