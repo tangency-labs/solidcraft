@@ -54,6 +54,56 @@ pub fn offset_radius(radius: f64, offset: f64, leaving: bool) -> Option<f64> {
     k::offset_radius(radius, offset, leaving)
 }
 
+pub use k::EndRefused;
+
+/// The intersection tolerance of two bodies whose records state the tolerances `a` and `b` (the
+/// kernel's [`k::pair_tolerance`]).
+#[must_use]
+pub fn pair_tolerance(a: f64, b: f64) -> f64 {
+    k::pair_tolerance(a, b)
+}
+
+/// The radius of the sphere a tool ends on `offset` past the sphere of `radius` at the crossing
+/// `leaving`, as the kernel can cut at it at the intersection tolerance `tolerance`, the radius of
+/// a round side of the tool in `rounds` within the tolerance of it taken for it (the kernel's
+/// [`k::end_radius`]).
+///
+/// # Errors
+/// [`EndRefused`]: an offset under the tolerance, one that leaves no sphere, a value not usable.
+pub fn end_radius(
+    radius: f64,
+    offset: f64,
+    leaving: bool,
+    tolerance: f64,
+    rounds: &[f64],
+) -> Result<f64, EndRefused> {
+    k::end_radius(radius, offset, leaving, tolerance, rounds)
+}
+
+/// The radius of a round side of a tool, the cylinder of `radius` about the line through `origin`
+/// along `axis`, when that line is the one through `center` along `travel` within `tolerance` over
+/// `reach` (the kernel's [`k::coaxial_round`]).
+#[must_use]
+pub fn coaxial_round(
+    center: [f64; 3],
+    travel: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    reach: f64,
+    tolerance: f64,
+) -> Option<f64> {
+    k::coaxial_round(
+        vec(center),
+        vec(travel),
+        vec(origin),
+        vec(axis),
+        radius,
+        reach,
+        tolerance,
+    )
+}
+
 /// The cup ending a tool on the sphere about `center` of `radius` run along `travel` at the
 /// crossing `leaving`, its skirt reaching past the box `box_min`..`box_max` (the kernel's
 /// [`k::facing_cup`]). `None` for a travel or radius that is not usable.

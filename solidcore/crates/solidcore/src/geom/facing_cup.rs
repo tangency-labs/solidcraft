@@ -7,9 +7,22 @@
 //! where the line goes in; the cup facing ahead, its skirt run back, where it comes out.
 //!
 //! [`sphere_crossing`] reads which crossing a point of the sphere is, [`offset_radius`] the radius
-//! of the sphere a To offset past that crossing ends on, and [`facing_cup`] the cup's section, to
-//! be revolved about the travel through the centre.
+//! of the sphere a To offset past that crossing ends on, [`end_radius`] that radius as the kernel
+//! can cut at it, and [`facing_cup`] the cup's section, to be revolved about the travel through
+//! the centre.
+//!
+//! **Tolerance.** Two surfaces closer than the intersection tolerance of the bodies they belong to
+//! (the sum of their zone tolerances, [`crate::geom::tol::xsect_tol_3d_from_zones`]) are one
+//! surface to a boolean of those bodies. A To offset under that tolerance puts the end within it of
+//! the sphere all over: the shell between the sphere and the offset sphere is thinner than the
+//! boolean tells from a surface, and it merges the two (removing nothing) or leaves a result its
+//! check refuses, by which side of the zone tolerance the shell falls. Such an offset is refused
+//! ([`EndRefused::Thinner`]). An offset sphere whose radius is within the tolerance of a round side
+//! of the tool about the same line (a circle of the profile centred on the line through the
+//! sphere's centre along the travel) meets that side all along a band, not across it: it is that
+//! side's radius, which ends the side tangentially on the sphere ([`end_radius`]).
 
+use crate::curve::from_parameters::zone_tolerance;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::{HALF_PI, PI};
 
@@ -51,6 +64,86 @@ pub fn offset_radius(radius: f64, offset: f64, leaving: bool) -> Option<f64> {
         radius - offset
     };
     (r.is_finite() && r > 0.0 && radius.is_finite()).then_some(r)
+}
+
+/// The intersection tolerance of two bodies whose records state the (intersection) tolerances `a`
+/// and `b`: the sum of their zone tolerances, half of each
+/// ([`crate::curve::from_parameters::zone_tolerance`]); `2e-5` for two bodies at the kernel's
+/// default. The tolerance [`end_radius`] and [`coaxial_round`] work at.
+#[must_use]
+pub fn pair_tolerance(a: f64, b: f64) -> f64 {
+    zone_tolerance(a) + zone_tolerance(b)
+}
+
+/// Why a To offset from a sphere has no end the kernel can cut at ([`end_radius`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EndRefused {
+    /// The offset reaches the centre of the sphere or beyond it: the sphere it ends on has no size.
+    NoSize,
+    /// The offset is shorter than the bodies' intersection tolerance: the end lies within it of
+    /// the sphere, a shell thinner than a boolean tells from the face.
+    Thinner,
+    /// A value is not finite, or the radius or tolerance is not positive.
+    Unusable,
+}
+
+/// The radius of the sphere a tool ends on `offset` past the sphere of `radius` at the crossing
+/// `leaving` ([`offset_radius`]), as the kernel can cut at it at the intersection tolerance
+/// `tolerance` of the tool and the body the sphere bounds (the module's **Tolerance**): refused for
+/// an offset shorter than the tolerance ([`EndRefused::Thinner`]) or one that leaves no sphere
+/// ([`EndRefused::NoSize`]). `rounds` are the radii of the tool's round sides about the line through
+/// the sphere's centre along the travel ([`coaxial_round`]): the radius within the tolerance of
+/// one of them is that one's (the nearest), so the rule is the same on either side of it.
+///
+/// # Errors
+/// [`EndRefused`], as above.
+pub fn end_radius(
+    radius: f64,
+    offset: f64,
+    leaving: bool,
+    tolerance: f64,
+    rounds: &[f64],
+) -> Result<f64, EndRefused> {
+    if !(radius.is_finite() && radius > 0.0 && tolerance.is_finite() && tolerance > 0.0) {
+        return Err(EndRefused::Unusable);
+    }
+    if !offset.is_finite() {
+        return Err(EndRefused::Unusable);
+    }
+    if offset.abs() < tolerance {
+        return Err(EndRefused::Thinner);
+    }
+    let r = offset_radius(radius, offset, leaving).ok_or(EndRefused::NoSize)?;
+    let side = rounds
+        .iter()
+        .copied()
+        .filter(|rho| rho.is_finite() && (rho - r).abs() < tolerance)
+        .min_by(|a, b| (a - r).abs().total_cmp(&(b - r).abs()));
+    Ok(side.unwrap_or(r))
+}
+
+/// The radius of the round side on the cylinder of `radius` about the line through `origin` along
+/// `axis` when that line is the one through `center` along `travel` within `tolerance` over
+/// `reach` (the length of the tool along it): its axis within the tolerance of the centre and
+/// turned from the travel by less than the tolerance over the reach. `None` otherwise, or for a
+/// value that is not finite or a direction of no length.
+#[must_use]
+pub fn coaxial_round(
+    center: Point3,
+    travel: Vec3,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    reach: f64,
+    tolerance: f64,
+) -> Option<f64> {
+    if !(radius.is_finite() && radius > 0.0 && reach.is_finite() && tolerance.is_finite()) {
+        return None;
+    }
+    let (t, a) = (travel.unitize().ok()?, axis.unitize().ok()?);
+    let off = (center - origin).cross(a).length();
+    let turn = t.cross(a).length() * reach;
+    (off.is_finite() && off <= tolerance && turn <= tolerance).then_some(radius)
 }
 
 /// A cup's section, in the plane through `origin` spanned by `x` (the travel, unit) and `y`
@@ -169,6 +262,68 @@ mod tests {
         assert_eq!(offset_radius(2.5, 2.5, false), None);
         assert_eq!(offset_radius(2.5, -3.0, true), None);
         assert_eq!(offset_radius(2.5, f64::INFINITY, true), None);
+    }
+
+    #[test]
+    fn an_end_within_the_tolerance_is_refused_or_is_the_round_side() {
+        let tol = pair_tolerance(2e-5, 2e-5);
+        assert_eq!(tol, 2e-5);
+        // A shell thinner than the tolerance, either way and on either crossing, is refused; one
+        // of the tolerance cuts.
+        for offset in [1e-5, -1e-5, 1.9e-5, -1.9e-5, 1e-9] {
+            for leaving in [true, false] {
+                assert_eq!(
+                    end_radius(2.5, offset, leaving, tol, &[]),
+                    Err(EndRefused::Thinner)
+                );
+            }
+        }
+        assert_eq!(end_radius(2.5, 2e-5, false, tol, &[]), Ok(2.5 - 2e-5));
+        assert_eq!(end_radius(2.5, -2e-5, true, tol, &[]), Ok(2.5 - 2e-5));
+        assert_eq!(
+            end_radius(2.5, 2.5, false, tol, &[]),
+            Err(EndRefused::NoSize)
+        );
+        // Within the tolerance of a round side, on either side of it, the side's radius.
+        for r in [1.25 - 1.9e-5, 1.25 - 1e-9, 1.25, 1.25 + 1e-9, 1.25 + 1.9e-5] {
+            assert_eq!(end_radius(2.5, 2.5 - r, false, tol, &[0.5, 1.25]), Ok(1.25));
+        }
+        for r in [1.25 - 2.1e-5, 1.25 + 2.1e-5] {
+            assert_eq!(
+                end_radius(2.5, 2.5 - r, false, tol, &[1.25]),
+                Ok(2.5 - (2.5 - r))
+            );
+        }
+        assert_eq!(
+            end_radius(2.5, f64::NAN, false, tol, &[]),
+            Err(EndRefused::Unusable)
+        );
+        assert_eq!(
+            end_radius(2.5, 0.5, false, 0.0, &[]),
+            Err(EndRefused::Unusable)
+        );
+    }
+
+    #[test]
+    fn a_round_side_about_the_travel_through_the_centre_is_coaxial() {
+        let (t, tol) = (Vec3::new(-2.0, 0.0, 0.0), 2e-5);
+        let on = C + Vec3::X * 7.0;
+        assert_eq!(coaxial_round(C, t, on, Vec3::X, 1.25, 5.0, tol), Some(1.25));
+        assert_eq!(
+            coaxial_round(C, t, on + Vec3::Y * 1e-5, -Vec3::X, 1.25, 5.0, tol),
+            Some(1.25)
+        );
+        assert_eq!(
+            coaxial_round(C, t, on + Vec3::Y * 0.3, Vec3::X, 1.25, 5.0, tol),
+            None
+        );
+        let tilted = Vec3::new(1.0, 1e-5, 0.0);
+        assert_eq!(coaxial_round(C, t, C, tilted, 1.25, 5.0, tol), None);
+        assert_eq!(coaxial_round(C, t, C, tilted, 1.25, 1.0, tol), Some(1.25));
+        assert_eq!(
+            coaxial_round(C, Vec3::ZERO, C, Vec3::X, 1.25, 1.0, tol),
+            None
+        );
     }
 
     #[test]

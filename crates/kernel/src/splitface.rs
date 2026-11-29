@@ -1097,18 +1097,37 @@ pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, 
 /// [`split_body`] gives them. The offset sphere is the face's own, its radius grown or shrunk
 /// exactly ([`solidcore_ops::facing_cup::offset_radius`]: past the crossing where the tool comes
 /// out of the ball lies outside it, past the one where it goes in inside), not a sheet the
-/// offset builds. Refused, with its reason, where that sphere has no size: the offset reaches the
-/// centre of the sphere or beyond it. `face` must be a sphere.
+/// offset builds. Refused, with its reason, where that sphere has no size (the offset reaches the
+/// centre of the sphere or beyond it) or where it lies closer to the face than the tool's and the
+/// target's intersection tolerance, a shell no boolean of them tells from the face. An offset
+/// sphere within that tolerance of a round side of the tool about the line through the centre
+/// along the travel ends that side tangentially, at its radius
+/// ([`solidcore_ops::facing_cup::end_radius`]). `face` must be a sphere.
 pub fn split_at_offset_sphere(tool: &Body, target: &Body, face: usize, near: Vec3, travel: Vec3, offset: f64) -> Result<Vec<Body>> {
+    use solidcore_ops::facing_cup::{EndRefused, coaxial_round, end_radius, pair_tolerance};
     let Some(crate::FaceSurface::Sphere { center, radius }) = crate::face_surface(target, face) else {
         return Err(invalid("the To face is not a sphere"));
     };
     let leaving = solidcore_ops::facing_cup::sphere_crossing(a3(center), radius, a3(near), a3(travel))
         .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
-    let r = solidcore_ops::facing_cup::offset_radius(radius, offset, leaving).ok_or_else(|| {
-        invalid(format!(
+    let tolerance = pair_tolerance(tool.record().tolerance, target.record().tolerance);
+    let reach = tool.exact_bounds()?.diagonal();
+    let rounds: Vec<f64> = (0..tool.face_count())
+        .filter_map(|f| match crate::face_surface(tool, f) {
+            Some(crate::FaceSurface::Cylinder { origin, axis, radius }) => {
+                coaxial_round(a3(center), a3(travel), a3(origin), a3(axis.vec()), radius, reach, tolerance)
+            }
+            _ => None,
+        })
+        .collect();
+    let r = end_radius(radius, offset, leaving, tolerance, &rounds).map_err(|why| match why {
+        EndRefused::NoSize => invalid(format!(
             "the To offset of {offset} mm reaches the centre of the {radius} mm radius sphere, so the sphere it ends on has no size; use an offset short of the centre"
-        ))
+        )),
+        EndRefused::Thinner => invalid(format!(
+            "the To offset of {offset} mm leaves a shell thinner than the bodies' tolerance of {tolerance} mm between the sphere and the sphere it ends on, which the kernel cannot tell from the face; use an offset of at least {tolerance} mm, or 0"
+        )),
+        EndRefused::Unusable => invalid(format!("the To offset of {offset} mm from the {radius} mm radius sphere is not a usable number")),
     })?;
     split_at_sphere(tool, center, r, travel, leaving)
 }
