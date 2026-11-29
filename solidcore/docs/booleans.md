@@ -431,6 +431,16 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   floor, a face and edges held to 1e-7 with an edge 1.17e-6 inside the face's domain side,
   running along it the other way (the floor of a U whose base is that thin), were refused
   the same way (#17689; `a_u_whose_base_is_well_past_a_tight_tolerance_thick_is_valid`);
+- a point on an edge of a face's loop (`contains_uv_point`, `query/loop.rs`, which a face's
+  point classification asks): the point is on the edge when it lies within the edge's
+  tolerance of the edge's curve, read at the tolerance or a rounding of the copies past it
+  (`zone_reach_3d`), where upstream's drop took only a point closer than the tolerance. The
+  band is the edge's own, as before; only its reading at the tolerance changed. Two equal
+  parallel cylinders overlapping by exactly the contact tolerance have rims that touch by
+  the contact rule (§6), while each cylinder's rim point at the touch lay the tolerance
+  inside the other's cap, a rounding past it, and was classified inside that face: each
+  cap got an isolated vertex at its own rim vertex, and the union failed the check (`SmFace`
+  tests 32 and 39; a half torus with two such pins below its flat face, the same).
 - two planar faces one surface in the radial sector (`faces_on_other_surfaces`,
   `query/face/p1.rs`, above): the faces part when a point of either is proved farther than
   the coincidence tolerance from the other's plane, where the band was the two zone
@@ -814,7 +824,11 @@ What the port does today:
   both faces; with no curve through it, a point classified onto an edge of each operand is
   the crossing of those two edges, and where they are circles in one plane that touch by the
   contact rule it is their touching point (`touch_of_edges`, `proto_topology/p3.rs`, before
-  the proto vertex is looked for). And a flat face's domain is the box of its trims, so a
+  the proto vertex is looked for). So is a point where a wire or lamina edge's own curve
+  meets an edge of the other operand (`intersect_wire_lamina_edges`): the merge of a shell's
+  offset faces, where the offsets of a boss's wall and of the side it overhangs by up to the
+  contact tolerance keep that lens, met it at both crossings and split one face's edge at
+  the far one, which the next face's edge did not share. And a flat face's domain is the box of its trims, so a
   side of it runs along the face's round edge where that edge reaches the box: the plane's
   section of a cylinder or cone standing on the face, a circle a hair past the edge, was
   cut at the side, its two ends the lens's half length off the touch; it now touches that
@@ -827,8 +841,21 @@ What the port does today:
   touch, or curves ending there, so the union of such a boss failed or kept a vertex a
   crossing away (`boolean_api.rs`, `a_boss_a_hair_past_a_cut_balls_rim_joins`;
   `solidcore-ops` `boolean.rs`, the half torus's seam).
-  Parallel cones (drill points) are met by the marching intersection and are not decided this
-  way, nor are coplanar faces bounded by such circles.
+  The walls of a cone and a cone or a cylinder with parallel axes that both bound faces are
+  read the same way (`parallel_walls_in_contact`, `surface/cone/p3.rs`): each plane square to
+  the axes cuts them in two circles whose overlap past touching is linear in the height, so
+  over the faces' common heights it is a concave, piecewise linear function, greatest at an end
+  or where a radius equals the axes' distance or the radii are equal. Where it is greatest at an
+  end and nowhere past the contact tolerance, the walls touch at the end circles' touching
+  points (one point, or the generator between the two ends) and cross nowhere; a hole whose
+  wall grazes a hollow cone's inner wall at its rim had its wall traced along the thin lens
+  between the rim circles' crossings, a face of the hole that the merge then found in no region.
+  Faces sharing no more than one height (a drill's point against the other drill's wall, which
+  meet only at their rims) are left to the marching intersection: a touching point there left
+  the other rim unsplit at the end of the walls' touching line
+  (`solidcore-ops` `boolean.rs`, `parallel_holes_a_hair_less_than_tangent_cut_as_touching`).
+  Parallel cones overlapping past the tolerance (drill points) are still met by the marching
+  intersection, and so are coplanar faces bounded by such circles.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed

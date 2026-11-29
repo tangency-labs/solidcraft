@@ -2338,3 +2338,13 @@ fn insert_design_configuration_option_does_not_ask_for_a_design_without_rows() {
     assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
     assert_eq!(h.app.session.doc.links.len(), 1, "the enabled option does not add an empty question");
 }
+
+#[test]
+fn importer_folder_prompt_is_reserved_for_interactive_opens() {
+    use crate::file_load::{Kind, Request};
+    let interactive = Request::new("assembly.smp", Kind::Open);
+    assert!(crate::file_load::interactive_import_prompt(&interactive));
+    let mut programmatic = Request::new("assembly.smp", Kind::Open);
+    programmatic.reply = Some(std::sync::mpsc::channel().0);
+    assert!(!crate::file_load::interactive_import_prompt(&programmatic));
+}
