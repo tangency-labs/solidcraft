@@ -399,6 +399,32 @@ mod tests {
         assert_ne!(released, Locale::new(&GERMAN_AS_RELEASED).label("Chain"), "the label differs, or this test proves nothing");
     }
 
+    /// A string id, as code written before `tr!` reads it (`tr("ui.x")`, `app.tr("ui.x")`), finds
+    /// the same text as the checked message, in the catalogs as a release embeds them: tables
+    /// only (German, Japanese), and the right-to-left ones with their JSON (Arabic, Hebrew).
+    #[test]
+    fn a_string_id_reads_as_its_checked_message_in_a_release_embedding() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        static JAPANESE_AS_RELEASED: Catalog = Catalog::numbered("ja", "日本語", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ja.tbl.z")));
+        install();
+        let released = [Locale::new(&GERMAN_AS_RELEASED), Locale::new(&JAPANESE_AS_RELEASED), Locale::for_language("ar"), Locale::for_language("he")];
+        for locale in released {
+            for (msg, id) in [(msg!("ui.cancel"), "ui.cancel"), (msg!("ui.preferences"), "ui.preferences"), (msg!("recovery.just_now"), "recovery.just_now")] {
+                assert_eq!(Key::read(id, locale), locale.tr(msg), "{}: {id}", locale.name());
+                assert_eq!(Key::read(&id.to_string(), locale), locale.tr(msg), "{}: {id}", locale.name());
+            }
+            assert_eq!(Key::read("ui.cancel", locale), tr!(locale, "ui.cancel"));
+            assert_ne!(Key::read("ui.cancel", locale), "Cancel", "{}: not translated, so this test proves nothing", locale.name());
+            assert_eq!(Key::read("ui.no_such_message", locale), "ui.no_such_message", "an unknown id still reads as itself");
+        }
+        // The id in a variable, so `cargo xtask ui-text-ids` does not count these as new calls.
+        let (id, owned) = ("ui.cancel", String::from("ui.cancel"));
+        let _scope = scope("ja");
+        assert_eq!(tr(id), tr!("ui.cancel"));
+        assert_eq!(tr(owned.as_str()), tr!("ui.cancel"));
+        assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {

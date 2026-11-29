@@ -36,6 +36,7 @@ mod test;
 mod test_nextest;
 mod typescript;
 mod ui_containers;
+mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
 
@@ -156,6 +157,10 @@ commands:
                   xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
                   on stale lines; prints the listed count per crate. --print writes the sites
                   found, in the list's format
+  ui-text-ids [--base REF]
+                  check that new code reads interface text with tr!("id"), not a string key
+                  (tr("id"), app.tr("id")): fails on a file with more string-key calls than at
+                  the base (as app-geometry picks it); a branch started before #20255 is warned
   test [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once
                   (and the doc tests alongside); SOLIDCRAFT_TEST_JOBS=N bounds concurrent test
@@ -190,7 +195,7 @@ commands:
   ci [--all] [--base REF]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
-                  mesh-decisions, app-geometry, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples and the
@@ -230,6 +235,7 @@ fn main() -> ExitCode {
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
+        Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
             ["--check"] => rustfmt::run(&root(), true),

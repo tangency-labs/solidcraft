@@ -668,6 +668,11 @@ jobs:
         run: |
           cargo xtask app-geometry
           cargo test -p xtask app_geometry --locked
+      # #20255: new code reads UI text with `tr!`; branches opened before it only warn.
+      - name: UI text is read by checked ids
+        run: |
+          cargo xtask ui-text-ids
+          cargo test -p xtask ui_text_ids --locked
       - name: Agent router and skills cite real files
         run: |
           cargo xtask skills
