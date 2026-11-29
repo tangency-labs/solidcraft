@@ -44,6 +44,14 @@ column for each step.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
 
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
+
 ### abbe number
 
 Number measuring optical dispersion as `(nd - 1) / (nF - nC)` at the Fraunhofer d, F and C wavelengths.
@@ -73,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material*.
+*material* and *display opacity*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -371,6 +379,17 @@ A dimension can drive the sketch, or be driven by it and only show the value.
 - **Don't use:** measurement (for a dimension), size.
 - **Elsewhere:** dimension, dimensional constraint, driving dimension.
 - **For translators:** not a drawing dimension and not a measured value.
+
+### display opacity
+
+How opaque a body or component is drawn in the modelling view, in percent of what its appearance
+says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
+own opacity is part of how the body looks everywhere.
+
+- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
+- **Elsewhere:** opacity.
+- **For translators:** in the menus the word is only *Opacity*.
 
 ### dogbone
 
@@ -958,6 +977,12 @@ boundary.
 - **Don't use:** pole, singular point.
 - **Elsewhere:** extraordinary vertex, irregular vertex.
 - **For translators:** not a star shape or a rating star.
+
+### stroke
+
+A freehand curve in a sketch with its own color and diameter.
+
+- **In SolidCraft:** **Edit Stroke**, the `strokes` command input, and the saved `ink_color` and `ink_diameter` fields.
 
 ### surface texture indication
 

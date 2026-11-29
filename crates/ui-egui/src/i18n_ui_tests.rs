@@ -340,6 +340,25 @@ fn interference_dialog_renders_in_the_active_language() {
     assert_eq!(fr.text("dialog.compute_again"), "Recalculer");
 }
 
+/// A design tab's menu says Close as the dialog does, not the Hole dialog's "Close" clearance
+/// fit, which has the same English word.
+#[test]
+fn tab_menu_close_is_not_the_close_clearance_fit() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "ja".into();
+    h.app.home.open = false;
+    h.app.custom_titlebar = true;
+    h.call("ui.resize", json!({"width": 1400, "height": 720}));
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "tab:design:0"}, "button": "right"})).unwrap();
+    h.frames(2);
+    let close = solidcraft_ui_text::Locale::for_language("ja").text("ui.close").to_owned();
+    let fit = solidcraft_ui_text::Locale::for_language("ja").text("ui.fit_close").to_owned();
+    assert_ne!(close, fit);
+    assert!(h.widget(&close).is_some(), "{close:?} must be shown");
+    assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
+}
+
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
 /// different words in some languages, so each has its own message.
 #[test]

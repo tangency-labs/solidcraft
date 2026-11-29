@@ -172,6 +172,7 @@ pub use layout::*;
 pub use look_chain::LookStep;
 pub use look_chain::look_chain;
 pub use menu::Item;
+pub use menu::ItemDetail;
 pub use menu::ItemIcon;
 pub use menu::LIST_W;
 pub use menu::Menu;

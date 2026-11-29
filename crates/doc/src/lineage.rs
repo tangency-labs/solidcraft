@@ -248,6 +248,43 @@ impl Traced {
         self
     }
 
+    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
+    /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
+    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
+    /// places in the result, which its own faces don't tell.
+    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+        let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
+            roles
+                .iter()
+                .enumerate()
+                .map(|(k, names)| {
+                    let mut names = names.clone();
+                    // A face without a role stays named from geometry: never a partial guess.
+                    if !names.is_empty() {
+                        names.push(format!("face:{k}"));
+                    }
+                    names
+                })
+                .collect()
+        };
+        if let Some(lineage) = self.lineage.as_mut() {
+            for operand in &mut lineage.operands {
+                let renamed = match operand.as_ref() {
+                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
+                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
+                    }
+                    _ => continue,
+                };
+                *operand = Arc::new(renamed);
+            }
+        }
+        self
+    }
+
     /// `copy`, this tool moved: instance `instance` of a pattern or mirror of feature `feature`,
     /// which built it.
     pub fn copied(&self, copy: Body, feature: u64, instance: usize) -> Traced {
@@ -327,9 +364,9 @@ pub(crate) struct ProfileRoles<'a> {
     pub region: Option<&'a Region2>,
     /// The start and end caps' roles (`None`: not known).
     pub caps: [Option<String>; 2],
-    /// A second name each cap answers to (`None`: none), so a reference picked under the name the
-    /// cap had before the extrude's direction changed still finds it.
-    pub cap_synonyms: [Option<String>; 2],
+    /// The other names each cap answers to: the name the cap had before the extrude's direction
+    /// changed, so a reference picked under it still finds it, and the end it closes.
+    pub cap_synonyms: [Vec<String>; 2],
     /// A thin wall: its sides lie off the sketch curves, and are named by the curve they run
     /// beside.
     pub thin: Option<&'a ThinWallRoles>,
@@ -379,7 +416,7 @@ impl<'a> ProfileRoles<'a> {
                             let k = usize::from(end);
                             let name = self.caps.get(k).cloned().flatten();
                             // A cap with no name stays unknown; one with a name also answers to its synonym.
-                            name.into_iter().chain(self.cap_synonyms.get(k).cloned().flatten()).collect()
+                            name.into_iter().chain(self.cap_synonyms.get(k).into_iter().flatten().cloned()).collect()
                         }
                         _ => Vec::new(),
                     };
@@ -402,7 +439,7 @@ impl<'a> ProfileRoles<'a> {
     /// A body swept from a profile (revolve, sweep, loft): its sides named by the sketch curves,
     /// its caps `start` and `end`.
     pub fn swept(sketch: Option<&'a SolvedSketch>, region: Option<&'a Region2>) -> ProfileRoles<'a> {
-        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: [None, None], thin: None }
+        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
     }
 
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named
@@ -555,17 +592,12 @@ pub(crate) fn cylinder_tool(body: Body) -> Traced {
 /// A pipe swept from its circle (and, when hollow, the hole inside it), whose first
 /// `outer_segments` profile segments are the circle: its end faces `start` and `end`, as a
 /// sweep's caps are, its outside wall `side`, as a cylinder's is, and a hollow pipe's inside wall
-/// `inner` (#14897). Before that a pipe's faces were named by their place in the body it built
-/// (`face:<k>`), and a design saved then refers to them so: a pipe made as a body of its own
-/// (`own_body`) still answers to those names, as each is the face it named (#12485). A pipe
-/// joined to or cut from a body was named by its faces' places in the result, which its own
-/// faces don't tell: such a name finds nothing, to be picked again.
-pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Traced {
+/// `inner` (#14897).
+pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
-            .enumerate()
-            .map(|(k, f)| {
+            .map(|f| {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &f.origins {
                     let role = match *origin {
@@ -584,9 +616,6 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Tr
                     if !roles.iter().any(|r| r == role) {
                         roles.push(role.to_string());
                     }
-                }
-                if own_body && !roles.is_empty() {
-                    roles.push(format!("face:{k}"));
                 }
                 roles
             })

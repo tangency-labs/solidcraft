@@ -190,6 +190,7 @@ pub mod surface_fillet;
 pub mod surface_match;
 pub mod surface_midsurface;
 pub mod surface_morph;
+pub mod surface_offset_curve;
 pub mod surface_profile;
 pub mod surface_ruled;
 pub mod tab_layouts;
