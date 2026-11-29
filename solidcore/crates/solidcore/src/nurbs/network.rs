@@ -120,8 +120,8 @@
 //!   depend on the network's size): there the construction does not tell the surface from a
 //!   singular one. Its Bernstein coefficients bound it on the patch in both parameters
 //!   (Farouki and Rajan), each computed with a bound of its rounding ([`Bounded`]: the
-//!   extraction's knot insertions, the derivatives, every product): all above their bound, `q
-//!   > 0` on the patch; a corner coefficient at or below minus its bound (the value there),
+//!   extraction's knot insertions, the derivatives, every product): all above their bound,
+//!   `q > 0` on the patch; a corner coefficient at or below minus its bound (the value there),
 //!   `q ≤ 0` at that corner. A fold across a line has `q ≤ 0` only in a band about
 //!   `tol / |∂_t S_t|` wide, which corners at a fixed level miss, so a cell where `N` turns over
 //!   (`N·e` changes sign between two corners) while its part square to `e` stays within
@@ -2154,13 +2154,13 @@ fn construct<'a>(
             },
         ]
     };
-    let (ends_u, ends_v) = (ends_on(&vs), ends_on(&us));
+    let (ends_u, ends_v) = (ends_on(vs), ends_on(us));
     let mut up = Vec::new();
     for (i, t) in us.iter_mut().enumerate() {
         let cross: Vec<(f64, f64, Vec3)> = (0..nv)
             .map(|j| {
-                let c = cross_at(&x, i, j)?;
-                Ok((param(&ubar, j)?, c.s, c.at))
+                let c = cross_at(x, i, j)?;
+                Ok((param(ubar, j)?, c.s, c.at))
             })
             .collect::<Step<_>>()?;
         let nodes = place_nodes(&cross, nv);
@@ -2170,8 +2170,8 @@ fn construct<'a>(
     for (j, t) in vs.iter_mut().enumerate() {
         let cross: Vec<(f64, f64, Vec3)> = (0..nu)
             .map(|i| {
-                let c = cross_at(&x, i, j)?;
-                Ok((param(&vbar, i)?, c.r, c.at))
+                let c = cross_at(x, i, j)?;
+                Ok((param(vbar, i)?, c.r, c.at))
             })
             .collect::<Step<_>>()?;
         let nodes = place_nodes(&cross, nu);
@@ -2181,21 +2181,21 @@ fn construct<'a>(
     // The operators across: Π_v over the u-curves and Π_u over the v-curves, each with the end
     // conditions of the curves it interpolates; and the plain ones (values at the crossings only)
     // the corrections are interpolated with. With conditions on the u-curves only, Π_u is plain.
-    let across_v = Across::new(&vbar, end_order)?;
+    let across_v = Across::new(vbar, end_order)?;
     let across_u = if nv >= 1 {
-        Some(Across::new(&ubar, end_order_v)?)
+        Some(Across::new(ubar, end_order_v)?)
     } else {
         None
     };
     let plain_u = if nv >= 1 {
-        Some(Across::new(&ubar, [0, 0])?)
+        Some(Across::new(ubar, [0, 0])?)
     } else {
         None
     };
     let plain_v = if end_order_v == [0, 0] {
         None
     } else {
-        Some(Across::new(&vbar, [0, 0])?)
+        Some(Across::new(vbar, [0, 0])?)
     };
     // A corner where conditioned curves of both directions meet needs one tangent plane for the
     // two faces (#23840). It is checked before the crossing curves are checked against each
@@ -2207,14 +2207,14 @@ fn construct<'a>(
             }
             let i = if eu == 0 { 0 } else { nu.saturating_sub(1) };
             let j = if ev == 0 { 0 } else { nv.saturating_sub(1) };
-            let fu = end_frame(&mut us, &up, i, param(&ubar, j)?)?;
-            let fv = end_frame(&mut vs, &vp, j, param(&vbar, i)?)?;
+            let fu = end_frame(us, &up, i, param(ubar, j)?)?;
+            let fv = end_frame(vs, &vp, j, param(vbar, i)?)?;
             // the angle between the two tangent planes, whichever way each normal points
             let sin = fu.n.cross(fv.n).length().clamp(0.0, 1.0);
             if sin > det::sin(TANGENT_TOL) {
                 return refuse(NetworkSurfaceRefusal::CreasedCorner {
-                    u: track(&mut us, i)?.id,
-                    v: track(&mut vs, j)?.id,
+                    u: track(us, i)?.id,
+                    v: track(vs, j)?.id,
                     degrees: det::asin(sin).to_degrees(),
                 });
             }
@@ -2224,12 +2224,12 @@ fn construct<'a>(
     // Cross-boundary conditions: for each conditioned end, the frame along it, the natural
     // derivatives, and the corrections that make them agree with the crossing curves.
     let ends = end_conditions(
-        &mut us,
+        us,
         &up,
-        &vbar,
-        &mut vs,
+        vbar,
+        vs,
         &vp,
-        &ubar,
+        ubar,
         end_order,
         size,
         plain_u.as_ref(),
@@ -2238,12 +2238,12 @@ fn construct<'a>(
         vec![None, None]
     } else {
         end_conditions(
-            &mut vs,
+            vs,
             &vp,
-            &ubar,
-            &mut us,
+            ubar,
+            us,
             &up,
-            &vbar,
+            vbar,
             end_order_v,
             size,
             plain_v.as_ref(),
@@ -2254,7 +2254,7 @@ fn construct<'a>(
     let mut cross_ders_v: Vec<[Vec3; 2]> = vec![[Vec3::ZERO; 2]; nu];
     for cond in ends_v.iter().flatten() {
         for (i, cd) in cross_ders_v.iter_mut().enumerate() {
-            let (d1, _) = cond.derivatives(&mut vs, &vp, plain_v.as_ref(), param(&vbar, i)?)?;
+            let (d1, _) = cond.derivatives(vs, &vp, plain_v.as_ref(), param(vbar, i)?)?;
             if let Some(slot) = cd.get_mut(cond.end) {
                 *slot = d1;
             }
@@ -2292,7 +2292,7 @@ fn construct<'a>(
     if let Some(au) = &plain_u {
         base_u.extend(au.knots());
     }
-    base_u.extend(joint_breaks(&us, &up));
+    base_u.extend(joint_breaks(us, &up));
     let base_u = sorted_breaks(base_u);
     let (u_space, u_ctrl) = {
         let us_cell = std::cell::RefCell::new(&mut us);
@@ -2378,7 +2378,7 @@ fn construct<'a>(
     let mut cross_ders: Vec<[[Vec3; 2]; 2]> = vec![[[Vec3::ZERO; 2]; 2]; nv];
     for cond in ends.iter().flatten() {
         for (j, cd) in cross_ders.iter_mut().enumerate() {
-            let (d1, d2) = cond.derivatives(&mut us, &up, plain_u.as_ref(), param(&ubar, j)?)?;
+            let (d1, d2) = cond.derivatives(us, &up, plain_u.as_ref(), param(ubar, j)?)?;
             if let Some(slot) = cd.get_mut(cond.end) {
                 *slot = [d1, d2];
             }
@@ -2415,7 +2415,7 @@ fn construct<'a>(
     if let Some(av) = &plain_v {
         base_v.extend(av.knots());
     }
-    base_v.extend(joint_breaks(&vs, &vp));
+    base_v.extend(joint_breaks(vs, &vp));
     let base_v = sorted_breaks(base_v);
     let (v_space, v_ctrl) = {
         let vs_cell = std::cell::RefCell::new(&mut vs);
@@ -2607,7 +2607,7 @@ fn construct<'a>(
     for (j, cd) in cross_ders.iter().enumerate() {
         cols.push(across_v.fit(|d| {
             match d {
-                Datum::Curve(i) => cross_at(&x, i, j).map(|c| c.at),
+                Datum::Curve(i) => cross_at(x, i, j).map(|c| c.at),
                 Datum::Der { end, order } => Ok(cd
                     .get(end)
                     .and_then(|e| e.get(order.wrapping_sub(1)))
@@ -2764,8 +2764,8 @@ fn construct<'a>(
             let steep = slope(&rho_u, cu.end, &u_space, at[0])?
                 .max(slope(&rho_v, cv.end, &v_space, at[1])?);
             corners.push(Corner {
-                u: track(&mut us, cu.curve)?.id,
-                v: track(&mut vs, cv.curve)?.id,
+                u: track(us, cu.curve)?.id,
+                v: track(vs, cv.curve)?.id,
                 at,
                 cell: if gt(steep, 0.0) {
                     tol_der / (CORNER_PEAK * steep)
