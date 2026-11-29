@@ -305,8 +305,9 @@ fn covers(shared: &[Region2], band: &kp::Region2, tol: f64) -> Result<Coverage> 
 /// A flat sheet `shared` (with `filled`, where it is filled over openings, `filled_over` mm² of
 /// them) ended on each of `circles`, on the side the flat wall lies: a plate a tube stands on (or
 /// a ring round a tube) reaches in to the circle from outside (`(shared ∪ disc(outer)) −
-/// disc(radius)`), the floor of a bore (a cup's bottom) out to it from inside (`(shared ∩
-/// disc(inner)) ∪ (disc(radius) − disc(inner))`: only the ring from the floor's rim at the bore
+/// disc(radius)`), the floor of a bore (a cup's bottom) out to it from inside (`(shared −
+/// (disc(outer) − disc(inner))) ∪ (disc(radius) − disc(inner))`: only the wall's foot is taken
+/// away, so the sheet's other parts are kept, and only the ring from the floor's rim at the bore
 /// out to the circle is added, so holes in the floor stay open). What the faces left open of the
 /// round wall's foot is the joint's, not an opening filled over. The regions are the kernel's
 /// ([`circle_joint_bands`](solidcore::surface::mid_joint::circle_joint_bands)), combined by exact
@@ -366,12 +367,15 @@ pub fn join_on_circles(
                 left = regions(&left, &bands.outer_disc, BooleanOp::Subtract)?;
             }
         } else if inside == Coverage::Whole {
-            let within = regions(&out, &bands.inner_disc, BooleanOp::Intersect)?;
+            // Only the wall's foot is taken away: the floor keeps what lies inside the bore, and
+            // the sheet's other parts (clear of the band outside the wall, so not this floor) are
+            // kept for the circles after.
+            let kept = regions(&out, &bands.foot, BooleanOp::Subtract)?;
             // The ring between the floor's rim (the bore) and the circle: the floor's own holes
             // are left as they are.
-            out = regions(&within, &bands.rim, BooleanOp::Union)?;
+            out = regions(&kept, &bands.rim, BooleanOp::Union)?;
             if !left.is_empty() {
-                left = regions(&left, &bands.inner_disc, BooleanOp::Intersect)?;
+                left = regions(&left, &bands.foot, BooleanOp::Subtract)?;
             }
         } else {
             continue;
@@ -537,6 +541,37 @@ mod tests {
         let a = area(&made.shared);
         assert!((a - 357.0 * PI).abs() < 1e-9, "{a}");
         assert_eq!(made.shared[0].holes.len(), 1, "{made:?}");
+    }
+
+    #[test]
+    fn joining_one_cups_floor_keeps_the_other_floor_and_joins_it_too() {
+        use std::f64::consts::PI;
+        // Two floors of radius 18, about (0, 0) and (100, 0), each in a wall of radii 18 and 20
+        // joined on 19. Joining the first must not drop the second: both are kept and both
+        // joined, each reaching out to 19: 2 x 361 pi.
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0));
+        let floor = |c: Vec2| Region2 {
+            outer: solidcore_record::Loop2::circle(c, 18.0),
+            holes: vec![],
+        };
+        let wall = |c: Vec2| JointCircle {
+            centre: c,
+            radius: 19.0,
+            inner: 18.0,
+            outer: 20.0,
+        };
+        let made =
+            join_on_circles(&[floor(a), floor(b)], &[], 0.0, &[wall(a), wall(b)], 1e-6).unwrap();
+        assert_eq!(
+            (made.joined.as_slice(), made.partial.as_slice()),
+            (&[0, 1][..], &[][..]),
+            "{made:?}"
+        );
+        assert_eq!(made.shared.len(), 2, "{made:?}");
+        for r in &made.shared {
+            let one = area(std::slice::from_ref(r));
+            assert!((one - 361.0 * PI).abs() < 1e-9, "{one}");
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Point2;
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use crate::nurbs::math::gamma;
+use crate::prism::profile::{Area, Loop2, Region2, Seg2};
 use crate::surface::face_pair::OutwardPlane;
 use crate::surface::mid_sheet::{in_frame, Frame};
 use std::f64::consts::TAU;
@@ -565,6 +566,9 @@ pub struct JointBands {
     /// The ring from the inner radius out to the joint's: what the floor's sheet gains (its own
     /// holes stay open).
     pub rim: Region2,
+    /// The ring from the inner radius to the outer (the wall's foot): what the floor of a bore
+    /// takes away from its sheet before it gains the rim, so the sheet's other parts are kept.
+    pub foot: Region2,
     /// The ring just outside the wall, as wide as the wall is thick: a plate reaches all the way
     /// round the wall when its sheet covers all of it.
     pub outside: Region2,
@@ -598,8 +602,8 @@ fn circle_loop(c: Point2, r: f64) -> Loop2 {
 }
 
 /// The regions circle joint `c` is made with: the discs of the wall's outer radius, of the
-/// joint's and of the wall's inner radius, the ring from the inner radius to the joint's, the
-/// ring a wall thickness wide just outside the wall and the band a wall thickness wide just inside
+/// joint's and of the wall's inner radius, the rings from the inner radius to the joint's and to
+/// the outer radius, the ring a wall thickness wide just outside the wall and the band a wall thickness wide just inside
 /// the bore. Circles are exact full arcs; holes run clockwise.
 ///
 /// # Errors
@@ -641,6 +645,7 @@ pub fn circle_joint_bands(c: &JointCircle) -> Result<JointBands> {
         joint_disc: disc(c.radius),
         inner_disc: disc(c.inner),
         rim: ring(c.inner, c.radius),
+        foot: ring(c.inner, c.outer),
         outside: ring(c.outer, beyond),
         inside: if c.inner > width {
             ring(c.inner - width, c.inner)
@@ -656,37 +661,80 @@ pub fn circle_joint_bands(c: &JointCircle) -> Result<JointBands> {
 /// # Errors
 /// [`SolidError::InvalidInput`] for a malformed segment.
 pub fn regions_area(regions: &[Region2]) -> Result<f64> {
-    let mut sum = 0.0;
+    Ok(regions_area_bounded(regions)?.value)
+}
+
+/// [`regions_area`] with a proved bound on its rounding: each loop's own bound, and the sum's,
+/// `gamma(k + 1)` times the sum of the loops' sizes for `k` loops (Higham §3.1).
+fn regions_area_bounded(regions: &[Region2]) -> Result<Area> {
+    let mut value = 0.0;
+    let mut bound = 0.0;
+    let mut size = 0.0;
+    let mut terms = 0;
     for r in regions {
-        sum += r.outer.signed_area()?.value.abs();
-        for h in &r.holes {
-            sum -= h.signed_area()?.value.abs();
+        for (i, lp) in r.loops().enumerate() {
+            let a = lp.signed_area()?;
+            let v = a.value.abs();
+            value += if i == 0 { v } else { -v };
+            bound += a.bound;
+            size += v;
+            terms += 1;
         }
     }
-    Ok(sum)
+    Ok(Area {
+        value,
+        bound: bound + gamma(terms + 1) * size,
+    })
+}
+
+/// A length a segment does not exceed: a line's and an arc's own (`|r · sweep|`), a Bézier's or
+/// a conic's control polygon (the curve lies in the polygon's convex hull, so is no longer).
+fn length_at_most(s: &Seg2) -> f64 {
+    match s {
+        Seg2::Line { a, b } => a.distance(*b),
+        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
+        Seg2::Cubic { p0, p1, p2, p3 } => p0.distance(*p1) + p1.distance(*p2) + p2.distance(*p3),
+        Seg2::Conic { a, apex, b, .. } => a.distance(*apex) + apex.distance(*b),
+        Seg2::Bezier { n, p } => {
+            let used = usize::from(*n) + 1;
+            p.iter()
+                .take(used)
+                .zip(p.iter().skip(1).take(used.saturating_sub(1)))
+                .map(|(x, y)| x.distance(*y))
+                .sum()
+        }
+    }
 }
 
 /// How much of `band` a sheet covers, from `touched`, what of the sheet lies in the band (the
 /// two intersected): [`Coverage::Clear`] for an area of at most `tol²` (`tol` a length),
-/// [`Coverage::Whole`] when it falls short of the band's area by at most a millionth of it, else
-/// [`Coverage::Part`].
+/// [`Coverage::Whole`] when it falls short of the band's area by at most `tol` times the band's
+/// perimeter (outer loop and holes) plus the two areas' proved rounding bounds, else
+/// [`Coverage::Part`]. The allowance is the most a sheet whose edges lie within `tol` of the
+/// band's edges can leave uncovered: a strip `tol` wide along every edge of the band.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a `tol` that is not finite or is negative, or a malformed
-/// segment.
+/// [`SolidError::InvalidInput`] for a `tol` that is not finite or is negative, a malformed
+/// segment, or a band whose allowance is not finite.
 pub fn band_coverage(touched: &[Region2], band: &Region2, tol: f64) -> Result<Coverage> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: COVER,
+        reason,
+    };
     if !tol.is_finite() || tol < 0.0 {
-        return Err(SolidError::InvalidInput {
-            operation: COVER,
-            reason: "the tolerance must be finite and not negative",
-        });
+        return Err(bad("the tolerance must be finite and not negative"));
     }
-    let touched = regions_area(touched)?;
-    if touched <= tol * tol {
+    let touched = regions_area_bounded(touched)?;
+    if touched.value <= tol * tol {
         return Ok(Coverage::Clear);
     }
-    let whole = regions_area(std::slice::from_ref(band))?;
-    Ok(if whole - touched <= whole * 1e-6 {
+    let whole = regions_area_bounded(std::slice::from_ref(band))?;
+    let perimeter: f64 = band.loops().flat_map(|l| &l.segs).map(length_at_most).sum();
+    let allowance = tol * perimeter + whole.bound + touched.bound;
+    if !allowance.is_finite() {
+        return Err(bad("the band's edge is too long to represent"));
+    }
+    Ok(if whole.value - touched.value <= allowance {
         Coverage::Whole
     } else {
         Coverage::Part
@@ -1365,6 +1413,8 @@ mod tests {
         assert!(close(area(&b.joint_disc), 81.0 * PI), "{b:?}");
         assert!(close(area(&b.inner_disc), 64.0 * PI), "{b:?}");
         assert!(close(area(&b.rim), 17.0 * PI), "{b:?}");
+        // The wall's foot, 8..10: 36 pi.
+        assert!(close(area(&b.foot), 36.0 * PI), "{b:?}");
         assert!(close(area(&b.outside), 44.0 * PI), "{b:?}");
         assert!(close(area(&b.inside), 28.0 * PI), "{b:?}");
         // Each a single full arc about the centre; holes clockwise.
@@ -1473,5 +1523,41 @@ mod tests {
             "{left}"
         );
         assert_eq!(area_left(std::slice::from_ref(&sliver), 1e-6).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_band_is_whole_only_within_tol_times_its_perimeter() {
+        // The ring 10..12 outside the tube's wall, perimeter 2 pi (10 + 12) = 44 pi, at tol 1e-6:
+        // the allowance is 44 pi 1e-6 (about 1.382e-4). Covered to 12 - d, the sheet misses
+        // pi (144 - (12 - d)²) = pi d (24 - d). d = 1.7e-6 misses about 1.282e-4, under it:
+        // whole. d = 2e-6 misses about 1.508e-4, 9 % over it: part. The old rule (a millionth of
+        // the band's 44 pi) allowed the same 1.382e-4 whatever tol was; at tol 1e-7 the
+        // allowance is a tenth of it and d = 2e-7 is part too.
+        let c = tube_circle();
+        let b = circle_joint_bands(&c).unwrap();
+        let short = |d: f64| Region2 {
+            outer: circle_loop(c.centre, 12.0 - d),
+            holes: vec![circle_loop(c.centre, 10.0).reversed()],
+        };
+        assert_eq!(
+            band_coverage(std::slice::from_ref(&b.outside), &b.outside, 1e-6).unwrap(),
+            Coverage::Whole
+        );
+        assert_eq!(
+            band_coverage(&[short(1.7e-6)], &b.outside, 1e-6).unwrap(),
+            Coverage::Whole
+        );
+        assert_eq!(
+            band_coverage(&[short(2e-6)], &b.outside, 1e-6).unwrap(),
+            Coverage::Part
+        );
+        assert_eq!(
+            band_coverage(&[short(1.7e-7)], &b.outside, 1e-7).unwrap(),
+            Coverage::Whole
+        );
+        assert_eq!(
+            band_coverage(&[short(2e-7)], &b.outside, 1e-7).unwrap(),
+            Coverage::Part
+        );
     }
 }

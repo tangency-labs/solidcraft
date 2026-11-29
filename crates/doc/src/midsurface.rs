@@ -1590,6 +1590,20 @@ pub fn sheets(body: &Body, pairs: &[Pair]) -> Result<Vec<Sheet>> {
     sheets_with(body, pairs, &Build::default())
 }
 
+/// A round sheet's ends `ends` in the groups one extension each carries: a distance and the
+/// points on the edges it moves. The edges of one end (and of both ends, when as far) go
+/// together, but only when their distances agree within `tol`, the joint tolerance, so each end
+/// reaches its own plane to within it (ends 2 and 2.001 mm short of theirs are carried apart).
+fn carried_together(mut ends: Vec<RoundEnd>, tol: f64) -> Vec<(f64, Vec<[f64; 3]>)> {
+    let mut groups = Vec::new();
+    while let Some(first) = ends.first().copied() {
+        let (now, rest): (Vec<RoundEnd>, Vec<RoundEnd>) = ends.into_iter().partition(|x| (x.distance - first.distance).abs() <= tol);
+        ends = rest;
+        groups.push((first.distance, now.iter().map(|x| x.at).collect()));
+    }
+    groups
+}
+
 /// The widest a hole is: the largest distance between two points of its outline, whatever way
 /// it is turned (a slot at 45 degrees is as long as the same slot along an axis). Straight edges
 /// are exact; arcs are read at a ten-thousandth of the hole's size.
@@ -1662,19 +1676,16 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
                 .map_err(|e| bad(format!("the round wall of faces {:?}: {e}", p.faces)))?;
             let mut notes = Vec::new();
             // Its ends at flat walls square to its axis, carried along the axis (the cylinder
-            // continued, exactly) to their halfway planes: one extension per distance, the edges
-            // of one end (and of both ends, when as far) together.
-            let mut mine: Vec<RoundEnd> = ends.iter().filter(|x| x.round == i && !partial.contains(&(x.flat, i))).copied().collect();
-            while let Some(first) = mine.first().copied() {
-                let (now, rest): (Vec<RoundEnd>, Vec<RoundEnd>) = mine.into_iter().partition(|x| (x.distance - first.distance).abs() <= matching);
-                mine = rest;
-                let at: Vec<Vec3> = now.iter().map(|x| vec3(x.at)).collect();
-                let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(first.distance), neighbours: true, angle: 0.0 };
+            // continued, exactly) to their halfway planes: one extension per distance
+            // ([`carried_together`]).
+            let mine: Vec<RoundEnd> = ends.iter().filter(|x| x.round == i && !partial.contains(&(x.flat, i))).copied().collect();
+            for (distance, at) in carried_together(mine, tol) {
+                let at: Vec<Vec3> = at.into_iter().map(vec3).collect();
+                let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 };
                 match extend_surface(&made, &at, &opts) {
                     Ok(longer) => made = longer,
                     Err(e) => notes.push(format!(
-                        "a joint with a flat wall was not made: the end could not be carried {:.3} mm along the axis to the flat wall's halfway plane ({e})",
-                        first.distance
+                        "a joint with a flat wall was not made: the end could not be carried {distance:.3} mm along the axis to the flat wall's halfway plane ({e})"
                     )),
                 }
             }
@@ -3319,6 +3330,27 @@ mod tests {
         // Sewn into one body, the same area.
         let m = solidcraft_kernel::measure(&surface_body(&s).unwrap()).unwrap();
         assert!((m.area - expected).abs() < expected * 1e-4, "{m:?}");
+    }
+
+    #[test]
+    fn round_ends_needing_different_travels_are_carried_each_its_own_distance() {
+        // A tube between plates 4 and 4.002 thick: its sheet's ends travel 2 and 2.001 to the
+        // plates' halfway planes. In a body about 94 across the joint tolerance is about 1e-4;
+        // the old grouping slack (100 times it, about 1e-2) took both ends together and carried
+        // both 2, so the second stopped 0.001 short. Now two extensions, each its own distance.
+        // Two edges of one end (the same 2, to rounding) are still carried together.
+        let tol = 94.0 * 1e-6;
+        let end = |flat: usize, z: f64, distance: f64| RoundEnd { round: 2, flat, at: [9.0, 0.0, z], distance };
+        let ends = vec![end(0, 4.0, 2.0), end(1, 36.0, 2.001), end(0, 4.0, 2.0 + 1e-12)];
+        let groups = carried_together(ends, tol);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].0, 2.0, "{groups:?}");
+        assert_eq!(groups[0].1.len(), 2, "{groups:?}");
+        assert_eq!(groups[1], (2.001, vec![[9.0, 0.0, 36.0]]), "{groups:?}");
+        // Ends as far as each other (within tol) go in one extension.
+        let both = carried_together(vec![end(0, 4.0, 2.0), end(1, 36.0, 2.0 + tol * 0.5)], tol);
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(carried_together(Vec::new(), tol).is_empty());
     }
 
     #[test]
