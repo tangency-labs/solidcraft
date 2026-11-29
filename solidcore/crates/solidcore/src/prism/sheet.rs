@@ -96,7 +96,8 @@ fn refused(reason: &'static str) -> SolidError {
 /// within ten times `tol` of each other: pieces of material touching at a corner, an outline
 /// passing a point twice), as the kernel's face builder takes no point where more than two
 /// curves meet. Pieces running counter-clockwise are material, the others holes (turned to run
-/// counter-clockwise).
+/// counter-clockwise). A piece the split leaves lying within ten times `tol` of its start (a
+/// segment shorter than that, cut off at both its ends) is neither, and is left out.
 ///
 /// # Errors
 ///
@@ -174,7 +175,21 @@ pub fn region_loops_with_data<T: Clone>(
             .zip(lp.data)
             .map(|(s, data)| (s.start(), s, data))
             .collect();
-        for (piece, data) in simple_loops_with_data(keyed, |a, b| a.distance(*b) < near) {
+        let pieces = simple_loops_with_data(keyed, |a, b| a.distance(*b) < near);
+        let split = pieces.len() > 1;
+        for (piece, data) in pieces {
+            // A segment shorter than `near` starts within `near` of the next one, so the split
+            // cuts it off as a piece of its own, lying within `near` of where it starts: an edge
+            // finer than the tolerance (SolidCraft #19690), no material and no hole. The rest of
+            // the loop closes across it, as across any split.
+            if split
+                && piece
+                    .segs
+                    .first()
+                    .is_some_and(|s| piece.lies_within(s.start(), near))
+            {
+                continue;
+            }
             match piece.signed_area()?.sign() {
                 Some(true) => out.material.push(LoopWithData {
                     boundary: piece,

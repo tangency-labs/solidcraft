@@ -1430,6 +1430,66 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
     acc
 }
 
+/// The outline of a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom
+/// edge, and a cubic `d` long (bulging `d / 10` into the plate) between the notch's end and a
+/// vertex of the bottom edge: the shape of a notch whose wall passes `d` from the seam of a
+/// spline outline (SolidCraft #19690). Its area is 200 - 2 pi, less the bulge's `d^2 / 20`.
+fn notch_beside_a_vertex(d: f64) -> Region2 {
+    let line = |a: Point2, b: Point2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(p(1.0, 1.0), p(8.0, 1.0)),
+                Seg2::Arc {
+                    center: p(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: p(x, y),
+                    p1: p(x + d / 3.0, y + d / 10.0),
+                    p2: p(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: p(x + d, y),
+                },
+                line(p(x + d, y), p(21.0, 1.0)),
+                line(p(21.0, 1.0), p(21.0, 11.0)),
+                line(p(21.0, 11.0), p(1.0, 11.0)),
+                line(p(1.0, 11.0), p(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    }
+}
+
+/// #19690: a segment shorter than ten times the tolerance starts that near the next one, so the
+/// outline is split there and the segment cut off alone. It lies within ten times the tolerance
+/// of its start, so it is no material and no hole: the outline reads as one loop without it, of
+/// the outline's area. Before, the piece's area (it and the chord back, nothing) decided no
+/// turning and the read failed.
+#[test]
+fn a_segment_shorter_than_the_loop_tolerance_is_left_out_of_the_split() {
+    let d = 1.762_07e-5;
+    let region = notch_beside_a_vertex(d);
+    let exact = 200.0 - 2.0 * PI;
+    // the body's tolerance in #19690, 7.888224e-5: ten times it is 45 times `d`
+    let lp = region_loops(&region, 7.888_224e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    // the six other segments, the notch's arc ending `d` short of where the next line starts
+    let segs = &lp.material[0].segs;
+    assert!(segs.len() == 6 && segs.iter().all(|s| !matches!(s, Seg2::Cubic { .. })), "{lp:?}");
+    assert!(segs.iter().any(|s| s.start() == p(12.0 + d, 1.0)), "{lp:?}");
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - exact).abs() <= 1e-9, "{area:?} vs {exact}");
+    // at a tolerance under a tenth of `d` the loop is not split and keeps the cubic
+    let lp = region_loops(&region, 1e-7).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    assert_eq!(lp.material[0].segs.len(), 7);
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - (exact - d * d / 20.0)).abs() <= 1e-9, "{area:?} vs {exact}");
+}
+
 /// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
 /// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
 /// meet at their shared vertex.

@@ -976,6 +976,22 @@ impl Loop2 {
                 .all(|(a, b)| a.end().distance(b.start()) <= tol)
     }
 
+    /// Whether every point of the loop lies closer than `r` to `p`: every control point of its
+    /// segments' Bézier spans does, and each span, of positive weights, lies in the convex hull
+    /// of its control points (Piegl & Tiller §4.2), so within the disc about `p` too (the
+    /// straight joins between spans join points of it). `false` for a malformed segment.
+    #[must_use]
+    pub fn lies_within(&self, p: Point2, r: f64) -> bool {
+        self.segs.iter().all(|s| {
+            s.spans().is_some_and(|spans| {
+                spans
+                    .iter()
+                    .flatten()
+                    .all(|&q| q[2] > 0.0 && point_of(q).distance(p) < r)
+            })
+        })
+    }
+
     /// Whether the loop holds `p` by the even–odd rule, decided exactly with the half-open
     /// crossing rule: a point is above the ray from `p` along +x when its `y > p.y`, and below
     /// it otherwise, so a stretch of the loop lying along the ray's line counts as below it and
