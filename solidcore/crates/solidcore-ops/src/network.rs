@@ -9,9 +9,10 @@ pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, Network
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::math::Vec3;
-use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
 use solidcore::nurbs::network::{self as net, sources};
+use solidcore::surface::face_surface::spline_record;
+use solidcore_convert::record_surface;
 use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
 use crate::session::run;
@@ -221,22 +222,6 @@ fn net_curve<'k>(
     Ok(Ok(net::NetworkCurve { curve, condition }))
 }
 
-/// The record's spline of a non-rational kernel surface.
-fn record_spline(s: &BSplineSurface) -> Out<Surface> {
-    let Some(n) = s.gw_nurb() else {
-        return Err(Error::Exception);
-    };
-    let points = n
-        .rows()
-        .map(|row| row.iter().map(|c| [c.x, c.y, c.z]).collect())
-        .collect();
-    Ok(Surface::Spline {
-        u_knots: n.u_knots().to_vec(),
-        v_knots: n.v_knots().to_vec(),
-        points,
-    })
-}
-
 /// The surface Boundary Surface builds through the curves `u` and the cross curves `v` (possibly
 /// none): the kernel's curve-network surface (`solidcore::nurbs::network`), curves crossing
 /// within `cross` and fitted within `fit` (mm). Ops converts the curves and faces and passes on
@@ -263,7 +248,9 @@ pub fn boundary_surface(
         }
         let [nu, nv] = nets;
         match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
-            Ok(s) => Ok(record_spline(&s)),
+            Ok(s) => {
+                Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
+            }
             Err(r) => Ok(Err(Error::Boundary(r))),
         }
     })?
