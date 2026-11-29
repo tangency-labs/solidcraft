@@ -5647,12 +5647,15 @@ fn a_lost_assistant_send_is_not_sent_twice() {
                         stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
                         let mut line = String::new();
-                        if BufReader::new(stream).read_line(&mut line).is_ok_and(|n| n > 0)
+                        let mut reader = BufReader::new(stream);
+                        if reader.read_line(&mut line).is_ok_and(|n| n > 0)
                             && let Ok(req) = serde_json::from_str::<Value>(&line)
                         {
                             seen.lock().unwrap().push(req["method"].as_str().unwrap_or_default().to_string());
                         }
-                        // The stream is dropped without a reply: the answer is lost.
+                        // Closed without a reply only once the request is counted: the client
+                        // sees the lost answer after `seen` has it, so its count is never behind.
+                        drop(reader);
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
