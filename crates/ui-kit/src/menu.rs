@@ -956,7 +956,7 @@ mod tests {
         let detail = ItemDetail { lines: vec!["First line".into(), "Second line".into()], badge: Some("Current".into()), ramp: None };
         let items = [Item::action("big", "Large", "").key("current").detail(detail), Item::action("small", "Small", "")];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            Menu::items(ui, egui::Id::new("large-row-test"), &items, false);
+            Menu::items(ui, egui::Id::unique("large-row-test"), &items, false);
         });
         output.textures_delta.clear();
         let texts: Vec<_> = output
