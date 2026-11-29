@@ -2012,8 +2012,8 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
     mark("run_native");
-    // eframe runs the window unless our own runner is asked for (`own_runner::ENV`).
-    let own_runner = own_runner::chosen();
+    // Our own runner runs the window, unless eframe is asked for or safe mode is on (`own_runner::chosen`).
+    let own_runner = own_runner::chosen(safe);
     #[cfg(all(unix, not(target_os = "macos")))]
     let own_x11 = x11;
     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -2553,6 +2553,15 @@ fn no_window(
             .env(startup::FALLBACK_NOTE_ENV, note)
             .env(startup::RENDERER_ENV, "cpu")
             .env_remove(startup::RETRY_BACKEND_ENV);
+        // The software try also runs eframe's window runner, unless one was asked for: a start
+        // without a safe graphics record (`--control`, no settings folder) gets no safe graphics
+        // mode to bring eframe's back (`own_runner::chosen`).
+        // Only `own` or `eframe` is a choice; anything else is no choice and gets eframe's too.
+        let named = solidcraft_engine::geom::env::var(own_runner::ENV)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("own") || v.trim().eq_ignore_ascii_case("eframe"));
+        if !named {
+            command.env(format!("{}{}", solidcraft_engine::geom::env::PREFIX, own_runner::ENV), "eframe");
+        }
         match command.status() {
             Ok(status) if status.success() => return Ok(()),
             // The final try showed its own message.
