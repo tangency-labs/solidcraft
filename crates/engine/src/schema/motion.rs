@@ -491,6 +491,44 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
+    /// The study's length in seconds (above 0), with `sample_rate_hz`: the timeline then has
+    /// `round(duration_s * sample_rate_hz)` steps (1 to 100 000), step `k` being at `k / sample_rate_hz`
+    /// seconds. Not with `steps`, unless `steps` is that number. Left out, the study keeps the
+    /// length it has.
+    #[serde(default, deserialize_with = "study_duration")]
+    #[schemars(schema_with = "above_zero_schema")]
+    pub duration_s: Option<f64>,
+    /// Steps per second (above 0). Needed by keys given in time (`time_s`) and by `duration_s`; a
+    /// key's step is its time times this rate. Given a new rate on a study that has one, its keys
+    /// (unless replaced in the same call) stay at the same seconds. With `file`, the rate the
+    /// trajectory is resampled to.
+    #[serde(default, deserialize_with = "study_rate")]
+    #[schemars(schema_with = "above_zero_schema")]
+    pub sample_rate_hz: Option<f64>,
+    /// A trajectory file (CSV with a header row, or JSON) to make the study's keys from, replacing
+    /// them: one key per mapped column, at the times of the file's time column. Not with `keys`,
+    /// `steps` or `duration_s`. The file is read inside the folders an agent may use, and asks the
+    /// agent chat first.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// With `file`: `csv` or `json`. Default: from the file's extension.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// With `file`: which column drives which joint, `{"<column>": "<joint name or id>"}` (at least
+    /// one; the joint's first value).
+    #[serde(default)]
+    #[schemars(schema_with = "columns_schema")]
+    pub columns: Option<std::collections::BTreeMap<String, Value>>,
+    /// With `file`: the column holding the time in seconds. Default: `time`.
+    #[serde(default)]
+    pub time_column: Option<String>,
+    /// With `file`: each mapped column's unit, `deg` or `rad` for an angle, `mm` or `m` for a
+    /// distance. Default: degrees and mm.
+    #[serde(default)]
+    pub units: Option<std::collections::BTreeMap<String, String>>,
+    /// With `file`: subtract each column's first value (a calibration offset). Default: false.
+    #[serde(default)]
+    pub zero_offset: Option<bool>,
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its
@@ -539,6 +577,67 @@ fn study_steps<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
         .ok_or_else(|| D::Error::custom(whole("`steps` must be 1…100000")))
 }
 
+/// `duration_s` or `sample_rate_hz`: a number above 0 and below 1e9, with the handler's message for
+/// anything else, `null` included.
+fn above_zero<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<f64>, D::Error> {
+    Value::deserialize(d)?
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0 && *n < 1e9)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(whole(format!("`{key}` must be a number above 0"))))
+}
+
+fn study_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    above_zero(d, "duration_s")
+}
+
+fn study_rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    above_zero(d, "sample_rate_hz")
+}
+
+fn above_zero_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9})
+}
+
+/// `columns`: each file column to a joint, by name (text) or id (a number).
+fn columns_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "object", "minProperties": 1, "additionalProperties": {"type": ["number", "string"]}})
+}
+
+/// Where a key's point is on the timeline: a step, or a time in seconds (`motion.study` turns it
+/// into a step with the study's `sample_rate_hz`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PointAt {
+    Step(f64),
+    Time(f64),
+}
+
+/// A key's point: `[step, value]`, or `{"step": s, "value": v}`, or `{"time_s": t, "value": v}`.
+/// Its place, and its value as given (read further by the caller). The messages are the handler's.
+pub(crate) fn study_point(point: &Value) -> Result<(PointAt, &Value), String> {
+    let number = |x: Option<&Value>| x.and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < MAX_POINT_MAGNITUDE);
+    let Value::Object(fields) = point else {
+        let step = number(point.get(0));
+        return match point.get(1).filter(|_| step.is_some()) {
+            Some(value) => Ok((PointAt::Step(step.unwrap_or_default()), value)),
+            None => Err("points are [step, value]".into()),
+        };
+    };
+    const SHAPE: &str = "a point is [step, value], {\"step\": step, \"value\": value} or {\"time_s\": seconds, \"value\": value}";
+    if fields.keys().any(|k| !matches!(k.as_str(), "step" | "time_s" | "value")) {
+        return Err(SHAPE.into());
+    }
+    let value = fields.get("value").ok_or_else(|| String::from(SHAPE))?;
+    match (fields.get("step"), fields.get("time_s")) {
+        (Some(step), None) => number(Some(step)).map(|x| (PointAt::Step(x), value)).ok_or_else(|| "a point's `step` must be a number".into()),
+        (None, Some(time)) => match number(Some(time)) {
+            Some(t) if t >= 0.0 => Ok((PointAt::Time(t), value)),
+            _ => Err("a point's `time_s` must be a number of 0 or more (seconds)".into()),
+        },
+        _ => Err(SHAPE.into()),
+    }
+}
+
 /// Why the handler refuses `key`'s shape before looking at the design: its joint, value index,
 /// points and values, with the handler's messages.
 fn study_key_problem(key: &Value) -> Option<String> {
@@ -556,9 +655,9 @@ fn study_key_problem(key: &Value) -> Option<String> {
         return Some("a key needs 1…10000 points".into());
     }
     for point in points {
-        let step = point.get(0).and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < MAX_POINT_MAGNITUDE);
-        let Some(value) = point.get(1).filter(|_| step.is_some()) else {
-            return Some("points are [step, value]".into());
+        let value = match study_point(point) {
+            Ok((_, value)) => value,
+            Err(problem) => return Some(problem),
         };
         let readable = match value {
             Value::Number(n) => n.as_f64().is_some_and(|x| x.is_finite() && x.abs() < MAX_POINT_MAGNITUDE),
@@ -607,11 +706,27 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
                     "minItems": 1,
                     "maxItems": MAX_KEY_POINTS,
                     "items": {
-                        "type": "array",
-                        "minItems": 2,
-                        "prefixItems": [
-                            number.clone(),
-                            {"anyOf": [number, {"type": "string"}]}
+                        "anyOf": [
+                            {
+                                "type": "array",
+                                "minItems": 2,
+                                "prefixItems": [
+                                    number.clone(),
+                                    {"anyOf": [number.clone(), {"type": "string"}]}
+                                ]
+                            },
+                            {
+                                "description": "A point in time: `time_s` (seconds, 0 or more; needs the study's `sample_rate_hz`) or `step`, and `value`. A study's points are all by step or all by time.",
+                                "type": "object",
+                                "required": ["value"],
+                                "oneOf": [{"required": ["step"]}, {"required": ["time_s"]}],
+                                "properties": {
+                                    "step": number,
+                                    "time_s": {"type": "number", "minimum": 0, "exclusiveMaximum": MAX_POINT_MAGNITUDE},
+                                    "value": {"anyOf": [number, {"type": "string"}]}
+                                },
+                                "additionalProperties": false
+                            }
                         ]
                     }
                 }
@@ -629,6 +744,12 @@ pub struct MotionStudySaved {
     pub steps: u32,
     /// How many keys it has.
     pub keys: usize,
+    /// The study's length in seconds, when it was given in time. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Steps per second, when the study was given in time. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -655,6 +776,12 @@ pub struct MotionStudyInfo {
     pub name: String,
     pub steps: u32,
     pub keys: Vec<MotionStudyKeyInfo>,
+    /// The study's length in seconds, when it was given in time. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Steps per second, when the study was given in time. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<f64>,
     /// Expressions in this study that could not currently be evaluated. Left out when every
     /// expression evaluates cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

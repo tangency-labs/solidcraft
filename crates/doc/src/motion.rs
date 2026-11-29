@@ -164,6 +164,16 @@ pub struct MotionStudy {
     pub name: String,
     pub steps: u32,
     pub keys: Vec<StudyKey>,
+    /// The study's length in seconds, when it was given in time (`sample_rate_hz` is then set
+    /// too): `steps` is `round(duration_s * sample_rate_hz)`, or, for a study made from a trajectory
+    /// file (an import), that product rounded up so the last sample is never past `steps`. Saved
+    /// only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Steps per second, when the study's keys were given in time: step `k` is at `k / sample_rate_hz`
+    /// seconds, and a key's step is its time times this rate. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<f64>,
 }
 
 /// An exploded view: occurrences moved apart (shown only; the design keeps its placements).

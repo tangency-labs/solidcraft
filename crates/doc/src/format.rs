@@ -775,6 +775,9 @@ pub(crate) fn decode(
         }
     }
     for study in &d.assembly.studies {
+        if [study.duration_s, study.sample_rate_hz].into_iter().flatten().any(|x| !x.is_finite() || x <= 0.0 || x > MAX_REAL) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid duration or sample rate", study.name)));
+        }
         for key in &study.keys {
             if key.exprs.len() > key.points.len() {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));

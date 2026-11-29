@@ -746,4 +746,17 @@ mod tests {
         assert!(matches!(request("ui.screenshot", &elsewhere, 0), Verdict::Ask(_)));
         assert_eq!(request("ui.render", &json!({"width": 400}), 0), Verdict::Run { change: false });
     }
+
+    /// A motion study made from a trajectory file reads that file, so the agent chat asks first and
+    /// names it; the same study made from keys runs as a change (#24217).
+    #[test]
+    fn a_motion_study_read_from_a_file_asks_first() {
+        let from_file = json!({"file": "C:/runs/arm.csv", "columns": {"a": "Hinge"}});
+        assert!(matches!(exec("motion.study", from_file), Verdict::Ask(a) if a.contains("motion.study") && a.contains("arm.csv")));
+        // A bare name asks too: `file` is a file by its name alone.
+        assert!(matches!(exec("motion.study", json!({"file": "arm", "columns": {"a": "Hinge"}})), Verdict::Ask(_)));
+        let batch = json!({"commands": [{"command": "motion.study", "params": {"file": "arm.json", "columns": {"a": "Hinge"}}}]});
+        assert!(matches!(request("engine.batch", &batch, 0), Verdict::Ask(a) if a.contains("arm.json")));
+        assert_eq!(exec("motion.study", json!({"steps": 10, "keys": []})), Verdict::Run { change: true });
+    }
 }

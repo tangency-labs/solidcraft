@@ -334,7 +334,7 @@ pub struct MotionPlot {
     pub samples: usize,
     /// The study step of each sample.
     pub step: Vec<f64>,
-    /// With a `duration` only: the time of each sample, in seconds.
+    /// With a `duration`, or a study that has a `sample_rate_hz`, only: the time of each sample, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Vec<f64>>,
     pub joints: Vec<PlotSeries>,

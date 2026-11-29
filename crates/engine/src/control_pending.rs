@@ -194,4 +194,13 @@ mod tests {
         }
         assert_eq!(describe("assistant.send", &json!({"prompt": "secret words"})), "`assistant.send`");
     }
+
+    /// A motion study made from a trajectory file only reads the file: a timed-out one changes the
+    /// design, it never writes a file (#24217).
+    #[test]
+    fn a_motion_study_from_a_trajectory_file_changes_the_design() {
+        let p = json!({"command": "motion.study", "params": {"file": "run.csv", "columns": {"a": "Hinge"}}});
+        assert_eq!(effect("engine.execute", &p), Effect::Changes);
+        assert!(!reads_only("engine.execute", &p));
+    }
 }

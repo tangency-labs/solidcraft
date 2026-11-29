@@ -22,7 +22,8 @@ use crate::{EngineError, Result, Session};
 
 pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every joint that moves); occurrence? and point? (a point \
      of a part to follow, as motion.trace takes them); samples? (3…1000, default the study's steps + 1); duration?: seconds the \
-     whole study takes, 0.001 or more (velocities and accelerations then per second, else per step) → step: [the study step of each sample], \
+     whole study takes, 0.001 or more (velocities and accelerations then per second, else per step; a study with a \
+     sample_rate_hz plots per second by that rate when no duration is given) → step: [the study step of each sample], \
      time?: [s], joints: [{joint, name, index, dof, unit, value, velocity, acceleration, velocity_unit, acceleration_unit}] \
      (degrees for angles, mm for distances; angles unwrapped), point?: {occurrence, position: [[x,y,z]…], velocity, \
      acceleration (vectors), speed, acceleration_norm, unit, velocity_unit, acceleration_unit}, samples (taken), stopped_at, \
@@ -217,10 +218,10 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(true)
     })?;
-    // Sample spacing in steps, or in seconds when the study has a duration.
-    let seconds_per_step = duration.map(|d| d / f64::from(m.steps));
+    // Sample spacing in steps, or in seconds when the plot is given a duration, or the study a rate.
+    let seconds_per_step = duration.map(|d| d / f64::from(m.steps)).or(m.sample_rate_hz.map(|rate| 1.0 / rate));
     let h = f64::from(m.steps) / (n - 1) as f64 * seconds_per_step.unwrap_or(1.0);
-    let per = if duration.is_some() { "s" } else { "step" };
+    let per = if seconds_per_step.is_some() { "s" } else { "step" };
     let step: Vec<f64> = (0..taken).map(|k| step_of(&m, k, n)).collect();
     let time = seconds_per_step.map(|sps| step.iter().map(|st| st * sps).collect());
     let joints_out: Vec<PlotSeries> = series

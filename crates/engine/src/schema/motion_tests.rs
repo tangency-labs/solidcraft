@@ -20,7 +20,10 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ContactNoParams>(), &[]);
     assert_keys(input_schema_for::<ContactCreateParams>(), &["name", "occurrences"]);
     assert_keys(input_schema_for::<ContactEditParams>(), &["delete", "name", "occurrences", "set", "suppressed"]);
-    assert_keys(input_schema_for::<MotionStudyParams>(), &["keys", "name", "steps", "study"]);
+    assert_keys(
+        input_schema_for::<MotionStudyParams>(),
+        &["columns", "duration_s", "file", "format", "keys", "name", "sample_rate_hz", "steps", "study", "time_column", "units", "zero_offset"],
+    );
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
     assert_keys(input_schema_for::<MotionStudyDeleteParams>(), &["study"]);
     assert_keys(input_schema_for::<ExplodeCreateParams>(), &["moves", "name", "scale"]);
@@ -48,6 +51,23 @@ fn strict_keeps_todays_errors() {
         ("contact.edit", json!({"set": true})),
         ("contact.edit", json!({"set": null})),
         ("contact.edit", json!({"set": "Nope", "delete": true})),
+    ]);
+}
+
+/// #24217: the time parameters of `motion.study` fail in strict mode as they do with the check off.
+#[test]
+fn strict_keeps_todays_errors_for_a_studys_time() {
+    assert_strict_keeps_todays_errors(&[
+        ("motion.study", json!({"sample_rate_hz": 0})),
+        ("motion.study", json!({"sample_rate_hz": -4})),
+        ("motion.study", json!({"sample_rate_hz": null})),
+        ("motion.study", json!({"sample_rate_hz": "fast"})),
+        ("motion.study", json!({"duration_s": 0})),
+        ("motion.study", json!({"duration_s": null})),
+        ("motion.study", json!({"duration_s": "long"})),
+        ("motion.study", json!({"duration_s": 1})),
+        ("motion.study", json!({"duration_s": 1, "sample_rate_hz": 10, "steps": 11})),
+        ("motion.study", json!({"file": "x.csv", "columns": {"a": "Hinge"}, "keys": []})),
     ]);
 }
 
