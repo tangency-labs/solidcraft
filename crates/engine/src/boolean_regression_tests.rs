@@ -2855,6 +2855,57 @@ fn crossed_hollow_twisted_vanes_join() {
     assert!(v > a && v < a + b, "{v} vs {a} + {b}");
 }
 
+/// #19957: a 2 mm thickened ruled loft between a 100 mm line along x at z = 0 and one along y at
+/// z = 100, joined with and intersected with its copy turned about the z axis by 60° and by
+/// 89.9°. Each end face of a strip is a saddle, z = -xy/100 for the strip at the bottom, and
+/// the turned copy's is that saddle turned: the two cross along two lines through the origin,
+/// where they touch with the normal z, a branch point (and so at the top). The intersector
+/// traced each line through it and split it where the normals turn parallel along that line,
+/// so the two lines' pieces ended 6e-6 to 4.5e-5 apart, more than the tolerance; the loop was
+/// left open and both operations were refused. Expected values: each strip is the offset of
+/// the saddle x = (1 - t) w, y = t w, z = 100 t by ±1 mm along its normal, 17215.0799 mm³ by
+/// numerical integration (the kernel's 17215.0775); the common part, integrated in the first
+/// strip's coordinates (adaptive Gauss-Kronrod, estimated error below 2e-7 mm³), is
+/// 461.9442 mm³ at 60° (the rhombus 2 mm by 2 mm at 60° times 100 mm, 400 / sin 60°, less
+/// the ends) and 400.0149 mm³ at 89.9°.
+#[test]
+fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
+    for (angle, common) in [("-60 deg", 461.9442), ("-89.9 deg", 400.0149)] {
+        let strips = |s: &mut Session| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Low"})),
+                ("sketch.line", json!({"points": [[50, 0], [-50, 0]]})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "High"})),
+                ("sketch.line", json!({"points": [[0, 50], [0, -50]]})),
+                ("sketch.finish", json!({})),
+                ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
+                ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "body_name": "Strip"})),
+                ("solid.move", json!({"bodies": ["Strip"], "angle": angle, "origin": [0, 0, 50], "copy": true})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{angle} {command}: {e}"));
+            }
+        };
+        let combined = |operation: &str| {
+            let mut s = Session::default();
+            strips(&mut s);
+            let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
+            assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{angle}: {a} vs {b}");
+            s.execute("solid.combine", &json!({"target": "Strip", "tools": ["Strip (2)"], "operation": operation}))
+                .unwrap_or_else(|e| panic!("{angle} {operation}: {e}"));
+            let state = s.model.state();
+            let body = state.body("Strip").unwrap();
+            assert!(body.body.validity().is_empty(), "{angle} {operation}: {:?}", body.body.validity());
+            assert!(state.body("Strip (2)").is_none(), "{angle} {operation}");
+            (a + b, volume(&s, "Strip"))
+        };
+        let (both, got) = combined("intersect");
+        assert!((got - common).abs() < 1e-5 * common, "{angle}: {got} vs {common}");
+        let (_, joined) = combined("join");
+        assert!((joined + got - both).abs() < 1e-6 * both, "{angle}: {joined} + {got} vs {both}");
+    }
+}
+
 /// A cube with a 20 mm bore through its middle, cut by a Two Sides revolve, 90° each way, of
 /// the bore's own circle about the cube's bottom edge 40 mm away. The torus meets the bore
 /// tangentially along that circle, and the boolean refuses it ("no radial sector of the edge
