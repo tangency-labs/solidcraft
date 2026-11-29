@@ -42,7 +42,7 @@ use crate::blend::fillet_solver::p1::{
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
-use crate::blend::edge_support::{edge_support, EdgeSupport};
+use crate::blend::edge_support::{edge_support, EdgeSupport, FanParameter};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -507,12 +507,16 @@ impl FilletSession<'_> {
                     SM_ERR,
                 )
             })?;
-            onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(|| {
-                defect(
-                    "a round rolled onto an edge has no support: its trial built one",
-                    SM_ERR,
-                )
-            })?
+            let (surface, _, rolled) =
+                onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(
+                    || {
+                        defect(
+                            "a round rolled onto an edge has no support: its trial built one",
+                            SM_ERR,
+                        )
+                    },
+                )?;
+            (surface, rolled)
         } else {
             let face_surface =
                 crate::topology::face::p2::surface(self.objects.target, rollover.face)?
@@ -1019,7 +1023,7 @@ fn onto_edge_roll(
     inputs: &Inputs,
     rail: usize,
     rollover: Rollover,
-) -> Result<Option<(Surface, Rollover)>> {
+) -> Result<Option<(Surface, FanParameter, Rollover)>> {
     let Some(support) = edge_pipe_support(k, target, inputs, rail, rollover)? else {
         return Ok(None);
     };
@@ -1029,6 +1033,7 @@ fn onto_edge_roll(
     let opposite_normals = support.offset * offset < 0.0;
     Ok(Some((
         support.surface,
+        support.fan,
         Rollover {
             opposite_normals,
             ..rollover
@@ -1103,22 +1108,26 @@ fn carried_rolled(
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     // each rolled side's fan surface and its v range, for an edge the ball rolls onto
-    let mut fans: [Option<(crate::surface::surface::Surface, f64, f64)>; 2] = [None, None];
+    let mut fans: [Option<(Surface, FanParameter, f64, f64)>; 2] = [None, None];
     let mut rollovers = rollovers;
     for (rail, rollover) in rollovers.iter_mut().enumerate() {
         let Some(rollover) = rollover else {
             continue;
         };
         if rollover.onto_edge {
-            let Some((surface, rolled)) = onto_edge_roll(k, target, inputs, rail, *rollover)?
+            let Some((surface, axis, rolled)) = onto_edge_roll(k, target, inputs, rail, *rollover)?
             else {
                 return Ok(false);
             };
             *rollover = rolled;
             roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover)?;
-            let fan = surface.natural_uv_domain_with_nurb(k)?;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let (lo, hi) = match axis {
+                FanParameter::U => (domain.min().x, domain.max().x),
+                FanParameter::V => (domain.min().y, domain.max().y),
+            };
             if let Some(slot) = fans.get_mut(rail) {
-                *slot = Some((surface, fan.min().y, fan.max().y));
+                *slot = Some((surface, axis, lo, hi));
             }
             continue;
         }
@@ -1142,15 +1151,23 @@ fn carried_rolled(
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
                 // fan's end normals, each at least the tangency tolerance from it
-                let Some((fan_surface, v_lo, v_hi)) = fans.get(rail).and_then(Option::as_ref)
+                let Some((fan_surface, axis, lo, hi)) = fans.get(rail).and_then(Option::as_ref)
                 else {
                     return Ok(false);
                 };
-                // the fan's end directions: the support's normals at its v ends, at this section's u
-                let mut at_lo = uv;
-                at_lo.y = *v_lo;
-                let mut at_hi = uv;
-                at_hi.y = *v_hi;
+                // the fan's end directions: the support's normals at the ends of its fan
+                // parameter, at this section's other parameter
+                let (mut at_lo, mut at_hi) = (uv, uv);
+                match axis {
+                    FanParameter::U => {
+                        at_lo.x = *lo;
+                        at_hi.x = *hi;
+                    }
+                    FanParameter::V => {
+                        at_lo.y = *lo;
+                        at_hi.y = *hi;
+                    }
+                }
                 let n0 = fan_surface.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
                 let n1 = fan_surface.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
                 let Some(slot) = solver.base().surface(rail)? else {

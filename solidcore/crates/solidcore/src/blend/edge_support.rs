@@ -23,6 +23,18 @@ pub struct EdgeSupport {
     pub surface: Surface,
     /// The offset that gives the pipe back (`sigma r`): the solver's signed offset on this side.
     pub offset: f64,
+    /// The parameter of `surface` that runs over the fan between the faces' normals.
+    pub fan: FanParameter,
+}
+
+/// The parameter of an edge support that runs over its fan: `U` for a line's bounded cylinder,
+/// `V` for a circle's torus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanParameter {
+    /// The bounded cylinder's angle parameter.
+    U,
+    /// The torus's tube-angle parameter.
+    V,
 }
 
 /// The spine the pipe runs about.
@@ -114,7 +126,14 @@ pub fn edge_support(
             Some(&domain),
         )?;
         let pipe: Surface = torus.into();
-        return finish(k, pipe, &Spine::Circle { frame, radius: major }, radius).map(Some);
+        return finish(
+            k,
+            pipe,
+            &Spine::Circle { frame, radius: major },
+            radius,
+            FanParameter::V,
+        )
+        .map(Some);
     }
     if curve.is_line(k, 3, 1.0e-8)?.is_some() {
         // the pipe runs along the edge from its start to its end, its axis the edge's direction
@@ -145,13 +164,19 @@ pub fn edge_support(
             height,
         )?;
         let pipe: Surface = cylinder.into();
-        return finish(k, pipe, &Spine::Line { point: p0, dir }, radius).map(Some);
+        return finish(k, pipe, &Spine::Line { point: p0, dir }, radius, FanParameter::U).map(Some);
     }
     Ok(None)
 }
 
 /// Moves the pipe in by its radius on the side the pipe's normal faces away from the spine.
-fn finish(k: &Kernel, pipe: Surface, spine: &Spine, radius: f64) -> Result<EdgeSupport> {
+fn finish(
+    k: &Kernel,
+    pipe: Surface,
+    spine: &Spine,
+    radius: f64,
+    fan: FanParameter,
+) -> Result<EdgeSupport> {
     let domain = pipe.natural_uv_domain_with_nurb(k)?;
     let mid = Point2::new(
         0.5 * (domain.min().x + domain.max().x),
@@ -165,6 +190,7 @@ fn finish(k: &Kernel, pipe: Surface, spine: &Spine, radius: f64) -> Result<EdgeS
     Ok(EdgeSupport {
         surface: moved.into(),
         offset: sigma * radius,
+        fan,
     })
 }
 
