@@ -57,7 +57,9 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 /// Relates each unrelated edge of `face` (primary) to the one unrelated edge of `other_face`
 /// that joins the vertices related to its ends, when [`certified_line_gap`] proves the two
 /// curves within the larger of the two edge tolerances of each other (module docs). An edge
-/// with more than one such partner is left alone. Returns how many pairs were related.
+/// with more than one such partner is left alone. A partner related to a primary edge outside
+/// `face` that joins the same two vertices (two primary edges at one place) is moved to the
+/// face's edge; that primary edge is then unrelated. Returns how many pairs were related.
 ///
 /// # Errors
 ///
@@ -80,7 +82,7 @@ pub fn relate_coincident_edges(
     other_edges.dedup();
     // An other edge related here is skipped by every later primary edge, so of two primary
     // edges with the same unique partner, the first in this order is related.
-    for pe in edges {
+    for &pe in &edges {
         if relations.edges.other(pe).is_some() {
             continue;
         }
@@ -94,7 +96,14 @@ pub fn relate_coincident_edges(
         let mut found = None;
         let mut count = 0;
         for &oe in &other_edges {
-            if relations.edges.primary(oe).is_some() || found == Some(oe) {
+            // (an other edge related to an edge of `face` is that edge's; one related to a
+            // primary edge outside the face may be a second primary edge at the same place,
+            // checked below)
+            let taken = relations
+                .edges
+                .primary(oe)
+                .is_some_and(|mate| edges.binary_search(&mate).is_ok());
+            if taken || found == Some(oe) {
                 continue;
             }
             let Some(o_ends) = ends(other, oe)? else {
@@ -121,6 +130,19 @@ pub fn relate_coincident_edges(
         // a NaN tolerance relates nothing
         if tol.is_nan() || gap > tol {
             continue;
+        }
+        // `oe` related to another primary edge `pe'` (outside `face`): the primary has two
+        // edges at one place, `pe'` joining the same two vertices as `pe` (a trough tangent
+        // to the bottom plane: the edge between the trough's two faces and the edge between
+        // the bottom's two faces, #24090). The intersection related `oe` to `pe'`; the
+        // coincident pair needs it on `pe`, the edge the two faces share, so the relation
+        // moves there and `pe'` keeps none. Any other partner leaves `oe` alone.
+        if let Some(mate) = relations.edges.primary(oe) {
+            let mate_ends = ends(primary, mate)?;
+            if mate_ends != Some((a, z)) && mate_ends != Some((z, a)) {
+                continue;
+            }
+            relations.edges.forget(mate);
         }
         relations.relate_edges(primary, pe, other, oe)?;
         related += 1;

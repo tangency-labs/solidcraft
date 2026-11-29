@@ -1230,16 +1230,33 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         // within a certified tolerance of each other are one edge; related first, the imprint
         // below does not copy each onto the other face as a second edge between the two
         // vertices (coincident_edges).
-        if matches!(status, p1::FaceCoincidenceCheck::NeedsMerge { .. })
-            && crate::boolean::merge::coincident_edges::relate_coincident_edges(
+        if matches!(status, p1::FaceCoincidenceCheck::NeedsMerge { .. }) {
+            let common: Vec<EdgeId> = self
+                .merge
+                .intersector
+                .edges
+                .primary_to_other()
+                .keys()
+                .copied()
+                .collect();
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
                 primary,
                 other,
                 face,
                 other_face,
                 &mut self.merge.intersector,
             )? > 0
-        {
-            status = check(&self.merge.intersector, primary, other)?;
+            {
+                // A relation moved off a common edge (#24090) leaves the classification's
+                // list of common edges stale: it starts again, as after a topology change.
+                if common
+                    .iter()
+                    .any(|&e| self.merge.intersector.edges.other(e).is_none())
+                {
+                    return Ok((vec![face], vec![other_face], true));
+                }
+                status = check(&self.merge.intersector, primary, other)?;
+            }
         }
         let p1::FaceCoincidenceCheck::NeedsMerge { edge_counts } = status else {
             return Ok((vec![face], vec![other_face], false));

@@ -251,7 +251,15 @@ vertices, and the two zero-area faces between the copies keep the result from cl
 grazes a coplanar box face, `boolean_api.rs` `an_arc_grazing_a_coplanar_box_face_joins`). Shared
 ends alone relate nothing: two arcs that join the same vertices may bow apart, and a line and an
 arc that bow apart by more than the tolerance stay two edges and are imprinted. An edge with more
-than one such partner is left to the imprint.
+than one such partner is left to the imprint. A partner the intersection already related to another
+primary edge, outside the face and joining the same two vertices, is the second of two primary edges
+at one place: a trough tangent to the bottom plane has the edge between the trough's two faces and
+the edge between the bottom's two faces on the line where they touch. The relation moves to the
+face's edge, the edge the coincident pair shares, and since a common edge then has no mate, the
+classify step starts again. Left on the trough's edge, the pair was not matched, the other body's
+face was classified at the trough's edge as inside, and the primary face got no class: a difference
+kept both faces and an intersection two copies of one
+(`engine` `a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects`).
 
 **Vertex placed by its best certified edge crossing.** An intersection curve that ends on an edge
 places the boolean vertex there; several curves can end on one edge near one point, and the first

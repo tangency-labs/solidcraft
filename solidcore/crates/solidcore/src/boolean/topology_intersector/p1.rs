@@ -54,6 +54,7 @@
 //! | [`IntersectorBrep`]                                    | what the intersector reads from and writes to its two `SmBrep`s |
 //! | [`MateMap`], [`Relations`]                             | `m_pBToO`, `m_pOToB` (face/edge/vertex subset over [`Brep`] ids; shared by `boolean.merge_p1/p4/p5`) |
 //! | [`MateMap::other`], [`MateMap::primary`]               | `GetOtherMate`, `GetBrepMate` over [`Brep`] ids       |
+//! | [`MateMap::forget`]                                    | none (solidcore-native: `coincident_edges` moves a pair) |
 //! | [`Relations::relate_vertices`]                         | `Relate` of two vertices over [`Brep`] ids            |
 //! | [`FaceCacheTarget`], `solve_with_face_caches` (crate) | `smsurf_GetSurfaceCache` of a face's surface inside the solves |
 //!
@@ -5753,6 +5754,13 @@ impl<I: Ord + Copy> MateMap<I> {
         self.to_other.insert(primary, other);
         self.to_primary.insert(other, primary);
         Ok(())
+    }
+
+    /// Drops the pair of a primary operand id, both directions; its former mate, if any.
+    pub fn forget(&mut self, primary: I) -> Option<I> {
+        let other = self.to_other.remove(&primary)?;
+        self.to_primary.remove(&other);
+        Some(other)
     }
 }
 
