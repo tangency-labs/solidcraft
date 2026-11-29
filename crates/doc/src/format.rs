@@ -635,7 +635,7 @@ pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> 
 
 /// Restore display guides without changing tangent points. A failed candidate loses only
 /// its tangent data; the normal validators still check the remaining sketch strictly.
-fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
+pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
     use solidcraft_sketch::{CurveKind, Sketch};
     use std::collections::{BTreeMap, BTreeSet};
     let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
@@ -1011,6 +1011,9 @@ pub(crate) fn decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, &unit_words)?;
+    for drawing in &drawings {
+        d.load_warnings.extend(drawing.load_warnings.iter().cloned());
+    }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
