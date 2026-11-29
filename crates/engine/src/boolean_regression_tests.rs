@@ -3150,19 +3150,32 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
         let joined = volume(&s, "Body1");
         s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}}))
             .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        // (a cut that leaves pieces apart gives each its own body)
         let state = s.model.state();
-        let body = &state.body("Body1").unwrap_or_else(|| panic!("{operation}: no body")).body;
-        assert!(body.validity().is_empty(), "{operation}: {:?}", body.validity());
-        let m = solidcraft_kernel::measure(body).unwrap();
+        let pieces: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+                solidcraft_kernel::measure(&b.body).unwrap()
+            })
+            .collect();
         s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
         let cradle = volume(&s, "Body1");
-        results.push((operation, joined, cradle, m));
+        results.push((joined, cradle, pieces));
     }
-    let (_, joined, cradle, cut) = &results[0];
+    let (joined, cradle, cut) = &results[0];
     let want = cradle - filled;
-    assert!(close(cut.volume, want), "cut {} against {want} (cradle {cradle})", cut.volume);
-    assert_eq!(cut.shells, 2, "cut: the pieces before y = 20 and after y = 70");
-    let (_, _, _, common) = &results[1];
+    let cut_volume: f64 = cut.iter().map(|m| m.volume).sum();
+    assert!(close(cut_volume, want), "cut {cut_volume} against {want} (cradle {cradle})");
+    assert_eq!(cut.len(), 2, "cut: the pieces before y = 20 and after y = 70");
+    let mut ys: Vec<(f64, f64)> = cut.iter().map(|m| (m.bbox.min.y, m.bbox.max.y)).collect();
+    ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(ys[0].0.abs() <= MEASURED * 90.0 && close(ys[0].1, 20.0) && close(ys[1].0, 70.0) && close(ys[1].1, 90.0), "cut pieces in y {ys:?}");
+    assert!(cut.iter().all(|m| m.shells == 1), "cut: one shell each");
+    let common = &results[1].2;
+    assert_eq!(common.len(), 1, "intersect: the two halves touch along the trough's lowest line, as in the cradle");
+    let common = &common[0];
     assert!(close(common.volume, filled), "intersect {} against {filled}", common.volume);
     assert!(close(joined + common.volume, cradle + boxed), "join {joined} + intersect {} against cradle {cradle} + box {boxed}", common.volume);
     let (lo, hi) = (common.bbox.min, common.bbox.max);
