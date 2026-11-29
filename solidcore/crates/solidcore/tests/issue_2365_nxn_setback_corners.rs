@@ -326,7 +326,10 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     assert!((least - 3.5595).abs() <= 1e-12, "{least}");
     // the data is the setback the message names
     #[cfg(target_os = "windows")]
-    assert!((least - named).abs() <= 1e-12, "{least} against {named}: {comment}");
+    assert!(
+        (least - named).abs() <= 1e-12,
+        "{least} against {named}: {comment}"
+    );
     // set back that far, the corner builds
     let mut k = solidcraft_fixes();
     let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
