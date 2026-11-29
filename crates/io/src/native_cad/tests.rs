@@ -89,13 +89,16 @@ fn freecad_box_imports_as_a_solid() {
     imports_the_block(bytes, "block.FCStd");
 }
 
-/// The STEP route keeps the faces on a surface of revolution and of extrusion, the moved copies'
-/// too: each solid comes in closed, with FreeCAD's volume. The records route does not read a moved
+/// The STEP route writes a surface of revolution and of extrusion exactly, not sampled, and keeps
+/// their faces, the moved copies' too: each solid comes in closed, with FreeCAD's volume. The records route does not read a moved
 /// copy of a swept surface yet.
 #[test]
 fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
-    let (_, warnings) = native_cad_to_step(SWEPT_FCSTD, "swept.FCStd").unwrap_or_else(|e| panic!("{e}"));
-    assert!(!warnings.iter().any(|w| w.contains("unknown or STEP-unsupported surface")), "{warnings:?}");
+    let (step, warnings) = native_cad_to_step(SWEPT_FCSTD, "swept.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!warnings.iter().any(|w| w.contains("unknown or STEP-unsupported surface") || w.contains("sampled")), "{warnings:?}");
+    for entity in ["SURFACE_OF_REVOLUTION", "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_REPLICA"] {
+        assert!(step.contains(entity), "no {entity}");
+    }
     let sf = read(SWEPT_FCSTD, "dir/swept.FCStd", crate::StepReader::SolidCraft);
     assert!(sf.warnings.iter().all(|w| !w.contains("left out") && !w.contains("open")), "{:?}", sf.warnings);
     let mut volumes: Vec<f64> = sf.import.bodies.iter().filter_map(|b| solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)).collect();
