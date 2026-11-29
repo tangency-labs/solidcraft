@@ -3350,7 +3350,7 @@ fn imported_internal_seam_needs_replacement(
 /// Once connected, store the exact iso curve in a form the record can carry. The iso's
 /// parameter is the varying surface coordinate; restore the edge's parameter before the
 /// notified replacement, and retain both sides' trims which that replacement invalidates.
-fn store_imported_seam_curve(
+pub(crate) fn store_imported_seam_curve(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,

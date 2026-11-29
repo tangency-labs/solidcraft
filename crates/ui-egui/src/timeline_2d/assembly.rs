@@ -518,7 +518,7 @@ pub fn paint_assembly_section(
         FontId::proportional(t.font_small),
         t.text,
     );
-    let count_text = solidcraft_ui_text::format("ui.timeline_2d_joints_badge", &[("count", &num_joints.to_string())]);
+    let count_text = tr!("ui.timeline_2d_joints_badge", count = &num_joints.to_string());
     let badge_rect = Rect::from_center_size(pos2(banner_rect.left() + 175.0, banner_rect.center().y), vec2(56.0, 16.0));
     p.rect_filled(badge_rect, 3.0, purple_accent.gamma_multiply(0.2));
     p.rect_stroke(badge_rect, 3.0, Stroke::new(1.0, purple_accent.gamma_multiply(0.4)), StrokeKind::Inside);
@@ -527,10 +527,7 @@ pub fn paint_assembly_section(
     // Right side: Active summary and quick transport buttons
     if banner_rect.width() > 320.0 {
         let active_joints = app.session.doc.assembly.joints.iter().take(marker_step.min(num_joints)).filter(|j| !j.suppressed).count();
-        let active_summary = solidcraft_ui_text::format(
-            "ui.timeline_2d_active_summary",
-            &[("active", &active_joints.to_string()), ("total", &num_joints.to_string())],
-        );
+        let active_summary = tr!("ui.timeline_2d_active_summary", active = &active_joints.to_string(), total = &num_joints.to_string());
         p.text(
             pos2(banner_rect.right() - 85.0, banner_rect.center().y),
             Align2::RIGHT_CENTER,
