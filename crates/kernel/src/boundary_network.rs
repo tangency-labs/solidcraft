@@ -147,7 +147,7 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
     let invalid = KernelError::Invalid;
     let unsupported = |m: String| KernelError::Invalid(format!("not supported yet: {m}"));
     match r {
-        R::TooManyPieces { curve } => KernelError::TooLarge(format!("{} has more than 1024 pieces", label(curve))),
+        R::TooManyPieces { curve } => KernelError::TooLarge(format!("{} has more than 1024 joints between its pieces", label(curve))),
         R::NotEvaluated { curve } => invalid(format!("{} can't be evaluated", label(curve))),
         R::PointMoves { curve } => invalid(format!("{} is meant to be a point but moves", label(curve))),
         R::PointConditioned { curve } => invalid(format!("{} is a point: a continuity condition needs a curve", label(curve))),
@@ -235,7 +235,9 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
 /// Gordon surface through the network). A surface body; its history has no operands (the face
 /// and its edges are new). Refused, naming the curves: curves that miss each other (by more than
 /// [`CROSS_TOLERANCE`]) or cross twice, curves out of order, closed curves, a continuity
-/// condition on anything but an open edge of a surface, or on curves of both directions.
+/// condition on anything but an open edge of a surface. Conditions on curves of both directions
+/// need two curves each way and G1 only, and are refused where the two faces at a corner have
+/// no common tangent plane.
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     for c in u.iter().chain(v) {
         if let CurveSource::Edges { body, .. } = &c.source {
