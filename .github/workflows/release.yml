@@ -579,7 +579,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = "target/windows-package/${{ matrix.arch }}"
-          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe', 'solidcraft-cli-full.exe') {
+          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe') {
             $signed = "target/windows-package/signed-exes-${{ matrix.arch }}/$exe"
             # The artifact configuration matches each file optionally, so check that every file
             # actually came back signed rather than trusting the request's success.

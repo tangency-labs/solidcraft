@@ -1579,6 +1579,7 @@ impl Drop for DriverClient {
 ///
 /// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
 /// `process::exit` skips the flush the runtime does when `main` returns.
+#[cfg(unix)]
 fn cli_exit(code: std::process::ExitCode) -> ! {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -1593,10 +1594,11 @@ fn main() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
     }
-    // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
-    // program with `--cli` (packaging/*/package.*), so a package does not carry a second copy of
-    // the engine. The CLI never enters the watchdog: it has no window to lose and no design to
-    // restore.
+    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
+    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
+    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
+    // it has no window to lose and no design to restore.
+    #[cfg(unix)]
     if solidcraft_cli::invoked_as_cli() {
         cli_exit(solidcraft_cli::run());
     }

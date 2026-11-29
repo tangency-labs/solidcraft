@@ -333,19 +333,20 @@ published while the secret was missing or expired, submit it afterwards with
 
 `release.yml`'s `python` job builds the Python client's one wheel (`python/`,
 [python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
-downloads on first use, with `packaging/python/wheels.sh`. The packages carry the launcher as
-`solidcraft-cli` (one engine binary per package), so each package job also writes the real CLI
-alone, and the wheel archives are those files:
+downloads on first use, with `packaging/python/wheels.sh`. The macOS, Linux and FreeBSD packages
+carry the launcher as `solidcraft-cli` (one engine binary per package), so those package jobs write
+the real CLI alone. Windows keeps the real CLI in its package: its archive is made from the portable
+zip's signed `solidcraft-cli.exe`.
 
 | Package job | CLI archive |
 |---|---|
 | `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
 | `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
-| `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| `packaging/windows/package.ps1` (its portable zip) | `solidcraft-cli-<version>-windows-<arch>.zip` |
 | the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
 
-`wheels.sh` copies those archives and generates the bindings from the Linux x86_64 one; nothing is
-rebuilt.
+`wheels.sh` copies the Linux and FreeBSD archives, rebuilds the Windows one from the portable zip's
+real CLI, and generates the bindings from the Linux x86_64 one.
 
 The client finds them by these names in the release `v<version>` and checks each against
 `SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
@@ -430,9 +431,8 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
 workflow's Windows jobs Authenticode-sign through [SignPath Foundation](https://signpath.org)
 (organization `fa603ff4-c702-404b-8588-a524371c7a4e`, project `solidcraft`). Each architecture
-sends two signing requests: `solidcraft.exe`, the `solidcraft-cli.exe` launcher and
-`solidcraft-cli-full.exe` (the CLI-only download) first, so the MSI, the portable zip, the plain
-`.exe` and the CLI-only zip are made from signed binaries, then the MSI. Each
+sends two signing requests: `solidcraft.exe` and `solidcraft-cli.exe` first,
+so the MSI, the portable zip and the plain `.exe` are made from signed binaries, then the MSI. Each
 request uploads the files as a workflow artifact, SignPath fetches and signs it, and the job checks
 that every file came back signed. Without the secret (forks) the jobs build unsigned as before.
 
