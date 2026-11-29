@@ -1537,7 +1537,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     if out.directions.is_empty() {
         out.directions = vec![head_direction(s, occ)];
     }
-    out.warnings = soft_washer_warnings(s, comp);
+    out.warnings.extend(soft_washer_warnings(s, comp));
     reply(cmd, out)
 }
 
