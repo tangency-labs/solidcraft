@@ -1200,6 +1200,36 @@ mod convert {
         }
     }
 
+    /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
+    /// in their source form, which its STEP writer has no entity for (it samples them as B-splines
+    /// or, where it cannot, leaves their faces out), as the linear sweep and the axis revolution it
+    /// writes exactly: an extrusion whose directrix runs its own way, and a whole turn whose angle
+    /// is its first parameter. Others stay as they are.
+    pub(super) fn restate_swept_surfaces(ir: &mut CadIr) {
+        use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+        use cadmpeg_ir::geometry::surface_payloads::{AxisRevolutionSurfaceConstruction, LinearSweepSurfaceConstruction};
+        for surface in &mut ir.model.procedural_surfaces {
+            let restated = match surface.definition() {
+                D::Extrusion(c) if !c.revision_form().and_then(|f| f.flags.first().copied()).unwrap_or(false) => {
+                    LinearSweepSurfaceConstruction::try_new(c.directrix().clone(), c.direction().get()).ok().map(D::LinearSweep)
+                }
+                D::Revolution(c)
+                    if *c.transposed()
+                        && c.angular_parameter_interval().is_none()
+                        && c.revision_form().is_none()
+                        && c.angular_interval().lower().abs() <= 1e-12
+                        && (c.angular_interval().upper() - std::f64::consts::TAU).abs() <= 1e-12 =>
+                {
+                    Some(D::AxisRevolution(AxisRevolutionSurfaceConstruction::from_parts(c.directrix().clone(), c.axis_origin(), c.axis_direction())))
+                }
+                _ => None,
+            };
+            if let Some(d) = restated {
+                surface.edit_definition(|old| *old = d);
+            }
+        }
+    }
+
     /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
     const EDGE_WORK: usize = 1 << 22;
 

@@ -2,6 +2,11 @@ use super::*;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
+/// "Revolved", a whole turn of a profile with a B-spline side, and "Extruded", an outline with a
+/// B-spline side extruded 10 mm: a surface of revolution and one of extrusion, with planes. Each
+/// is a compound of the solid and the same solid moved 100 along y, whose faces are placed again
+/// (`fixtures/make_swept_fcstd.py`, FreeCAD 26.3).
+const SWEPT_FCSTD: &[u8] = include_bytes!("fixtures/swept.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -82,6 +87,23 @@ fn freecad_box_imports_as_a_solid() {
     let bytes = BLOCK_FCSTD;
     assert!(bytes.starts_with(b"PK"), "an FCStd file is a ZIP archive");
     imports_the_block(bytes, "block.FCStd");
+}
+
+/// The STEP route keeps the faces on a surface of revolution and of extrusion, the moved copies'
+/// too: each solid comes in closed, with FreeCAD's volume. The records route does not read a moved
+/// copy of a swept surface yet.
+#[test]
+fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
+    let (_, warnings) = native_cad_to_step(SWEPT_FCSTD, "swept.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!warnings.iter().any(|w| w.contains("unknown or STEP-unsupported surface")), "{warnings:?}");
+    let sf = read(SWEPT_FCSTD, "dir/swept.FCStd", crate::StepReader::SolidCraft);
+    assert!(sf.warnings.iter().all(|w| !w.contains("left out") && !w.contains("open")), "{:?}", sf.warnings);
+    let mut volumes: Vec<f64> = sf.import.bodies.iter().filter_map(|b| solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 4, "{volumes:?}");
+    for (v, want) in volumes.iter().zip([3945.430093, 3945.430093, 10461.076454, 10461.076454]) {
+        assert!((v - want).abs() < 1e-3, "volumes {volumes:?}");
+    }
 }
 
 #[test]
