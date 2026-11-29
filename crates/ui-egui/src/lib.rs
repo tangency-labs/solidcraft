@@ -1174,6 +1174,8 @@ pub struct SolveApp {
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
     control_joint_drive: control_joint_drive::State,
+    /// Deferred `assistant.wait` requests waiting for an Assistant tab to settle or time out (#24085).
+    pub(crate) assistant_waits: Vec<agent_chat::bridge::PendingWait>,
     /// Replies of agents' commands run after computing off the window thread, on their way to
     /// the agent ([`control_job`]): each is passed on as it comes, its outcome noted.
     agent_replies: Vec<(std::sync::mpsc::Receiver<serde_json::Value>, std::sync::mpsc::Sender<serde_json::Value>)>,
@@ -1492,6 +1494,7 @@ impl SolveApp {
             control_held: Default::default(),
             control_job: None,
             control_joint_drive: Default::default(),
+            assistant_waits: Vec::new(),
             agent_replies: Vec::new(),
             control_answering: Vec::new(),
             chat_jobs: Default::default(),
@@ -5623,6 +5626,7 @@ impl SolveApp {
         const MAX_HELD: usize = 256;
 
         control_joint_drive::poll(self, ctx);
+        agent_chat::bridge::poll_waits(self, ctx);
         let has_background_chat =
             !self.preferences.agent_shared_session && self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
         // Held requests (and the agent chat's, which it hands over here) run even when the app
@@ -5792,6 +5796,7 @@ impl SolveApp {
                 let _ = reply.send(v);
             }
             control::Outcome::Screenshot { path } => self.shots.request(ctx, path, reply, req.chat_turn, now_ms()),
+            control::Outcome::Deferred => {}
         }
         ctx.request_repaint();
     }

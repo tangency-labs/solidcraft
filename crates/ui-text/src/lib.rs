@@ -116,11 +116,14 @@ impl Catalog {
         }
     }
 
-    /// Each message text without a placeholder → the ids that have it, in id order.
+    /// Each message text without a placeholder → the ids that have it, in id order. Ids
+    /// under [`READ_BY_ID_ONLY`] are left out.
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            for (id, text) in self.messages().iter().filter(|(_, text)| !text.contains('{')) {
+            let labels =
+                self.messages().iter().filter(|(id, text)| !text.contains('{') && !READ_BY_ID_ONLY.iter().any(|prefix| id.starts_with(prefix)));
+            for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
             ids
@@ -166,6 +169,13 @@ impl Catalog {
         bidi::visual(self.name)
     }
 }
+
+/// Id prefixes of messages the interface reads only by id, never by their English text.
+///
+/// Their words have a narrower meaning than the same English label elsewhere: the weld
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
+/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
+const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
 
 /// The installed catalogs, and the English one among them.
 struct Installed {
