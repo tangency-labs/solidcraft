@@ -217,6 +217,31 @@ impl Palette {
         self
     }
 
+    /// An entry of its own for `rgba`: a colour that already has an entry gets another one, so
+    /// two bodies of the same colour with different finishes do not share one. The palette looks
+    /// its entries up by colour, so this entry is not found by one: a colour interned later gets
+    /// an entry of its own.
+    pub fn own_entry(&mut self, rgba: [u8; 4]) -> PaletteIndex {
+        if self.entries.len() >= MAX_PALETTE {
+            return PaletteIndex(0);
+        }
+        let i = u32::try_from(self.entries.len()).unwrap_or(0);
+        self.entries.push(rgba);
+        PaletteIndex(i)
+    }
+
+    /// An entry's PBR finish (`Material::default()`: none). The list grows to reach the entry, so
+    /// the entries before it have none.
+    pub fn set_material(&mut self, i: PaletteIndex, material: Material) {
+        let at = i.0 as usize;
+        if self.materials.len() <= at {
+            self.materials.resize(at + 1, Material::default());
+        }
+        if let Some(slot) = self.materials.get_mut(at) {
+            *slot = material;
+        }
+    }
+
     /// The PBR materials by palette index.
     pub fn materials(&self) -> &[Material] {
         &self.materials
