@@ -9388,11 +9388,12 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
         let mut model = Model::new();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-        // Far from the axis: only the edited body is built again.
+        // Far from the axis: only the edited body is built again and the hole is taken from the
+        // cache (the plate, before the edit, is neither recomputed nor counted as restored).
         doc.set_param("bh", "8 mm", None, None).unwrap();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()));
-        assert_eq!((model.last_recomputed, model.last_restored), (1, 2), "named: {named}");
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 1), "named: {named}");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
         // Under the hole, which drills through all: the hole cuts it too.
         doc.set_param("bx", "0 mm", None, None).unwrap();
