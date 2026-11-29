@@ -4,7 +4,11 @@ A design is a tree of **components**. **New Component** (`component.create`) add
 **Create Components from Bodies** (`component.from_bodies`) turns bodies into components. Each
 component has its own origin, bodies, sketches and timeline entries. The **active component**
 (the radio button in the browser) receives new sketches and features; the others are drawn
-faded.
+faded. Points and directions you give a command are in world coordinates even when the active
+component is moved or turned: a box's corner and its length, width and height along X, Y and Z,
+or a cylinder's base and its axis, land where you asked in the world (a box in a component turned
+by other than quarter turns keeps its sides along the component's axes). A plane name such as `XY`
+is the active component's own.
 
 **Activate Parent** (`component.activate.parent`), at the right end of the **MODEL** tab while a
 component is active, activates the component one level up: a part inside a subassembly goes back
@@ -599,8 +603,13 @@ opens, so there `component.update_links` is the way to bring in changed parts.
 
 To edit the source, right-click a linked component or occurrence in the Browser and choose
 **Open Linked Design**. It opens the part in another tab and reports if its file is missing.
-**Break Link** (`component.break_link`) keeps the bodies and forgets the file, and
-`component.links` lists the links, whether their files are found, and whether they changed since
+**Break Link** (`component.break_link`) brings the linked design's history in: its features,
+sketches, subcomponents, joints, looks and the user parameters they use become the component's
+own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
+forgotten. The component keeps its name, every placement, the joints on it and the looks given in
+the assembly; links inside the linked design are broken the same way, so nothing stays linked.
+When the file can't be read, the component keeps its bodies without history and a warning names
+the file. One undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend

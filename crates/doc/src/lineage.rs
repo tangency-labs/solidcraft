@@ -170,6 +170,17 @@ impl Lineage {
         Lineage::of(tool, Operand::Made(vec![Vec::new(); tool.face_count()]))
     }
 
+    /// A modelled thread's groove `tool`: one screw sweep's square ends named `start` and `end`,
+    /// as a sweep's caps are, its other faces with no role, as [`Lineage::unnamed`] leaves them.
+    /// The flat face a groove leaves where it stops inside its face is then named exactly and
+    /// takes a sketch (#6578). A tool made by more than the sweep (grooves joined for several
+    /// starts or both hands, whose ends nothing tells apart, or a groove trimmed at a shoulder)
+    /// stays unnamed.
+    pub(crate) fn groove(tool: &Body) -> Lineage {
+        let roles = tool.history().and_then(|history| ProfileRoles::swept(None, None).of(history)).filter(|roles| roles.len() == tool.face_count());
+        roles.map_or_else(|| Lineage::unnamed(tool), |roles| Lineage::of(tool, Operand::Made(roles)))
+    }
+
     /// The lineages of `pieces`, the lumps of `whole` (whose lineage is `lineage`): their faces
     /// named after the whole's, worked out once for the whole, so pieces of one face that end up
     /// in different bodies are told apart. `None` for a piece whose history is not known.
@@ -364,9 +375,9 @@ pub(crate) struct ProfileRoles<'a> {
     pub region: Option<&'a Region2>,
     /// The start and end caps' roles (`None`: not known).
     pub caps: [Option<String>; 2],
-    /// A second name each cap answers to (`None`: none), so a reference picked under the name the
-    /// cap had before the extrude's direction changed still finds it.
-    pub cap_synonyms: [Option<String>; 2],
+    /// The other names each cap answers to: the name the cap had before the extrude's direction
+    /// changed, so a reference picked under it still finds it, and the end it closes.
+    pub cap_synonyms: [Vec<String>; 2],
     /// A thin wall: its sides lie off the sketch curves, and are named by the curve they run
     /// beside.
     pub thin: Option<&'a ThinWallRoles>,
@@ -416,7 +427,7 @@ impl<'a> ProfileRoles<'a> {
                             let k = usize::from(end);
                             let name = self.caps.get(k).cloned().flatten();
                             // A cap with no name stays unknown; one with a name also answers to its synonym.
-                            name.into_iter().chain(self.cap_synonyms.get(k).cloned().flatten()).collect()
+                            name.into_iter().chain(self.cap_synonyms.get(k).into_iter().flatten().cloned()).collect()
                         }
                         _ => Vec::new(),
                     };
@@ -439,7 +450,7 @@ impl<'a> ProfileRoles<'a> {
     /// A body swept from a profile (revolve, sweep, loft): its sides named by the sketch curves,
     /// its caps `start` and `end`.
     pub fn swept(sketch: Option<&'a SolvedSketch>, region: Option<&'a Region2>) -> ProfileRoles<'a> {
-        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: [None, None], thin: None }
+        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
     }
 
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named

@@ -23,6 +23,12 @@
 //! Nor are the ten rows the offset surface's extension from its base moves (#21288, WR-458):
 //! main's line before WR-459 cannot be rebuilt from them any more. Each is certified on its
 //! own by `units::blend_fillet_executive_p3::wr458_certificates`, one test per row.
+//! One line is not main's to the comparator in its mass properties:
+//! `issue_2176_tabbed_plate_disc_wall_r0_5`'s carries the mass properties of the fixed planar
+//! rule (`mass::integrator::properties`, tangency-labs/solidcore#3325), which moves its
+//! near-zero centroid and product terms past the comparator by rounding (at most 1.9e-11
+//! absolute, its moments being about 1e6); `certify::trim_tolerance` checks those three values
+//! (`mass_properties` 3, 10 and 11) against their certified enclosure.
 
 use std::collections::BTreeMap;
 
@@ -190,7 +196,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0xf1ee_c3aa_024d_b6a2,
+        0x3ced_fb2d_75dd_9353,
         &[
             (1, 2, 1),
             (2, 2, 1),

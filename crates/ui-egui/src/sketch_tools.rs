@@ -7,7 +7,6 @@ use crate::i18n::tr_engine_error;
 use crate::icons::markers::{glyph_icon, snap_icon};
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_ui_text::tr;
 use std::cell::{Cell, RefCell};
 
 use egui::{Pos2, Stroke};
@@ -266,7 +265,7 @@ fn next_measure(order: Continuity) -> Option<(&'static str, &'static str, &'stat
 fn continuity_label(app: &SolveApp, seam: &Value) -> String {
     let deg = |key: &str| seam[key]["value"].as_f64().map(|x| format!("{x:.3}\u{b0}")).unwrap_or_default();
     let order = seam["order"].as_str().and_then(Continuity::parse);
-    let class = solidcraft_ui_text::tr(order_class(order));
+    let class = solidcraft_ui_text::tr_by_id(order_class(order));
     match order {
         None => format!("{class} {}", seam["gap_mm"]["value"].as_f64().map(|g| crate::prefs::show_mm(app, g, 1)).unwrap_or_default()),
         Some(g) => {
@@ -363,12 +362,15 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         let Ok(v) = app.run(id, json!({})) else { return false };
         let summary = &v["summary"];
         // Each class in the legend's words, best first.
-        let gaps = summary["gap"].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr(order_class(None))));
+        let gaps = summary["gap"].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr_by_id(order_class(None))));
         let counts: Vec<String> = Continuity::ALL
             .into_iter()
             .rev()
             .filter_map(|g| {
-                summary["orders"][g.as_str()].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr(order_class(Some(g)))))
+                summary["orders"][g.as_str()]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| format!("{n} {}", solidcraft_ui_text::tr_by_id(order_class(Some(g)))))
             })
             .chain(gaps)
             .collect();
@@ -505,7 +507,7 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let available = crate::shell::workspace_content(app, crate::shell::content_rect(app, proj.rect));
     let width = tk.form_card_width.min(available.width() - 2.0 * tk.space_16).max(0.0);
     let mut options = comb_options();
-    let (length_tip, teeth_tip) = (app.tr("ui.comb_length_tip").to_string(), app.tr("ui.comb_teeth_tip").to_string());
+    let (length_tip, teeth_tip) = (tr!(app, "ui.comb_length_tip").to_string(), tr!(app, "ui.comb_teeth_tip").to_string());
     let shown = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Canvas)
         .area(egui::Id::unique("sc_comb_options"))
         .fixed_pos(available.left_top() + egui::vec2(tk.space_16, tk.space_16))
@@ -1501,6 +1503,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         classic: false,
         arc_modes: false,
         rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+        spline_degree: 3,
         preselected: false,
         finished: false,
         brush: Default::default(),
@@ -1529,11 +1532,11 @@ pub fn hint(id: &str) -> Option<String> {
             "inspect.center_of_mass" => "Center of mass of all bodies; click a body for its own",
             "inspect.isocurve" => "Isocurves: click faces",
             "inspect.continuity" => "Continuity: click an edge for its numbers (the button again turns the colours off)",
-            "canvas.insert" => solidcraft_ui_text::tr("canvas.place_hint"),
-            "canvas.decal" => solidcraft_ui_text::tr("canvas.decal_place_hint"),
-            "sketch.trim" => tr("sketch.hint.trim"),
-            "sketch.extend" => tr("sketch.hint.extend"),
-            "sketch.break" => tr("sketch.hint.break"),
+            "canvas.insert" => tr!("canvas.place_hint"),
+            "canvas.decal" => tr!("canvas.decal_place_hint"),
+            "sketch.trim" => tr!("sketch.hint.trim"),
+            "sketch.extend" => tr!("sketch.hint.extend"),
+            "sketch.break" => tr!("sketch.hint.break"),
             "sketch.line.midpoint" => "Midpoint line: click the middle, then an end",
             "sketch.arc.tangent" => "Tangent arc: click the end of a line or arc, then the arc's end",
             "sketch.ellipse" => "Ellipse: click the centre, the end of the major axis, then a point on it",
@@ -1583,11 +1586,11 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
     } else if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)) {
         vec![r]
     } else {
-        app.set_status(app.tr("sketch.project.nothing_under_cursor").to_string(), true);
+        app.set_status(tr!(app, "sketch.project.nothing_under_cursor").to_string(), true);
         return;
     };
     if refs.is_empty() {
-        app.set_status(app.tr("sketch.project.nothing_under_cursor").to_string(), true);
+        app.set_status(tr!(app, "sketch.project.nothing_under_cursor").to_string(), true);
         return;
     }
     // A command failure is already reported by `SolveApp::run`. A refusal that returns
@@ -1801,11 +1804,12 @@ pub(crate) fn two_tangent_default_radius(app: &SolveApp, tool: &Tool) -> f64 {
 }
 
 /// The fewest distinct points a spline closed into a loop takes: 3 for a fit spline, and degree +
-/// 1 for a control spline (the engine's rule for a closed control spline).
-fn closed_loop_min_points(cmd: &str) -> Option<usize> {
-    match cmd {
+/// 1 for a control spline (the engine's rule for a closed control spline), which closes only at
+/// degree 3 to 9: Control Point Spline at degree 1 or 2 does not close (#12323).
+fn closed_loop_min_points(tool: &Tool) -> Option<usize> {
+    match tool.cmd {
         "sketch.spline.fit_point" => Some(3),
-        "sketch.spline.control_point" => Some(4),
+        "sketch.spline.control_point" if tool.spline_degree >= 3 => Some(usize::from(tool.spline_degree) + 1),
         "sketch.spline.control_point_5" => Some(6),
         _ => None,
     }
@@ -1813,7 +1817,7 @@ fn closed_loop_min_points(cmd: &str) -> Option<usize> {
 
 /// A click with an extra tool.
 pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) -> Option<Vec2> {
-    let least = closed_loop_min_points(tool.cmd)?;
+    let least = closed_loop_min_points(tool)?;
     if tool.pts.len() < least || crate::drag_snap::suppressed() {
         return None;
     }
@@ -1962,7 +1966,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     let Some(link) = REPAIR.with(|l| l.borrow().clone()) else { return };
                     if app.run(cmd, json!({"link": link, "ref": r})).is_ok() {
                         REPAIR.with(|l| *l.borrow_mut() = None);
-                        app.set_status(solidcraft_ui_text::tr("sketch.projection_repaired"), false);
+                        app.set_status(tr!("sketch.projection_repaired"), false);
                         ENDED.with(|e| e.set(true));
                     }
                 }
@@ -2016,7 +2020,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 // right-click finish and all previously saved splines stay natural.
                 // A stored click whose snap the Undo button took away goes as the place clicked.
                 let points: Vec<_> = tool.pts.iter().map(|p| arg(&crate::tools::standing(app, p))).collect();
-                let params = json!({"points": points, "periodic": true});
+                let mut params = json!({"points": points, "periodic": true});
+                if cmd == "sketch.spline.control_point" && tool.spline_degree != 3 {
+                    params["degree"] = json!(tool.spline_degree);
+                }
                 if app.run(cmd, params).is_ok() {
                     tool.pts.clear();
                     crate::sketch_dims::reset(tool);
@@ -2091,7 +2098,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         }
                         tool.picks.clear();
                     } else {
-                        app.set_tool_hint(app.tr("ui.intersection_curve_second_pick").to_string());
+                        app.set_tool_hint(tr!(app, "ui.intersection_curve_second_pick").to_string());
                     }
                 }
             }
@@ -2211,6 +2218,10 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
         ("sketch.slot.arc_center", [c, a, b, w]) => {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
+        }
+        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
+            json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
         }
         ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", pts) if pts.len() >= 2 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>()})
