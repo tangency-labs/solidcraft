@@ -316,8 +316,9 @@ last teeth tapering into it. In a hole each is a countersink (at the start, the 
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
 is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
 the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
-default is that bound, the external thread's root diameter d3 = d − 1.226869 P of ISO 724 as the
-service gives it (8.160 for M10), which lies below the modelled basic root d1 = d − 1.082532 P.
+default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
+profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
+it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
 The cone therefore crosses the root and leaves the end a whole disk of d3 inside a whole conical
 ring; a cone ending on the root itself would pinch to nothing wherever the groove reaches the end.
 No standard gives the chamfer's depth for any other thread, nor for a hole, so there the default

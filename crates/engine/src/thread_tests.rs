@@ -4036,8 +4036,8 @@ fn an_older_designs_modelled_threads_keep_their_faces_as_drawn_until_edited() {
 
 /// A cosmetic thread's chamfered ends are cut as a modelled thread's are, the thread itself only
 /// listed: on a d10 x 20 shaft an M10 with `tip: both` loses the ISO 4753 ring at each free end, the
-/// material outside a 45 degree cone down to the root diameter d3 = d - 1.226869 P (ISO 724) at
-/// the end, a depth c = 1.226869 P / 2. Its radius falls one for one along the axis, so one ring is
+/// material outside a 45 degree cone down to the root diameter d3 = d - 17H/12 (ISO 724, H = √3/2
+/// P) at the end, a depth c = 17H/24. Its radius falls one for one along the axis, so one ring is
 /// the integral of pi (R^2 - r^2) over r from R - c to R, pi c^2 (R - c / 3). With an offset the
 /// thread starts inside the face, so only the far end is chamfered (#23317).
 #[test]
@@ -4056,7 +4056,7 @@ fn a_cosmetic_threads_chamfered_ends_are_cut() {
         assert!(body.validity().is_empty(), "{extra}: {:?}", body.validity());
         before - exact(&s)
     };
-    let c = 1.226869 * 1.5 / 2.0;
+    let c = 17.0 / 24.0 * 1.5 * 3f64.sqrt() / 2.0;
     let ring = PI * c * c * (5.0 - c / 3.0);
     let both = cut(json!({}));
     assert!((both - 2.0 * ring).abs() < 1e-6 * ring, "both ends: {both} mm3 cut, two rings {}", 2.0 * ring);

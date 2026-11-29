@@ -1613,7 +1613,7 @@ fn cut_with_flanks(
     // Preserve historical construction order when rebuilding an older feature.
     let chamfer = |mut input: Traced| -> Result<Traced> {
         if tip != ThreadTip::None {
-            for cone in tip_cones(&t, &groove, &thread, radius, ends, (tip, from_side), angle, depth, taper)? {
+            for cone in tip_cones(&t, &groove, radius, ends, (tip, from_side), angle, depth, taper)? {
                 let cut =
                     kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
                 let unnamed = crate::lineage::Lineage::unnamed(&cone);
@@ -1689,7 +1689,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let mut input = mb.traced();
-    for cone in tip_cones(t, &groove, &on.thread, on.cyl.radius, on.ends, (tip, on.from), angle, depth, taper)? {
+    for cone in tip_cones(t, &groove, on.cyl.radius, on.ends, (tip, on.from), angle, depth, taper)? {
         let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
         let unnamed = crate::lineage::Lineage::unnamed(&cone);
         let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
@@ -1715,8 +1715,9 @@ const TIP_DEPTH_PER_THREAD_DEPTH: f64 = 17.0 / 15.0;
 /// opens to the minor diameter plus 2 `depth` at the face, so the first teeth taper out of it.
 /// ISO 4753 bounds a shaft's d_f by the external thread's minor diameter; for an ISO metric
 /// thread (the series whose tip standard the thread service names as ISO 4753) the default is that
-/// bound, the external thread's root diameter d3 = d - 1.226869 P that the thread service gives
-/// (ISO 724, the rounded root of the design profile). It lies below the modelled basic root d1,
+/// bound, the external thread's root diameter d3 = d - 17H/12 of ISO 724's design profile (H =
+/// √3/2 P), built from the exact profile as the groove is (ISO 724 prints it rounded, d - 1.226869
+/// P, as the thread service gives it). It lies below the modelled basic root d1,
 /// so the cone crosses the root cylinder and leaves a whole ring on the end; one ending on the
 /// root itself would pinch to nothing wherever the groove reaches the end. Every other thread's
 /// default goes as far past its root in proportion to its depth ([`TIP_DEPTH_PER_THREAD_DEPTH`]):
@@ -1737,7 +1738,6 @@ fn internal_minor_r(groove: &ThreadGroove, nominal: f64, major_here: f64) -> f64
 fn tip_cones(
     t: &ThreadInfo,
     groove: &ThreadGroove,
-    thread: &ScrewThread,
     radius: f64,
     ends: [End; 2],
     (tip, from): (ThreadTip, usize),
@@ -1760,11 +1760,11 @@ fn tip_cones(
     // The thread's depth, from its crest to its root.
     let thread_depth = (groove.root_r - groove.crest_r).abs();
     let iso_4753 = !t.internal && matches!(kernel::threads::item(t.series).tip, Some(TipStandard::Iso4753));
-    let depth = match (depth, thread.dimensions_mm.root_external.filter(|_| iso_4753)) {
-        (Some(d), _) => d,
-        // ISO 724's d3, as the service gives it.
-        (None, Some(d3)) => (t.major_diameter - d3) / 2.0,
-        (None, None) => thread_depth * TIP_DEPTH_PER_THREAD_DEPTH,
+    let depth = match depth {
+        Some(d) => d,
+        // ISO 724's d3 = d - 17H/12 from the exact profile: 17H/24 deep.
+        None if iso_4753 => 17.0 / 24.0 * t.pitch * 3f64.sqrt() / 2.0,
+        None => thread_depth * TIP_DEPTH_PER_THREAD_DEPTH,
     };
     let smallest = major(0).min(major(1)) / 2.0;
     if !(depth > 0.0 && (t.internal || smallest - depth > 1e-3)) {
