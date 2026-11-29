@@ -3637,6 +3637,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        section_face_order: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         inserted: bool,
@@ -3669,6 +3671,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                section_face_order: w.section_face_order,
                 pattern_names_in_order: w.pattern_names_in_order,
                 inserted: w.inserted,
                 link_faces: w.link_faces,
@@ -3711,6 +3714,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        section_face_order: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         inserted: bool,
@@ -3749,6 +3754,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                section_face_order: w.section_face_order,
                 pattern_names_in_order: w.pattern_names_in_order,
                 inserted: w.inserted,
                 link_faces: w.link_faces,
@@ -3791,6 +3797,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        section_face_order: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         inserted: bool,
@@ -3823,6 +3831,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                section_face_order: w.section_face_order,
                 pattern_names_in_order: w.pattern_names_in_order,
                 inserted: w.inserted,
                 link_faces: w.link_faces,
