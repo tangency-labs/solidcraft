@@ -18255,9 +18255,16 @@ fn replay(
                 HoleKind::Simple | HoleKind::Counterbore { tip_angle: None, bridge: None, .. } | HoleKind::Countersink { tip_angle: None, .. }
             );
             let mut built: Option<HoleBuilt> = None;
-            // A hole at a picked spot is kept in the frame of the body it lies on.
-            let picks = PickFrames::new(doc, st, own, src);
-            let scope = hole_drill_scope(src);
+            // A hole at a picked spot is kept in the frame of the body it lies on. A mirrored hole
+            // carried by a body transfer is kept in the frame of the body carrying it and lands
+            // there, not on whichever body its spot is nearest: a root body far away, in another
+            // frame, won that pick and the copy missed the plate (#1491).
+            let carried_body = transferred_mirror_hole(doc, st, f, src);
+            let picks = match carried_body {
+                Some(body) => PickFrames::on_body(doc, st, own, &body.name),
+                None => PickFrames::new(doc, st, own, src),
+            };
+            let scope = if carried_body.is_some() { targets } else { hole_drill_scope(src) };
             // The pattern's matrices are in its own component's frame, the carried hole in the
             // frame of the component the body went into: turn the matrices into that frame, as
             // a pattern of the body itself does.

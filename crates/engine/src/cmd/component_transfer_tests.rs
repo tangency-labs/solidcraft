@@ -331,11 +331,13 @@ fn mirror_transferred_hole_case(axis: Option<[i32; 3]>, active_destination: bool
     (s, component)
 }
 
+// Guard: also passes without the fix (destination active, plain single body).
 #[test]
 fn mirror_transferred_hole_into_unrotated_component() {
     mirror_transferred_hole_case(None, true);
 }
 
+// Guard: also passes without the fix (destination active, plain single body).
 #[test]
 fn mirror_transferred_hole_into_x_rotated_component_survives_history_and_open() {
     let (mut s, component) = mirror_transferred_hole_case(Some([1, 0, 0]), true);
@@ -353,21 +355,62 @@ fn mirror_transferred_hole_into_x_rotated_component_survives_history_and_open() 
     assert_transferred_bores(&reopened, component, &[8.0, 22.0]);
 }
 
+// Guard: also passes without the fix (destination active, plain single body).
 #[test]
 fn mirror_transferred_hole_into_y_rotated_component() {
     mirror_transferred_hole_case(Some([0, 1, 0]), true);
 }
 
+// Guard: also passes without the fix (destination active, plain single body).
 #[test]
 fn mirror_transferred_hole_into_z_rotated_component() {
     mirror_transferred_hole_case(Some([0, 0, 1]), true);
 }
 
+// Fail-first: fails on upstream/main without the fix.
 #[test]
 fn mirror_transferred_hole_with_root_active() {
     mirror_transferred_hole_case(Some([1, 0, 0]), false);
 }
 
+#[test]
+fn mirror_transferred_hole_into_rotated_component_with_another_body_left_in_root() {
+    // Fail-first (#1491): a body left in root beyond the plate must not decide the copy's frame.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [200, 200, 200], "length": 8, "width": 8, "height": 4, "body_name": "Far"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.move_bodies", json!({"component": component, "bodies": ["Plate"]}));
+    // World pose is kept: the bore at (9, 8) reflects in y = 15 to (9, 22), inside the 40 x 30 plate,
+    // so the plate is 7200 - 2 * pi * 2^2 * 6 = 7049.2036.
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let expected = 40.0 * 30.0 * 6.0 - 2.0 * std::f64::consts::PI * 4.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "plate volume {actual}, expected {expected}");
+}
+
+#[test]
+fn mirror_transferred_hole_after_two_transfers() {
+    // Guard, not fail-first proof: root -> A -> B. The hole is carried through two body transfers before
+    // the mirror. It passes on current upstream/main too; it holds the chain working with the fix.
+    let (mut s, a) = transferred_bored_plate(Some([1, 0, 0]));
+    let b = run(&mut s, "component.create", json!({"name": "Second", "grounded": false}));
+    let second = b["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "component.move_bodies", json!({"component": second, "bodies": ["Plate"]}));
+    assert_ne!(a, second);
+    run(&mut s, "component.activate", json!({"component": second}));
+    // World pose is kept by each transfer: the bore stays at (9, 8) and mirrors in y = 15 to (9, 22).
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    assert_transferred_bores(&s, second, &[8.0, 22.0]);
+}
+
+// Fail-first: fails on upstream/main without the fix.
 #[test]
 fn mirror_transferred_hole_that_misses_the_body_is_refused() {
     let (mut s, component) = transferred_bored_plate(Some([1, 0, 0]));
