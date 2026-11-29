@@ -2501,10 +2501,14 @@ fn designs_saved_without_linked_bodies_that_link_each_other_open_with_the_loop_r
     let mut second = Session::default();
     run(&mut second, "component.insert_design", json!({"path": a}));
     run(&mut second, "file.save", json!({"path": b, "linked_bodies": false}));
+    // Linking `b` into `a` itself is refused now, so the loop is made by saving the design that
+    // links `b` under another name and putting that file in `a`'s place.
     let mut first = Session::default();
-    run(&mut first, "doc.open", json!({"path": a}));
+    run(&mut first, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0,0,0]}));
     run(&mut first, "component.insert_design", json!({"path": b}));
-    run(&mut first, "file.save", json!({"linked_bodies": false}));
+    let aside = dir.join("a-aside.json");
+    run(&mut first, "file.save", json!({"path": aside, "linked_bodies": false}));
+    std::fs::copy(&aside, &a).unwrap();
     let mut opened = Session::default();
     let reply = run(&mut opened, "doc.open", json!({"path": a}));
     assert!(reply["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{reply}");
@@ -2633,10 +2637,14 @@ fn designs_linked_in_a_loop_by_two_links_each_open_after_a_bounded_number_of_rea
         twice(&mut s, &file(if n == 8 { 1 } else { n + 1 }));
         run(&mut s, "file.save", json!({"path": file(n), "linked_bodies": false}));
     }
+    // Linking the second design into the first itself is refused now, so the loop is made by
+    // saving a new design with the first one's box under another name and putting that file in its place.
     let mut first = Session::default();
-    run(&mut first, "doc.open", json!({"path": file(1)}));
+    run(&mut first, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0,0,0]}));
     twice(&mut first, &file(2));
-    run(&mut first, "file.save", json!({"linked_bodies": false}));
+    let aside = dir.join("d1-aside.json");
+    run(&mut first, "file.save", json!({"path": aside, "linked_bodies": false}));
+    std::fs::copy(&aside, file(1)).unwrap();
     assert_eq!(linked_payloads(&file(1)), [false, false]);
 
     let read = || super::EVALUATED.with(|n| n.replace(0));
