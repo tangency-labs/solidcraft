@@ -1903,7 +1903,13 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         (Seg2::Arc { center: c, radius: r, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
             c.dist(*c2) <= tol && (r - r2).abs() <= tol && s.start().dist(t.end()) <= tol && s.end().dist(t.start()) <= tol
         }
-        _ => false,
+        _ => match (curve_controls(s), curve_controls(t)) {
+            // A spline run back over itself: its control points the other way round.
+            (Some((p, w)), Some((q, w2))) => {
+                p.len() == q.len() && (w - w2).abs() <= 1e-9 && p.iter().zip(q.iter().rev()).all(|(a, b)| a.dist(*b) <= tol)
+            }
+            _ => false,
+        },
     };
     let mut gone = vec![false; cut.len()];
     for i in 0..cut.len() {
@@ -1962,6 +1968,17 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         owner.holes.push(hole);
     }
     Ok((joined, true))
+}
+
+/// The control points of a spline piece (a cubic, a conic or a higher Bezier) and the conic's
+/// weight (1 for the others); `None` for a line or an arc.
+fn curve_controls(s: &Seg2) -> Option<(Vec<Vec2>, f64)> {
+    match *s {
+        Seg2::Cubic { p0, p1, p2, p3 } => Some((vec![p0, p1, p2, p3], 1.0)),
+        Seg2::Conic { a, apex, b, w } => Some((vec![a, apex, b], w)),
+        Seg2::Bezier { n, p } => Some((p.iter().take(usize::from(n) + 1).copied().collect(), 1.0)),
+        _ => None,
+    }
 }
 
 fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
@@ -2055,6 +2072,43 @@ mod tests {
     /// A sketch tangent to [`round_ended`]'s wall at x = -10, its x running towards -y.
     fn on_round_end() -> Plane {
         Plane::new(Vec3::new(-10., 0., 10.), -Vec3::Y, Vec3::Z).unwrap()
+    }
+    /// Two profiles on either side of one cubic or conic edge are one profile: the edge goes, not
+    /// left as a two-piece sliver loop that the extrude refuses.
+    #[test]
+    fn touching_profiles_that_share_a_spline_edge_join_without_a_sliver() {
+        let (o, e) = (Vec2::new(0., 0.), Vec2::new(4., 0.));
+        let curves = [
+            Seg2::Cubic { p0: o, p1: Vec2::new(1., 2.), p2: Vec2::new(3., 2.), p3: e },
+            Seg2::Conic { a: o, apex: Vec2::new(2., 3.), b: e, w: 0.7 },
+        ];
+        for curve in curves {
+            let back = match curve {
+                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 },
+                Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: b, apex, b: a, w },
+                other => other,
+            };
+            let below = Region2 { outer: Loop2 { segs: vec![curve, Seg2::Line { a: e, b: o }] }, holes: vec![] };
+            let above = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line { a: o, b: Vec2::new(0., 5.) },
+                        Seg2::Line { a: Vec2::new(0., 5.), b: Vec2::new(4., 5.) },
+                        Seg2::Line { a: Vec2::new(4., 5.), b: e },
+                        back,
+                    ],
+                },
+                holes: vec![],
+            };
+            let numbered: Vec<NumberedRegion> =
+                crate::numbered::number_regions(&[below, above]).iter().map(NumberedRegion::oriented).collect();
+            let (joined, touched) = join_touching(numbered, 1e-7).unwrap();
+            assert!(touched, "{curve:?}");
+            assert_eq!(joined.len(), 1, "{curve:?}");
+            let region = &joined[0];
+            assert!(region.holes.is_empty() && region.outer.lp.segs.len() == 4, "{curve:?}: {:?}", region.outer.lp.segs);
+            assert!((region.outer.lp.signed_area() - 20.0).abs() < 1e-9, "{curve:?}");
+        }
     }
     #[test]
     fn a_wrap_carries_on_onto_a_tangent_plane() {
