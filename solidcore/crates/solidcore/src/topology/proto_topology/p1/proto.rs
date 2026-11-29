@@ -3767,11 +3767,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 tgt_domain,
                 tol,
             )?;
-            let ball = self.pv(start)?.tolerance(k).min(self.pv(end)?.tolerance(k));
-            if gap.is_some_and(|g| g > TWO_BRANCHES_BEYOND_REACH * reach && g > ball)
-                && !self.midpoint_in_end_ball(k, geometry, d, start, end)?
-            {
-                return Ok((false, false));
+            // The end proto vertices are read only for a gap beyond the reach: curves that
+            // coincide are one edge whatever the ends hold.
+            if let Some(g) = gap.filter(|g| *g > TWO_BRANCHES_BEYOND_REACH * reach) {
+                let ball = self.pv(start)?.tolerance(k).min(self.pv(end)?.tolerance(k));
+                if g > ball && !self.midpoint_in_end_ball(k, geometry, d, start, end)? {
+                    return Ok((false, false));
+                }
             }
         }
         Ok((true, identical))
