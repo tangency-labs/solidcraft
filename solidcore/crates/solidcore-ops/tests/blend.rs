@@ -10215,3 +10215,66 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         "the band where the cap would be thinner than the tolerance"
     );
 }
+
+/// A square pocket 40 x 40 x 5 in a plate 90 x 90 x 8 with a round boss of radius 5 standing
+/// on its floor, `gap` from the wall on the side `(dx, dy)` (a unit step along x or y), and
+/// the pocket's floor loop and the boss's foot rounded `r`.
+fn pocket_with_boss_rounded(dx: f64, dy: f64, gap: f64, r: f64) -> Result<Body, Error> {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let plate = make_box([-45.0, -45.0, 0.0], [90.0, 90.0, 8.0]).unwrap();
+    let pocket = make_box([-20.0, -20.0, 3.0], [40.0, 40.0, 8.0]).unwrap();
+    let pocketed = boolean(plate, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = 20.0 - gap - 5.0;
+    let (cx, cy) = (dx * at, dy * at);
+    let boss = make_cylinder([cx, cy, 2.0], 5.0, 6.0).unwrap();
+    let body = boolean(pocketed, boss, BooleanOp::Union).unwrap().unwrap();
+    let edges = [
+        edge_at(&body, [20.0, 0.0, 3.0]),
+        edge_at(&body, [-20.0, 0.0, 3.0]),
+        edge_at(&body, [0.0, 20.0, 3.0]),
+        edge_at(&body, [0.0, -20.0, 3.0]),
+        edge_at(&body, [cx - 5.0 * dy, cy + 5.0 * dx, 3.0]),
+    ];
+    blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)?;
+    Ok(body)
+}
+
+/// Issue 23835: the pocket floor's round and the boss foot's round, of one radius r with the boss
+/// 2 r from a wall, touch at the one point on the floor between them, which is then a vertex the
+/// floor's boundary passes twice. The boss on each of the four sides puts that point at the foot
+/// circle's seam vertex, at its parameter middle or between: each side builds, the same body.
+///
+/// The volume: the plate less the pocket, `90 x 90 x 8 - 40 x 40 x 5`; the boss above the floor,
+/// `25 pi 5`; the floor loop's rounds, the section `A = r^2 (1 - pi/4)` along each 40 long wall,
+/// mitred at the four sharp upright corners, where the two strips overlap by
+/// `r^3 (5/3 - pi/2)` (the integral over the height of the square of the strip's width); the
+/// foot's round, `A` turned about the boss's axis (Pappus: its first moment about the boss's wall
+/// is `r^3 (5/6 - pi/4)`), `2 pi (5 A + r^3 (5/6 - pi/4))`. The two rounds share only the point
+/// where they touch.
+#[test]
+fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
+    all_fixes();
+    for r in [1.0, 0.5] {
+        let a = r * r * (1.0 - PI / 4.0);
+        let expected = 90.0 * 90.0 * 8.0 - 40.0 * 40.0 * 5.0 + 125.0 * PI + 160.0 * a
+            - 4.0 * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0)
+            + 2.0 * PI * (5.0 * a + det::powi(r, 3) * (5.0 / 6.0 - PI / 4.0));
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let body = pocket_with_boss_rounded(dx, dy, 2.0 * r, r)
+                .unwrap_or_else(|e| panic!("r {r}, side ({dx}, {dy}): {e:?}"));
+            assert_eq!(body.solid_count().unwrap(), 1, "r {r}, side ({dx}, {dy})");
+            assert!(
+                body.check(CheckLevel::Basic).unwrap().is_valid(),
+                "r {r}, side ({dx}, {dy})"
+            );
+            let actual = volume(&body);
+            assert!(
+                rel(actual, expected) < 1e-9,
+                "r {r}, side ({dx}, {dy}): {actual} != {expected}"
+            );
+        }
+    }
+}

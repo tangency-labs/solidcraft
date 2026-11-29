@@ -210,6 +210,51 @@ pub fn curve_crossings(
     along: Option<Vec3>,
     tolerance: f64,
 ) -> Result<Vec<(f64, f64)>> {
+    Ok(
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, along, tolerance)?
+            .into_iter()
+            .map(|(t1, t2, _)| (t1, t2))
+            .collect(),
+    )
+}
+
+/// Not upstream: [`curve_crossings`] less its overlaps: the places where the curves meet at
+/// a point (a crossing, or a touch the curve intersection places where they are nearest and
+/// proves is their only contact there), each by its parameter on both curves, in their order
+/// along `curve1`. A stretch the intersection keeps as a range (an overlap, or a contact it
+/// cannot tell from one) is left out.
+///
+/// # Errors
+///
+/// Those of [`curve_crossings`].
+pub fn curve_point_crossings(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    tolerance: f64,
+) -> Result<Vec<(f64, f64)>> {
+    Ok(
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, None, tolerance)?
+            .into_iter()
+            .filter(|&(_, _, point)| point)
+            .map(|(t1, t2, _)| (t1, t2))
+            .collect(),
+    )
+}
+
+/// [`curve_crossings`]'s crossings, each with whether the intersection found it as a point
+/// (`true`) or as the start of a range (`false`).
+fn crossings_with_kind(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    along: Option<Vec3>,
+    tolerance: f64,
+) -> Result<Vec<(f64, f64, bool)>> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(SolidError::invalid_input(
             OP_CROSSINGS,
@@ -246,20 +291,24 @@ pub fn curve_crossings(
     )?;
     let mut found = Vec::new();
     for sol in solutions.as_slice() {
-        found.push((sol.start.param(0)?, sol.start.param(1)?));
+        found.push((
+            sol.start.param(0)?,
+            sol.start.param(1)?,
+            sol.solution_type == SolutionType::SingleValue,
+        ));
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     // a closed curve's seam is met at both its ends: one crossing, at the first
-    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut out: Vec<(f64, f64, bool)> = Vec::new();
     let mut kept: Vec<(Point3, Point3)> = Vec::new();
-    for (t1, t2) in found {
+    for (t1, t2, point) in found {
         let (p1, p2) = (c1.evaluate_point(k, t1)?, c2.evaluate_point(k, t2)?);
         let seen = kept
             .iter()
             .any(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance);
         if !seen {
             kept.push((p1, p2));
-            out.push((t1, t2));
+            out.push((t1, t2, point));
         }
     }
     Ok(out)

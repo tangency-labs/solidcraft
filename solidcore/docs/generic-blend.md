@@ -424,6 +424,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
+| another blend's rail on a face both roll on, where their bands only meet | touch | a vertex on each rail where the other meets it, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`) |
 
 ### 3.1 The tangent end
 
