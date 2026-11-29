@@ -278,7 +278,8 @@ These calls never open a dialog, and neither review nor installation runs plugin
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
 The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 64 KiB cap. Before publication, the host checks
+64 MiB. The manifest has a separate 64 KiB cap. Panel layout files have their own limits:
+256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
 hidden `.install-…` folder beside the installed plugins, then renames it to `plugins/<id>/`.
@@ -1076,8 +1077,7 @@ key is the argument the plugin receives. The design follows the
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
-  faces and bodies as references. A list of options to tick (`items` a string `oneOf`, see
-  "Icons and pictures") is not a selection field. Any other array still leaves Run off.
+  faces and bodies as references. Any other array still leaves Run off.
 - **Picking.** The first selection field takes the viewport's picks when the dialog opens, and
   starts with what is selected that it takes. The other fields start empty, so one selection never
   fills two fields. Clicking a field makes it the one that picks; its clear button, its list of
@@ -1117,30 +1117,6 @@ relative path to an `.svg` file inside the package:
   entry has the generic plugin icon. Importers use the same image checks and fallback as commands.
 - On a `oneOf` option it is that option's picture in the dropdown. Pictures show when every option
   of the choice names one that passed the check below; otherwise the dropdown shows the titles alone.
-- **Icon buttons.** `"x-solidcraft-choice": {"version": 1, "style": "buttons"}` on the choice
-  draws its options as a row of icon buttons instead of the dropdown. Each button's tooltip is the
-  option's title. The selected button has the dialog's accent fill, and its icon is drawn with the
-  lighter lines the app uses on a dark surface, so it follows the theme, the accent and the
-  colour-vision setting. The dialog draws the dropdown instead when an option has no picture that
-  passed the check, or when the row is wider than the dialog.
-- **Toggle buttons.** On an `array` with `uniqueItems: true` whose `items` is exactly
-  `{"type": "string", "oneOf": [...]}`, the same annotation draws one toggle button per option.
-  The value is the list of the selected consts, in the order of the options; `minItems` and
-  `maxItems` are the counts Run checks, and `default` is a list of consts. Without the annotation,
-  or when the buttons cannot be drawn, the list shows one checkbox per option. Options of such a
-  list take no `x-solidcraft-when`.
-
-  ```json
-  "sides": {"type": "array", "title": "Edge banding", "uniqueItems": true, "default": ["front"],
-    "x-solidcraft-choice": {"version": 1, "style": "buttons"},
-    "items": {"type": "string", "oneOf": [
-      {"const": "front", "title": "Front", "x-solidcraft-icon": "icons/front.svg"},
-      {"const": "back", "title": "Back", "x-solidcraft-icon": "icons/back.svg"}
-    ]}}
-  ```
-
-  The annotation changes only how the dialog draws the field. The manifest check refuses any other
-  `version` or `style`, and the annotation on a property that is not one of these two.
 - The image is drawn like the app's own icons, and must be one: SolidCraft's icon SVG subset
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
@@ -1348,6 +1324,20 @@ for `host@0.1` optionally when its component does not import the query. The boun
 at most 32 strings and reports API availability only; it does not approve file access, command
 groups, input folders or increased memory, run commands, or open dialogs.
 
+Plugins can read their effective sandbox budgets through the separate additive import
+`craft:host/limits@0.1.0`, declared in `crates/craft-plugin/wit-host/plugin.wit`.
+Declare required `host@0.1` when importing this interface. Its read-only `get()` returns
+`execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
+`fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
+The values reflect the effective manifest budgets after host ceilings and installation approval,
+including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
+guest execution time. The query uses one host call and does not raise any limit.
+
+This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
+unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
+provides it; use `min_host_version` to declare that minimum. Listing `host@0.1` as optional does
+not make a static limits import optional.
+
 An optional manifest capability cannot make a static WIT import optional. A component that
 unconditionally imports an interface absent from a host cannot load there, even if that
 capability is listed as optional. Keep unavailable interfaces out of such a component's imports,
@@ -1433,6 +1423,17 @@ workspaces' placements and does not cancel a command already running.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
+A panel can keep its layout in a separate JSON file in the package:
+`"layout": {"file": "layouts/operations.json"}`. The file contains the same
+`{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.
+Workspace panels use these same declarations, so they can use layout files too.
+Paths follow the icon package rules: relative paths with forward slashes, plain names,
+no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
+The host reads and validates files when it loads the manifest, before install review,
+dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
+files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
+all distinct layout files together are at most 1 MiB, separate from plugin.json's 64 KiB cap.
+
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
