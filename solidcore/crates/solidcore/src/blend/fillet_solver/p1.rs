@@ -725,6 +725,9 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
+    /// then names the face beyond it).
+    pub rolled_edges: [Option<EdgeId>; 2],
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -790,6 +793,7 @@ impl FilletSolver {
     #[must_use]
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
+            rolled_edges: [None, None],
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
