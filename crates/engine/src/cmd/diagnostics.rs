@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<CrashReportList>)
         .params(
             "limit?: number (default 20). Lists this computer's crash reports, newest first: {dir, reports: [{id, kind, time, message, \
-             command, count, version, path, replayable}]}. kind: command_panic | panic | kernel_panic_recovered | unclean_exit. \
+             command, count, version, path, replayable}]}. kind: command_panic | panic | kernel_panic_recovered | unclean_exit | device_lost | device_lost_recovered (a lost graphics device replaced in the same session, with its renderer). \
              Read one with diagnostics.crash_report; reproduce it with `solidcraft-cli crashes replay <id>`",
         ),
     CommandSpec::new("diagnostics.crash_report", "Crash Report", crate::checked!("diagnostics.crash_report", read))

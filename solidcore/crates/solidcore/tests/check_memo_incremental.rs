@@ -328,6 +328,31 @@ fn moving_one_hole_leaves_the_other_vertices_clean() {
     assert!(vertices > 0, "no vertex was clean");
 }
 
+/// A plate checked clean, then the same plate with one hole moved: the edges whose tests read
+/// nothing the move changed (the other holes' rims and seams and the outer edges) stay clean,
+/// though the top and bottom faces they run along have a moved loop. An edge's tests read of
+/// each of its faces only the surface, tolerance and domain, and the edge use's own trim.
+#[test]
+fn moving_one_hole_leaves_the_other_edges_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    assert!(on(&mut k, &moved).is_empty());
+    let [_, edges, _] = k.check_memo.borrow().last_clean();
+    // the moved hole's edges: its two rims and its seam, every vertex 3 from its new centre
+    let b = moved();
+    let at_moved_hole = |e: solidcore::topology::EdgeId| {
+        b.edge(e).unwrap().vertices.iter().all(|&v| {
+            let p = b.vertex(v).unwrap().point;
+            let (dx, dy) = (p.x - 11.0, p.y - 10.0);
+            (dx * dx + dy * dy - 9.0).abs() < 1e-6
+        })
+    };
+    let others = b.edge_list().iter().filter(|&&e| !at_moved_hole(e)).count();
+    assert_eq!(b.edge_list().len() - others, 3, "the moved hole's edges");
+    assert_eq!(edges, others, "edges clean after the move");
+}
+
 /// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
 /// kernels do when an operation runs on one kernel and the check of its result on another: a
 /// plate checked clean on the first leaves its neighbourhoods clean for the second, whose

@@ -404,6 +404,14 @@ the summary component, using explicit specimen newest metadata. The
 native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
+For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
+window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
+window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
+closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+devices replaced this session), `software` (the session now draws on the software renderer),
+`preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
+scene and the pipelines took it).
+
 Toasts the user may close have a close (×) at their top right instead of a Close button, published
 as `toast:<name>:close`: `toast:status:close`, `toast:space_mouse_offer:close` and
 `toast:stand_up:close` (#7971). Those that go by themselves draw a thin ring around it that
