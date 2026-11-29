@@ -235,17 +235,20 @@ file and folder by its path, up to 200 on one message, whatever their type:
 
 Each design tab has its own conversation, agent session, draft, attachments and queued messages.
 A new tab starts with an empty chat and a session of its own; a sign-in the chat confirmed in one
-tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching away stops the current turn and keeps its
-completed changes in that design's undo history. Returning restores the conversation; queued
-messages wait for **Send**. Closing a design closes its conversation. Conversations are kept
-only while the tabs remain open.
+tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
+another tab keeps a running chat going in the background on its own design, and several tabs can
+run independent chats at the same time; each tab's edits and undo history stay isolated to its own
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
+the design tab, or replacing the design stops a running turn. Closing a design closes its
+conversation. Conversations are kept only while the tabs remain open.
 
 When the agent itself creates a new design or opens a file, its conversation follows the new
 design and the same turn continues. Its completed changes stay in each design's own undo
 history. The original tab starts a fresh conversation if you return to it. Opening a file that
 is already in another tab returns an error instead of displacing that tab's conversation;
-select that tab yourself to continue there. Your own New, Open and tab switches still stop
-the current turn. Stop also cancels a file the agent is still opening.
+select that tab yourself to continue there. Your own New or Open in a new tab leaves the
+previous tab's running turn going in the background; replacing the active design stops its
+current turn. Stop also cancels a file the agent is still opening.
 
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
