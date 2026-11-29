@@ -384,7 +384,7 @@ fn global_property_analysis(
         if let Some(hit) = k
             .caches
             .curve_analysis
-            .try_borrow()
+            .lock()
             .ok()
             .and_then(|memo| memo.get(key))
         {
@@ -392,7 +392,7 @@ fn global_property_analysis(
         }
     }
     let result = global_property_analysis_run(k, curve, domain, property, min_sep)?;
-    if let (Some(key), Ok(mut memo)) = (key, k.caches.curve_analysis.try_borrow_mut()) {
+    if let (Some(key), Ok(mut memo)) = (key, k.caches.curve_analysis.lock()) {
         memo.insert(key, result.clone());
     }
     Ok(result)

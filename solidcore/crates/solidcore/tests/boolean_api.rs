@@ -2624,3 +2624,48 @@ fn ray_fire_selects_nearest_hit_over_farther_face_with_smaller_u_param() {
         );
     }
 }
+
+/// #3212: a vertex of one operand near an edge of the other, farther from the edge's end than
+/// the two tolerances together but inside the end vertex's own, wider tolerance (a vertex
+/// grows to cover the vertices it absorbs, past its edges'). The vertex was paired with a
+/// point inside the edge, the split of the edge there took that point for the end and split
+/// nothing, and the union refused ("the edge was not split at the parameter the intersector
+/// picked"). The point is the end's coincident vertex, as the split says, and the union is
+/// made, by the union a join runs (`boolean_union_constrained`).
+#[test]
+fn a_vertex_near_an_edge_end_inside_the_end_vertex_tolerance_unions() {
+    use solidcore::boolean::api_brep::boolean_union_constrained;
+    use solidcore::topology::brep::{p1, p2};
+    let mut k = rig_kernel();
+    let p = Point3::new;
+    let mut a = api::create_box(&mut k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    p2::set_tolerance(&k, &mut a, 0.005, true, true).unwrap();
+    for f in p1::faces(&a, None).unwrap() {
+        solidcore::topology::face::p3::set_tolerance(&mut a, f, 0.005, true, true).unwrap();
+    }
+    let corner = p1::vertices(&a, None)
+        .unwrap()
+        .into_iter()
+        .find(|&v| solidcore::topology::vertex::point(&a, v).unwrap().length() < 1e-12)
+        .unwrap();
+    solidcore::topology::vertex::set_tolerance(&mut a, corner, 0.01, true, true).unwrap();
+    // b, a 0.2 box turned so that none of its edges or faces runs along a's, stands mostly
+    // outside a with its corner at (0.008, -0.0015, -0.0015): 0.0021 off a's edge along x
+    // and 0.0083 from a's corner, farther than the edge's 0.005 and b's own tolerance,
+    // inside the corner's 0.01
+    let mut b = api::create_box(&mut k, p(0.0, 0.0, 0.0), 0.2, 0.2, 0.2).unwrap();
+    let place = Axis2Placement::new(
+        p(0.008, -0.0015, -0.0015),
+        Vec3::new(1.0, -3.0, -2.0),
+        Vec3::new(3.0, 1.0, 0.0),
+    );
+    solidcore::topology::brep::p5::transform(&mut k, &mut b, &place, None, false).unwrap();
+    let mut u = boolean_union_constrained(&mut k, a, b).unwrap_or_else(|e| panic!("{e}"));
+    let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    // most of b lies outside a: more than a and half of b, less than both apart
+    let v = volume_of(&k, &mut u);
+    assert!(v > 1.0 + 0.5 * 0.008 && v < 1.008 - 1e-6, "{v}");
+}

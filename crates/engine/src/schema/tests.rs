@@ -1420,7 +1420,23 @@ fn step_and_component_link_schema_keys_and_replies() {
     use super::{component_link::*, insert_step::InsertStepParams};
     assert_keys(
         input_schema_for::<InsertStepParams>(),
-        &["envelope", "flatten", "folder", "history", "link", "matrix", "name", "names", "path", "reader", "tolerance", "up"],
+        &[
+            "envelope",
+            "flatten",
+            "folder",
+            "history",
+            "link",
+            "matrix",
+            "name",
+            "names",
+            "overwrite",
+            "path",
+            "reader",
+            "split_folder",
+            "split_to_files",
+            "tolerance",
+            "up",
+        ],
     );
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
@@ -1475,5 +1491,18 @@ fn step_and_component_link_schema_keys_and_replies() {
         let before = s.doc.to_json();
         assert!(s.execute(id, &params).is_err(), "{id} {params}");
         assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn precompile_schema_keys() {
+    use crate::schema::plugin::{PrecompileParams, PrecompileResult};
+    assert_keys(crate::schema::input_schema_for::<PrecompileParams>(), &["plugin"]);
+    // A reply schema lists its own fields (plus the shared ones every reply carries) and is not
+    // closed the way an input is, so check that each field of the result is declared.
+    let output = crate::schema::output_schema_for::<PrecompileResult>();
+    let keys = schema_keys(output.as_value());
+    for field in ["cached", "plugin", "seconds", "version"] {
+        assert!(keys.contains(field), "{field} missing from {keys:?}");
     }
 }
