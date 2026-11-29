@@ -791,6 +791,16 @@ pub(crate) fn decode(
             sketch.prune_wire_constraints();
         }
     }
+    // A polygon association an older build broke by editing its lines (it keeps the record
+    // without reading it) is retired, not refused: the lines and relations stay (#24100).
+    for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for id in sketch.prune_polygons() {
+                d.read_notes
+                    .push(format!("Sketch \"{}\": polygon {id} no longer matched its lines, so it is plain lines and relations now", feature.name));
+            }
+        }
+    }
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -798,7 +808,6 @@ pub(crate) fn decode(
             sketch.validate_wires().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_wire_constraints().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_patterns().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
-            sketch.validate_polygons().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_periodic_splines().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_knots().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_handles().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;

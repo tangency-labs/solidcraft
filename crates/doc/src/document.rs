@@ -5464,6 +5464,10 @@ pub struct Document {
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
     pub newer_file: Option<std::sync::Arc<crate::newer_file::NewerFile>>,
+    /// What reading the file set right so the design opens, to tell the user: a sketch polygon
+    /// whose lines an older SolidCraft edited is now plain lines and relations. Not saved.
+    #[serde(skip)]
+    pub read_notes: Vec<String>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -5927,6 +5931,7 @@ impl Document {
     pub fn new(name: &str) -> Self {
         Document {
             newer_file: None,
+            read_notes: Vec::new(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),

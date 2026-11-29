@@ -145,6 +145,7 @@ pub(super) fn local_geometry(f: &Feature, components: &std::collections::HashMap
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         newer_file: _,
+        read_notes: _,
         render,
         format,
         format_pending,

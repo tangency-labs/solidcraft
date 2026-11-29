@@ -934,7 +934,7 @@ pub struct PolygonInscribedParams {
     /// Twice the distance from the centre to each corner, in mm. Used when `radius` is not.
     #[serde(default)]
     pub diameter: Option<PlainNumber>,
-    /// The number of sides: a whole number from 3 to 64. Default: 6.
+    /// The number of sides: a whole number from 3 to 200. Default: 6.
     #[serde(default)]
     pub sides: Option<PlainNumber>,
     /// The direction of the first corner from the centre, in degrees counter-clockwise from the
@@ -993,7 +993,7 @@ pub struct PolygonEdgeParams {
     pub p0: PlainPoint,
     /// The other end of the side. Not the same point as `p0`.
     pub p1: PlainPoint,
-    /// The number of sides: a whole number from 3 to 64. Default: 6.
+    /// The number of sides: a whole number from 3 to 200. Default: 6.
     #[serde(default)]
     pub sides: Option<PlainNumber>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
@@ -1196,9 +1196,41 @@ pub struct PolygonResult {
     /// Geometry and constraints added to the sketch. A new polygon id is listed in `created.polygons`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// `sketch.polygon.edit` only, when it took something out of the sketch: the sides a smaller
+    /// count no longer has, with the relations and dimensions on them. Sides and corners the
+    /// polygon keeps keep their ids, relations and dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<PolygonRemoved>,
+    /// `sketch.polygon.edit` only: corner points the polygon no longer has that stay in the
+    /// sketch where they were, because other curves end on them. Those curves are no longer
+    /// joined to the polygon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What a polygon edit took out of the sketch.
+#[derive(Debug, Default, PartialEq, Serialize, JsonSchema)]
+pub struct PolygonRemoved {
+    /// The side lines the new side count has no place for (a side whose two corners both stay
+    /// keeps its id), and the construction circle through the corners when the new mode has none.
+    pub curves: Vec<String>,
+    /// Points that went with them: corners no other curve ends on.
+    pub points: Vec<String>,
+    /// Relations that named something removed.
+    pub constraints: Vec<String>,
+    /// Dimensions that named something removed.
+    pub dimensions: Vec<String>,
+    /// Design parameters that only a removed dimension used.
+    pub parameters: Vec<String>,
+}
+
+impl PolygonRemoved {
+    pub fn is_empty(&self) -> bool {
+        self.curves.is_empty() && self.points.is_empty() && self.constraints.is_empty() && self.dimensions.is_empty() && self.parameters.is_empty()
+    }
 }
 
 #[cfg(test)]

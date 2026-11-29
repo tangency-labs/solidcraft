@@ -557,6 +557,13 @@ impl Drawing {
         d.fills.sort_by_key(|record| record.id);
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
+        // A polygon association an older build broke by editing its lines is retired, not
+        // refused: the lines and relations stay (#24100).
+        for record in &mut d.sketches {
+            if !record.sketch.polygons.is_empty() {
+                Arc::make_mut(record).sketch.prune_polygons();
+            }
+        }
         d.validate().map_err(damaged)?;
         d.check_image_files().map_err(damaged)?;
         Ok(d)

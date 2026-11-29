@@ -935,7 +935,7 @@ fn editable_polygon_rebuilds_in_place_and_restores_exactly_with_undo() {
 }
 
 #[test]
-fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_unlinks_the_rest() {
+fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_keeps_the_other_relations() {
     let mut s = new_sketch();
     let out = run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":6,"angle":0,"connect":false}));
     let polygon = out["created"]["polygons"][0].as_str().expect("the creation command returns an editable polygon id");
@@ -958,7 +958,11 @@ fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_unlinks_the_rest()
     assert_eq!(s.doc.to_json(), before);
     run(&mut s, "sketch.delete", json!({"entities":[out["curves"][0]]}));
     let detached = sketch(&s);
-    assert!(detached.constraints.is_empty(), "the polygon's generated relations should be removed");
+    // Only the relation on the deleted side goes (#1499): of the five equal sides and six corners
+    // on the circle, the equal from the first side to the second. The rest stay as ordinary
+    // relations, and the polygon is no longer editable.
+    assert_eq!(detached.constraints.len(), 4 + 6, "{:?}", detached.constraints);
+    assert!(detached.polygons.is_empty());
     assert!(detached.curve_index(support).is_some());
     assert!(detached.curve_index(out["curves"][0].as_str().unwrap()).is_none());
     for side in out["curves"].as_array().unwrap().iter().skip(1) {
@@ -967,6 +971,163 @@ fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_unlinks_the_rest()
     assert!(s.execute("sketch.polygon.edit", &json!({"polygon":polygon,"sides":8})).is_err());
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// The ids of a polygon's corners, in order: the first end of each side.
+fn polygon_corners(s: &Session, out: &Value) -> Vec<String> {
+    let sk = sketch(s);
+    out["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(id.as_str().unwrap()).unwrap()].kind else {
+                panic!("a side")
+            };
+            sk.points[a].id.clone()
+        })
+        .collect()
+}
+
+/// A hexagon round the origin through (10, 0), each side 10 long.
+fn hexagon(s: &mut Session) -> (Value, String) {
+    let out = run(s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":6,"angle":0,"connect":false}));
+    let polygon = out["created"]["polygons"][0].as_str().unwrap().to_string();
+    (out, polygon)
+}
+
+#[test]
+fn polygon_edit_keeps_shared_corners_and_the_relations_on_its_sides() {
+    let mut s = new_sketch();
+    let (out, polygon) = hexagon(&mut s);
+    let corners = polygon_corners(&s, &out);
+    // A line that ends on the first corner (#1497), and a length on the first side (#1498).
+    let line = run(&mut s, "sketch.line", json!({"points":[[30,0],[10,0]],"connect":true}));
+    let line = line["curves"][0].as_str().unwrap().to_string();
+    let dim = run(&mut s, "sketch.dimension", json!({"entities":[out["curves"][0]],"value":"10 mm"}));
+    let dim = dim["created"]["dimensions"][0].as_str().unwrap_or_else(|| panic!("{dim}")).to_string();
+    let sk = sketch(&s);
+    let end = |sk: &Sketch| {
+        let solidcraft_sketch::CurveKind::Line { b, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("the line") };
+        sk.points[b].id.clone()
+    };
+    assert_eq!(end(&sk), corners[0], "the line ends on the corner");
+    let param = sk.constraints.iter().find(|c| c.id == dim).unwrap().param.clone().expect("the dimension's parameter");
+    let (points, constraints) = (sk.points.len(), sk.constraints.len());
+
+    let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"rotation":0.3}));
+    assert!(edited.get("removed").is_none() && edited.get("detached").is_none(), "nothing is removed: {edited}");
+    let sk = sketch(&s);
+    assert_eq!(polygon_corners(&s, &edited), corners, "the corners keep their ids");
+    assert_eq!(end(&sk), corners[0], "the line still ends on the first corner");
+    let first = sk.point(sk.point_index(&corners[0]).unwrap()).unwrap();
+    assert!(first.dist(v(10.0 * 0.3f64.cos(), 10.0 * 0.3f64.sin())) < 1e-9, "the corner turned with the polygon: {first:?}");
+    let kept = sk.constraints.iter().find(|c| c.id == dim).expect("the length on the first side stays");
+    assert_eq!(kept.param.as_deref(), Some(param.as_str()));
+    assert!(s.doc.params.iter().any(|p| p.name == param), "its parameter stays");
+    assert_eq!((sk.points.len(), sk.constraints.len()), (points, constraints));
+
+    // A relation that holds a side horizontal holds the polygon turned as it was: the edit is
+    // refused and changes nothing.
+    let mut t = new_sketch();
+    let (out, polygon) = hexagon(&mut t);
+    run(&mut t, "sketch.constraint.horizontal", json!({"line":out["curves"][1]}));
+    let before = t.doc.to_json();
+    let refused = t.execute("sketch.polygon.edit", &json!({"polygon":polygon,"rotation":0.3}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(t.doc.to_json(), before);
+}
+
+#[test]
+fn polygon_edit_reports_what_a_new_side_count_removes() {
+    let mut s = new_sketch();
+    let (out, polygon) = hexagon(&mut s);
+    let corners = polygon_corners(&s, &out);
+    let closing = out["curves"][5].as_str().unwrap().to_string();
+    let dim = run(&mut s, "sketch.dimension", json!({"entities":[closing],"value":"10 mm"}));
+    let dim = dim["created"]["dimensions"][0].as_str().unwrap().to_string();
+    let param = sketch(&s).constraints.iter().find(|c| c.id == dim).unwrap().param.clone().unwrap();
+    // Eight sides: corners 1 to 6 and the sides between them stay; the closing side from corner
+    // 6 to corner 1 goes, with the length on it and its parameter.
+    let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":8}));
+    assert_eq!(edited["removed"], json!({"curves":[closing],"points":[],"constraints":[],"dimensions":[dim],"parameters":[param]}), "{edited}");
+    assert!(!s.doc.params.iter().any(|p| p.name == param));
+    assert_eq!(polygon_corners(&s, &edited)[..6], corners[..]);
+    assert_eq!(edited["curves"].as_array().unwrap()[..5], out["curves"].as_array().unwrap()[..5]);
+    assert_polygon_geometry(&s, out["support_circle"].as_str().unwrap(), 8, 0.0, false);
+
+    // Four sides of the six: corners 5 and 6 go. A line ending on corner 5 keeps it where it was.
+    let mut t = new_sketch();
+    let (out, polygon) = hexagon(&mut t);
+    let corners = polygon_corners(&t, &out);
+    let fifth = sketch(&t).point(sketch(&t).point_index(&corners[4]).unwrap()).unwrap();
+    run(&mut t, "sketch.line", json!({"points":[[30,30],[fifth.x,fifth.y]],"connect":true}));
+    let edited = run(&mut t, "sketch.polygon.edit", json!({"polygon":polygon,"sides":4}));
+    assert_eq!(edited["detached"], json!([corners[4]]), "{edited}");
+    assert_eq!(edited["removed"]["curves"], json!(out["curves"].as_array().unwrap()[3..]), "{edited}");
+    assert_eq!(edited["removed"]["points"], json!([corners[5]]), "{edited}");
+    let sk = sketch(&t);
+    assert!(sk.point(sk.point_index(&corners[4]).unwrap()).unwrap().dist(fifth) < 1e-9);
+}
+
+#[test]
+fn deleting_one_polygon_relation_keeps_the_others() {
+    let mut s = new_sketch();
+    let (out, _) = hexagon(&mut s);
+    let before = sketch(&s).constraints.len();
+    run(&mut s, "sketch.delete", json!({"entities":[out["constraints"][0]]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.constraints.len(), before - 1, "{:?}", sk.constraints);
+    assert!(sk.polygons.is_empty(), "the association goes with its relation");
+}
+
+/// A design whose polygon record an older SolidCraft (or a person) left out of step with its
+/// lines opens with the polygon as plain lines and relations, and says so (#1496).
+#[test]
+fn a_stale_polygon_record_opens_as_plain_lines() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":4,"angle":0}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn sketch_of(design: &mut Value) -> &mut Value {
+        let feature = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "P").unwrap();
+        &mut feature["sketch"]
+    }
+    let stale: [fn(&mut Value); 5] = [
+        // An older build deleted one of the polygon's equal relations.
+        |sk| {
+            let first = sk["polygons"][0]["constraints"][0].clone();
+            sk["constraints"].as_array_mut().unwrap().retain(|c| c["id"] != first);
+        },
+        |sk| sk["polygons"][0]["sides"] = json!(5),
+        |sk| sk["polygons"][0]["constraints"] = json!([]),
+        |sk| sk["polygons"][0]["curves"].as_array_mut().unwrap().reverse(),
+        |sk| sk["polygons"][0]["support_circle"] = sk["polygons"][0]["curves"][0].clone(),
+    ];
+    let dir = std::env::temp_dir().join(format!("solidcraft-stale-polygon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, change) in stale.into_iter().enumerate() {
+        let mut design = saved.clone();
+        let sk = sketch_of(&mut design);
+        change(sk);
+        let (curves, constraints) = (sk["curves"].as_array().unwrap().len(), sk["constraints"].as_array().unwrap().len());
+        let read = solidcraft_doc::format::read(&design.to_string()).unwrap_or_else(|e| panic!("case {i}: {e}"));
+        let feature = read.features.iter().find(|f| f.name == "P").unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &feature.kind else { panic!("a sketch") };
+        assert!(sketch.polygons.is_empty(), "case {i}");
+        assert_eq!((sketch.curves.len(), sketch.constraints.len()), (curves, constraints), "case {i}: the lines and relations stay");
+        assert_eq!(read.read_notes.len(), 1, "case {i}: {:?}", read.read_notes);
+        let path = dir.join(format!("stale-{i}.json"));
+        std::fs::write(&path, design.to_string()).unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(
+            reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("polygon")))),
+            "case {i}: {reply}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

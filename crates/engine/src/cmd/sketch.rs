@@ -25,8 +25,9 @@ use crate::schema::sketch_session::{
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
     EdgeCenterRectCorners, EdgeCenterRectResult, EdgeCenterRectSides, LineParams, PointParams, PointResult, PolygonCircumscribedParams,
-    PolygonEdgeParams, PolygonEditParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams, RectResult,
-    RectRoundedParams, RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
+    PolygonEdgeParams, PolygonEditParams, PolygonInscribedParams, PolygonRemoved, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams,
+    RectResult, RectRoundedParams, RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams,
+    SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
@@ -1247,7 +1248,7 @@ pub(super) fn mark_construction(sk: &mut Sketch, curves: &[usize], p: &Value) {
 
 /// What a command added to a sketch: the ids of the points, curves, constraints and dimensions
 /// in `after` that `before` does not have (`None`: a new sketch), in creation order, plus the
-/// 3D curves (`wires`) and editable polygons (`polygons`) when there are any. Ids are stable so they
+/// 3D curves (`wires`) and editable polygons (`polygons`) when there are any. Ids are stable and never reused in a sketch, so they
 /// can be used in later commands (`sketch.dimension`, `sketch.constraint.*`, `sketch.delete`…).
 pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
     use std::collections::HashSet;
@@ -2022,13 +2023,13 @@ fn infer_at_start(sk: &Sketch, c: usize, axis: bool) -> Option<ConstraintKind> {
 }
 
 /// Closed polygon of lines through new or referenced corner points.
-fn polygon_lines(sk: &mut Sketch, corners: &[Vec2], side_ids: &[String]) -> Result<(Vec<usize>, Vec<usize>)> {
+fn polygon_lines(sk: &mut Sketch, corners: &[Vec2]) -> Result<(Vec<usize>, Vec<usize>)> {
     let corners: Vec<(Vec2, Option<usize>)> = corners.iter().map(|c| (*c, None)).collect();
-    polygon_lines_on(sk, &corners, side_ids)
+    polygon_lines_on(sk, &corners)
 }
 
 /// [`polygon_lines`] where a corner may be a point the sketch already has, rather than a new one.
-fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)], side_ids: &[String]) -> Result<(Vec<usize>, Vec<usize>)> {
+fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)]) -> Result<(Vec<usize>, Vec<usize>)> {
     let mut pts = Vec::with_capacity(corners.len());
     for (at, own) in corners {
         pts.push(match own {
@@ -2040,7 +2041,7 @@ fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)], side_ids
     let mut lines = Vec::new();
     for i in 0..n {
         let (Some(a), Some(b)) = (pts.get(i), pts.get((i + 1) % n)) else { continue };
-        lines.push(sk.add_line_pts(*a, *b, side_ids.get(i).map(String::as_str))?);
+        lines.push(sk.add_line_pts(*a, *b, None)?);
     }
     Ok((lines, pts))
 }
@@ -2307,7 +2308,7 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
         }
         // The reply names the constraints holding a snapped corner too: they are the rectangle's.
         let mut cons: Vec<String> = [&c0, &c1].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
-        let (l, mut pts) = polygon_lines_on(sk, &corners, &[])?;
+        let (l, mut pts) = polygon_lines_on(sk, &corners)?;
         place_point(sk, pts.first(), PointExprs { x: lo_x.clone(), y: lo_y.clone() });
         place_point(sk, pts.get(2), PointExprs { x: hi_x.clone(), y: hi_y.clone() });
         cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
@@ -2438,7 +2439,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
             q.1 = snap_point(sk, &corner);
         }
         let mut cons: Vec<String> = [&centre, &corner].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
-        let (l, mut pts) = polygon_lines_on(sk, &corners, &[])?;
+        let (l, mut pts) = polygon_lines_on(sk, &corners)?;
         place_point(sk, pts.get(at), ek);
         cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
         let mut joined = Vec::new();
@@ -2520,7 +2521,7 @@ fn rect_edge_center(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "the corner must be off the anchored edge and off its perpendicular through the anchor"));
         }
         let (c0, c1) = (a - d * h, a + d * h);
-        let (l, mut pts) = polygon_lines(sk, &[c0, c1, c1 + n * w, c0 + n * w], &[])?;
+        let (l, mut pts) = polygon_lines(sk, &[c0, c1, c1 + n * w, c0 + n * w])?;
         let mut cons = Vec::new();
         if let [l0, l1, l2, l3] = l[..] {
             let kinds = if d.y.abs() < 1e-12 {
@@ -2580,7 +2581,7 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "p2 must not be on the first edge"));
     }
     let (out, info) = draw(s, p, cmd, |sk, _| {
-        let (l, _) = polygon_lines(sk, &[a, b, b + n * w, a + n * w], &[])?;
+        let (l, _) = polygon_lines(sk, &[a, b, b + n * w, a + n * w])?;
         let mut cons = Vec::new();
         if let [l0, l1, l2, l3] = l[..] {
             cons.push(add_c(sk, ConstraintKind::Perpendicular { a: l0, b: l1 })?);

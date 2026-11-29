@@ -5437,6 +5437,7 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         newer_file: _,
+        read_notes: _,
         render,
         format,
         format_pending,

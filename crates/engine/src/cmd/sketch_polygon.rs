@@ -1,7 +1,5 @@
 //! Regular sketch polygons and in-place editing around an existing support circle.
 
-use std::f64::consts::{PI, TAU};
-
 use solidcraft_sketch::{PolygonMode, SketchPolygon};
 
 use super::*;
@@ -13,7 +11,16 @@ enum Support {
     Existing(usize),
 }
 
-fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, cmd: &str) -> Result<SketchPolygon> {
+/// What an edit keeps of the outline it builds again, by index: the first `points.len()`
+/// corners and `lines.len()` sides, and the construction circle through the corners.
+#[derive(Default)]
+struct Kept {
+    points: Vec<usize>,
+    lines: Vec<usize>,
+    corner_circle: Option<usize>,
+}
+
+fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, kept: Kept, cmd: &str) -> Result<SketchPolygon> {
     let (center, radius) = match support {
         Support::New { center, radius } => (center, radius),
         Support::Existing(index) => (
@@ -21,17 +28,30 @@ fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, 
             sk.radius(index).ok_or_else(|| bad(cmd, "missing polygon support circle radius"))?,
         ),
     };
-    let half = PI / polygon.sides as f64;
+    let n = polygon.sides;
     let around_circle = polygon.mode == PolygonMode::Circumscribed;
-    let (vertex_radius, offset) = if around_circle { (radius / half.cos(), half) } else { (radius, 0.0) };
-    let heading = Vec2::from_angle(polygon.rotation);
-    let corners: Vec<_> = (0..polygon.sides)
-        .map(|i| {
-            let step = Vec2::from_angle(offset + TAU * i as f64 / polygon.sides as f64);
-            center + (heading * step.x + heading.perp() * step.y) * vertex_radius
-        })
-        .collect();
-    let (lines, points) = polygon_lines(sk, &corners, &polygon.curves)?;
+    let corners = SketchPolygon::corners(center, radius, n, polygon.mode, polygon.rotation);
+    // A kept corner moves to its new place, so whatever else ends on it moves with it.
+    let mut points = Vec::with_capacity(n);
+    for (i, at) in corners.iter().enumerate() {
+        match kept.points.get(i) {
+            Some(&index) => {
+                sk.points.get_mut(index).ok_or_else(|| bad(cmd, "missing polygon corner"))?.pos = *at;
+                points.push(index);
+            }
+            None => points.push(sk.add_point(*at, None)?),
+        }
+    }
+    let mut lines = Vec::with_capacity(n);
+    for i in 0..n {
+        match kept.lines.get(i) {
+            Some(&index) => lines.push(index),
+            None => {
+                let (Some(a), Some(b)) = (points.get(i), points.get((i + 1) % n)) else { continue };
+                lines.push(sk.add_line_pts(*a, *b, None)?);
+            }
+        }
+    }
     for pair in lines.windows(2) {
         if let [a, b] = pair {
             polygon.constraints.push(add_c(sk, ConstraintKind::Equal { a: *a, b: *b })?);
@@ -45,7 +65,20 @@ fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, 
     // Equal tangent sides alone can flex into a rhombus (#7395). Constrain the vertices
     // to a concentric circle and hold a single side tangent to the support circle.
     let vertices_circle = if around_circle {
-        let corner = construction_circle(sk, center, vertex_radius)?;
+        let reach = SketchPolygon::corner_radius(radius, n, polygon.mode);
+        let corner = match kept.corner_circle {
+            Some(index) => {
+                let circle = sk.curves.get_mut(index).ok_or_else(|| bad(cmd, "missing polygon corner circle"))?;
+                let solidcraft_sketch::CurveKind::Circle { c, r } = &mut circle.kind else {
+                    return Err(bad(cmd, "the polygon corner circle is not a circle"));
+                };
+                *r = reach;
+                let c = *c;
+                sk.points.get_mut(c).ok_or_else(|| bad(cmd, "missing polygon corner circle centre"))?.pos = center;
+                index
+            }
+            None => construction_circle(sk, center, reach)?,
+        };
         polygon.corner_circle = sk.curves.get(corner).map(|curve| curve.id.clone());
         polygon.constraints.push(add_c(sk, ConstraintKind::Concentric { a: circ, b: corner })?);
         corner
@@ -96,7 +129,7 @@ fn create(s: &mut Session, p: &Value, cmd: &str, shape: Shape) -> Result<Value> 
     let mut support_circle = None;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let init = empty_polygon(sk.fresh("polygon")?, sides, mode, rotation);
-        let polygon = build_outline(sk, init, support, cmd)?;
+        let polygon = build_outline(sk, init, support, Kept::default(), cmd)?;
         support_circle = Some(polygon.support_circle.clone());
         let mut constraints = polygon.constraints.clone();
         if let Some((e, diameter)) = &size {
@@ -112,7 +145,19 @@ fn create(s: &mut Session, p: &Value, cmd: &str, shape: Shape) -> Result<Value> 
 }
 
 fn reply(support_circle: String, curves: Vec<String>, constraints: Vec<String>, sketch: Value) -> Result<Value> {
-    let reply = PolygonResult { curves, constraints, sketch, support_circle, created: None, param_warnings: Vec::new() };
+    reply_edit(PolygonResult {
+        curves,
+        constraints,
+        sketch,
+        support_circle,
+        created: None,
+        removed: None,
+        detached: Vec::new(),
+        param_warnings: Vec::new(),
+    })
+}
+
+fn reply_edit(reply: PolygonResult) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -161,17 +206,7 @@ pub(super) fn edge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.polygon.edge";
     let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
     let sides = draw_sides(p, cmd)?;
-    let length = a.dist(b);
-    if length < 1e-9 {
-        return Err(bad(cmd, "the points must differ"));
-    }
-    let half = PI / sides as f64;
-    let radius = length / (2.0 * half.sin());
-    let apothem = radius * half.cos();
-    let mid = (a + b) * 0.5;
-    let dir = (b - a) * (1.0 / length);
-    let center = mid + dir.perp() * apothem;
-    let rotation = (a - center).angle();
+    let (center, radius, rotation) = SketchPolygon::from_edge(a, b, sides).ok_or_else(|| bad(cmd, "the points must differ"))?;
     create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Edge, rotation, size: None })
 }
 
@@ -189,22 +224,91 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if (sides, mode, rotation) == (old.sides, old.mode, old.rotation) {
         return reply(old.support_circle.clone(), old.curves.clone(), old.constraints.clone(), Value::Null);
     }
-    let (polygon, info) = edit(s, p, EDIT, true, |sk, _| {
+    let model = !s.sheet_sketching();
+    let params_before: Vec<String> = s.doc.params.iter().map(|param| param.name.clone()).collect();
+    let ((polygon, mut removed, detached), info) = edit(s, p, EDIT, true, |sk, doc| {
         let index = sk.polygons.iter().position(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
         // Remove the record before its old outline so ordinary deletion does not retire it.
         let old = sk.polygons.remove(index);
-        let obsolete: Vec<_> = old.curves.iter().chain(old.corner_circle.iter()).filter_map(|id| sk.curve_index(id)).collect();
-        sk.constraints.retain(|c| !old.constraints.contains(&c.id));
-        sk.remove_curves(&obsolete);
-        let circ = sk.curve_index(&old.support_circle).ok_or_else(|| bad(EDIT, "missing polygon support circle"))?;
-        let mut update = empty_polygon(old.id, sides, mode, rotation);
-        if sides == old.sides {
-            // Mode and rotation keep the same ordered outline references.
-            update.curves = old.curves;
+        let corner_ids = old
+            .curves
+            .iter()
+            .map(|id| match sk.curves.get(sk.curve_index(id)?)?.kind {
+                solidcraft_sketch::CurveKind::Line { a, .. } => sk.points.get(a).map(|point| point.id.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad(EDIT, "the polygon's outline is incomplete"))?;
+        // Corner i and side i (from corner i to corner i + 1) stay where the new outline has
+        // them: every corner a smaller count still has, and every side between two of them. With
+        // the count unchanged that is every side, the closing one too.
+        let kept_corners = sides.min(old.sides);
+        let kept_sides = if sides == old.sides { sides } else { kept_corners - 1 };
+        for id in corner_ids.iter().take(kept_corners) {
+            if sk.point_index(id).and_then(|i| sk.points.get(i)).is_some_and(|point| point.fixed || point.link.is_some() || point.exprs.is_some()) {
+                return Err(bad(EDIT, format!("corner `{id}` is fixed or placed by expressions: free it to edit the polygon")));
+            }
         }
-        let polygon = build_outline(sk, update, Support::Existing(circ), EDIT)?;
+        let keep_corner_circle = mode == PolygonMode::Circumscribed;
+        let obsolete: Vec<String> =
+            old.curves.iter().skip(kept_sides).chain(old.corner_circle.iter().filter(|_| !keep_corner_circle)).cloned().collect();
+        // The polygon's own relations are made again for the new outline.
+        sk.constraints.retain(|c| !old.constraints.contains(&c.id));
+        let constraints_before: Vec<(String, bool)> = sk.constraints.iter().map(|c| (c.id.clone(), c.kind.is_dimension())).collect();
+        let points_before: Vec<String> = sk.points.iter().map(|point| point.id.clone()).collect();
+        let obsolete_indices: Vec<usize> = obsolete.iter().filter_map(|id| sk.curve_index(id)).collect();
+        sk.remove_curves(&obsolete_indices);
+        let mut removed = PolygonRemoved { curves: obsolete, ..PolygonRemoved::default() };
+        removed.points = points_before.into_iter().filter(|id| sk.point_index(id).is_none()).collect();
+        for (id, dimension) in constraints_before {
+            if !sk.constraints.iter().any(|c| c.id == id) {
+                if dimension { &mut removed.dimensions } else { &mut removed.constraints }.push(id);
+            }
+        }
+        let detached: Vec<String> = corner_ids.iter().skip(kept_corners).filter(|id| sk.point_index(id).is_some()).cloned().collect();
+        let find = |sk: &Sketch, ids: &[String], what: &str| -> Result<Vec<usize>> {
+            ids.iter()
+                .map(|id| sk.point_index(id).or_else(|| sk.curve_index(id)).ok_or_else(|| bad(EDIT, format!("missing polygon {what} `{id}`"))))
+                .collect()
+        };
+        let kept = Kept {
+            points: find(sk, &corner_ids[..kept_corners], "corner")?,
+            lines: old
+                .curves
+                .iter()
+                .take(kept_sides)
+                .map(|id| sk.curve_index(id).ok_or_else(|| bad(EDIT, format!("missing polygon side `{id}`"))))
+                .collect::<Result<_>>()?,
+            corner_circle: old.corner_circle.as_deref().filter(|_| keep_corner_circle).and_then(|id| sk.curve_index(id)),
+        };
+        let circ = sk.curve_index(&old.support_circle).ok_or_else(|| bad(EDIT, "missing polygon support circle"))?;
+        let update = empty_polygon(old.id, sides, mode, rotation);
+        let polygon = build_outline(sk, update, Support::Existing(circ), kept, EDIT)?;
         sk.polygons.insert(index.min(sk.polygons.len()), polygon.clone());
-        Ok(polygon)
+        if model {
+            doc.prune_model_params();
+        }
+        Ok((polygon, removed, detached))
     })?;
-    reply(polygon.support_circle, polygon.curves, polygon.constraints, info)
+    // Relations a person put on the sides or corners can hold the polygon turned as it was (a
+    // side made horizontal): the solve then turns it back, and the edit did not do what it says.
+    let stored = sketch_store::read_stored(s, p, EDIT)?;
+    if stored.polygons.iter().find(|record| record.id == polygon.id).and_then(|record| record.turned_as_recorded(stored, 1e-6)) == Some(false) {
+        return Err(bad(EDIT, "other relations on the polygon's sides or corners hold it turned as it was: remove them to turn it"));
+    }
+    // A parameter only a removed dimension used goes with it, as `sketch.delete` does.
+    if model && !removed.dimensions.is_empty() {
+        s.doc_mut().prune_model_params();
+        removed.parameters = params_before.into_iter().filter(|name| !s.doc.params.iter().any(|param| param.name == *name)).collect();
+    }
+    reply_edit(PolygonResult {
+        support_circle: polygon.support_circle,
+        curves: polygon.curves,
+        constraints: polygon.constraints,
+        sketch: info,
+        created: None,
+        removed: (!removed.is_empty()).then_some(removed),
+        detached,
+        param_warnings: Vec::new(),
+    })
 }
