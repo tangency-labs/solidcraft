@@ -616,13 +616,20 @@ When a part changes, the designs that link it, and the ones that link those, are
 every `.sc` design under `root` (no geometry is opened), and answers each design that links `path`
 directly or through others once, with its depth, and the order that puts children before parents.
 `assembly.propagate` (same keys, and `dry_run?`, true by default) follows that order: a dry run
-only lists what would be updated; with `dry_run: false` each design is opened on its own, its
+opens each design in memory and reports what updating it would do (changes, joint conflicts,
+features that would fail), writing nothing; with `dry_run: false` each design is opened on its own, its
 links updated as `component.update_links` does, and saved, so the master reads the subassembly
 after the subassembly has read the part. The design open in the session is never replaced or
 changed; it is skipped when it is one of those to update, as is a design another tab or app has
-open or a newer SolidCraft saved (a dry run shows the designs open elsewhere as skipped; one a
-newer SolidCraft saved is found only by a real run). A design with a link it can't
-read, or whose update makes features fail, is not saved and is reported as failed. A cancelled run
+open or a newer SolidCraft saved (a dry run shows both as skipped). A design with a link read by
+an importer plugin is skipped too: the plugin's code runs only with your go, so update its links
+in the app (`component.update_links`). A design with a link it can't
+read, or whose update makes a feature fail that did not fail before, is not saved and is reported
+as failed; the designs that link a failed or skipped design are not updated either (they are
+reported as skipped and named in a warning). A dry run evaluates each parent against its children
+as they are on disk, not as the run would update them, so above the first level its `updated`
+list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
+`unreadable_count`), since one of them may link the changed design. A cancelled run
 may already have saved the first designs, which go in bottom-up order: a dry run shows what is
 left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders and 32
 folder levels, inside the folders the caller may use, and says when a cap cut it short. It skips

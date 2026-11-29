@@ -148,6 +148,9 @@ pub(crate) struct Fit {
     pub floor: Option<f64>,
     /// Where the last bore ends, mm from the seat.
     pub end: f64,
+    /// Where the tapped layer ends, mm from the seat (the last bore's end when no layer is
+    /// tapped): the thread holds the screw only from `grip` to here.
+    pub tapped_end: f64,
     /// How far the seat is before the first layer (mm): a placed washer's thickness.
     pub gap: f64,
 }
@@ -246,10 +249,18 @@ impl Scene {
         let probes: Vec<Vec3> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|f| last.far + dir * (0.05 + last.d * f)).collect();
         let open = self.free_at(&probes);
         let floor = (!open).then_some(last.t1);
+        Some(Self::classify(&layers, d, floor))
+    }
+
+    /// What the layers under a seat (nearest first, at least one) make of a screw of nominal
+    /// diameter `d`, the stack ending in `floor`: the first layer narrower than the thread is the
+    /// tapped one, and the engagement it can give ends where that layer ends.
+    fn classify(layers: &[Rel], d: f64, floor: Option<f64>) -> Fit {
+        let end = layers.last().map_or(0.0, |l| l.t1);
         let gap = layers.first().map_or(0.0, |l| l.t0);
         match layers.iter().find(|l| l.d < d - 1e-3) {
-            Some(tapped) => Some(Fit { grip: tapped.t0, tapped: true, floor, end: last.t1, gap }),
-            None => Some(Fit { grip: last.t1, tapped: false, floor, end: last.t1, gap }),
+            Some(tapped) => Fit { grip: tapped.t0, tapped: true, floor, end, tapped_end: tapped.t1, gap },
+            None => Fit { grip: end, tapped: false, floor, end, tapped_end: end, gap },
         }
     }
 
@@ -314,6 +325,15 @@ pub(crate) struct Need {
     pub grip: f64,
 }
 
+/// The thread engagement a tapped fit is sized for (mm): the requested `min_engagement_d`, but no
+/// more than the tapped layer holds (a thin plate between clearance plates is engaged over its own
+/// thickness, not over the layers beyond it).
+fn engaged(fit: &Fit, d: f64, o: &Opts) -> f64 {
+    let wanted = o.engagement * d;
+    let held = fit.tapped_end - fit.grip;
+    if held > LENGTH_EPS { wanted.min(held) } else { wanted }
+}
+
 /// What a fit asks of a screw: `lead` is the length from the head's top to the seat (a
 /// countersunk head sunk in its countersink), `nut` the nut's height.
 fn need(fit: &Fit, lead: f64, d: f64, pitch: f64, nut: Option<f64>, o: &Opts) -> std::result::Result<Need, String> {
@@ -321,7 +341,7 @@ fn need(fit: &Fit, lead: f64, d: f64, pitch: f64, nut: Option<f64>, o: &Opts) ->
     if fit.tapped {
         // A blind tapped hole's floor, less the bottoming clearance of two pitches.
         let max = fit.floor.map(|f| f + head - BOTTOMING_PITCHES * pitch);
-        return Ok(Need { grip: fit.grip + head, min: fit.grip + head + o.engagement * d, max });
+        return Ok(Need { grip: fit.grip + head, min: fit.grip + head + engaged(fit, d, o), max });
     }
     if fit.floor.is_some() {
         return Err("the stack ends in a blind hole with no thread to hold a screw".into());
@@ -445,7 +465,18 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
             warnings.push(format!("auto_length: pick {n}: washer already placed, washer_thickness_mm ignored"));
             here.washer = 0.0;
         }
-        match need(&fit, lead, d, pitch, nut, &here) {
+        let sized = need(&fit, lead, d, pitch, nut, &here);
+        // A blind hole whose floor stops the screw short is already warned of below: no doubling.
+        let floor_short = fit.floor.is_some() && sized.as_ref().is_ok_and(|need| need.max.is_some_and(|max| max < need.min - LENGTH_EPS));
+        if fit.tapped && !floor_short && engaged(&fit, d, &here) < here.engagement * d - LENGTH_EPS {
+            warnings.push(format!(
+                "auto_length: pick {n}: the tapped layer leaves {} mm of thread, short of the {} mm of engagement asked: sized for the {} mm it holds",
+                mm(fit.tapped_end - fit.grip),
+                mm(here.engagement * d),
+                mm(engaged(&fit, d, &here))
+            ));
+        }
+        match sized {
             Ok(need) => needs.push(need),
             Err(why) => warnings.push(format!("auto_length: pick {n}: {why}")),
         }
@@ -481,5 +512,51 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
             ));
             done(None, warnings)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn rel(t0: f64, t1: f64, d: f64) -> Rel {
+        Rel { t0, t1, d, far: Vec3::ZERO }
+    }
+
+    fn opts() -> Opts {
+        Opts { auto: true, engagement: 1.5, washer: 0.0, through_bolt: false }
+    }
+
+    #[test]
+    fn a_thin_tapped_plate_between_clearance_plates_is_engaged_over_its_own_thickness() {
+        // 5 mm clearance plate, 3 mm tapped plate (M6 core 5 mm), 5 mm clearance plate, open beyond.
+        let layers = [rel(0.0, 5.0, 6.6), rel(5.0, 8.0, 5.0), rel(8.0, 13.0, 6.6)];
+        let fit = Scene::classify(&layers, 6.0, None);
+        assert!(fit.tapped);
+        assert!((fit.grip - 5.0).abs() < 1e-9);
+        assert!((fit.tapped_end - 8.0).abs() < 1e-9, "the tapped layer ends at 8 mm, not at the last bore's 13 mm");
+        assert!((fit.end - 13.0).abs() < 1e-9);
+        let need = need(&fit, 0.0, 6.0, 1.0, None, &opts()).unwrap();
+        // 1.5 d = 9 mm asked, only 3 mm held: reach the far face of the plate, not 9 mm past the grip.
+        assert!((need.min - 8.0).abs() < 1e-9, "{need:?}");
+        assert!((need.grip - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_thick_tapped_layer_keeps_the_requested_engagement() {
+        let layers = [rel(0.0, 5.0, 6.6), rel(5.0, 25.0, 5.0)];
+        let fit = Scene::classify(&layers, 6.0, None);
+        assert!((fit.tapped_end - 25.0).abs() < 1e-9);
+        let need = need(&fit, 0.0, 6.0, 1.0, None, &opts()).unwrap();
+        assert!((need.min - 14.0).abs() < 1e-9, "{need:?}");
+    }
+
+    #[test]
+    fn a_stack_without_a_tapped_layer_ends_where_its_last_bore_ends() {
+        let layers = [rel(0.0, 5.0, 6.6), rel(5.0, 9.0, 6.6)];
+        let fit = Scene::classify(&layers, 6.0, None);
+        assert!(!fit.tapped);
+        assert!((fit.tapped_end - 9.0).abs() < 1e-9 && (fit.grip - 9.0).abs() < 1e-9);
     }
 }

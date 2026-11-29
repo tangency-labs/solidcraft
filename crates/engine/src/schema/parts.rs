@@ -77,7 +77,9 @@ pub struct PartsInsertParams {
     /// with `at`, the coaxial bores under each picked rim are measured (clamped plates with
     /// clearance holes, then a tapped hole) and the shortest standard length that engages the
     /// tapped layer by `min_engagement_d` diameters without passing a blind tapped hole's floor
-    /// less two thread pitches (bottoming clearance) is taken. With no tapped layer and `through_bolt`, it clears a nut and two thread pitches.
+    /// less two thread pitches (bottoming clearance) is taken. The engagement is capped at the
+    /// tapped layer's depth, with a warning. With no tapped layer and `through_bolt`, it clears a
+    /// nut and two thread pitches.
     /// When nothing fits, the default length stays and `warnings` says why. A boolean rather
     /// than `length: "auto"`, which `length`'s number contract (shared with `parts.resize`)
     /// would refuse.

@@ -64,14 +64,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PropagateResult>)
         .params(
         "path: the design that changed (.sc); root: a folder scanned recursively for the designs above it (see inspect.where_used); \
-         dry_run?: bool (default true: list what would be updated and write nothing); max_depth?: levels of parents, 1 to 256 (default 32) → \
-         steps [{path, depth, status, updated, unchanged, warnings, saved, error?}] in bottom-up order (children before parents, each design once), \
-         direct, transitive, saved, problems, scanned, truncated, warnings. Without dry_run each design above `path` is opened on its own, its links \
+         dry_run?: bool (default true: evaluate each update in memory, report what it would do and write nothing); max_depth?: levels of \
+         parents, 1 to 256 (default 32) → steps [{path, depth, status, updated, unchanged, warnings, saved, error?}] in bottom-up order \
+         (children before parents, each design once), direct, transitive, saved, problems, scanned, truncated, unreadable?, unreadable_count? \
+         (designs under root whose links could not be read, so a parent may be missing; left out when none), warnings. Without dry_run each \
+         design above `path` is opened on its own, its links \
          updated as component.update_links does (so a design is read after the designs it links were saved), and saved; the design open in this \
          session is not replaced or changed, and is skipped (status skipped) when it is one of them, as is a design another tab or app has open \
-         or one a newer SolidCraft saved (a dry run shows the designs open elsewhere as skipped; one a newer SolidCraft saved is found only by \
-         a real run). A design with a link it cannot read, or whose update makes features \
-         fail, is not saved and is named in steps (status failed); the others go on, and the designs above a failed one may not be current. A \
+         or one a newer SolidCraft saved, or one with a link an importer plugin reads (its code runs only with the user's go: use \
+         component.update_links in the app). A dry run opens each design in a session of its own and shows its steps as a real run would find them \
+         (status planned, or failed or skipped with the reason; warnings carry joint conflicts and features that would fail), each design read as \
+         it is on disk. A design with a link it cannot read, or whose update makes a feature fail that did not fail before, is not saved and is \
+         named in steps (status failed); the designs that link a failed or skipped design are not updated either (status skipped, named in a \
+         warning), the others go on. A \
          signed design loses its signature's coverage when saved (a warning says so). A cancelled run may already have saved the first designs in \
          bottom-up order: a dry run shows what is left. The folders must be allowed for writing as well as reading",
     ),
@@ -381,9 +386,15 @@ fn refusal(session: &Session, file: &str) -> Option<&'static str> {
     None
 }
 
-/// The features that fail in `s`.
-fn failing(s: &Session) -> usize {
-    s.model.results.iter().filter(|r| r.error.is_some()).count()
+/// The ids of the features that fail in `s`.
+fn failing(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
+}
+
+/// The features that fail `after` and did not fail `before`: one that recovers does not make up
+/// for another that newly fails.
+fn newly_failing(before: &BTreeSet<u64>, after: &BTreeSet<u64>) -> Vec<u64> {
+    after.difference(before).copied().collect()
 }
 
 /// A session of its own for a design to update, with the caller's preferences and plugin
@@ -415,8 +426,10 @@ fn work_session(session: &Session) -> Session {
 /// Open the design at `file` in a session of its own, update its links, and save it when they
 /// changed it. `session` is only read (its validation and plugin settings) and never changed.
 /// A design that cannot be updated whole (a link it could not read, or features that fail after
-/// the update) is not saved and is `failed`.
-fn update_parent(session: &Session, file: &str, step: &mut PropagateStep) {
+/// the update) is not saved and is `failed`. Without `write` (a dry run) everything is done in the
+/// session of its own and nothing is saved: the step carries what a real run would find, and its
+/// status is `planned` unless it would fail or be skipped.
+fn update_parent(session: &Session, file: &str, step: &mut PropagateStep, write: bool) {
     if let Some(why) = refusal(session, file) {
         skipped(step, why);
         return;
@@ -431,6 +444,15 @@ fn update_parent(session: &Session, file: &str, step: &mut PropagateStep) {
     };
     if opened.get("newer_file").is_some_and(|newer| !newer.is_null()) {
         skipped(step, "saved by a newer SolidCraft: open and update it there");
+        return;
+    }
+    // An importer plugin's code runs only with the user's go, and the app asks for the top-level
+    // command alone: a design with such a link is left for component.update_links in the app.
+    if work.doc.links.values().any(|link| link.importer.as_ref().is_some_and(|i| !i.is_kicad())) {
+        skipped(
+            step,
+            "a link is read by an importer plugin, whose code runs only with the user's go: update its links in the app (component.update_links)",
+        );
         return;
     }
     let errors_before = failing(&work);
@@ -460,26 +482,44 @@ fn update_parent(session: &Session, file: &str, step: &mut PropagateStep) {
         failed(step, "a link could not be read, so it was not saved: its other links are as they were on disk");
         return;
     }
-    let errors_after = failing(&work);
-    if errors_after > errors_before {
-        failed(step, format!("updating its links makes {} more feature(s) fail, so it was not saved", errors_after - errors_before));
+    let broken = newly_failing(&errors_before, &failing(&work));
+    if !broken.is_empty() {
+        let ids: Vec<String> = broken.iter().map(u64::to_string).collect();
+        failed(
+            step,
+            format!("updating its links makes {} feature(s) fail that did not before (ids {}), so it was not saved", broken.len(), ids.join(", ")),
+        );
         return;
     }
     work.pin_body_names();
     if !step.updated.is_empty() || work.is_dirty() {
-        match work.execute("file.save", &json!({})) {
-            Ok(saved) => step.warnings.extend(names(&saved, "warnings")),
-            Err(e) => {
-                failed(step, format!("its links were updated but it could not be saved: {e}"));
-                return;
+        if write {
+            match work.execute("file.save", &json!({})) {
+                Ok(saved) => step.warnings.extend(names(&saved, "warnings")),
+                Err(e) => {
+                    failed(step, format!("its links were updated but it could not be saved: {e}"));
+                    return;
+                }
             }
+            step.saved = true;
         }
-        step.saved = true;
         if work.provenance_chain.is_some() {
-            step.warnings.push("it is a signed design: the saved file is no longer covered by its signature".into());
+            step.warnings.push(
+                if write {
+                    "it is a signed design: the saved file is no longer covered by its signature"
+                } else {
+                    "it is a signed design: the saved file would no longer be covered by its signature"
+                }
+                .into(),
+            );
         }
     }
-    step.status = if step.updated.is_empty() { "unchanged" } else { "updated" }.into();
+    step.status = match (write, step.updated.is_empty()) {
+        (false, _) => "planned",
+        (true, true) => "unchanged",
+        (true, false) => "updated",
+    }
+    .into();
 }
 
 fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
@@ -509,33 +549,63 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
             error: None,
         })
         .collect();
-    if dry_run {
-        // What a real run would not touch is shown as it would be.
-        for step in &mut steps {
-            if let Some(why) = refusal(s, &step.path) {
-                skipped(step, why);
-            }
+    // A dry run goes through the same steps in sessions of their own and saves nothing, so what it
+    // shows is what a real run finds (each design read as it is on disk).
+    let uses_of: HashMap<&str, &[String]> = found.parents.iter().map(|parent| (parent.path.as_str(), parent.uses.as_slice())).collect();
+    // The designs that failed, were skipped or were not reached: those above them are not updated,
+    // as they would read them as they are on disk.
+    let mut unsound: HashSet<String> = HashSet::new();
+    let mut held_back: Vec<String> = Vec::new();
+    let mut stopped = false;
+    for step in &mut steps {
+        if stopped || solidcraft_doc::progress::cancelled() {
+            stopped = true;
+            skipped(step, "cancelled before it was reached");
+            continue;
         }
-    } else {
-        let mut stopped = false;
-        for step in &mut steps {
-            if stopped || solidcraft_doc::progress::cancelled() {
-                stopped = true;
-                skipped(step, "cancelled before it was reached");
-                continue;
-            }
-            let file = step.path.clone();
-            update_parent(s, &file, step);
-        }
-        if stopped {
-            warnings.push(
-                "the propagation was cancelled: the designs before it stopped are already saved, those after were not; a dry run shows what is left"
-                    .into(),
+        let below: Vec<&str> = uses_of
+            .get(step.path.as_str())
+            .into_iter()
+            .flat_map(|uses| uses.iter())
+            .map(String::as_str)
+            .filter(|used| unsound.contains(*used))
+            .collect();
+        if !below.is_empty() {
+            skipped(
+                step,
+                &format!("not updated: it links {}, which failed or was not updated, so it would read it as it is on disk", below.join(", ")),
             );
+            held_back.push(step.path.clone());
+        } else {
+            let file = step.path.clone();
+            update_parent(s, &file, step, !dry_run);
         }
-        if steps.iter().any(|step| step.status == "failed" || step.status == "skipped") {
-            warnings.push("a design that failed or was skipped is read as it is by the designs above it: they may not be current".into());
+        if step.status == "failed" || step.status == "skipped" {
+            unsound.insert(step.path.clone());
         }
+    }
+    if stopped {
+        warnings.push(if dry_run {
+            "the dry run was cancelled: the designs after it stopped were not evaluated".to_string()
+        } else {
+            "the propagation was cancelled: the designs before it stopped are already saved, those after were not; a dry run shows what is left"
+                .to_string()
+        });
+    }
+    if !held_back.is_empty() {
+        warnings.push(format!(
+            "{} design(s) above a design that failed or was not updated were not updated: {}",
+            held_back.len(),
+            held_back.join(", ")
+        ));
+    } else if steps.iter().any(|step| step.status == "failed" || step.status == "skipped") {
+        warnings.push("a design that failed or was skipped was left as it is on disk".into());
+    }
+    if found.unreadable_count > 0 {
+        warnings.push(format!(
+            "{} design(s) under the root could not be read for their links: one of them may link {} and is not in `steps` (see `unreadable`)",
+            found.unreadable_count, found.path
+        ));
     }
     let direct = found.parents.iter().filter(|parent| parent.depth == 1).count();
     let result = PropagateResult {
@@ -549,6 +619,8 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
         steps,
         scanned: found.scanned,
         truncated: found.truncated,
+        unreadable: found.unreadable,
+        unreadable_count: found.unreadable_count,
         warnings,
         param_warnings: Vec::new(),
     };

@@ -267,3 +267,115 @@ fn the_design_open_in_the_session_is_skipped_and_the_rest_go_on() {
     run(&mut s, "component.update_links", json!({}));
     assert!((volume(&mut s) - 9000.0).abs() < 1e-6);
 }
+
+use std::collections::BTreeSet;
+
+use super::newly_failing;
+
+/// The subassembly links a second part whose file cannot be read, and the child got taller: the
+/// subassembly cannot be updated whole, and the master above it would read it as it is.
+fn tree_with_a_subassembly_that_cannot_update(case: &str) -> Tree {
+    let t = tree(case);
+    let other = t.root.join("parts/other.sc");
+    save_box(&other, 12.0);
+    assembly(&t.sub, &[&t.child, &other]);
+    std::fs::write(&other, b"not a design").unwrap();
+    save_box(&t.child, 45.0);
+    t
+}
+
+fn statuses(r: &Value) -> Vec<&str> {
+    r["steps"].as_array().unwrap().iter().map(|step| step["status"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn a_feature_that_recovers_does_not_hide_another_that_newly_fails() {
+    let ids = |list: &[u64]| list.iter().copied().collect::<BTreeSet<u64>>();
+    // One recovers (3) while another newly fails (7): the counts are equal, the sets are not.
+    assert_eq!(newly_failing(&ids(&[3]), &ids(&[7])), [7]);
+    assert_eq!(newly_failing(&ids(&[3, 5]), &ids(&[5, 7, 9])), [7, 9]);
+    // Nothing new: a feature that was already failing, or that recovers, is not the update's doing.
+    assert!(newly_failing(&ids(&[3, 5]), &ids(&[5])).is_empty());
+    assert!(newly_failing(&ids(&[3]), &ids(&[3])).is_empty());
+    assert!(newly_failing(&ids(&[]), &ids(&[])).is_empty());
+}
+
+#[test]
+fn the_designs_above_a_failed_one_are_not_updated() {
+    let t = tree_with_a_subassembly_that_cannot_update("branch");
+    let master_before = std::fs::read(&t.master).unwrap();
+    let sub_before = std::fs::read(&t.sub).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root, "dry_run": false}));
+    assert_eq!(statuses(&r), ["failed", "skipped"], "{r}");
+    let master = &r["steps"][1];
+    assert_eq!(leaf(&master["path"]), "master.sc", "{r}");
+    assert!(master["error"].as_str().unwrap().contains("not updated"), "{r}");
+    assert!(master["error"].as_str().unwrap().contains("sub.sc"), "{r}");
+    assert_eq!((&r["saved"], &r["problems"]), (&json!(0), &json!(2)), "{r}");
+    // The stopped ancestor is named in a warning, and nothing was written.
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.contains("above a design that failed") && w.contains("master.sc")), "{r}");
+    assert_eq!(std::fs::read(&t.master).unwrap(), master_before);
+    assert_eq!(std::fs::read(&t.sub).unwrap(), sub_before);
+}
+
+#[test]
+fn a_dry_run_reports_what_a_real_run_finds_and_writes_nothing() {
+    let t = tree_with_a_subassembly_that_cannot_update("preview-failed");
+    let files = [&t.child, &t.sub, &t.master];
+    let stamp = |p: &Path| (std::fs::read(p).unwrap(), std::fs::metadata(p).unwrap().modified().unwrap());
+    let before: Vec<_> = files.iter().map(|p| stamp(p.as_path())).collect();
+    let mut s = Session::default();
+    let dry = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root}));
+    let after: Vec<_> = files.iter().map(|p| stamp(p.as_path())).collect();
+    assert!(before == after, "a dry run wrote a file");
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    let real = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root, "dry_run": false}));
+    assert_eq!(statuses(&dry), ["failed", "skipped"], "{dry}");
+    for i in 0..2 {
+        for key in ["error", "warnings", "updated", "unchanged", "saved"] {
+            assert_eq!(dry["steps"][i][key], real["steps"][i][key], "step {i} {key}: {dry} / {real}");
+        }
+    }
+    assert_eq!((&dry["saved"], &dry["problems"]), (&real["saved"], &real["problems"]), "{dry} / {real}");
+    assert_eq!(dry["warnings"], real["warnings"], "{dry} / {real}");
+}
+
+#[test]
+fn a_dry_run_previews_the_update_of_the_first_level() {
+    let t = tree("preview");
+    save_box(&t.child, 45.0);
+    let files = [&t.child, &t.sub, &t.master];
+    let stamp = |p: &Path| (std::fs::read(p).unwrap(), std::fs::metadata(p).unwrap().modified().unwrap());
+    let before: Vec<_> = files.iter().map(|p| stamp(p.as_path())).collect();
+    let mut s = Session::default();
+    let dry = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root}));
+    assert_eq!(statuses(&dry), ["planned", "planned"], "{dry}");
+    assert_eq!(dry["steps"][0]["updated"].as_array().map(Vec::len), Some(1), "the subassembly would take the taller plate: {dry}");
+    assert_eq!((&dry["steps"][0]["saved"], &dry["saved"]), (&json!(false), &json!(0)), "{dry}");
+    let after: Vec<_> = files.iter().map(|p| stamp(p.as_path())).collect();
+    assert!(before == after, "a dry run wrote a file");
+    let real = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root, "dry_run": false}));
+    assert_eq!(dry["steps"][0]["updated"], real["steps"][0]["updated"], "{dry} / {real}");
+}
+
+#[test]
+fn designs_that_cannot_be_read_are_named_in_the_propagation() {
+    let t = tree("propagate-unreadable");
+    // None: the fields are left out.
+    let mut s = Session::default();
+    let r = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root}));
+    assert!(r.get("unreadable").is_none() && r.get("unreadable_count").is_none(), "{r}");
+    std::fs::write(t.root.join("asm/broken.sc"), b"not a design").unwrap();
+    for dry_run in [true, false] {
+        let r = run(&mut s, "assembly.propagate", json!({"path": t.child, "root": t.root, "dry_run": dry_run}));
+        assert_eq!(r["unreadable_count"], 1, "{r}");
+        assert_eq!(leaf(&r["unreadable"][0]["path"]), "broken.sc", "{r}");
+        assert!(r["unreadable"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert!(warnings.iter().any(|w| w.contains("could not be read")), "{r}");
+        // The designs that were readable are still propagated.
+        assert_eq!(r["steps"].as_array().map(Vec::len), Some(2), "{r}");
+    }
+}

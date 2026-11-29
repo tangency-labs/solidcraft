@@ -99,9 +99,10 @@ pub struct WhereUsedResult {
 
 /// Bring every design above a changed design up to date, children before parents: each design
 /// that links it, directly or not, is opened on its own (the open design is not touched), its
-/// links updated as `component.update_links` does, and saved. With `dry_run` (the default) only
-/// the designs that would be updated are listed and nothing is read but their links, and nothing
-/// is written.
+/// links updated as `component.update_links` does, and saved. With `dry_run` (the default) each
+/// design is opened in memory and nothing is written to the designs: it reports what updating its
+/// links would do (what changes, joints that stop solving, features that would fail), each design
+/// read as it is on disk. A design above one that failed or was skipped is not updated.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PropagateParams {
@@ -113,8 +114,10 @@ pub struct PropagateParams {
     /// it: inside the folders the caller may read and write.
     #[schemars(length(min = 1, max = 4095))]
     pub root: String,
-    /// Only list what would be updated, writing nothing. Default true: give false to update and
-    /// save the designs.
+    /// Open and evaluate every design, report what a real run would find, and write nothing to
+    /// the designs. Each parent is evaluated against its children as they are on disk, not as
+    /// the run would update them, so above the first level the `updated` lists can be shorter
+    /// than a real run's. Default true: give false to update and save the designs.
     #[serde(default)]
     pub dry_run: Option<bool>,
     /// How many levels of parents to follow: 1 is the designs that link `path` themselves.
@@ -131,9 +134,10 @@ pub struct PropagateStep {
     pub path: String,
     /// Levels above the changed design (see `inspect.where_used`).
     pub depth: u32,
-    /// `planned` (a dry run), `updated` (a linked component's bodies changed and it was saved),
-    /// `unchanged` (its links were already current), `failed` (see `error`) or `skipped` (it was
-    /// not touched, see `error`).
+    /// `planned` (a dry run: `updated`, `unchanged` and `warnings` say what a real run would do),
+    /// `updated` (a linked component's bodies changed and it was saved), `unchanged` (its links
+    /// were already current), `failed` (see `error`) or `skipped` (it was not touched, see
+    /// `error`: it is open elsewhere, or a design it links failed or was skipped).
     pub status: String,
     /// The linked components whose bodies changed, by name.
     pub updated: Vec<String>,
@@ -173,11 +177,23 @@ pub struct PropagateResult {
     pub scanned: usize,
     /// A cap cut the scan short: the list may be incomplete.
     pub truncated: bool,
+    /// Designs under `root` whose links could not be read, at most 50 (`unreadable_count` is all
+    /// of them): one of them may link the changed design, so it may be missing from `steps`.
+    /// Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableDesign>,
+    /// How many designs could not be read. Left out when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_count: usize,
     /// What the scan and the updates noticed.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]
