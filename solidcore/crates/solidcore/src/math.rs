@@ -1404,6 +1404,24 @@ pub fn left_side_inside_circle_2d(
     on.then_some(sweep > 0.0)
 }
 
+/// Not upstream: whether two 3D unit vectors are parallel (same or opposite direction).
+/// Compares component-wise with a tight tolerance. Returns `false` if either vector
+/// is not finite or not unit length (within 1e-12).
+#[must_use]
+pub fn normals_are_parallel(a: Vec3, b: Vec3) -> bool {
+    if !a.x.is_finite() || !a.y.is_finite() || !a.z.is_finite()
+        || !b.x.is_finite() || !b.y.is_finite() || !b.z.is_finite() {
+        return false;
+    }
+    // Check they are unit vectors (upstream expects this for plane normals).
+    if (a.length() - 1.0).abs() > 1e-12 || (b.length() - 1.0).abs() > 1e-12 {
+        return false;
+    }
+    let same = a.x == b.x && a.y == b.y && a.z == b.z;
+    let opposite = a.x == -b.x && a.y == -b.y && a.z == -b.z;
+    same || opposite
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

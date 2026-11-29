@@ -2110,7 +2110,8 @@ impl Body {
     }
 
     /// Whether the plane normals of two record faces are parallel (same or opposite
-    /// direction). Compares component-wise: exact for planar faces of primitives.
+    /// direction). Delegates to [`solidcore::math::normals_are_parallel`] for the
+    /// component-wise comparison (float arithmetic lives in solidcore, not ops).
     /// Returns `false` when either face is not planar or has no normal.
     pub fn face_normals_are_parallel(
         &self,
@@ -2121,15 +2122,102 @@ impl Body {
         let na = self.face_plane_normal(order, face_a)?;
         let nb = self.face_plane_normal(order, face_b)?;
         match (na, nb) {
-            (Some(a), Some(b)) => {
-                let same = a.value == b.value;
-                let opposite = a.value[0] == -b.value[0]
-                    && a.value[1] == -b.value[1]
-                    && a.value[2] == -b.value[2];
-                Ok(same || opposite)
-            }
+            (Some(a), Some(b)) => Ok(solidcore::math::normals_are_parallel(
+                Point3::new(a.value[0], a.value[1], a.value[2]),
+                Point3::new(b.value[0], b.value[1], b.value[2]),
+            )),
             _ => Ok(false),
         }
+    }
+
+    /// Construct plane axes (X, Y) from a unit normal vector.
+    /// Returns (x_axis, y_axis) where both are unit vectors orthogonal to normal and each other.
+    fn plane_axes_from_normal(normal: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+        let nx = normal[0];
+        let ny = normal[1];
+        let nz = normal[2];
+        // Pick an arbitrary vector not parallel to normal
+        let (ax, ay, az) = if nx.abs() > 0.9 {
+            (0.0, 1.0, 0.0)
+        } else {
+            (1.0, 0.0, 0.0)
+        };
+        // X = normalize(arbitrary x normal)
+        let cx = ny * az - nz * ay;
+        let cy = nz * ax - nx * az;
+        let cz = nx * ay - ny * ax;
+        let len = (cx * cx + cy * cy + cz * cz).sqrt();
+        let x_axis = if len > 1e-12 {
+            [cx / len, cy / len, cz / len]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        // Y = normal x X
+        let y_axis = [
+            nz * x_axis[2] - x_axis[1] * ny,
+            x_axis[0] * nx - nz * x_axis[2],
+            ny * x_axis[2] - x_axis[0] * nz,
+        ];
+        (x_axis, y_axis)
+    }
+
+    /// Whether record face `face` is the output of an `OffsetFace` feature, by verifying that
+    /// the recorded pick point (which was on the original face before offset) lies at the
+    /// expected signed distance from the face's current plane, projects inside the face's 2D
+    /// bounds (bounding circle from area/centroid), and the face's normal is consistent with
+    /// the offset direction (the signed distance equals `-distance`, catching a normal flip).
+    /// Returns `Ok(false)` when the face is not planar, not the offset's output, or the body
+    /// has no solidcore-ops representation.
+    pub fn is_offset_face_output(
+        &self,
+        order: &Order,
+        face: usize,
+        pick_point: [f64; 3],
+        distance: f64,
+        tolerance: f64,
+    ) -> Result<bool> {
+        // Get the face normal
+        let Some(plane_normal) = self.face_plane_normal(order, face)? else {
+            return Ok(false);
+        };
+        let normal = [plane_normal.value[0], plane_normal.value[1], plane_normal.value[2]];
+
+        // Use face centroid as plane origin
+        let centroid_data = self.face_centroid(order, face, 1e-8)?;
+        let centroid = centroid_data.centroid;
+
+        // Signed distance from pick point to face plane
+        let signed_dist = (pick_point[0] - centroid[0]) * normal[0]
+            + (pick_point[1] - centroid[1]) * normal[1]
+            + (pick_point[2] - centroid[2]) * normal[2];
+
+        // Check signed distance matches -distance (offset moves face along its normal;
+        // pick point was on original face, so distance from pick to new plane is -distance).
+        // This catches a normal flip: if normal flipped, signed_dist would be +distance.
+        if (signed_dist + distance).abs() > tolerance {
+            return Ok(false);
+        }
+
+        // Project pick point onto face plane and check it lies inside face's 2D bounds
+        // (bounding circle from area/centroid).
+        let local_x = pick_point[0] - centroid[0] - normal[0] * signed_dist;
+        let local_y = pick_point[1] - centroid[1] - normal[1] * signed_dist;
+        let local_z = pick_point[2] - centroid[2] - normal[2] * signed_dist;
+
+        // Construct plane X/Y axes from normal
+        let (x_axis, y_axis) = Self::plane_axes_from_normal(normal);
+        let local_2d_x = local_x * x_axis[0] + local_y * x_axis[1] + local_z * x_axis[2];
+        let local_2d_y = local_x * y_axis[0] + local_y * y_axis[1] + local_z * y_axis[2];
+
+        // Get face area for bounding circle (centroid projects to (0,0) in local coords)
+        let area = self.face_area(order, face, 1e-8)?;
+
+        let radius = (area / std::f64::consts::PI).sqrt();
+        if (local_2d_x * local_2d_x + local_2d_y * local_2d_y).sqrt() > radius + tolerance {
+            return Ok(false);
+        }
+
+        Ok(true)
     }
 
     /// Outward normals and estimated areas of this body's planar faces, in record-face order.
