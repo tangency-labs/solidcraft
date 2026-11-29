@@ -65,6 +65,9 @@ pub struct Row {
     pub steps: Option<(usize, usize)>,
     /// The steps are bytes (a file read or written): the bar says how far in per cent.
     pub percent: bool,
+    /// The count over the bar in place of the steps' own (`3 / 12`), when the work says it
+    /// better: an open's feature and the file it reads ([`overall_text`]).
+    pub text: Option<String>,
     /// Waiting for the one before it.
     pub queued: bool,
     /// Done, and waiting for the person to finish what they are doing (or for its design's tab)
@@ -121,6 +124,7 @@ impl Row {
             label,
             steps: None,
             percent: false,
+            text: None,
             queued: false,
             waiting: false,
             cancelling: false,
@@ -162,6 +166,9 @@ impl Row {
         }
         if self.waiting {
             return Some(solidcraft_ui_text::tr("operations.waiting").to_string());
+        }
+        if let Some(text) = &self.text {
+            return Some(text.clone());
         }
         let (done, total) = self.steps.filter(|(_, total)| *total > 1)?;
         if self.percent {
@@ -227,6 +234,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         rows.push(Row {
             steps: file.steps,
             percent: file.percent,
+            text: file.text,
             queued: file.queued,
             waiting: file.waiting,
             cancelling: file.cancelled,
@@ -317,6 +325,52 @@ fn evaluation_steps(progress: &solidcraft_engine::doc::progress::Progress) -> Op
     }
     let (done, total) = progress.features();
     (total > 0).then_some((done, total))
+}
+
+/// Steps per feature in [`overall_steps`]: the share of the feature it is on.
+const PER_FEATURE: usize = 1000;
+
+/// How far an evaluation is over all its features, as steps that only grow: the features done
+/// and the share of the current one's long work done. A bar that showed the long work's own
+/// count (a STEP file's bytes, then its parts) went back to the start at each import, and to the
+/// features' count between them. A STEP import's reading (bytes) and converting (parts) are each
+/// half of its feature's share, so the bar doesn't go back between the two either. A total of 0
+/// features (a STEP file opened itself) counts as one feature while there is long work.
+pub(crate) fn overall_steps(features: (usize, usize), work: Option<(&str, usize, usize)>) -> Option<(usize, usize)> {
+    let (done, total) = if features.1 == 0 { (0, 1) } else { features };
+    let share = |d: usize, t: usize, of: usize| (d.min(t) as u128 * of as u128 / t.max(1) as u128) as usize;
+    let within = match work.filter(|(_, d, t)| *t > 0 && d < t) {
+        Some(("reading", d, t)) => share(d, t, PER_FEATURE / 2),
+        Some(("converting", d, t)) => PER_FEATURE / 2 + share(d, t, PER_FEATURE / 2),
+        Some((_, d, t)) => share(d, t, PER_FEATURE),
+        None if features.1 == 0 => return None,
+        None => 0,
+    };
+    Some((done.min(total) * PER_FEATURE + within.min(PER_FEATURE - 1), total * PER_FEATURE))
+}
+
+/// The count over an open's bar: the feature it is on of how many, then how far it is through
+/// the file it reads in MB, or the part it converts (`Feature 12 of 40 · 123.4 / 470.0 MB`).
+pub(crate) fn overall_text(features: (usize, usize), work: Option<(&str, usize, usize)>) -> Option<String> {
+    let (done, total) = features;
+    let count = |key: &str, d: usize, t: usize| {
+        solidcraft_ui_text::format(key, &[("done", &(d + 1).min(t).to_string()), ("total", &t.to_string())])
+    };
+    let feature = (total > 0).then(|| count("file_load.step_feature", done, total));
+    let inner = work.filter(|(_, d, t)| *t > 0 && d < t).map(|(stage, d, t)| match stage {
+        s if bytes_stage(s) => format!("{} / {} MB", mb(d), mb(t)),
+        "converting" => count("file_load.step_part", d, t),
+        _ => format!("{} / {t}", (d + 1).min(t)),
+    });
+    match (feature, inner) {
+        (Some(feature), Some(inner)) => Some(format!("{feature} · {inner}")),
+        (feature, inner) => feature.or(inner),
+    }
+}
+
+/// Bytes in MB with one decimal (`123.4`).
+pub(crate) fn mb(bytes: usize) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Cancel the operation `key` names (as [`current`] lists it). Its work stops at its next check
@@ -744,6 +798,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 "label": r.label,
                 "steps": r.steps.map(|(done, total)| json!({"done": done, "total": total})),
                 "percent": r.percent,
+                "text": r.text,
                 "queued": r.queued,
                 "cancelling": r.cancelling,
                 "cancellable": r.cancellable(),
@@ -776,6 +831,45 @@ mod tests {
 
     fn row(key: &str, steps: Option<(usize, usize)>) -> Row {
         Row { steps, cancel: Some(Cancel::Apply), ..Row::new(key.into(), key.into()) }
+    }
+
+    /// An open's bar only moves forward through the STEP files its features read: each file's
+    /// bytes and then its parts fill the share of its feature, and the stale end of the last
+    /// import's count is not counted again.
+    #[test]
+    fn an_opens_bar_only_moves_forward_through_its_imports() {
+        let at = |features, work| {
+            let (d, t) = overall_steps(features, work).unwrap();
+            d as f64 / t as f64
+        };
+        let seen = [
+            at((3, 10), None),
+            at((3, 10), Some(("reading", 10, 100))),
+            at((3, 10), Some(("reading", 99, 100))),
+            at((3, 10), Some(("converting", 0, 8))),
+            at((3, 10), Some(("converting", 7, 8))),
+            at((4, 10), Some(("converting", 8, 8))),
+            at((4, 10), None),
+            at((4, 10), Some(("reading", 1, 100))),
+            at((10, 10), None),
+        ];
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert!(seen[1] > seen[0] && seen[4] < 0.4 && (seen[8] - 1.0).abs() < 1e-9, "{seen:?}");
+        assert_eq!(overall_steps((0, 0), None), None);
+        assert_eq!(overall_steps((0, 0), Some(("reading", 1, 2))), Some((250, 1000)));
+    }
+
+    /// An open's count says the feature it is on and how far the file it reads is.
+    #[test]
+    fn an_opens_count_says_the_feature_and_the_file_read() {
+        crate::i18n::install();
+        assert_eq!(overall_text((2, 5), Some(("reading", 3 << 20, 10 << 20))).as_deref(), Some("Feature 3 of 5 · 3.0 / 10.0 MB"));
+        assert_eq!(overall_text((2, 5), Some(("converting", 3, 9))).as_deref(), Some("Feature 3 of 5 · Part 4 of 9"));
+        assert_eq!(overall_text((2, 5), Some(("reading", 9, 9))).as_deref(), Some("Feature 3 of 5"));
+        assert_eq!(overall_text((0, 0), Some(("reading", 1 << 20, 4 << 20))).as_deref(), Some("1.0 / 4.0 MB"));
+        let mut open = row("open", Some((3500, 10000)));
+        open.text = overall_text((3, 10), Some(("reading", 1 << 20, 4 << 20)));
+        assert_eq!(open.status().as_deref(), Some("Feature 4 of 10 · 1.0 / 4.0 MB"));
     }
 
     /// One that ended done has a full bar even when its work counted no steps; one still running
