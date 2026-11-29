@@ -679,17 +679,57 @@ fn ls_extruded_up_and_down_from_one_grid_join() {
     assert!((v - 6000.0).abs() < 1e-6, "{v}");
 }
 
-/// This process's CPU time (all threads) and peak resident memory, where the system says
-/// (Linux: /proc/self); `None` elsewhere. Both are the whole process's: a test that bounds its
-/// own work by them runs alone in a child process ([`in_own_process`]).
-fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64)> {
+/// This process's CPU time (all threads), peak resident memory and current resident set, where
+/// the system says (Linux: /proc/self); `None` elsewhere, or when the resident set is missing.
+/// All three are the whole process's: a test that bounds its own work by them runs alone in a
+/// child process ([`in_own_process`]).
+fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64, u64)> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // utime and stime, in clock ticks (100 a second on Linux), after the command's name.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
-    Some((std::time::Duration::from_millis(ticks * 10), kb * 1024))
+    let peak = proc_status_bytes(&status, "VmHWM")?;
+    let resident = proc_status_bytes(&status, "VmRSS")?;
+    Some((std::time::Duration::from_millis(ticks * 10), peak, resident))
+}
+
+/// One `Vm*:` field from `/proc/self/status`, in bytes (the kB figure times 1024).
+fn proc_status_bytes(status: &str, field: &str) -> Option<u64> {
+    let prefix = format!("{field}:");
+    let kb: u64 = status.lines().find_map(|line| line.strip_prefix(&prefix))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn own_work_memory_error(hwm_before: u64, rss_before: u64, hwm_after: u64, rss_after: u64) -> Option<String> {
+    let peak = hwm_after.saturating_sub(hwm_before);
+    if peak >= (1 << 30) {
+        return Some(format!("the press/pull grew the peak memory by {} MB", peak >> 20));
+    }
+    let resident = rss_after.saturating_sub(rss_before);
+    if resident >= (1 << 30) {
+        return Some(format!("the press/pull grew the resident memory by {} MB", resident >> 20));
+    }
+    None
+}
+
+// The press/pull bound, the extra past it, and the most of the peak-minus-resident gap to cover.
+const MEMORY_BOUND: u64 = 1 << 30;
+const NEIGHBOUR_MARGIN: u64 = 100 << 20;
+const HWM_GAP_CAP: u64 = 1 << 30;
+
+/// Bytes written in the parent while the child measures: the 1 GiB bound, plus this process's
+/// peak-minus-resident gap (capped at 1 GiB, or 0 when `/proc` cannot be read), plus 100 MiB.
+fn neighbour_len() -> usize {
+    let gap = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let hwm = proc_status_bytes(&status, "VmHWM")?;
+            let rss = proc_status_bytes(&status, "VmRSS")?;
+            Some(hwm.saturating_sub(rss).min(HWM_GAP_CAP))
+        })
+        .unwrap_or(0);
+    (MEMORY_BOUND + gap + NEIGHBOUR_MARGIN) as usize
 }
 
 /// Set in the child process that [`in_own_process`] runs a test in.
@@ -710,40 +750,168 @@ impl OwnProcess {
     }
 }
 
-/// `Some` in a child process of this test binary that runs `test` alone. Otherwise runs that
-/// child, fails unless it passed, and returns `None`. A test that bounds its own work by the
-/// whole process's peak memory or CPU time measures only that work there: under `cargo test`
-/// every other test in the binary runs in the same process, and one raised the peak by over a
-/// gigabyte. Once the child says it is measuring, this process (where the other tests
-/// run) writes more memory than any such bound before the child goes on: a measurement that is
-/// not the child's own fails every time.
+/// The spawned child: `SOLIDCRAFT_TEST_OWN_PROCESS` is 32 lowercase hex digits and
+/// `solidcraft-own-process-{nonce}` in the temp dir contains exactly `test`. A leaked `1`, an
+/// empty value, the test name or uppercase hex is not a child.
+fn is_own_process_child(test: &str) -> bool {
+    let Ok(nonce) = std::env::var(OWN_PROCESS) else {
+        return false;
+    };
+    if nonce.len() != 32 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    std::fs::read(own_process_proof_path(&nonce)).is_ok_and(|body| body == test.as_bytes())
+}
+
+fn own_process_proof_path(nonce: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("solidcraft-own-process-{nonce}"))
+}
+
+/// 32 lowercase hex digits. `/dev/urandom` when it can be read; otherwise the pid, the time and
+/// a counter.
+fn own_process_nonce() -> String {
+    static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    if let Ok(mut random) = std::fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut random, &mut bytes).is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let pid = std::process::id();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+        .unwrap_or(0);
+    // Low 32 bits: the formatted nonce is 8 + 16 + 8 hex digits.
+    let n = FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff;
+    format!("{pid:08x}{time:016x}{n:08x}")
+}
+
+/// The proof file. Dropped when the parent returns, so a panic still removes it.
+struct OwnProcessProof {
+    path: std::path::PathBuf,
+}
+
+impl OwnProcessProof {
+    /// Writes exactly `test` (no extra newline). The caller spawns only after this returns.
+    fn create(nonce: &str, test: &str) -> Self {
+        let proof = Self { path: own_process_proof_path(nonce) };
+        std::fs::write(&proof.path, test).unwrap();
+        proof
+    }
+}
+
+impl Drop for OwnProcessProof {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `std::process::Command` has no kill-on-drop. The flag is honoured by the spawned child, so a
+/// panicking parent does not leave it blocked on stdin.
+trait CommandKillOnDrop {
+    fn kill_on_drop(&mut self, kill_on_drop: bool) -> OwnProcessSpawn<'_>;
+}
+
+struct OwnProcessSpawn<'a> {
+    command: &'a mut std::process::Command,
+    kill_on_drop: bool,
+}
+
+impl CommandKillOnDrop for std::process::Command {
+    fn kill_on_drop(&mut self, kill_on_drop: bool) -> OwnProcessSpawn<'_> {
+        OwnProcessSpawn { command: self, kill_on_drop }
+    }
+}
+
+impl OwnProcessSpawn<'_> {
+    fn spawn(&mut self) -> std::io::Result<OwnProcessChild> {
+        Ok(OwnProcessChild { child: self.command.spawn()?, kill_on_drop: self.kill_on_drop })
+    }
+}
+
+struct OwnProcessChild {
+    child: std::process::Child,
+    kill_on_drop: bool,
+}
+
+impl OwnProcessChild {
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        // Reaped: dropping the handle must not signal the pid again.
+        self.kill_on_drop = false;
+        Ok(status)
+    }
+}
+
+impl Drop for OwnProcessChild {
+    fn drop(&mut self) {
+        if self.kill_on_drop {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// `Some` only in the child this process spawned to run `test` alone (a leaked env value is not
+/// enough). Otherwise runs that child, fails unless it passed, and returns `None`. A test that
+/// bounds its own work by the whole process's peak memory or CPU time measures only that work
+/// there: under `cargo test` every other test in the binary runs in the same process, and one
+/// raised the peak by over a gigabyte. Once the child says it is measuring, this process
+/// writes a neighbour of the 1 GiB bound plus its peak-minus-resident gap (capped at 1 GiB) plus
+/// 100 MiB, so the peak rises by more than the bound when that gap is within the cap. Resident-set
+/// growth is bounded too, so a reading of this process still fails when the peak was already
+/// higher than the cap.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
     use std::io::{BufRead, Read, Write};
-    if std::env::var_os(OWN_PROCESS).is_some() {
+    if is_own_process_child(test) {
         return Some(OwnProcess);
     }
+    let nonce = own_process_nonce();
+    let _proof = OwnProcessProof::create(&nonce, test);
+    let mut args = vec!["--exact".to_string(), test.to_string(), "--nocapture".to_string(), "--test-threads=1".to_string()];
+    if std::env::args().any(|arg| arg == "--ignored") {
+        args.push("--ignored".to_string());
+    }
+    if std::env::args().any(|arg| arg == "--include-ignored") {
+        args.push("--include-ignored".to_string());
+    }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(OWN_PROCESS, "1")
+        .args(&args)
+        .env(OWN_PROCESS, &nonce)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let mut stderr = child.take_stderr().unwrap();
     let errors = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
     });
-    let mut stdin = child.stdin.take();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.take_stdin();
+    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
     let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
     while stdout.read_line(&mut line).unwrap_or(0) > 0 {
         // libtest's "test <name> ... " can open the line.
         if line.trim_end().ends_with(MEASURING) {
-            // The other tests in this process: 1.1 GiB written page by page, held until the child exits.
-            neighbour = Some(std::hint::black_box(vec![1u8; (1 << 30) + (100 << 20)]));
+            // Held until the child exits, so this process's neighbour stays inside the measurement.
+            neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
             if let Some(mut stdin) = stdin.take() {
                 let _ = stdin.write_all(b"go\n");
             }
@@ -777,9 +945,9 @@ fn press_pull_on_the_enclosure_lid_is_prompt() {
     let start = cpu_and_peak_memory();
     own.measuring();
     s.execute("solid.press_pull", &json!({"face": [-12.0, 27.4, 23.0], "distance": 5.0})).unwrap();
-    if let (Some((cpu0, peak0)), Some((cpu1, peak1))) = (start, cpu_and_peak_memory()) {
-        let grew = peak1.saturating_sub(peak0);
-        assert!(grew < 1 << 30, "the press/pull grew the peak memory by {} MB", grew >> 20);
+    if let (Some((cpu0, hwm0, rss0)), Some((cpu1, hwm1, rss1))) = (start, cpu_and_peak_memory()) {
+        let memory_error = own_work_memory_error(hwm0, rss0, hwm1, rss1);
+        assert!(memory_error.is_none(), "{}", memory_error.as_deref().unwrap_or(""));
         assert!(cpu1 - cpu0 < std::time::Duration::from_secs(300), "the press/pull took {:?} of CPU", cpu1 - cpu0);
     }
     assert!(total(&s) > before, "{before} -> {}", total(&s));
@@ -2911,4 +3079,184 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
     let want = cradle + 50.0 * segment;
     assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
+}
+
+/// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
+fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Stdout and stderr, read only after the child has exited or been killed.
+fn child_pipes(child: &mut std::process::Child) -> (String, String) {
+    use std::io::Read;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout).unwrap();
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    (stdout, stderr)
+}
+
+/// One `Vm*:` field of a `/proc` status file, in bytes.
+fn vm_kib_bytes(status: &str, key: &str) -> u64 {
+    let kb: u64 = status.lines().find_map(|line| line.strip_prefix(key)).unwrap().trim().trim_end_matches("kB").trim().parse().unwrap();
+    kb * 1024
+}
+
+#[test]
+fn own_process_probe_is_isolated() {
+    println!("probe-outer {}", std::process::id());
+    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_is_isolated") else {
+        println!("probe-parent {}", std::process::id());
+        return;
+    };
+    println!("probe-child {}", std::process::id());
+    own.measuring();
+    println!("probe-done");
+}
+
+/// any leaked value, including empty, takes the child branch. An open stdin hangs; `/dev/null` skips isolation.
+#[test]
+fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
+    let probe = "boolean_regression_tests::own_process_probe_is_isolated";
+    let spawn = |value: &str, stdin: std::process::Stdio| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", probe, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_TEST_OWN_PROCESS", value)
+            .stdin(stdin)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Never written: the child branch blocks in `measuring`.
+    let leaked = "1";
+    let mut hung = spawn(leaked, std::process::Stdio::piped());
+    if wait_child_for(&mut hung, std::time::Duration::from_secs(45)).is_none() {
+        let _ = hung.kill();
+        let _ = hung.wait();
+        panic!("leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin");
+    }
+    for value in [leaked, "", probe, "zzzz"] {
+        let mut child = spawn(value, std::process::Stdio::null());
+        let status = child.wait().unwrap();
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(
+            status.success() && stdout.contains("probe-parent"),
+            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn own_process_probe_when_ignored() {
+    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_when_ignored") else {
+        println!("ignored-parent");
+        return;
+    };
+    own.measuring();
+    println!("ignored-child-ran");
+}
+
+/// an ignored test's child is spawned without `--ignored` or `--include-ignored`.
+#[test]
+fn own_process_ignored_child_runs() {
+    let name = "boolean_regression_tests::own_process_probe_when_ignored";
+    for flag in ["--ignored", "--include-ignored"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([flag, "--exact", name, "--nocapture", "--test-threads=1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(90)) {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let (stdout, stderr) = child_pipes(&mut child);
+                panic!("flag {flag} timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
+        };
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.success() && stdout.contains("ignored-parent"), "flag {flag} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    }
+}
+
+/// a ~300 MiB high-water gap keeps the 1.1 GiB neighbour from raising the peak by a full gibibyte.
+#[test]
+fn own_process_neighbour_clears_a_high_water_gap() {
+    let name = "boolean_regression_tests::own_process_neighbour_clears_a_high_water_gap";
+    if std::env::var_os("SOLIDCRAFT_GAP_INNER").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_GAP_INNER", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(120)) {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let (stdout, stderr) = child_pipes(&mut child);
+                panic!("high-water gap child timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
+        };
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.success(), "high-water gap child status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        return;
+    }
+
+    let bump = vec![1u8; 300 << 20];
+    std::hint::black_box(&bump);
+    drop(bump);
+    let status = match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => status,
+        Err(_) => return,
+    };
+    let hwm = vm_kib_bytes(&status, "VmHWM:");
+    let rss = vm_kib_bytes(&status, "VmRSS:");
+    let gap = hwm.saturating_sub(rss);
+    assert!(gap > 200 << 20, "high-water gap is {} MB", gap >> 20);
+
+    let Some(own) = in_own_process(name) else { return };
+    let self_status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let ppid: u64 = self_status.lines().find_map(|line| line.strip_prefix("PPid:")).unwrap().trim().parse().unwrap();
+    let parent = std::fs::read_to_string(format!("/proc/{ppid}/status")).unwrap();
+    let hwm_before = vm_kib_bytes(&parent, "VmHWM:");
+    let rss_before = vm_kib_bytes(&parent, "VmRSS:");
+    let parent_gap = hwm_before.saturating_sub(rss_before);
+    assert!(parent_gap > 200 << 20, "parent high-water gap is {} MB", parent_gap >> 20);
+    own.measuring();
+    let parent = std::fs::read_to_string(format!("/proc/{ppid}/status")).unwrap();
+    let hwm_after = vm_kib_bytes(&parent, "VmHWM:");
+    let rss_after = vm_kib_bytes(&parent, "VmRSS:");
+    let peak = hwm_after.saturating_sub(hwm_before);
+    let resident = rss_after.saturating_sub(rss_before);
+    assert!(peak >= (1 << 30), "neighbour raised the peak by {} MB and the resident by {} MB", peak >> 20, resident >> 20);
+}
+
+#[test]
+fn own_process_memory_bound_counts_resident_growth() {
+    let err = own_work_memory_error(10 << 30, 1 << 30, (10 << 30) + (200 << 20), (1 << 30) + (1100 << 20));
+    assert!(err.is_some(), "1100 MB resident growth must fail the 1 GiB bound when the peak moves only 200 MB, got {err:?}");
+    assert!(own_work_memory_error(100 << 20, 80 << 20, 140 << 20, 110 << 20).is_none());
+    assert!(own_work_memory_error(0, 0, 1 << 30, 0).is_some());
 }
