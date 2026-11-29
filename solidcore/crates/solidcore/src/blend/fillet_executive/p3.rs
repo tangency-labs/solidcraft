@@ -2801,6 +2801,15 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     ) -> Result<()> {
         Ok(())
     }
+    /// Split each rail where another blend's rail meets it inside it, on a face the two
+    /// share, before the faces are made. Abstract adapters have no live rails; the session
+    /// supplies that construction.
+    ///
+    /// # Errors
+    /// The touch test's and the splits' errors.
+    fn faces_split_touching_rails(&mut self, _k: &mut Kernel, _solvers: &[O]) -> Result<()> {
+        Ok(())
+    }
 }
 impl<O, A> FaceConstructionAccess<O> for A
 where
@@ -4168,6 +4177,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ) -> Result<O> {
         crate::profile::profile_scope!(k, "blend::executive::build_faces");
         let target = self.target.ok_or_else(no_target)?;
+        // not upstream (#23835): a rail is split where another blend's rail meets it, so the
+        // faces are made with the vertex the face between two touching rails passes twice
+        let solvers = self.solvers.clone();
+        if let Err(stage) = caught(access.faces_split_touching_rails(k, &solvers))? {
+            self.error.code = FilletErrorType::EdgeProblem as i32;
+            self.error.comment =
+                "Fillet Error: unable to split rails where two blends touch on a face".into();
+            return Err(failure_after(stage));
+        }
         let fillet = access.faces_new_brep(k)?;
         self.fillet = Some(fillet);
         let tolerance = access.faces_tolerance(k, target)?;
