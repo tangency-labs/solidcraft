@@ -13068,16 +13068,21 @@ fn bridge_tools(plane: &Plane, r: f64, rc: f64, dc: f64, bottom: f64, layer: f64
 /// turn is the same whatever angle it starts at).
 const SEAM_TURN: f64 = 0.5;
 
-/// Whether `body` holds a seam in the plane `plane`: an edge of its B-rep that is a seam of a
-/// curved surface and lies in the plane. Two solids of revolution about the same axis, revolved
-/// in the same plane, hold their seams in that plane, and SMLib's boolean splits both where the
-/// cut crosses them and leaves an edge near the seam, which its check refuses (#18039).
+/// Whether `body` holds a seam in the plane `plane` on a surface of revolution about the line
+/// through `origin` along `axis`: an edge of its B-rep that is a seam of a curved surface, lies
+/// in the plane, and is on a cylinder, cone, sphere, torus or revolution about that line. Two
+/// solids of revolution about the same axis, revolved in the same plane, hold their seams in that
+/// plane, on surfaces that meet along them, and SMLib's boolean splits both where the cut crosses
+/// them and leaves an edge near the seam, which its check refuses (#18039). A seam on a surface
+/// about another axis (a body revolved in the plane about another line) is not the tool's: the
+/// two seams only cross, which the boolean takes, and turning the tool would lay its seam across
+/// that body's surface instead (#4704).
 ///
 /// The seam is read from the exact record, never from a tessellation: the kernel's own seam
-/// flags (which the record's faces and edges decide) and the record's own vertices. The seam of
-/// a surface of revolution is the profile curve in the revolve's plane, so its ends in the plane
-/// mean the seam lies in it.
-fn has_seam_in_plane(body: &Body, plane: &Plane) -> bool {
+/// flags (which the record's faces and edges decide), the record's own vertices and the frames
+/// of its faces' surfaces. The seam of a surface of revolution is the profile curve in the
+/// revolve's plane, so its ends in the plane mean the seam lies in it.
+fn has_seam_in_plane(body: &Body, plane: &Plane, origin: Vec3, axis: Vec3) -> bool {
     // The kernel's seam flags are read from the record; the mesh it takes with them is unused.
     let seams = kernel::seam_flags(body, &Mesh::default());
     let record = body.record();
@@ -13088,6 +13093,9 @@ fn has_seam_in_plane(body: &Body, plane: &Plane) -> bool {
                 edge.vertices
                     .iter()
                     .all(|vertex| record.vertices.get(*vertex as usize).is_some_and(|v| plane.height(Vec3::from(v.point)).abs() <= tolerance))
+                    && edge.uses.iter().any(|u| {
+                        record.faces.get(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+                    })
             })
     })
 }
@@ -13100,14 +13108,22 @@ fn turned_seam(axis: Vec3, origin: Vec3, body: &Body) -> Result<Body> {
     kernel::transform_matrix(body, m).map_err(DocError::Kernel)
 }
 
-/// Whether any of the bodies the feature cuts holds a seam in the plane `plane`.
-fn bodies_hold_a_seam_in_plane(st: &ModelState, f: &Feature, plane: &Plane) -> bool {
-    let FeatureKind::Revolve { targets, .. } = &f.kind else { return false };
-    st.bodies
-        .iter()
-        .filter(|b| b.component == f.component)
-        .filter(|b| targets.is_empty() || targets.iter().any(|t| t == &b.name))
-        .any(|b| has_seam_in_plane(&b.body, plane))
+/// Whether any of the bodies the feature cuts holds a seam in the plane `plane` on a surface of
+/// revolution about the tool's axis, the line through `origin` along `axis`. The plane and the
+/// axis are the tool's, in the feature's frame; each body is asked in its own, as the cut meets
+/// it there ([`tool_frame`]).
+fn bodies_hold_a_seam_in_plane(st: &ModelState, f: &Feature, plane: &Plane, origin: Vec3, axis: Vec3) -> Result<bool> {
+    let FeatureKind::Revolve { targets, .. } = &f.kind else { return Ok(false) };
+    for b in st.bodies.iter().filter(|b| b.component == f.component).filter(|b| targets.is_empty() || targets.iter().any(|t| t == &b.name)) {
+        let held = match tool_frame(&b.name) {
+            Some(m) => has_seam_in_plane(&b.body, &placed_plane(&m, plane)?, crate::apply_point(&m, origin), crate::apply_vector(&m, axis)),
+            None => has_seam_in_plane(&b.body, plane, origin, axis),
+        };
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The angular interval used by both the solid and its interactive extent handles.
@@ -14451,7 +14467,7 @@ fn feature_tools_with_constructor(
                     // solid being the same.
                     let turn_it = operation != Operation::NewBody
                         && (region_extent.sweep.abs() - std::f64::consts::TAU).abs() <= 1e-9
-                        && bodies_hold_a_seam_in_plane(st, f, &ss.plane);
+                        && bodies_hold_a_seam_in_plane(st, f, &ss.plane, origin_w, rotation_axis)?;
                     for body in bodies {
                         let traced = if turn.abs() < 1e-12 {
                             tool(region, body, None)
@@ -14474,8 +14490,9 @@ fn feature_tools_with_constructor(
             }
             let bodies = revolve(&ss.plane, &regions, o, d, ang)?;
             let turn = -start;
-            let turn_it =
-                operation != Operation::NewBody && (ang.abs() - std::f64::consts::TAU).abs() <= 1e-9 && bodies_hold_a_seam_in_plane(st, f, &ss.plane);
+            let turn_it = operation != Operation::NewBody
+                && (ang.abs() - std::f64::consts::TAU).abs() <= 1e-9
+                && bodies_hold_a_seam_in_plane(st, f, &ss.plane, origin_w, axis_w)?;
             let tools: Vec<Traced> = if turn.abs() < 1e-12 {
                 regions.iter().zip(bodies).map(|(r, body)| tool(r, body, None)).collect()
             } else {
