@@ -288,7 +288,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveResult>)
-        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint"),
+        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false)"),
     CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag)).begins_edit()
         .icon("move")
         .contract(&DRAG_CONTRACT)
@@ -1392,6 +1392,18 @@ fn place_occurrence(
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
     let capture = bool_(p, "capture").unwrap_or(true);
+    // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
+    // before it moves, so the solve agrees with the move instead of putting it back.
+    let mut kept_joints = Vec::new();
+    if bool_(p, "keep_joints") == Some(true) {
+        if !capture {
+            return Err(bad(cmd, "keep_joints needs a captured move (capture: true)"));
+        }
+        if expressed.is_some() {
+            return Err(bad(cmd, "keep_joints moves by numbers: a move that follows parameter expressions would leave its joints behind"));
+        }
+        kept_joints = keep_joints(s, p, id, &next, cmd)?;
+    }
     if capture {
         s.clear_pending_move(id);
         let kept = expressed.is_some();
@@ -1405,9 +1417,13 @@ fn place_occurrence(
             prev_move = Some((prev, prev_base));
         }
         if !s.doc.assembly.joints.is_empty() {
-            let result = after_joints(s, p, id, next, cmd);
+            let mut result = after_joints(s, p, id, next, cmd);
             if result.reverted {
-                // The joints put it back: the move doesn't hold, so nothing follows it.
+                // The joints put it back: the move doesn't hold, so nothing follows it. The joints
+                // we shifted go back first, so the base is adjusted against where the part ends up.
+                if !kept_joints.is_empty() {
+                    super::joints::restore_joints(s, kept_joints);
+                }
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     if let Some((prev, prev_base)) = prev_move {
                         let now = x.transform;
@@ -1417,6 +1433,10 @@ fn place_occurrence(
                     if kept {
                         x.expressed_moves.pop();
                     }
+                }
+                // Where the part is once the joints are back.
+                if let Some(x) = s.doc.occurrences.iter().find(|x| x.id == id) {
+                    result.transform = x.transform;
                 }
             }
             repin_after_move(s, id);
@@ -1434,6 +1454,26 @@ fn place_occurrence(
         s.revision += 1;
     }
     reply(MoveResult { occurrence: id, transform: next, pending: !capture, reverted: false, warning: None, param_warnings: Vec::new() })
+}
+
+/// `occurrence.move`'s `keep_joints` (#24112): changes the rigid joints that hold occurrence `id`
+/// in place, so they hold it at `next`, and gives back what they were (for a move the joints put
+/// back). The move must be a translation: its world vector is the move's translation carried by
+/// the parent's frame. Nothing changes when a joint toward the fixed parts is not a plain rigid
+/// one; joints to parts the occurrence carries are left as they are.
+fn keep_joints(s: &mut Session, p: &Value, id: u64, next: &Mat, cmd: &str) -> Result<Vec<solidcraft_doc::joints::Joint>> {
+    // The joints encode where the part is in the document: the move is judged from there, whatever
+    // pending move or `base_transform` it was worked out from.
+    let cur = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).ok_or_else(|| bad(cmd, "occurrence"))?;
+    let turned = (0..3).any(|r| (0..3).any(|c| (next[r][c] - cur[r][c]).abs() > 1e-9));
+    if turned {
+        return Err(bad(cmd, "keep_joints moves by translation only: a turn would need the joints' angles changed too"));
+    }
+    let path = occurrence_path(s, p, id, cmd)?;
+    let placement = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    let in_parent = Vec3::new(next[3][0] - cur[3][0], next[3][1] - cur[3][1], next[3][2] - cur[3][2]);
+    let world = solidcraft_doc::apply_vector(&placement.parent_world, in_parent);
+    super::joints::shift_joints_of(s, id, world, cmd)
 }
 
 /// A move's `base_transform`: a 4×4 matrix that is finite, affine and invertible, or what is

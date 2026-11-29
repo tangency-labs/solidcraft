@@ -15,7 +15,7 @@ use solidcraft_geom::Vec3Geom;
 use super::check::whole;
 use super::component::OccurrencePath;
 use super::motion::require;
-use super::types::{AngleExpr, IdOrName, LengthExpr, present};
+use super::types::{AngleExpr, IdOrName, LengthExpr, Point3, present};
 use crate::cmd::joints::{MAX_FACE_NAME, MAX_REACH_JOINTS};
 use crate::params;
 
@@ -164,6 +164,13 @@ pub struct EditJointParams {
     /// The turn about that distance: an angle, or an expression the joint follows.
     #[serde(default, deserialize_with = "present")]
     pub angle: Option<AngleExpr>,
+    /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
+    /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
+    /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
+    /// the number.
+    #[serde(default, deserialize_with = "present")]
+    pub translate_world: Option<Point3>,
     /// Suppress the joint (true) or bring it back (false).
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
@@ -1424,6 +1431,9 @@ pub struct ListedJoint {
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost: a positive `offset` puts b that far along it (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// Side a's frame in the world, `null` when its origin is lost.
     pub frame_a: Option<JointFrame>,
     /// Side b's frame in the world, `null` when its origin is lost.
@@ -1866,6 +1876,9 @@ pub struct InspectedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// The turn about that distance, in degrees.
     pub angle: f64,
     /// Its values as the solver places them, as joint.list gives them.

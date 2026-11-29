@@ -188,7 +188,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditJointResult>)
         .params(
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
-             type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
+             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets), type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -207,7 +207,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
          joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm; expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver places none of them, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -3066,6 +3066,123 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     edit_joint(s, p, true)
 }
 
+/// The largest offset a joint can hold, in mm (the solver leaves out a joint beyond it).
+const MAX_JOINT_OFFSET: f64 = 1e9;
+
+/// What shifting b by `world` (mm, in world coordinates) relative to a is in a's frame (#24112):
+/// the change of `offset_xy` and `offset`. Only a plain rigid joint, whose relative pose these
+/// three numbers are, can be shifted so; any other is refused, naming it.
+fn local_shift(s: &Session, j: &Joint, world: Vec3, cmd: &str) -> Result<Vec3> {
+    if j.kind != JointKind::Rigid || j.constraint.is_some() {
+        return Err(bad(cmd, format!("{} is not a plain rigid joint: only those can be kept or shifted in world coordinates", j.name)));
+    }
+    let frame = s.doc.origin_world(&s.model.state(), &j.a).map_err(|e| bad(cmd, format!("{}: its side a cannot be placed ({e})", j.name)))?;
+    let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, format!("{}: its frame is singular", j.name)))?;
+    let local = solidcraft_doc::apply_vector(&inverse, world);
+    let beyond = |x: f64| !(x.is_finite() && x.abs() < MAX_JOINT_OFFSET);
+    if !local.is_finite() || beyond(j.offset_xy[0] + local.x) || beyond(j.offset_xy[1] + local.y) || beyond(j.offset + local.z) {
+        return Err(bad(cmd, format!("{}: the shift takes an offset beyond {MAX_JOINT_OFFSET} mm", j.name)));
+    }
+    Ok(local)
+}
+
+/// Adds `local` (from [`local_shift`]) to the joint's relative pose. A number that followed an
+/// expression becomes the number, or the expression would put the joint back; a part of the shift
+/// below 1e-9 mm is the rounding of the frame, and changes nothing.
+fn add_shift(j: &mut Joint, local: Vec3) {
+    let real = |x: f64| x.abs() >= 1e-9;
+    if real(local.x) {
+        j.offset_xy[0] += local.x;
+        j.exprs.offset_x = None;
+    }
+    if real(local.y) {
+        j.offset_xy[1] += local.y;
+        j.exprs.offset_y = None;
+    }
+    if real(local.z) {
+        j.offset += local.z;
+        j.exprs.offset = None;
+    }
+}
+
+/// `occurrence.move`'s `keep_joints` (#24112): the joints that hold `occurrence` to the fixed
+/// parts take its shift by `world` (mm), so they hold it where it goes: same names, same partners.
+/// A joint is "toward the fixed set" when its other end is connected to the root or a grounded
+/// part through joints that do not pass through `occurrence`; the others (a screw or a lid the
+/// part carries) are left as they are and follow the part. A joint end inside the occurrence (its
+/// `inside` path) is the occurrence's. Returns the joints as they were, for [`restore_joints`].
+/// Nothing changes when a joint toward the fixed set is not a plain rigid joint. The fixed set is
+/// the solver's: the root and grounded parts, or with none involved the first joint's side a.
+pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd: &str) -> Result<Vec<Joint>> {
+    let node = |o: &JointOrigin| if o.occurrence == occurrence || o.inside.contains(&occurrence) { occurrence } else { o.occurrence };
+    let live: Vec<&Joint> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+    let mut fixed: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded && o.id != occurrence).map(|o| o.id).collect();
+    fixed.insert(0);
+    // As the solver fixes them: the root and the grounded parts; with no joint on any of them, the
+    // first joint's side a (when that is `occurrence`, everything is carried and nothing is shifted).
+    let anchored: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
+    if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
+        && let Some(first) = live.first()
+    {
+        let seed = node(&first.a);
+        if seed == occurrence {
+            return Ok(Vec::new());
+        }
+        fixed.insert(seed);
+    }
+    let mut open: Vec<u64> = fixed.iter().copied().collect();
+    while let Some(at) = open.pop() {
+        for j in &live {
+            let (a, b) = (node(&j.a), node(&j.b));
+            if a == occurrence || b == occurrence {
+                continue;
+            }
+            let next = if a == at {
+                b
+            } else if b == at {
+                a
+            } else {
+                continue;
+            };
+            if fixed.insert(next) {
+                open.push(next);
+            }
+        }
+    }
+    let mut shifts = Vec::new();
+    let mut saved = Vec::new();
+    for j in &live {
+        let (a, b) = (node(&j.a), node(&j.b));
+        if a == b || (a != occurrence && b != occurrence) {
+            continue;
+        }
+        let other = if a == occurrence { b } else { a };
+        if !fixed.contains(&other) {
+            continue;
+        }
+        // b moves with the part when it is b's; when it is a's, b moves the other way relative to it.
+        let by_b = if b == occurrence { world } else { Vec3::new(-world.x, -world.y, -world.z) };
+        shifts.push((j.id, local_shift(s, j, by_b, cmd)?));
+        saved.push((*j).clone());
+    }
+    for (id, local) in shifts {
+        if let Some(j) = s.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id) {
+            add_shift(j, local);
+        }
+    }
+    Ok(saved)
+}
+
+/// Puts joints back as [`shift_joints_of`] gave them, and solves again.
+pub(super) fn restore_joints(s: &mut Session, saved: Vec<Joint>) {
+    for old in saved {
+        if let Some(j) = s.doc_mut().assembly.joints.iter_mut().find(|j| j.id == old.id) {
+            *j = old;
+        }
+    }
+    s.refresh();
+}
+
 /// The new name `p` gives joint `id` in an edit, if it changes it. A new name over 128 characters
 /// is refused before anything changes, as the other renames refuse it, in the name of the command
 /// `called`; the joint's own name (joint.create takes any) is kept whatever its length, spaces
@@ -3102,6 +3219,21 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         None => None,
     };
     let name = edited_name(s, id, p, if plain { cmd } else { "assembly.constraint.edit" })?;
+    // `translate_world` (#24112): a shift of b relative to a, given in the world and worked out in
+    // a's frame here, before anything changes.
+    let world_shift = match p.get("translate_world") {
+        None => None,
+        Some(v) => {
+            let world = vec3(v).ok_or_else(|| bad(cmd, "translate_world must be [dx, dy, dz] in mm"))?;
+            if let Some(k) =
+                ["a", "b", "a_alignment", "b_alignment", "type", "offset", "offset_x", "offset_y"].into_iter().find(|k| p.get(*k).is_some())
+            {
+                return Err(bad(cmd, format!("give either translate_world or {k}, not both")));
+            }
+            let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
+            Some(local_shift(s, j, world, cmd)?)
+        }
+    };
     // The sides, read as joint.create reads them; a side left out keeps its place.
     let a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
     let b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
@@ -3211,6 +3343,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         if j.constraint == Some(joints::Constraint::Tangent) {
             j.exprs.offset.get_or_insert_with(|| format!("{o} mm"));
         }
+    }
+    if let Some(local) = world_shift {
+        add_shift(j, local);
     }
     if let Some(a) = angle {
         j.angle = a;
@@ -3392,6 +3527,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     .map(|m| if is_a { j.offset_frame_a(m) } else { m })
                     .map(|m| JointFrame { origin: [m[3][0], m[3][1], m[3][2]], z: [m[2][0], m[2][1], m[2][2]] })
             };
+            // `offset` is measured along a's frame z, which the lateral offsets leave as it is:
+            // read off the frame this row resolved, not resolved again (#24112).
+            let frame_a = world(&j.a, true);
             ListedJoint {
                 id: j.id,
                 name: j.name.clone(),
@@ -3402,9 +3540,10 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 flip: j.flip,
                 offset: j.offset,
                 offset_xy: j.offset_xy,
+                offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
                 visible: s.joint_visible(j.id),
-                frame_a: world(&j.a, true),
+                frame_a,
                 frame_b: world(&j.b, false),
                 expressions: (!j.exprs.is_empty()).then(|| j.exprs.clone()),
                 constraint: j.constraint,
@@ -3521,6 +3660,9 @@ pub(crate) mod face_tests;
 #[cfg(test)]
 #[path = "joint_frames_tests.rs"]
 mod frames_tests;
+#[cfg(test)]
+#[path = "joints_keep_tests.rs"]
+mod keep_tests;
 #[cfg(test)]
 #[path = "joints_point_x_tests.rs"]
 mod point_x_tests;

@@ -17,7 +17,23 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<EditJointParams>(),
-        &["a", "a_alignment", "angle", "b", "b_alignment", "flip", "joint", "name", "offset", "offset_x", "offset_y", "quiet", "suppressed", "type"],
+        &[
+            "a",
+            "a_alignment",
+            "angle",
+            "b",
+            "b_alignment",
+            "flip",
+            "joint",
+            "name",
+            "offset",
+            "offset_x",
+            "offset_y",
+            "quiet",
+            "suppressed",
+            "translate_world",
+            "type",
+        ],
     );
     assert_keys(
         input_schema_for::<CreateJointParams>(),
