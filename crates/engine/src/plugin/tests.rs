@@ -217,7 +217,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
             ),
         ] {
-            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
@@ -230,7 +230,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -277,6 +277,7 @@ fn workspace_hook_budgets_are_capped_without_raising_smaller_limits() {
 fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
     let mut session = Session::default();
     let package = |value: Value| Package {
+        requested_limits: None,
         manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
         approval: "approved".into(),
         component: vec![],
@@ -538,6 +539,7 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
 
 fn panel_host() -> SolidCraftHost {
     let package = Package {
+        requested_limits: None,
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
         approval: "approved".into(),
         component: Vec::new(),
@@ -1158,22 +1160,46 @@ fn disabled_ids_survive_scratch_and_new_design() {
 
 #[test]
 fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
-    for (allowed, seconds) in [(1, "0.001"), (50, "0.05"), (5000, "5"), (u64::MAX, "18446744073709551.615")] {
+    for allowed in [1, 50, 5000] {
         let failure = PluginFailure {
+            requested_limits: None,
             plugin: "Sample".into(),
             file: None,
             exporting: false,
             error: HostError::Exhausted { limit: "deadline_ms".into(), allowed },
         };
         let text = failure.text();
-        assert!(text.contains(&format!("all {seconds} s of guest time")), "{text}");
-        assert!(text.contains("runtime.limits.deadline_ms") && text.contains("max_deadline_ms"), "{text}");
+        let budget = if allowed == 5000 { "5,000".into() } else { allowed.to_string() };
+        assert!(text.contains(&format!("all {budget} ms of guest time")), "{text}");
+        assert_eq!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), allowed < 5000, "{text}");
+        assert!(!text.contains("It asks for"), "{text}");
+    }
+}
+
+#[test]
+fn limit_stop_advice_identifies_the_budget_that_must_change() {
+    for limit in ["fuel", "memory_mib", "deadline_ms"] {
+        for requested in [50, 100, 150] {
+            let failure = PluginFailure {
+                requested_limits: Some(json!({(limit): requested})),
+                plugin: "Sample".into(),
+                file: None,
+                exporting: false,
+                error: HostError::Exhausted { limit: limit.into(), allowed: 100 },
+            };
+            let text = failure.text();
+            assert_eq!(text.contains("Ask the plugin author"), requested <= 100, "{text}");
+            assert_eq!(text.contains("runtime.limits"), requested <= 100, "{text}");
+            assert_eq!(text.contains("reinstall the plugin and approve the new request"), requested <= 100, "{text}");
+            assert_eq!(text.contains("Preferences"), requested > 100, "{text}");
+        }
     }
 }
 
 #[test]
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
+        requested_limits: None,
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1217,6 +1243,35 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    #[test]
+    fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
+        let fixture = Fixture::new("(loop $forever br $forever)");
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest = manifest();
+        for explicit in [true, false] {
+            if explicit {
+                manifest["runtime"]["limits"]["fuel"] = json!(670_960_576_380_u64);
+            } else {
+                manifest["runtime"].as_object_mut().unwrap().remove("limits");
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let package = read_package(&fixture.path()).unwrap();
+            let failure = PluginFailure {
+                requested_limits: package.requested_limits,
+                plugin: "Sample".into(),
+                file: None,
+                exporting: false,
+                error: HostError::Exhausted { limit: "fuel".into(), allowed: 100_000_000_000 },
+            }
+            .text();
+            assert!(failure.contains("all 100,000,000,000 fuel allowed"), "{failure}");
+            assert_eq!(failure.contains("Preferences › Plugins › Max plugin fuel"), explicit, "{failure}");
+            assert_eq!(failure.contains("It asks for 670,960,576,380"), explicit, "{failure}");
+            assert_eq!(failure.contains("It asks for"), explicit, "{failure}");
+        }
+        std::fs::remove_dir_all(&fixture.0).unwrap();
+    }
+
     /// An entry asks `plugin.preview` whether it runs as a dialog's live preview (#22297): true in
     /// a run of a preview session or with `preview: true`, false otherwise, and with no command
     /// group. The flag stays with that run.
@@ -1413,6 +1468,30 @@ mod native {
         std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
         fixture
     }
+    #[test]
+    fn design_listener_updates_only_its_open_panel() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1", "ui@0.1"]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        design_changed(&mut session, Some(token));
+        assert!(session.plugin_state.listener_data.is_empty(), "closed panels never run listeners");
+        session.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let token = session.design_token();
+        design_changed(&mut session, Some(token.clone()));
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert_eq!(session.design_token(), token);
+    }
+
     #[test]
     fn panel_event_shaped_entry_params_remain_ordinary_inputs() {
         let fixture = panel_fixture();
@@ -1907,7 +1986,7 @@ mod native {
 
     #[test]
     fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
-        for (code, diagnostic) in [("(loop $forever br $forever)", "1000000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
+        for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
             let f = workspace_fixture_running("document.inspect", "{}", code);
             let mut session = Session::default();
             let before = session.doc.clone();
@@ -2055,9 +2134,9 @@ mod native {
             ("call $box i32.const 8 i32.const 1 i32.store", "entry result is not JSON"),
             (
                 "call $box (loop $forever br $forever)",
-                "Sample: it used all 100000 fuel it asks for and was stopped. Ask its author to raise its fuel limit.",
+                "Sample: This plugin used all 100,000 fuel allowed. It asks for 100,000. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
             ),
-            ("call $box i32.const 10000 memory.grow drop", "Sample: it needed more than the 1 MiB of memory it asks for and was stopped."),
+            ("call $box i32.const 10000 memory.grow drop", "Sample: This plugin needed more than the 1 MiB of memory allowed. It asks for 1."),
             ("call $box i32.const -1 i32.load drop", "trap=MemoryOutOfBounds"),
             ("call $box i32.const 1 i32.const 0 i32.div_u drop", "trap=IntegerDivisionByZero"),
             ("call $box i32.const 2048 i32.const 11 i32.const 1024 i32.const 33 i32.const 0 call $run", "not granted"),
@@ -5081,7 +5160,7 @@ mod importers {
         let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Sample Importer could not open slow.smp: it used all 0.05 s of guest time it asks for and was stopped. Ask its author to raise runtime.limits.deadline_ms; if needed, raise Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file)."
+            "Sample Importer could not open slow.smp: This plugin used all 50 ms of guest time allowed. It asks for 50. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5540,7 +5619,8 @@ mod exporters {
                 assert!(failure.contains(says), "{slot}: {failure}");
                 assert!(failure.starts_with(&format!("Sample Exporter could not export {name}:")), "{failure}");
                 if slot == "loop" {
-                    assert!(failure.contains("Ask its author to raise its fuel limit."), "{failure}");
+                    assert!(failure.contains("runtime.limits"), "{failure}");
+                    assert!(!failure.contains("Preferences"), "{failure}");
                 }
             }
         }
@@ -6629,7 +6709,7 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure { plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message = PluginFailure { requested_limits: None, plugin: "Gears".into(), file: None, exporting: false, error }.text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
@@ -6989,7 +7069,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         "sample",
     )
     .unwrap();
-    let package = Package { manifest, approval: "reviewed".into(), component: Vec::new() };
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
     let mut s = Session::default();
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");
@@ -7269,6 +7349,53 @@ fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
     assert_eq!(shown(&live), [true, false, false], "undo takes back the run and keeps the hide made meanwhile");
     live.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(shown(&live), [false, false, true]);
+}
+
+#[test]
+fn precompile_refuses_unknown_plugin() {
+    let mut s = Session::default();
+    let error = s.execute("plugin.precompile", &json!({"plugin":"missing-precompile-plugin"})).unwrap_err();
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    assert!(error.to_string().contains("unknown installed plugin") || error.to_string().contains("no plugins folder"), "{error}");
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    assert!(error.to_string().contains("requires the plugins feature"), "{error}");
+}
+
+#[test]
+fn listener_panel_authority_refuses_other_panels_and_design_edits() {
+    let mut host = panel_host();
+    host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    let before = host.session.doc.to_json();
+    host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
+    host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
+    assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());
+    assert!(host.ui_clear_data("jobs").is_err());
+    assert!(host.ui_show_panel("jobs", false).is_err());
+    host.rollback_transaction().unwrap();
+    assert_eq!(host.session.doc.to_json(), before);
+    host.session.merge_plugin_panel_data();
+    assert!(host.session.plugin_panels()[0].data.get("/value").is_none());
+}
+
+#[test]
+fn panel_retained_data_limit_includes_pending_updates_across_plugins() {
+    let mut session = panel_host().session;
+    let package = session.plugin_state.panels["sample"].clone();
+    for index in 0..18 {
+        let id = format!("panel{index}");
+        session.plugin_state.panels.insert(id.clone(), package.clone());
+        session.plugin_state.ui_caller = Some(id.clone());
+        let before = session.plugin_state.panels.clone();
+        let result =
+            panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/payload".into(), value: ui::UiValue::Text("x".repeat(950_000)) }]);
+        if index == 17 {
+            assert!(matches!(result, Err(HostError::LimitExceeded { .. })));
+            assert_eq!(session.plugin_state.panels, before, "oversized pending data is never retained");
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]
