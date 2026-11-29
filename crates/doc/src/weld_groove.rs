@@ -610,6 +610,7 @@ pub struct TFillet {
 /// [`GrooveRefusal::LegPastFace`] where a leg ends off its part's outer face;
 /// [`GrooveRefusal::NoGrooveUnderFillet`] where the stem's toe is on the through part's face;
 /// [`GrooveRefusal::Fill`] for a face the fillet cannot take, with the size that builds;
+/// [`GrooveRefusal::GrooveFaceNotStraight`] for a stem face drifting past [`DRIFT`];
 /// otherwise as [`groove_weld`].
 pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFillet) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
@@ -629,6 +630,13 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
         [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => (*s, walls),
         _ => return Err(joint.refusal()),
     };
+    // a stem drifting past [`DRIFT`] is refused, as [`build`] refuses it (CodeRabbit on #24129):
+    // the fillet is one section read in the middle
+    if let Some((part, face, drift)) = joint.drift
+        && drift > DRIFT
+    {
+        return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
+    }
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
     let fill = fillet_fill(picks, parts, walls, &piece, options, fillet)?;
     let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
@@ -1220,14 +1228,17 @@ fn fill_of(left: &[Seg2], right: &[Seg2], depth_normal: Option<Vec2>, options: &
 /// The step between butt plates whose square ends touch with no gap (T202): each wall one line
 /// once lines that carry straight on are one ([`merged`]), all four of their ends on one line
 /// square to the plates (within `tol` of the left toe along the frame's `x`). The right toe's
-/// level less the left one's; `None` for walls of another shape. shortcut: square ends square to
-/// the plates only; ends cut at an angle get the fill's refusal until asked for.
+/// level less the left one's; `None` for walls of another shape, and for ends on one line that do
+/// not overlap or touch within `tol` along it (CodeRabbit on #24129: they are apart, not a step).
+/// shortcut: square ends square to the plates only; ends cut at an angle get the fill's refusal
+/// until asked for.
 fn step(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
     let (l, r) = (merged(left, tol)?, merged(right, tol)?);
     let ([Seg2::Line { a, b }], [Seg2::Line { a: p, b: q }]) = (l.as_slice(), r.as_slice()) else {
         return None;
     };
-    [b, p, q].iter().all(|v| (v.x - a.x).abs() <= tol).then_some(p.y - a.y)
+    let touch = a.y.min(b.y).max(p.y.min(q.y)) <= a.y.max(b.y).min(p.y.max(q.y)) + tol;
+    ([b, p, q].iter().all(|v| (v.x - a.x).abs() <= tol) && touch).then_some(p.y - a.y)
 }
 
 /// How thick `pick`'s part is under the point `at` of its outer face (in the frame's plane): how far
