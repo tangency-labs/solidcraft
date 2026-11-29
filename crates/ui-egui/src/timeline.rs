@@ -379,6 +379,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Thread { .. } => "thread",
         FeatureKind::SplitFace { .. } => "split_face",
         FeatureKind::Scale { .. } => "scale",
+        FeatureKind::Stretch { .. } => "stretch",
         FeatureKind::OffsetFace { .. } => "offset_face",
         FeatureKind::DeleteFace { .. } => "delete_face",
         FeatureKind::Remove { .. } => "delete",
