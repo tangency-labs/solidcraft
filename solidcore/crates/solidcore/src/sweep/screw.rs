@@ -838,7 +838,10 @@ pub fn screw_sweep_with_body(
     tolerance: f64,
     walls: Walls,
 ) -> Result<Brep> {
-    screw_sweep_with_walls(k, profile, origin, axis, pitch, turns, law, tolerance, walls).map(|swept| swept.brep)
+    screw_sweep_with_walls(
+        k, profile, origin, axis, pitch, turns, law, tolerance, walls,
+    )
+    .map(|swept| swept.brep)
 }
 
 /// [`screw_sweep_with_body`] with the wall faces it made, each with the index of its profile
@@ -1205,8 +1208,7 @@ fn sweep_pieces(
                 for st in group {
                     k.check_cancelled(OP)?;
                     let offset_at = r + m.offset(st.start);
-                    let face =
-                        cylinder_piece(k, brep, m, ends.start, ends.end, offset_at, st)?;
+                    let face = cylinder_piece(k, brep, m, ends.start, ends.end, offset_at, st)?;
                     faces.push((face, c));
                 }
                 continue;
@@ -1333,16 +1335,7 @@ fn sweep(
                 ));
             }
             sweep_meeting_turns(
-                k,
-                m,
-                &curves,
-                &radius,
-                &section,
-                reach,
-                tol_b,
-                tolerance,
-                &motion,
-                &mut brep,
+                k, m, &curves, &radius, &section, reach, tol_b, tolerance, &motion, &mut brep,
             )?
         }
     };

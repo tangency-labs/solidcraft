@@ -1227,7 +1227,10 @@ fn issue_22576_round_wires_that_overlap_build_their_union() {
         let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.0, 3.0, tol).unwrap();
         assert!(p2::is_manifold_solid(&b).unwrap());
         let got = union_volume(&k, &mut b);
-        assert!((got - want).abs() <= 1e-9 * want, "tolerance {tol}: {got} vs {want}");
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "tolerance {tol}: {got} vs {want}"
+        );
     }
 }
 

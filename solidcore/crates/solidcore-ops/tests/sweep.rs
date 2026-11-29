@@ -597,21 +597,37 @@ fn screw_sweep_joined_walls_are_the_pieces_solid() {
 /// the two caps have no index.
 #[test]
 fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
-    let section = polygon(&[[8.0, 0.0, -0.3], [8.0, 0.0, 0.3], [6.0, 0.0, 0.85], [6.0, 0.0, -0.85]]);
+    let section = polygon(&[
+        [8.0, 0.0, -0.3],
+        [8.0, 0.0, 0.3],
+        [6.0, 0.0, 0.85],
+        [6.0, 0.0, -0.85],
+    ]);
     let options = ScrewSweepOptions {
         law: None,
         tolerance: 1e-5,
         walls: ScrewWalls::Pieces,
     };
     let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
-    assert_eq!(curves.len(), body.counts().unwrap()[0], "one entry per face");
+    assert_eq!(
+        curves.len(),
+        body.counts().unwrap()[0],
+        "one entry per face"
+    );
     assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "the caps");
     assert!(curves.iter().flatten().all(|&k| k < 4), "{curves:?}");
     for k in 0..4 {
-        assert!(curves.contains(&Some(k)), "curve {k} has no wall: {curves:?}");
+        assert!(
+            curves.contains(&Some(k)),
+            "curve {k} has no wall: {curves:?}"
+        );
     }
     let plain = screw_sweep_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
-    assert_eq!(plain.counts().unwrap(), body.counts().unwrap(), "the same body");
+    assert_eq!(
+        plain.counts().unwrap(),
+        body.counts().unwrap(),
+        "the same body"
+    );
 }
 
 /// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)
@@ -743,11 +759,29 @@ fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
     // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
-    let section = polygon(&[[-1.3, 0.0, 8.0], [-0.7, 0.0, 8.0], [-0.15, 0.0, 6.0], [-1.85, 0.0, 6.0]]);
-    let coil = screw_sweep(&section, [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.6, 8.0, None, 1.6e-4)
-        .unwrap();
+    let section = polygon(&[
+        [-1.3, 0.0, 8.0],
+        [-0.7, 0.0, 8.0],
+        [-0.15, 0.0, 6.0],
+        [-1.85, 0.0, 6.0],
+    ]);
+    let coil = screw_sweep(
+        &section,
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.6,
+        8.0,
+        None,
+        1.6e-4,
+    )
+    .unwrap();
     let tube = revolve(
-        &polygon(&[[0.0, 0.0, 7.0], [10.0, 0.0, 7.0], [10.0, 0.0, 12.0], [0.0, 0.0, 12.0]]),
+        &polygon(&[
+            [0.0, 0.0, 7.0],
+            [10.0, 0.0, 7.0],
+            [10.0, 0.0, 12.0],
+            [0.0, 0.0, 12.0],
+        ]),
         [0.0; 3],
         [1.0, 0.0, 0.0],
         TAU,

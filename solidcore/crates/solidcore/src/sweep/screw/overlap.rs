@@ -308,9 +308,11 @@ pub(super) fn arrange(
         .iter()
         .map(|b| section_form(b, frame))
         .collect::<Result<Vec<_>>>()?;
-    let (lo, hi) = forms.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), f| {
-        (l.min(f.0), h.max(f.1))
-    });
+    let (lo, hi) = forms
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), f| {
+            (l.min(f.0), h.max(f.1))
+        });
     let by_pitch = ((hi - lo + tol) / pitch.abs()).floor().min(turns.floor());
     if !(by_pitch >= 1.0) {
         return Ok(None);
@@ -500,7 +502,8 @@ impl Section {
             .arcs
             .get(arc)
             .ok_or_else(|| bad("an arc index is outside the section"))?;
-        let reach = i64::try_from(self.reach).map_err(|_| bad("the section's reach is too large"))?;
+        let reach =
+            i64::try_from(self.reach).map_err(|_| bad("the section's reach is too large"))?;
         if n == 0 || n.unsigned_abs() > self.reach as u64 {
             return Ok(Class::Out);
         }
@@ -620,8 +623,10 @@ impl Section {
                 }
             }
             for sheet in sheets {
-                let before_m = usize::try_from(before + sheet).map_err(|_| bad("a turn index is out of range"))?;
-                let after_m = usize::try_from(after - sheet).map_err(|_| bad("a turn index is out of range"))?;
+                let before_m = usize::try_from(before + sheet)
+                    .map_err(|_| bad("a turn index is out of range"))?;
+                let after_m = usize::try_from(after - sheet)
+                    .map_err(|_| bad("a turn index is out of range"))?;
                 if self.exposed(a, before_m, after_m)? {
                     count += 1;
                 }
@@ -714,7 +719,10 @@ mod tests {
         {
             assert_eq!(arc.curve, curve, "arc {i}");
             let (a, b) = fractions(&profile, arc);
-            assert!((a - f0).abs() < 1e-12 && (b - f1).abs() < 1e-12, "arc {i}: {a} {b}");
+            assert!(
+                (a - f0).abs() < 1e-12 && (b - f1).abs() < 1e-12,
+                "arc {i}: {a} {b}"
+            );
             assert_eq!(section.class(i, 1).unwrap(), plus, "arc {i} against +1");
             assert_eq!(section.class(i, -1).unwrap(), minus, "arc {i} against -1");
         }
@@ -751,7 +759,13 @@ mod tests {
             .arcs()
             .iter()
             .enumerate()
-            .map(|(i, a)| (a.curve, section.class(i, 1).unwrap(), section.class(i, -1).unwrap()))
+            .map(|(i, a)| {
+                (
+                    a.curve,
+                    section.class(i, 1).unwrap(),
+                    section.class(i, -1).unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
             classes,
@@ -778,10 +792,18 @@ mod tests {
         assert_eq!(section.reach(), 1);
         for (i, arc) in section.arcs().iter().enumerate() {
             if arc.curve == 1 {
-                assert_eq!(section.class(i, 1).unwrap(), Opp, "right flank arc {i} against +1");
+                assert_eq!(
+                    section.class(i, 1).unwrap(),
+                    Opp,
+                    "right flank arc {i} against +1"
+                );
             }
             if arc.curve == 3 {
-                assert_eq!(section.class(i, -1).unwrap(), Opp, "left flank arc {i} against -1");
+                assert_eq!(
+                    section.class(i, -1).unwrap(),
+                    Opp,
+                    "left flank arc {i} against -1"
+                );
             }
         }
     }

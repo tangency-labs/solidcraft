@@ -309,7 +309,10 @@ mod tests {
     fn a_coil_cut_wider_than_its_pitch_removes_the_union_of_its_turns() {
         use std::f64::consts::{PI, TAU};
         let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
-        let tube_section = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 7.0), Vec2::new(10.0, 7.0), Vec2::new(10.0, 12.0), Vec2::new(0.0, 12.0)]), holes: vec![] };
+        let tube_section = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 7.0), Vec2::new(10.0, 7.0), Vec2::new(10.0, 12.0), Vec2::new(0.0, 12.0)]),
+            holes: vec![],
+        };
         let tube = crate::revolve_whole(&pl, &[tube_section], Vec2::ZERO, Vec2::X, TAU).unwrap().pop().unwrap();
         let coil_section = Region2 {
             outer: Loop2::polygon(&[Vec2::new(-1.3, 8.0), Vec2::new(-0.7, 8.0), Vec2::new(-0.15, 6.0), Vec2::new(-1.85, 6.0)]),
