@@ -434,7 +434,7 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
     let with: Vec<usize> = del.iter().chain(&stranded).copied().collect();
     heal_selection(body, &with).ok()?;
     let points =
-        stranded.iter().map(|&f| crate::surface_untrim::face_point(body, f).map(crate::network::point_text)).collect::<Result<Vec<_>>>().ok()?;
+        stranded.iter().map(|&f| crate::surface_untrim::face_point(body, f).map(crate::text::point_text)).collect::<Result<Vec<_>>>().ok()?;
     let (which, them) = if points.len() == 1 { ("the face at", "it") } else { ("the faces at", "them") };
     Some(fail(format!(
         "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
@@ -1531,7 +1531,7 @@ mod tests {
         let other_side = picked_faces(&body, &[Vec3::new(180.0, 100.0, 80.0)]);
         let named = crate::surface_untrim::face_point(&body, other_side[0]).unwrap();
         assert!((named.x - 180.0).abs() < 1e-6, "{named:?}");
-        assert!(msg.contains(&crate::network::point_text(named)), "{msg}");
+        assert!(msg.contains(&crate::text::point_text(named)), "{msg}");
         let all: Vec<usize> = picked.iter().chain(&other_side).copied().collect();
         let plate_left = delete_faces(&body, &all).unwrap();
         assert!((volume(&plate_left) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&plate_left));
