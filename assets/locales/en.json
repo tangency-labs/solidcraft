@@ -3191,7 +3191,7 @@
   "help.sketch.constraint.collinear": "Makes two lines lie on one straight line. Use it to line up interrupted edges, such as both sides of a notch.",
   "help.sketch.constraint.concentric": "Gives two circles or arcs the same center, or centers a circle or arc on a sketch point, including the origin. Pick either pair in either order.",
   "help.sketch.constraint.curvature": "Makes two curves that meet at an end point continue with the same curvature (G2). Use it where a tangent join is not smooth enough, for example on visible surfaces.",
-  "help.sketch.constraint.equal": "Makes lines the same length, or circles and arcs the same radius. Use it so that one dimension drives several matching features.",
+  "help.sketch.constraint.equal": "Makes lines the same length, circles and arcs the same radius, or ellipses the same size. Use it so that one dimension drives several matching features.",
   "help.sketch.constraint.fix": "Fixes points or curves where they are, or frees them again. Use it for geometry that must not move when you drag or solve the sketch.",
   "help.sketch.constraint.horizontal": "Makes a line, or the line between two points, horizontal.",
   "help.sketch.constraint.horizontal_vertical": "Makes a line, or the line between two points, horizontal or vertical, whichever is closer. Use it to square an outline up to the sketch axes.",
