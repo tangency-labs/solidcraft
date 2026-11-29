@@ -87,7 +87,7 @@ fn a_class_must_suit_the_family_and_be_known() {
     assert!(e.contains("ISO 898-1"), "{e}");
     // The other families have none.
     for (family, size, label) in
-        [("washer", "M6", "washer"), ("set_screw", "M6", "set screw"), ("dowel_pin", "M6", "dowel pin"), ("bearing", "608", "bearing")]
+        [("washer", "M6", "washer"), ("set_screw", "M6", "set screw"), ("dowel_pin", "6", "dowel pin"), ("bearing", "608", "bearing")]
     {
         for class in ["8.8", "A2-70"] {
             let e = refused(&mut s, json!({"family": family, "size": size, "property_class": class}));

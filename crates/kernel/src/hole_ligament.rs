@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 
 use solidcore_record::Vec3;
+use solidcraft_geom::Vec3Geom;
 
 use crate::distance::{Members, faces_closest, point_closest};
 use crate::surface_kind::{FaceSurface, face_surface};

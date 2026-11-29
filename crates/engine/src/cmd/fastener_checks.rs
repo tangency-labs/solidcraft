@@ -13,6 +13,7 @@
 
 use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_geom::Vec3Geom;
 
 use super::CommandSpec;
 use super::socket_reach::{Space, blockers};
