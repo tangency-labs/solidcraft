@@ -15,6 +15,7 @@ mod i18n;
 mod icons;
 mod kernel_cases;
 mod kernel_corpus;
+mod kernel_coupling;
 mod kernel_ladder;
 mod known_failing;
 mod layers;
@@ -31,10 +32,12 @@ mod rustfmt;
 mod shared;
 mod skills;
 mod solidcore_paths;
+mod symbols;
 mod test;
 mod test_nextest;
 mod typescript;
 mod ui_containers;
+mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
 
@@ -49,7 +52,11 @@ commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
-                  `layers --paths [crate]` lists those paths
+                  `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
+                  crate gains a solidcore dependency or reference over the merge base with origin/main
+                  (on main it only warns; with no git history, over xtask/kernel-coupling.txt);
+                  `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
+                  `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -127,6 +134,10 @@ commands:
                   write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate, embedded
                   in the programs); --check only reports when it is out of date: pull requests
                   leave it to the Generated files workflow on main
+  symbols BIN --out FILE
+                  write the gzip symbol index the macOS app bundle carries for crash reports
+                  (docs/crash-reports.md): the stripped app's text symbols, by offset from its
+                  image base; BIN is one architecture's binary, not the universal one
   fold-pending    fold assets/locales/pending/*.json into the catalogs and attribution/pending/*.md
                   into ATTRIBUTION.md, and delete them (the Generated files workflow runs this on
                   main; pull requests add the pending files instead of editing the shared ones)
@@ -151,6 +162,12 @@ commands:
                   xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
                   on stale lines; prints the listed count per crate. --print writes the sites
                   found, in the list's format
+  ui-text-ids [--add-imports] [--base REF]
+                  check that new code reads interface text with tr!(id), not a string key
+                  (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
+                  the base (as app-geometry picks it); a branch started before #20255 is warned.
+                  --add-imports instead puts back, in the files changed since the base, the
+                  `use solidcraft_ui_text::tr` (and `format as trf`) lines #20255 removed
   test [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once
                   (and the doc tests alongside); SOLIDCRAFT_TEST_JOBS=N bounds concurrent test
@@ -185,7 +202,7 @@ commands:
   ci [--all] [--base REF]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
-                  mesh-decisions, app-geometry, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples and the
@@ -199,6 +216,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("layers") => match rest.first() {
             Some(&"--paths") => cmd_solidcore_paths(rest.get(1).copied()),
+            Some(&"--kernel-coupling-shrink") => cmd_kernel_coupling(true),
+            Some(&"--kernel-coupling-print") => cmd_kernel_coupling(false),
             _ => cmd_layers(),
         },
         Some("shared") => shared::run(&root()),
@@ -220,10 +239,12 @@ fn main() -> ExitCode {
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
+        Some("symbols") => symbols::run(&root(), &rest),
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
+        Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
             ["--check"] => rustfmt::run(&root(), true),
@@ -371,7 +392,8 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
 }
 
 fn cmd_layers() -> Result<(), String> {
-    let crates = layers::from_metadata(&metadata()?, Some(&root()))?;
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta, Some(&root()))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
@@ -396,17 +418,24 @@ fn cmd_layers() -> Result<(), String> {
     let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
-    let paths = solidcore_paths::counts(&solidcore_paths::scan(
-        &root(),
-        &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?),
-        &layers::parse_public(&layers::read_public(&root())?),
-    )?);
+    // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
+    // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let public = layers::parse_public(&layers::read_public(&root())?);
+    let paths: std::collections::BTreeMap<String, usize> = all
+        .iter()
+        .map(|(c, sites)| (c.clone(), sites.iter().filter(|s| !solidcore_paths::is_public(&s.path, &public)).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
     let baseline = std::fs::read_to_string(root().join(solidcore_paths::BASELINE)).map_err(|e| format!("{}: {e}", solidcore_paths::BASELINE))?;
     println!("\nPaths into solidcore internals, by crate ({}):", solidcore_paths::BASELINE);
     for (c, n) in &paths {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    violations.extend(kernel_coupling_verdict(&coupling, &all)?);
+    violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
@@ -418,6 +447,79 @@ fn cmd_layers() -> Result<(), String> {
         }
         Err(format!("{} layering violation(s)", violations.len()))
     }
+}
+
+/// The kernel-coupling ratchet (xtask/src/kernel_coupling.rs): against the merge base with
+/// origin/main, so main's drift since a branch started never fails it; on main itself it only
+/// warns; with no git history, against the allowlist. Returns the failures.
+fn kernel_coupling_verdict(
+    coupling: &kernel_coupling::Coupling,
+    all: &std::collections::BTreeMap<String, Vec<solidcore_paths::Site>>,
+) -> Result<Vec<String>, String> {
+    let root = root();
+    println!(
+        "\nApp crates' coupling to solidcore: {} direct dependencies, {} references in {} crates",
+        coupling.deps.len(),
+        coupling.refs.values().sum::<usize>(),
+        coupling.refs.len()
+    );
+    let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
+    let Some(base) = kernel_coupling::find_base(&root, on_main) else {
+        println!("no git base: judging against {}", kernel_coupling::ALLOWLIST);
+        let allowlist = std::fs::read_to_string(root.join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+        let verdict = kernel_coupling::check(coupling, &allowlist);
+        if !verdict.shrunk.is_empty() {
+            println!("the coupling fell below {} (`cargo xtask layers --kernel-coupling-shrink` lowers it):", kernel_coupling::ALLOWLIST);
+            for s in &verdict.shrunk {
+                println!("  - {s}");
+            }
+        }
+        return Ok(verdict.errors);
+    };
+    let idents = solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root)?);
+    let (files, manifests) = kernel_coupling::touched(&root, &base.rev, &idents, all)?;
+    let verdict = kernel_coupling::judge(coupling, &files, &manifests);
+    println!("judging what this tree adds to {} ({})", &base.rev[..base.rev.len().min(10)], base.how);
+    for s in &verdict.shrunk {
+        println!("  coupling fell: {s}");
+    }
+    if base.mode == kernel_coupling::Mode::Warn {
+        let gha = std::env::var_os("GITHUB_ACTIONS").is_some();
+        for e in &verdict.errors {
+            if gha {
+                // One annotation line: GitHub ends a workflow command at the first newline.
+                println!("::warning title=Kernel coupling rose on main::{}", e.replace('\n', "%0A"));
+            } else {
+                println!("warning (main, not a failure): {e}");
+            }
+        }
+        return Ok(Vec::new());
+    }
+    Ok(verdict.errors)
+}
+
+/// `cargo xtask layers --kernel-coupling-shrink`: lower xtask/kernel-coupling.txt to today's
+/// coupling (never adds or raises a line). `--kernel-coupling-print`: print today's coupling in the
+/// allowlist's format, without writing.
+fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta, Some(&root()))?;
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    if !write {
+        print!("{}", kernel_coupling::render(&now));
+        return Ok(());
+    }
+    let path = root().join(kernel_coupling::ALLOWLIST);
+    let old = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+    let new = kernel_coupling::shrink(&now, &old);
+    if new == old {
+        println!("{} is already at today's coupling", kernel_coupling::ALLOWLIST);
+    } else {
+        std::fs::write(&path, new).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+        println!("lowered {}", kernel_coupling::ALLOWLIST);
+    }
+    Ok(())
 }
 
 /// `cargo xtask layers --paths [crate path]`: every path into solidcore internals the layers check

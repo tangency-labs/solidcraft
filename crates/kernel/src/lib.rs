@@ -107,10 +107,12 @@ mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
 mod native;
-pub mod network;
 mod numbered;
 mod offset;
 mod offset_backend;
+mod offset_curve;
+#[cfg(test)]
+mod offset_curve_tests;
 mod ops;
 #[cfg(test)]
 mod outline_tests;
@@ -182,6 +184,7 @@ mod sweep_path;
 mod sweep_rails_tests;
 pub mod tab_slot;
 mod tangent_edge;
+mod text;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
@@ -272,6 +275,7 @@ pub use boundary_network::BoundaryCurve;
 pub use boundary_network::CurveSource;
 pub use boundary_network::MAX_CHAIN_CURVES;
 pub use boundary_network::MAX_EDGE_PICKS;
+pub use boundary_network::MAX_NETWORK_CURVES;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use bridge::Frame;
@@ -422,6 +426,9 @@ pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::smlib_body;
 pub use offset::with_same_surface;
+pub use offset_curve::FaceOffset;
+pub use offset_curve::OffsetFrom;
+pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
@@ -450,10 +457,11 @@ pub use polyhedron::convex_polyhedron;
 pub use polyhedron::offset_solid;
 pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
+pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
-pub use prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;
@@ -486,6 +494,7 @@ pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::check_bend_clearance;
+pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::default_cell_grid;
@@ -516,6 +525,7 @@ pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
 pub use route::member_extent;
+pub use route::member_run_on;
 pub use route::mesh;
 pub use route::offset_faces;
 pub use route::orient_stock;
@@ -637,9 +647,13 @@ pub use step_in::p21::memory_to_spare as step_memory_to_spare;
 pub use step_in::p21::set_max_bytes as set_step_max_bytes;
 pub use step_in::p21::with_memory_to_spare as step_with_memory_to_spare;
 pub use step_in::records::ImportRecords;
+pub use step_in::records::NativeRecordBody;
 pub use step_in::records::RecordBody;
 pub use step_in::records::RecordMesh;
+pub use step_in::records::RecordsDigest;
+pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
@@ -806,6 +820,17 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
+    /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
+    /// largest wall that works where the kernel names one. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest))]
+    WallFolds { op: String, largest: Option<f64> },
+}
+
+/// The words of [`KernelError::WallFolds`] after "invalid input: ".
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
+    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
+    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;

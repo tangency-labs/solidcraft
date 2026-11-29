@@ -198,6 +198,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.auto_constrain_from_datum",
     "sketch.blend_curve",
     "sketch.break",
+    "sketch.brush_3d",
     "sketch.cancel",
     "sketch.centerline",
     "sketch.chamfer.distance_angle",
@@ -283,6 +284,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.rectangle.three_point",
     "sketch.rectangle.two_point",
     "sketch.scale",
+    "sketch.scale_ink",
     "sketch.slot.arc_center",
     "sketch.slot.arc_three_point",
     "sketch.slot.center_point",
@@ -355,6 +357,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.midsurface_analyze",
     "surface.morph",
     "surface.offset",
+    "surface.offset_curve",
     "surface.patch",
     "surface.reverse_normal",
     "surface.revolve",
@@ -417,7 +420,7 @@ pub fn help(command: &str) -> Option<String> {
         return None;
     }
     let key = format!("help.{command}");
-    let text = solidcraft_ui_text::tr(&key);
+    let text = solidcraft_ui_text::tr_by_id(&key);
     (text != key).then(|| text.to_owned())
 }
 

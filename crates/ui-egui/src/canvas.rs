@@ -860,10 +860,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let reach = solidcraft_engine::doc::through_all_distance(&state, &plane, 0.0, &targets).ok()?;
-            // On the side the extrude goes: the kept Distance's sign picks it, as in the model.
+            // On the side the extrude goes: the kept Distance's sign picks it, as in the model,
+            // unless the extrude edited is an older design's, whose side is Direction's alone.
             let kept = match &d.kind {
                 Kind::Extrude { distance, .. } => crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok(),
                 _ => None,
+            };
+            let kept = match d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map(|f| &f.kind) {
+                Some(solidcraft_engine::doc::FeatureKind::Extrude { extent, .. }) => solidcraft_engine::doc::through_all_kept_distance(extent, kept),
+                _ => kept,
             };
             Some(solidcraft_engine::doc::through_all_side(reach, kept))
         })

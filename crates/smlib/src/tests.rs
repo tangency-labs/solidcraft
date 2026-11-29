@@ -197,6 +197,7 @@ const ANSWERING: &[&str] = &[
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_uncovered",
     "offset_sheet",
     "classify_point",
     "classify_points",
@@ -233,6 +234,8 @@ const ANSWERING: &[&str] = &[
     "loft_to_point",
     "loft_to_point_through",
     "screw_sweep",
+    "screw_sweep_faces",
+    "screw_section_holds_axis",
     "screw_sweep_radial",
     "screw_sweep_with_options",
 ];
@@ -352,6 +355,7 @@ fn every_entry_point_answers() {
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
@@ -393,6 +397,8 @@ fn every_entry_point_answers() {
     // The base twice, at one height: its own refusal.
     says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
     says(
         "screw_sweep_with_options",
