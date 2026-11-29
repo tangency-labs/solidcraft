@@ -12,6 +12,12 @@
 //! weld's face. That section is filled ([`fill_channel`]) and swept along the toe ([`sweep`],
 //! exact along lines and arcs). Nothing writes to a part.
 //!
+//! A bent sheet's end standing on a plate's face (a curved T joint, Q218 B) is built the same
+//! way: the sheet is the first pick (the stem), the plate the second, its face as its only groove
+//! face (a T joint's through part, as [`crate::weld_groove::groove_weld`] takes it). Across each
+//! toe edge the plate's face is a line, and the plate's wall runs along it from where the stem's
+//! outer face meets it to the stem's root.
+//!
 //! | Rust                 | What it is                                            |
 //! |----------------------|-------------------------------------------------------|
 //! | [`bent_groove_weld`] | The weld along the joint                              |
@@ -25,8 +31,8 @@
 //! builds some with a notice later). A toe that closes on itself (a tube with rounded corners)
 //! and a toe edge that is no line or arc (a free curve, Q200) are not built yet; a tube's joint
 //! all the way round is [`crate::weld_groove_revolved`]'s. A J or U face on a flange (a cylinder
-//! along the line) gives no section here. The joint of a bent sheet's end on a plate's face (a
-//! curved T joint, Q218 B) comes in its own PR.
+//! along the line) gives no section here. A curved T joint takes the stem first (the plate first
+//! is refused); a stem standing off its plate is refused, as a straight T joint's is.
 
 use std::collections::BTreeMap;
 
@@ -43,10 +49,12 @@ use crate::weld_groove_revolved::{mirrored, seg};
 pub struct BentPick<'a> {
     /// The part (only read); the faces below are its record face indices.
     pub part: &'a Body,
-    /// Its groove faces (bevels, lands, square ends), in any order.
+    /// Its groove faces (bevels, lands, square ends), in any order. A T joint's through part
+    /// (the second pick only): its one outer face, the same as `outer`.
     pub faces: &'a [usize],
     /// Its faces on the side the weld is made from, along the whole joint (a flange's face, the
-    /// bend's, the other flange's), in any order.
+    /// bend's, the other flange's), in any order. A T joint's through part: the plane the stem
+    /// stands on.
     pub outer: &'a [usize],
 }
 
@@ -55,8 +63,10 @@ pub struct BentPick<'a> {
 pub enum BentRefusal {
     /// As for a straight joint: the picks ([`GrooveRefusal::Invalid`], [`GrooveRefusal::TJoint`],
     /// [`GrooveRefusal::ArrowFaceNotAtToe`], [`GrooveRefusal::PicksNotOneChain`] for a groove face
-    /// in no wall, [`GrooveRefusal::OuterFaceNotPlane`] for a line of the toe on a curved face),
-    /// the fill ([`GrooveRefusal::Fill`], with the size that builds) and the kernel's calls.
+    /// in no wall, [`GrooveRefusal::OuterFaceNotPlane`] for a line of the toe on a curved face or
+    /// a through part's face that is no plane), a curved T joint's stem off its plate
+    /// ([`GrooveRefusal::StemOffThroughPart`], [`GrooveRefusal::GrooveFaceInterrupted`]), the fill
+    /// ([`GrooveRefusal::Fill`], with the size that builds) and the kernel's calls.
     #[error(transparent)]
     Groove(#[from] GrooveRefusal),
     /// The first part's toe edges do not run one after another from one end to the other: they
@@ -170,9 +180,17 @@ fn stations(length: f64, tol: f64) -> [f64; 3] {
 /// the first's, else from the chord between the toes. Every groove face must give a wall
 /// somewhere.
 ///
+/// A second pick whose one groove face is its one outer face is a T joint's through part: `x`
+/// then runs into its face, which must be a plane square to every cut, and its wall runs along
+/// that face's line from where the line through the first part's toe along `x` meets it to the
+/// first part's root, which must lie on it. The face must be whole between the two.
+///
 /// # Errors
-/// [`GrooveRefusal::Invalid`] for no groove or outer face, or one past the part's faces;
-/// [`GrooveRefusal::TJoint`] for an outer face among the groove faces;
+/// [`GrooveRefusal::Invalid`] for no groove or outer face, or one past the part's faces, or a
+/// through part as the first pick; [`GrooveRefusal::TJoint`] for an outer face among the groove
+/// faces but a through part's; [`GrooveRefusal::StemOffThroughPart`] for a root off the through
+/// part's face, or the line along `x` meeting it nowhere; [`GrooveRefusal::GrooveFaceInterrupted`]
+/// for a through part's face not whole under the wall;
 /// [`GrooveRefusal::ArrowFaceNotAtToe`] for an outer face that meets no groove face;
 /// [`BentRefusal::ToeNotOneRun`], [`BentRefusal::ToeClosed`], [`BentRefusal::ToeNotLineOrArc`],
 /// [`BentRefusal::ToeNotFlat`]; [`GrooveRefusal::OuterFaceNotPlane`] for a line of the toe on a
@@ -181,8 +199,14 @@ fn stations(length: f64, tol: f64) -> [f64; 3] {
 /// the size that builds. The errors of the kernel calls otherwise.
 pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Result<BentGrooveWeld> {
     let parts = [JointPart::Left, JointPart::Right];
+    if through(picks[0]) {
+        return Err(GrooveRefusal::Invalid("a curved T joint takes the stem first and the through part second").into());
+    }
+    let through = through(picks[1]);
     for (pick, part) in picks.into_iter().zip(parts) {
-        checked(pick, part)?;
+        if !(through && part == JointPart::Right) {
+            checked(pick, part)?;
+        }
     }
     let zone = zone_tolerance()?;
     let tol = zone * ALLOWANCE;
@@ -198,10 +222,20 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
         PathSeg::Arc { axis, .. } => affine::directed_unit(arr(axis)).ok_or(GrooveRefusal::Invalid("an arc with no axis"))?,
         _ => return Err(BentRefusal::ToeNotLineOrArc { edge: first.edge }),
     };
-    let Some(&(right_toe, _)) = toe_edges(right, JointPart::Right)?.first() else {
-        return Err(GrooveRefusal::Invalid("a toe with no edge").into());
+    let towards = if through {
+        // into the through part's face
+        let n = match right.part.face_plane_normal(right.outer[0])? {
+            Some(n) => n.value,
+            None => return Err(GrooveRefusal::OuterFaceNotPlane { part: JointPart::Right, face: right.outer[0] }.into()),
+        };
+        -affine::distance_along([0.0; 3], n, across)
+    } else {
+        let Some(&(right_toe, _)) = toe_edges(right, JointPart::Right)?.first() else {
+            return Err(GrooveRefusal::Invalid("a toe with no edge").into());
+        };
+        affine::distance_along(start, across, middle(right.part, right_toe)?)
     };
-    let across = if affine::distance_along(start, across, middle(right.part, right_toe)?) >= 0.0 { across } else { across.map(|c| -c) };
+    let across = if towards >= 0.0 { across } else { across.map(|c| -c) };
     // the toe in one plane square to `across`
     for t in &toe {
         let mid = t.seg.along(0.5).map(|(p, _)| arr(p));
@@ -224,7 +258,7 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
         };
         let mut read: Vec<Station> = Vec::with_capacity(3);
         for f in stations(length, tol) {
-            read.push(station(picks, t, f, across, tol)?);
+            read.push(station(picks, t, f, across, through, tol)?);
         }
         let mid = read.swap_remove(1);
         let reference = sections.first().unwrap_or(&mid);
@@ -259,6 +293,11 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
     let path: Vec<PathSeg> = path.into_iter().map(|(s, _, _)| s).collect();
     let body = sweep(&plane, &fill.region, &path)?;
     Ok(BentGrooveWeld { body, section: plane, path, fill, zone })
+}
+
+/// Whether `pick` is a T joint's through part: its one groove face is its one outer face, in range.
+fn through(pick: &BentPick<'_>) -> bool {
+    matches!((pick.faces, pick.outer), ([f], [o]) if f == o && *f < pick.part.record().faces.len())
 }
 
 /// The picks' faces checked: some groove and outer faces, all the part's, none both.
@@ -366,7 +405,7 @@ fn line_or_arc(part: &Body, edge: usize) -> Result<PathSeg> {
 
 /// The section across toe edge `t`, a fraction `f` of the way along it: both walls from their
 /// toes in the plane square to it (see [`bent_groove_weld`]).
-fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], tol: f64) -> Result<Station> {
+fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through: bool, tol: f64) -> Result<Station> {
     let Some((p, _)) = t.seg.along(f) else {
         return Err(GrooveRefusal::Invalid("a toe edge that does not evaluate").into());
     };
@@ -386,17 +425,22 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], tol: f6
     let no = |part| BentRefusal::NoSection { part, edge: t.edge };
     let left_pieces = pieces(left, left.faces, &plane, &at)?;
     let left_wall = walk(&left_pieces, Vec2::new(0.0, 0.0), tol).ok_or(no(JointPart::Left))?;
-    // the second part's toe: where its groove meets its outer faces, nearest the first's
     let right_pieces = pieces(right, right.faces, &plane, &at)?;
-    let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
-    let size = |p: &Vec2| p.x.abs() + p.y.abs();
-    let right_toe = right_pieces
-        .iter()
-        .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
-        .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
-        .min_by(|p, q| size(p).total_cmp(&size(q)))
-        .ok_or(no(JointPart::Right))?;
-    let right_wall = walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?;
+    let right_wall = if through {
+        let root = left_wall.last().map(|(_, s)| ends(s).1).ok_or(no(JointPart::Left))?;
+        through_wall(right, &right_pieces, root, &|q: Vec2| affine::parallelogram_point(p, across, y, q.x, q.y), tol)?.ok_or(no(JointPart::Right))?
+    } else {
+        // the second part's toe: where its groove meets its outer faces, nearest the first's
+        let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
+        let size = |p: &Vec2| p.x.abs() + p.y.abs();
+        let right_toe = right_pieces
+            .iter()
+            .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
+            .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
+            .min_by(|p, q| size(p).total_cmp(&size(q)))
+            .ok_or(no(JointPart::Right))?;
+        walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
+    };
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
     let mut walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];
     // welded from the inside of the bend: the root above the toe, read mirrored
@@ -407,6 +451,46 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], tol: f6
         }
     }
     Ok(Station { walls, faces, flip })
+}
+
+/// A T joint's through part's wall in a cut, from its face's `pieces` there: along the line of
+/// its face, from where the line through the first part's toe along `x` (`y` = 0) meets it to
+/// the first part's `root` (`world` places a point of the cut). `None` for a face that gives no
+/// line in the cut (not a plane square to it).
+///
+/// # Errors
+/// [`GrooveRefusal::StemOffThroughPart`] where the root is not on the face, or the line along `x`
+/// runs alongside it, or meets it at the root (a stem with no groove);
+/// [`GrooveRefusal::GrooveFaceInterrupted`] where no one piece of the face reaches from that
+/// meeting point to the root.
+fn through_wall(
+    pick: &BentPick<'_>,
+    pieces: &[(usize, Seg2)],
+    root: Vec2,
+    world: &impl Fn(Vec2) -> [f64; 3],
+    tol: f64,
+) -> Result<Option<Vec<(usize, Seg2)>>> {
+    let face = pick.outer[0];
+    let lines: Vec<(Vec2, Vec2)> = pieces.iter().filter_map(|&(_, s)| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None }).collect();
+    let Some(&(a, b)) = lines.first() else {
+        return Ok(None);
+    };
+    let off = BentRefusal::Groove(GrooveRefusal::StemOffThroughPart { part: JointPart::Left });
+    // the face's pieces lie on one line; it meets y = 0 where the toe face carried on would
+    if (a.y - b.y).abs() <= tol {
+        return Err(off);
+    }
+    let s = a.y / (a.y - b.y);
+    let toe = Vec2::new(a.x + s * (b.x - a.x), 0.0);
+    if near(toe, root, tol) || !pick.part.closest_to_point(&[face], &[], world(root))?.is_some_and(|c| c.distance <= tol) {
+        return Err(off);
+    }
+    // whole between: one piece holds both (along y, which runs along the line)
+    let holds = |p: Vec2, (a, b): (Vec2, Vec2)| p.y >= a.y.min(b.y) - tol && p.y <= a.y.max(b.y) + tol;
+    if !lines.iter().any(|&l| holds(toe, l) && holds(root, l)) {
+        return Err(GrooveRefusal::GrooveFaceInterrupted { part: JointPart::Right, face }.into());
+    }
+    Ok(Some(vec![(face, Seg2::Line { a: toe, b: root })]))
 }
 
 /// The lines and arcs `faces` of `pick` give in `plane` ([`revolved_face_section`]; `at` places a
