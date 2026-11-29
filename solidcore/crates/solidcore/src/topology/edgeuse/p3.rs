@@ -2656,7 +2656,7 @@ fn other_trims_bound(
         let Some(other) = b.edgeuse(x)?.uv_trim_curve.as_ref() else {
             continue;
         };
-        match trim_deviation_bound(k, b, x, other, fit, [lowered, lowered], None)? {
+        match trim_deviation_bound_exact(k, b, x, other, fit, [lowered, lowered], None)? {
             Some(bound) if bound.is_finite() => worst = worst.max(bound),
             _ => return Ok(None),
         }
@@ -3387,6 +3387,31 @@ pub(crate) fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true)
+}
+
+fn trim_deviation_bound_exact(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    [enough, over]: [f64; 2],
+    budget: Option<usize>,
+) -> Result<Option<f64>> {
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false)
+}
+
+fn trim_deviation_bound_with(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    [enough, over]: [f64; 2],
+    budget: Option<usize>,
+    any_within_enough: bool,
+) -> Result<Option<f64>> {
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
     };
@@ -3398,16 +3423,29 @@ pub(crate) fn trim_deviation_bound(
     // (below a thousandth of the fit tolerance a tighter bound changes nothing)
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
-    crate::query::curve_surface_gap::trim_image_gap_bound_within(
-        k,
-        &surface,
-        curve,
-        trim,
-        [ivl.min(), ivl.max()],
-        floor,
-        [enough, over],
-        budget,
-    )
+    if any_within_enough {
+        crate::query::curve_surface_gap::trim_image_gap_bound_within_any(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            [enough, over],
+            budget,
+        )
+    } else {
+        crate::query::curve_surface_gap::trim_image_gap_bound_within(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            [enough, over],
+            budget,
+        )
+    }
 }
 
 /// Not upstream (WR-450, #18923): [`trim_deviation_bound`] at equal parameters

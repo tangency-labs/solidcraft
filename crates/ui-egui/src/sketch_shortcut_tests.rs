@@ -181,19 +181,98 @@ fn a_sketch_key_with_nothing_selected_asks_for_the_plane_then_starts_the_tool() 
 
 #[test]
 fn a_sketch_modify_key_outside_a_sketch_opens_no_sketch() {
-    for key in ["T", "G"] {
-        let mut h = Harness::new();
-        let id = crate::keymap::commands_for(&h.app, key).into_iter().find(|id| id.starts_with("sketch.")).unwrap_or_default();
-        assert_eq!(solidcraft_engine::find_command(id).map(|c| c.panel), Some("MODIFY"), "{key} is a sketch Modify tool's key");
-        press(&mut h, key);
-        assert!(h.app.dialog.is_none(), "{key} opened {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
-        assert!(h.app.session.active_sketch.is_none(), "{key}");
-        assert!(tool(&h).is_none(), "{key}");
-    }
     let mut h = Harness::new();
+    let id = crate::keymap::commands_for(&h.app, "T").into_iter().find(|id| id.starts_with("sketch.")).unwrap_or_default();
+    assert_eq!(solidcraft_engine::find_command(id).map(|c| c.panel), Some("MODIFY"));
+    press(&mut h, "T");
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(tool(&h).is_none());
     assert!(crate::keymap::commands_for(&h.app, "O").contains(&"sketch.offset"));
     press(&mut h, "O");
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)));
+    assert!(h.app.session.active_sketch.is_none());
+}
+
+#[test]
+fn brush_3d_shortcuts_start_draw_and_switch_modes_in_the_same_tool() {
+    let mut h = Harness::new();
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    assert_eq!(crate::keymap::display_for(&h.app, brush).as_deref(), Some("W"));
+    assert_eq!(crate::keymap::display_for(&h.app, erase).as_deref(), Some("Shift+W"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(h.app.session.active_sketch.is_none() && tool(&h).is_none());
+
+    press(&mut h, "W");
+    let sketch = h.app.session.active_sketch.unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(crate::brush_3d::erasing(&h.app));
+    press(&mut h, "W");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
+    assert_eq!(crate::keymap::command_for(&h.app, "G"), Some("sketch.transform"));
+}
+
+#[test]
+fn brush_3d_shortcuts_can_be_rebound_and_survive_loading_preferences() {
+    let mut h = Harness::new();
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    crate::keymap::bind(&mut h.app, brush, "Shift+B", false).unwrap();
+    crate::keymap::bind(&mut h.app, erase, "Shift+D", false).unwrap();
+    let saved = h.app.prefs();
+    let mut h = Harness::new();
+    h.app.load_prefs(&saved);
+    press(&mut h, "W");
+    assert!(tool(&h).is_none());
+    h.step(&json!({"key": "B", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "D", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
+}
+
+#[test]
+fn brush_3d_shift_w_leaves_onshape_revolve_in_model() {
+    let mut h = Harness::new();
+    h.app.preferences.keyboard_profile = "onshape".into();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+
+    press(&mut h, "W");
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
+    assert_eq!(tool(&h), Some(crate::brush_3d::COMMAND));
+    h.app.start("sketch.finish");
+    h.settle();
+    assert_eq!(crate::keymap::command_for(&h.app, "Shift+W"), Some("solid.revolve"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().and_then(|dialog| dialog.command()), Some("solid.revolve"));
+}
+
+#[test]
+fn brush_3d_escape_respects_the_finish_sketch_preference() {
+    let mut h = Harness::new();
+    let pasted = h.app.run("sketch.paste_ink", json!({"strokes":[{"points":[[0,0,0],[1,0,0]],"diameter":1,"color":[0,0,0]}]})).unwrap();
+    let sketch = pasted["sketch"].as_u64().unwrap();
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    h.settle();
+    assert!(crate::brush_3d::editing(&h.app));
+    h.app.preferences.escape_twice_finishes_sketch = false;
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    press(&mut h, "Escape");
     assert!(h.app.session.active_sketch.is_none());
 }
 

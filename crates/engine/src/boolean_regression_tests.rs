@@ -2,6 +2,7 @@
 //! `examples/regressions/` (each script's description says what went wrong).
 
 use serde_json::{Value, json};
+use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
 
@@ -113,6 +114,81 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
     // The body's volume with the cut: what the 360° cut leaves of the part.
     let volume = volume(&s, "Body1");
     assert!((volume - 8854.30886576782).abs() < 1e-6, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704: a 360° revolve joined to a body revolved a whole turn in the same plane about another
+/// axis (two sectors of one disc, each turned about a different diameter) failed SMLib's check
+/// ("an edge tolerance over 1 mm"): the tool's seam was turned away from the plane as for #18039,
+/// but the body's seam is on surfaces about another axis, so the turn put the tool's seam across
+/// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
+/// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
+/// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
+/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+#[test]
+fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the body the whole turn joins is placed by an offset, turned in the sketch
+/// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
+/// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
+/// with its seams there, as the join meets it, and the join builds. In the body's frame the two
+/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
+/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the same placed body, the tool revolved about `l3`, the axis the body was
+/// revolved about in its own frame, though it is shown on `l2`. The tool's axis is the body's in
+/// the numbers of the sketch but not in the body's frame, where the join meets it: there the two
+/// solids lie as in the unplaced test above, about two axes 48.67° apart, and the tool's seam
+/// stays where it is. Compared as drawn, the body would hold a seam in the plane on a surface
+/// about the tool's axis, the tool's seam would be turned across the body's sphere, and SMLib's
+/// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
+/// angle as there: 6298.80 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
