@@ -4,5 +4,47 @@
     "ui.drawing_panel.exploded": "Exploded view",
     "ui.drawing_panel.exploded_missing": "Missing exploded view",
     "ui.drawing_panel.same_as_parent": "Same as parent"
+  },
+  "ar": {
+    "ui.drawing_panel.assembled": "مُجمَّع",
+    "ui.drawing_panel.exploded": "عرض مفكك",
+    "ui.drawing_panel.exploded_missing": "عرض مفكك مفقود",
+    "ui.drawing_panel.same_as_parent": "مثل المسقط الأصل"
+  },
+  "de": {
+    "ui.drawing_panel.assembled": "Zusammengebaut",
+    "ui.drawing_panel.exploded": "Explosionsdarstellung",
+    "ui.drawing_panel.exploded_missing": "Fehlende Explosionsdarstellung",
+    "ui.drawing_panel.same_as_parent": "Wie übergeordnete Ansicht"
+  },
+  "he": {
+    "ui.drawing_panel.assembled": "מורכב",
+    "ui.drawing_panel.exploded": "תצוגה מפוצצת",
+    "ui.drawing_panel.exploded_missing": "תצוגה מפוצצת חסרה",
+    "ui.drawing_panel.same_as_parent": "כמו מבט האב"
+  },
+  "ja": {
+    "ui.drawing_panel.assembled": "組み立て状態",
+    "ui.drawing_panel.exploded": "分解図",
+    "ui.drawing_panel.exploded_missing": "見つからない分解図",
+    "ui.drawing_panel.same_as_parent": "親ビューと同じ"
+  },
+  "ko": {
+    "ui.drawing_panel.assembled": "조립된 상태",
+    "ui.drawing_panel.exploded": "분해 보기",
+    "ui.drawing_panel.exploded_missing": "누락된 분해 보기",
+    "ui.drawing_panel.same_as_parent": "상위 뷰와 같음"
+  },
+  "vi": {
+    "ui.drawing_panel.assembled": "Đã lắp ráp",
+    "ui.drawing_panel.exploded": "Chế độ xem phân rã",
+    "ui.drawing_panel.exploded_missing": "Thiếu chế độ xem phân rã",
+    "ui.drawing_panel.same_as_parent": "Giống hình chiếu gốc"
+  },
+  "zh": {
+    "ui.drawing_panel.assembled": "装配状态",
+    "ui.drawing_panel.exploded": "爆炸图",
+    "ui.drawing_panel.exploded_missing": "缺失的爆炸图",
+    "ui.drawing_panel.same_as_parent": "与父视图相同"
   }
 }
