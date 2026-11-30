@@ -290,6 +290,7 @@ pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
 pub(crate) use sheet::material_side;
+pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
 pub(crate) use sheet::sheet_points;
 pub(crate) use sheet::sheet_rule_name;
