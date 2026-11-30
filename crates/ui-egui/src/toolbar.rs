@@ -2585,6 +2585,7 @@ fn model_create_menu_room(screen: Rect, anchor: Rect) -> f32 {
 
 fn compact_model_create(items: &[ui_kit::Item], room: f32) -> bool {
     ui_kit::Menu::height(items) > room
+        && MODEL_CREATE_FAMILIES.iter().any(|&(_, _, ids)| items.iter().filter(|item| ids.contains(&item.id.as_str())).take(2).count() == 2)
 }
 
 fn compact_model_create_items(mut items: Vec<ui_kit::Item>) -> Vec<ui_kit::Item> {
@@ -2595,9 +2596,9 @@ fn compact_model_create_items(mut items: Vec<ui_kit::Item>) -> Vec<ui_kit::Item>
         if variants.len() < 2 {
             continue;
         }
-        let first = items.iter().position(|item| ids.contains(&item.id.as_str())).unwrap();
+        let Some(first) = items.iter().position(|item| ids.contains(&item.id.as_str())) else { continue };
+        let Some(icon) = variants.first().map(|item| item.icon.clone()) else { continue };
         items.retain(|item| !ids.contains(&item.id.as_str()));
-        let icon = variants[0].icon.clone();
         let mut family = ui_kit::Item::submenu(label, solidcraft_ui_text::tr_by_id(message), &icon, variants);
         family.aliases.push(format!("model_create_family:{label}"));
         items.insert(first, family);
@@ -5400,6 +5401,13 @@ mod dropdown_tests {
         assert_eq!(compact[1].children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["solid.pipe", "solid.sweep"]);
         assert_eq!(compact[2].id, "solid.extrude");
         assert_eq!(compact[0].children, flat[..2]);
+        // Leaving only one member of each family must keep the original flat
+        // menu reorderable, even when the available height is very small.
+        let singletons: Vec<_> =
+            flat.iter().filter(|item| matches!(item.id.as_str(), "solid.box" | "solid.pipe" | "solid.extrude")).cloned().collect();
+        assert!(!compact_model_create(&singletons, 1.0));
+        assert_eq!(compact_model_create_items(singletons.clone()), singletons);
+        assert!(!compact_model_create(&[], 0.0));
         let mut ids = std::collections::BTreeSet::new();
         for &(_, _, commands) in MODEL_CREATE_FAMILIES {
             for &id in commands {
