@@ -1600,6 +1600,11 @@ pub enum FeatureKind {
         /// size; it has no `thread` of its own, the hardware has the thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hardware: Option<Hardware>,
+        /// A seat on the far side (#17908): a countersink or counterbore where the hole leaves
+        /// the material for the last time along its axis. The hole must come out there: Through
+        /// All, or a depth or To Object that ends on the far face. None: no far seat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        far: Option<HoleSeat>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the real helical ISO profile into the face.
@@ -4382,6 +4387,26 @@ pub enum HoleKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Tip angle")]
         tip_angle: Option<Expr>,
+    },
+}
+
+/// A seat on the far side of a hole (#17908), cut into the face the hole comes out of: the same
+/// shapes as a near-side counterbore or countersink, sized and measured from that face.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HoleSeat {
+    Counterbore {
+        #[walk(length = "Far counterbore diameter")]
+        cb_diameter: Expr,
+        /// From the face the hole comes out of, back into the material.
+        #[walk(length = "Far counterbore depth")]
+        cb_depth: Expr,
+    },
+    Countersink {
+        #[walk(length = "Far countersink diameter")]
+        cs_diameter: Expr,
+        #[walk(angle = "Far countersink angle")]
+        cs_angle: Expr,
     },
 }
 
