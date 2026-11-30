@@ -56,6 +56,15 @@ pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     Ok(body.record().clone())
 }
 
+/// [`brep_record`] shared with the body rather than copied: the record the body holds.
+pub(crate) fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record::brep::Brep>> {
+    let _span = solidcraft_profile::span("kernel", "brep_record");
+    if body.mesh.is_some() {
+        return Err(invalid("mesh bodies are source blobs, not B-rep"));
+    }
+    Ok(body.record.arc().clone())
+}
+
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
 pub fn smlib_body(body: &Body) -> Result<solidcraft_smlib::Brep> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");

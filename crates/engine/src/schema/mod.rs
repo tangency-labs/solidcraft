@@ -181,6 +181,7 @@ pub mod sketch_inspect;
 pub mod sketch_links;
 pub mod sketch_merge_lines;
 pub mod sketch_modify;
+pub mod sketch_pierce;
 pub mod sketch_project;
 pub mod sketch_session;
 pub mod sketch_shapes;

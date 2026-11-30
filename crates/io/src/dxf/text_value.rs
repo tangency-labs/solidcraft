@@ -76,9 +76,15 @@ fn decode(value: &str, mtext: bool, max_decoded_bytes: usize) -> Result<String> 
                 }
                 Some('f' | 'F' | 'H' | 'C' | 'c' | 'Q' | 'W' | 'T' | 'A' | 'p') if mtext => {
                     chars.next();
-                    // The code's value runs to its `;`.
-                    if !chars.by_ref().any(|c| c == ';') {
-                        return Err(invalid("MTEXT formatting code without its closing `;`"));
+                    // The code's value runs to its `;`; a raw control character in it is refused
+                    // as it is anywhere else in the text.
+                    loop {
+                        match chars.next() {
+                            Some(';') => break,
+                            Some(c) if c.is_control() => return Err(invalid("not supported yet: raw text control character")),
+                            Some(_) => {}
+                            None => return Err(invalid("MTEXT formatting code without its closing `;`")),
+                        }
                     }
                     continue;
                 }
@@ -103,17 +109,24 @@ fn decode(value: &str, mtext: bool, max_decoded_bytes: usize) -> Result<String> 
     Ok(out)
 }
 
-/// MTEXT's stacked text `\Sup^down;` (also `/` and `#` between): read as `up/down`. `\;`, `\^`,
-/// `\/` and `\#` are the characters themselves.
+/// MTEXT's stacked text `\Sup^down;` (also `/` and `#` between): read as `up/down`. Only the
+/// first divider divides; a later `^`, `/` or `#` is text. `\;`, `\^`, `\/` and `\#` are the
+/// characters themselves.
 fn stacked(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>, out: &mut String, max_decoded_bytes: usize) -> Result<()> {
+    let mut divided = false;
     while let Some(ch) = chars.next() {
         let decoded = match ch {
             ';' => return Ok(()),
-            '^' | '/' | '#' => '/',
+            '^' | '/' | '#' if !divided => {
+                divided = true;
+                '/'
+            }
             '\\' => chars.next().ok_or_else(|| invalid("incomplete MTEXT stacked text"))?,
-            c if c.is_control() => return Err(invalid("not supported yet: raw text control character")),
             c => c,
         };
+        if decoded.is_control() {
+            return Err(invalid("not supported yet: raw text control character"));
+        }
         push(out, decoded, max_decoded_bytes)?;
     }
     Err(invalid("MTEXT stacked text without its closing `;`"))
@@ -230,7 +243,7 @@ mod tests {
     fn mtext_formatting_and_malformed_escapes_are_refused_by_name() {
         // `\H2x;Hi`, `{styled}`, `\~` and `\Lline` read as their text now
         // (`mtext_formatting_reads_as_the_text_it_formats`); malformed codes are still refused.
-        for value in ["\\", "%%%", "\\H2x", "\\Sa^b", "\\X", "\\M+1A0A0"] {
+        for value in ["\\", "%%%", "\\H2x", "\\Sa^b", "\\X", "\\M+1A0A0", "\\fAr\tial;x", "\\Sa\\\tb;"] {
             assert!(decode_mtext_values([(1, value)], 4096, 4096, 1).is_err(), "{value}");
         }
         for value in ["a\rb", "a\nb", "a\tb", "\\U+0000", "\\U+000A", "\\U+000D", "\\U+0085"] {
@@ -251,6 +264,7 @@ mod tests {
             ("1\\S1^2; in \\S3/4; and \\S5#8;", "11/2 in 3/4 and 5/8"),
             ("\\S a\\;b^c;", " a;b/c"),
             ("{\\H0.7x;\\S1/2;}\\{kept\\}", "1/2{kept}"),
+            ("\\S1/2#3;", "1/2#3"),
         ] {
             assert_eq!(decode_mtext_values([(1, value)], 4096, 4096, 1).unwrap(), text, "{value}");
         }
