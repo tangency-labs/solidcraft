@@ -1595,7 +1595,10 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
     // The pieces are read within the planar-edge tolerance of the edge's curve, which passes
     // within its own tolerance of the vertices.
     let source_tolerance = ends.iter().filter_map(|v| body.body.vertex_tolerance(*v as usize)).fold(edge_tolerance, f64::max);
-    let straight = body.body.edge_curve(e).is_some_and(|c| matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Line | solidcraft_kernel::EdgeCurveKind::Polyline));
+    let straight = body
+        .body
+        .edge_curve(e)
+        .is_some_and(|c| matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Line | solidcraft_kernel::EdgeCurveKind::Polyline));
     let roundoff = vertices.iter().fold(plane.origin.len().max(1.), |s, v| s.max(v.len())) * f64::EPSILON * 256.;
     // Each vertex moves the piece end nearest it (the pieces' order and direction need not be
     // the edge's).
