@@ -8753,6 +8753,12 @@ mod glass_tests {
         let own = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(has(&own, &|p| p[2] > 200 && p[0] < 30), "the dot in its own colour");
         assert!(has(&own, &green), "the bead in its own colour");
+        // A window moving the cloud (#8609): the same records, drawn moved out of the view.
+        frame.clouds[0].style.motion = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1000.0, 0.0, 0.0, 1.0]]);
+        let moved = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert!(!has(&moved, &|p| p[2] > 200 && p[0] < 30) && !has(&moved, &green), "the motion moves the dot and the bead");
+        frame.clouds[0].style.motion = None;
+        assert!(has(&render_frame(&mut renderer, &device, &queue, &frame, true), &green), "and without it they are back");
         // Values from -1: bit 3 is the label 2, bit 2 the label 1.
         frame.clouds[0].style.filters[1] = CloudFilter::Values { offset: -1, mask: 0b1000 };
         assert!(has(&render_frame(&mut renderer, &device, &queue, &frame, true), &green), "label 2 kept");
