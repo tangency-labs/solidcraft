@@ -16,23 +16,27 @@ use super::check::whole;
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
-    FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam,
-    ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation,
+    FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName,
+    LengthExpr, NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
+    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
 
-/// Add a box primitive.
+/// Add a box primitive. Its corner or centre and its sizes are in world coordinates, also while a
+/// moved component is active: the box goes into that component. In a component turned by other
+/// than quarter turns its sizes lie along the component's own axes; without `corner` or `center`
+/// it sits at the component's origin, along its axes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoxParams {
-    /// Size along X.
+    /// Size along the world X axis.
     pub length: LengthExpr,
-    /// Size along Y.
+    /// Size along the world Y axis.
     pub width: LengthExpr,
-    /// Size along Z.
+    /// Size along the world Z axis.
     pub height: LengthExpr,
     /// The box's minimum corner. Default: the origin. When both `corner` and `center` are given,
     /// `corner` is used.
@@ -166,8 +170,9 @@ pub struct ExtrudeParams {
     /// Two Sides: the second side runs through everything in the way instead of `distance2`.
     #[serde(default)]
     pub through_all2: Option<bool>,
-    /// Two Sides: the second side extrudes up to this face, vertex or point (To Object for the
-    /// second side) instead of `distance2`.
+    /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
+    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
+    /// not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToPoint")]
     pub to2: Option<ToPoint>,
@@ -355,7 +360,8 @@ pub struct NoticeAction {
     pub params: Value,
 }
 
-/// Add a cylinder primitive.
+/// Add a cylinder primitive. `base` and `axis` are in world coordinates, also while a moved
+/// component is active: the cylinder goes into that component.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CylinderParams {
@@ -785,6 +791,13 @@ pub struct CombineParams {
     /// With `offset_edges: round`: the radius of the rounds. Default: the offset's size.
     #[serde(default)]
     pub offset_radius: Option<LengthExpr>,
+    /// Where the one tool goes against the target: 1 to 32 assembly constraints between a
+    /// reference on the target and one on the tool. The boolean uses a copy of the tool moved to
+    /// where they put it, worked out again on every rebuild; the tool body stays where it is.
+    /// Needs exactly one tool. Default: the tool is combined where it is.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub placement: Option<Vec<super::joints::CombineConstraintParam>>,
     /// Move the result into a new component, made for it. Default: false.
     #[serde(default)]
     pub new_component: Option<bool>,
@@ -883,6 +896,9 @@ pub struct CombineResult {
     /// With `new_component`: the id of the component the result went into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// With `placement`: how many degrees of freedom the rules leave the tool (0: fully placed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<usize>,
 }
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a
@@ -1275,8 +1291,8 @@ pub struct MoveParams {
     /// Non-zero rotation direction in world coordinates. Default: world Z when `origin` is given,
     /// else the moved body's component's Z, which is world Z for bodies at the root.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The edge or round face of the model the turn was picked on, `{edge|face: [x,y,z], body?}`:
     /// the move keeps turning about it where it is, when an earlier step moves the body
     /// (#17974). `axis` gives the turn's sense, and with `origin` the line used when the edge
@@ -1785,7 +1801,7 @@ pub struct DraftParams {
     pub neutral: Option<PlaneParam>,
     /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
     #[serde(default)]
-    pub pull: Option<Point3>,
+    pub pull: Option<Direction3>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,
@@ -2071,7 +2087,11 @@ pub struct ThreadParams {
     /// ISO 965-1 tolerance class kept in the callout ("M8-6g" on a shaft, "M8-6H" in a hole); unified
     /// "1/4-20 UNC-2A", "#10-32 UNF"; trapezoidal "Tr20x4", "Tr40x14(P7)"; buttress "S20x4"; acme
     /// "1/2-10 ACME"; buttress_asme "2.5-8 BUTT"; bspp "G 1/2"; rp "Rp 1/2"; bspt "R 1/2"
-    /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT"; custom "C10x1.5x90" (major diameter x
+    /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT". Blank text is the same as left out.
+    /// Also accepts a text parameter name or a text expression, as in sketch.text
+    /// (`size_name` or `'M' + number(size, 0)`). Literal designations take precedence.
+    /// The expression is saved and evaluated on every rebuild, including configuration changes.
+    /// An unknown evaluated designation is refused with its evaluated text.
     /// pitch x included angle, mm and degrees, 20° to 90°). Blank text is the same as left out.
     /// Default: the standard size that fits the face: a shaft by its major diameter, a hole by its
     /// nominal diameter (a 12 mm hole is M12), else the size whose tap drill it is.

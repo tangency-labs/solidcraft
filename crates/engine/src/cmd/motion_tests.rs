@@ -1855,3 +1855,301 @@ fn motion_play_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
 }
+
+fn slider_and_hinge_with_params() -> Session {
+    let mut s = rail();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Door"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "a": {"occurrence": "A", "point": [0, 30, 0], "z": [0, 0, 1]},
+            "b": {"occurrence": "Door", "point": [0, 30, 0], "z": [0, 0, 1]}
+        }),
+    );
+    run(&mut s, "parameters.add", json!({"name": "stroke", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    s
+}
+
+#[test]
+fn motion_study_key_expressions_follow_parameters_and_configurations() {
+    let mut s = slider_and_hinge_with_params();
+    let hinge_deg = |s: &mut Session| {
+        run(s, "joint.list", json!({}))["joints"]
+            .as_array()
+            .and_then(|a| a.iter().find(|j| j["name"] == "Hinge").cloned())
+            .and_then(|j| j["values"][0]["value"].as_f64())
+            .unwrap_or(f64::NAN)
+    };
+    // Out-of-order points must stay aligned with their sorted expressions.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Travel",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[10, "stroke"], [0, 0], [5, "stroke / 2"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "sweep"]]}
+            ]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke / 2", "stroke"]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 10.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "sweep"]), "{listed}");
+    let hinge_listed = |l: &Value| l["studies"][0]["keys"][1]["points"][1][1].as_f64().unwrap_or(f64::NAN);
+    assert!((hinge_listed(&listed) - 60.0).abs() < 1e-9, "{listed}");
+
+    // Changing parameters updates list, play, export, plot, interference and trace.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "40 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 20.0], [10.0, 40.0]]), "{listed}");
+    assert!((hinge_listed(&listed) - 90.0).abs() < 1e-9, "{listed}");
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 5}));
+    assert!((b_x(&s) - 30.0).abs() < 1e-6, "step 5 expected 30, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 45.0).abs() < 1e-6);
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 50.0).abs() < 1e-6, "step 10 expected 50, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 90.0).abs() < 1e-6);
+
+    let exported = run(&mut s, "motion.export", json!({"study": "Travel", "samples": 3}));
+    let bx_last = exported["samples"][2]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    let bx_first = exported["samples"][0]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((bx_last - bx_first - 40.0).abs() < 1e-6, "{exported}");
+
+    let plotted = run(&mut s, "motion.plot", json!({"study": "Travel", "samples": 3}));
+    let rail_vals = &plotted["joints"][0]["value"];
+    assert!((rail_vals[2].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{plotted}");
+    let hinge_vals = &plotted["joints"][1]["value"];
+    assert!((hinge_vals[2].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-6, "{plotted}");
+
+    let start_x = b_x(&s);
+    let traced = run(&mut s, "motion.trace", json!({"occurrence": "B", "point": [start_x, 0, 0], "study": "Travel", "samples": 3}));
+    let pts = traced["points"].as_array().unwrap();
+    assert!((pts[2][0].as_f64().unwrap() - pts[0][0].as_f64().unwrap() - 40.0).abs() < 1e-6, "{traced}");
+
+    // Add a stop block at x 45..55 to check `motion.interference` sees the updated stroke.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [45, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let inter_long = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_long["clear"], false, "{inter_long}");
+
+    // Configuration rows switch parameter values and the study follows immediately.
+    run(&mut s, "config.configure", json!({"params": ["stroke", "sweep"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:stroke": "12 mm", "param:sweep": "30 deg"}}));
+    run(&mut s, "config.row", json!({"name": "Long", "values": {"param:stroke": "50 mm", "param:sweep": "120 deg"}}));
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    let listed_short = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed_short["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 6.0], [10.0, 12.0]]), "{listed_short}");
+    assert!((hinge_listed(&listed_short) - 30.0).abs() < 1e-9, "{listed_short}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 22.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 30.0).abs() < 1e-6);
+    let inter_short = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_short["clear"], true, "{inter_short}");
+
+    run(&mut s, "config.activate", json!({"row": "Long"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 60.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 120.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_plain_values_omit_exprs_and_editing_drops_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Plain",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[0, 0], [10, "10 mm"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "45 deg"]]}
+            ]
+        }),
+    );
+    assert!(s.doc.assembly.studies[0].keys.iter().all(|k| !k.has_exprs()));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["keys"][0].get("expressions").is_none(), "{listed}");
+    assert!(listed["studies"][0]["keys"][1].get("expressions").is_none(), "{listed}");
+
+    // Make it parametric, then overwrite with a plain number: expression must drop.
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 15]]}]}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "50 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Plain", "step": 10}));
+    assert!((b_x(&s) - 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_parameter_rename_users_and_delete_protection() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let users = run(&mut s, "parameters.users", json!({"name": "stroke"}));
+    assert!(
+        users["users"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|u| u["type"] == "joint" && u["input"].as_str().is_some_and(|i| i.contains("motion study Travel")))),
+        "{users}"
+    );
+    let err = s.execute("parameters.delete", &json!({"name": "stroke"})).unwrap_err().to_string();
+    assert!(err.contains("motion study Travel"), "{err}");
+
+    run(&mut s, "parameters.rename", json!({"name": "stroke", "new_name": "travel_dist"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "travel_dist"]), "{listed}");
+    run(&mut s, "parameters.change", json!({"name": "travel_dist", "expression": "35 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 45.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_broken_expression_errors_on_eval_and_reports_in_list() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "30 deg", "unit": "deg"}));
+
+    for (cmd, p) in [
+        ("motion.play", json!({"study": "Travel", "step": 10})),
+        ("motion.export", json!({"study": "Travel", "samples": 2})),
+        ("motion.plot", json!({"study": "Travel", "samples": 3})),
+        ("motion.interference", json!({"study": "Travel", "samples": 2})),
+        ("motion.trace", json!({"occurrence": "B", "point": [20, 0, 0], "study": "Travel", "samples": 2})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("Travel") && err.contains("Rail") && err.contains("stroke"), "{cmd}: {err}");
+    }
+
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+
+    // Fixing the unit restores normal evaluation.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "16 mm", "unit": "mm"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0].get("errors").is_none(), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 26.0).abs() < 1e-6);
+}
+
+#[test]
+fn associative_trace_follows_parametric_study_and_warns_when_broken() {
+    let mut s = hinged_plates(0.0);
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 6, "keys": [{"joint": "Hinge", "points": [[0, 0], [6, "sweep"]]}]}));
+    let kept = run(&mut s, "motion.trace.keep", json!({"occurrence": "Lid", "point": [0, 30, 3], "study": "Turn", "samples": 7}));
+    let sketch_id = kept["sketch"].as_u64().unwrap();
+    let end_point = |s: &Session| s.doc.sketch(sketch_id).unwrap().wires[0].fit.last().copied().unwrap();
+    let before = end_point(&s);
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "120 deg"}));
+    let after = end_point(&s);
+    assert!(before.dist(after) > 10.0, "expected trace endpoint to move: {before:?} -> {after:?}");
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "10 mm", "unit": "mm"}));
+    let warn = s.model.result(sketch_id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warn.contains("Motion Trace:") && warn.contains("last successful"), "{warn}");
+    assert_eq!(end_point(&s), after, "last successful curve must be retained");
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg", "unit": "deg"}));
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+}
+
+#[test]
+fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    let mut s2 = Session::new(reopened);
+    run(&mut s2, "parameters.change", json!({"name": "stroke", "expression": "28 mm"}));
+    let listed = run(&mut s2, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 28.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{listed}");
+    run(&mut s2, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s2) - 38.0).abs() < 1e-6);
+
+    let mut damaged: Value = serde_json::from_str(&saved).unwrap();
+    damaged["assembly"]["studies"][0]["keys"][0]["exprs"] = json!([null, "stroke", "stroke"]);
+    let err = solidcraft_doc::format::read(&damaged.to_string()).unwrap_err().to_string();
+    assert!(err.contains("more expressions than points"), "{err}");
+}
+
+#[test]
+fn joint_edit_type_change_across_units_drops_study_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "revolute"}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+}
+
+#[test]
+fn motion_list_round_trips_expressions_through_motion_study() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    let study_id = listed["studies"][0]["id"].clone();
+    let listed_keys = listed["studies"][0]["keys"].clone();
+    assert_eq!(listed_keys[0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed_keys[0]["expressions"], json!([null, "stroke"]), "{listed}");
+
+    // Resubmitting `motion.list` keys unchanged preserves parameter links.
+    run(&mut s, "motion.study", json!({"study": study_id, "keys": listed_keys.clone()}));
+    run(&mut s, "motion.study", json!({"name": "TravelCopy", "steps": 10, "keys": listed_keys}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "42 mm"}));
+    let after = run(&mut s, "motion.list", json!({}));
+    assert_eq!(after["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    run(&mut s, "motion.play", json!({"study": "TravelCopy", "step": 10}));
+    assert!((b_x(&s) - 52.0).abs() < 1e-6);
+
+    // Inline string values in `points` override parallel `expressions`.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "15 mm"]], "expressions": [null, "stroke"]}]}),
+    );
+    let overridden = run(&mut s, "motion.list", json!({}));
+    assert!(overridden["studies"][0]["keys"][0].get("expressions").is_none(), "{overridden}");
+    assert_eq!(overridden["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 15.0]]), "{overridden}");
+
+    // Invalid parallel `expressions` fail clearly.
+    for bad_exprs in [json!("stroke"), json!([null]), json!([null, 20])] {
+        assert!(
+            s.execute(
+                "motion.study",
+                &json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 20]], "expressions": bad_exprs}]}),
+            )
+            .is_err(),
+            "{bad_exprs}"
+        );
+    }
+}
