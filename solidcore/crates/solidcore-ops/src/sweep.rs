@@ -1028,9 +1028,10 @@ fn bspline(c: &KCurve) -> solidcore::Result<Option<BSplineCurve>> {
 }
 
 /// A path of end-to-end curves as one B-spline (the curve sweep takes one curve); `None` for a
-/// curve with no B-spline form. Each run of collinear lines is joined into one line first, to
-/// the kernel's zone tolerance ([`join_collinear_path_lines`]), so the walls swept along it
-/// have no hidden knot. The kernel's error of the join is returned as it is.
+/// curve with no B-spline form. Each run of collinear lines is joined into one line first
+/// ([`join_collinear_path_lines`]), so the walls swept along it have no hidden knot. The run is
+/// that line to `ZONE_TOL_3D`, the brep tolerance the curve sweep joins a profile's collinear
+/// lines to. The kernel's error of the join is returned as it is.
 fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     let mut parts = Vec::new();
     for c in path {

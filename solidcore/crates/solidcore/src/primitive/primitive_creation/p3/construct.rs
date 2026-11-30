@@ -1165,12 +1165,12 @@ fn straight_segment(
     let crate::curve::curve::CurveKind::BSpline(b) = s.curve.kind() else {
         return Ok(None);
     };
-    Ok(straight_bspline(b)?.map(|(p, q)| if s.same_sense { (p, q) } else { (q, p) }))
+    Ok(line_segment_ends(b)?.map(|(p, q)| if s.same_sense { (p, q) } else { (q, p) }))
 }
 
 /// The ends of `b` when it is a straight line: a non-rational degree-1 B-spline with two
 /// control points. `None` for any other curve.
-fn straight_bspline(b: &BSplineCurve) -> Result<Option<(Point3, Point3)>> {
+fn line_segment_ends(b: &BSplineCurve) -> Result<Option<(Point3, Point3)>> {
     if b.degree()? != 1 || b.is_rational()? {
         return Ok(None);
     }
@@ -1254,8 +1254,10 @@ fn join_collinear_lines(composite: CompositeCurve, tol: f64) -> Result<Composite
 
 /// The run of straight segments starting at `i` that lies on one line, given each segment's
 /// ends as it runs (`None` for a segment that is not a straight line): each next segment
-/// starting within `tol` of where the run ends, and every joint within `tol` of the line
-/// through the run's ends, the run going one way ([`joints_on_line`]). `Some((end, start,
+/// starting within `tol` of where the run ends, and both ends of every joint (where a segment
+/// ends and where the next starts) within `tol` of the line through the run's ends, the run
+/// going one way ([`joints_on_line`]). The polyline is then that line to `tol`: the distance to
+/// a line is convex along each straight segment, so it is largest at the segments' ends. `Some((end, start,
 /// last))` for a run of two segments or more (the segments `i..end`, from `start` to `last`);
 /// `None` for a run of one.
 fn collinear_run(
@@ -1269,6 +1271,7 @@ fn collinear_run(
     while let Some(Some((next_start, next_end))) = straight.get(end).copied() {
         let mut trial = joints.clone();
         trial.push(last);
+        trial.push(next_start);
         if next_start.distance(last) > tol || !joints_on_line(start, next_end, &trial, tol) {
             break;
         }
@@ -1280,13 +1283,13 @@ fn collinear_run(
 }
 
 /// (not upstream, #24492) The pieces of a sweep's path, end to end in order, with each run of
-/// consecutive straight lines that lie on one line (as [`join_collinear_lines`] joins a
+/// consecutive straight lines that lie on one line (as `join_collinear_lines` joins a
 /// profile's) replaced by that one line. The curve sweep joins its path into one B-spline with
 /// one knot span per piece ([`BSplineCurve::create_by_joining`]), so two collinear lines of
 /// different lengths would sweep walls whose parameter speed jumps at the hidden knot between
 /// them: smooth in space, creased in their own UV, and a trim crossing the crease is fitted with
-/// a near-kink. One line has one span and no crease. The path is the same to `tol` (the joints
-/// are the polyline's only departure from the line). A straight piece is a non-rational
+/// a near-kink. One line has one span and no crease. The path is the same to `tol`
+/// ([`collinear_run`]). A straight piece is a non-rational
 /// degree-1 B-spline with two control points; any other piece is kept as it is.
 ///
 /// # Errors
@@ -1295,10 +1298,7 @@ fn collinear_run(
 pub fn join_collinear_path_lines(pieces: Vec<BSplineCurve>, tol: f64) -> Result<Vec<BSplineCurve>> {
     let mut straight = Vec::new();
     for b in &pieces {
-        straight.push(straight_bspline(b)?);
-    }
-    if !(0..pieces.len()).any(|i| collinear_run(&straight, i, tol).is_some()) {
-        return Ok(pieces);
+        straight.push(line_segment_ends(b)?);
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -2171,6 +2171,103 @@ mod tests {
         assert!(
             volume > 0.0 && volume < 0.9 * solid_outer,
             "volume {volume}, outer {solid_outer}"
+        );
+    }
+
+    fn path_line(a: [f64; 3], b: [f64; 3]) -> BSplineCurve {
+        BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(a[0], a[1], a[2]),
+            Vec3::new(b[0], b[1], b[2]),
+        )
+        .unwrap()
+    }
+
+    /// The ends of each piece of `pieces`; `None` for a piece that is no straight line.
+    fn ends(pieces: &[BSplineCurve]) -> Vec<Option<(Point3, Point3)>> {
+        pieces
+            .iter()
+            .map(|b| line_segment_ends(b).unwrap())
+            .collect()
+    }
+
+    /// #24492: a path's 1 mm and 3 mm lines in a row along x become the one 4 mm line, and the
+    /// quadratic after them is kept as it is.
+    #[test]
+    fn a_path_s_collinear_lines_join_into_one_line() {
+        let quadratic = canonical(
+            2,
+            &[
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                Vec3::new(6.0, 1.0, 0.0),
+            ],
+            &[3, 3],
+            &[0.0, 1.0],
+            None,
+        );
+        let pieces = vec![
+            path_line([0.0; 3], [1.0, 0.0, 0.0]),
+            path_line([1.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+            quadratic,
+        ];
+        let out = join_collinear_path_lines(pieces, 1e-5).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            ends(&out)[0],
+            Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)))
+        );
+        assert_eq!(out[1].degree().unwrap(), 2);
+    }
+
+    /// Lines that do not make one line stay apart: a path doubling back along its line, a joint
+    /// 2e-5 off the line through the run's ends (over the tolerance 1e-5), a next line starting
+    /// 9e-6 from the joint but 1.5e-5 off that line, and a rational degree-1 line (no straight
+    /// piece by its form). A joint 5e-6 off the line joins.
+    #[test]
+    fn a_path_s_lines_that_are_not_one_line_stay_apart() {
+        let tol = 1e-5;
+        let kept = |pieces: Vec<BSplineCurve>| {
+            let before = ends(&pieces);
+            let out = join_collinear_path_lines(pieces, tol).unwrap();
+            assert_eq!(ends(&out), before);
+        };
+        kept(vec![
+            path_line([0.0; 3], [2.0, 0.0, 0.0]),
+            path_line([2.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ]);
+        kept(vec![
+            path_line([0.0; 3], [1.0, 2e-5, 0.0]),
+            path_line([1.0, 2e-5, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        kept(vec![
+            path_line([0.0; 3], [1.0, 6e-6, 0.0]),
+            path_line([1.0, 1.5e-5, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        let rational = canonical(
+            1,
+            &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            &[2, 2],
+            &[0.0, 1.0],
+            Some(&[1.0, 2.0]),
+        );
+        let out = join_collinear_path_lines(
+            vec![rational, path_line([1.0, 0.0, 0.0], [3.0, 0.0, 0.0])],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        let joined = join_collinear_path_lines(
+            vec![
+                path_line([0.0; 3], [1.0, 5e-6, 0.0]),
+                path_line([1.0, 5e-6, 0.0], [3.0, 0.0, 0.0]),
+            ],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(
+            ends(&joined),
+            vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)))]
         );
     }
 }

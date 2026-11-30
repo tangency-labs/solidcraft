@@ -1573,25 +1573,34 @@ fn slanted_sweep_cut_back(split: bool) -> Body {
 }
 
 /// #24492: a path's run of collinear lines sweeps as one line. The curve sweep joins its path
-/// with one knot span per piece, so a 7.719 mm line and a 22 mm line in a row were one wall
-/// whose parameter speed jumped 2.85 times at the hidden knot: smooth in space, creased in its
-/// own UV.
-/// A plane crossing the slanted wall across that crease meets it in a straight line whose trim
-/// has a corner at the crease, and the boolean fitted it with a near-kink that SMLib's check
-/// refuses (test 13). Split or not, the path is the same line and curve, so the result is the
-/// same solid: it passes the check and has the volume and the counts of the unsplit path's.
+/// with one knot span per piece, so a 7.719 mm line and a 22 mm line in a row swept walls whose
+/// parameter speed jumped 2.85 times at the hidden knot: smooth in space, creased in their own
+/// UV. The mitre crosses the crease at x = -226; on the top face (z = 261) its trim ended on the
+/// crease with a near-kink there, and SMLib's check refused it (test 13, a radius of curvature of
+/// 1.8e-5 against 1e-4). In SolidCraft the same crease refused the slanted wall's trim.
+///
+/// Split or not, the path is the same line and arc, so both are the same solid, and that solid
+/// is known in closed form. The profile (area A = 27 x 12.3 - 50 = 282.1, its centroid at
+/// y_c = (332.1 (-103.5) - 50 (-280 / 3)) / A) lies wholly at y < -89.281, so the mitre
+/// x + y = -323 cuts every point of it on the straight part, taking a length of -89.281 - y
+/// there. By Pappus: V = A (29.719 + (pi / 2)(-87 - y_c) - (-89.281 - y_c)). The faces are the
+/// profile's six sides along the line and along the arc, the mitre and the end cap (14); the
+/// edges are the mitre's, the joint section's and the end cap's six each and the six sides'
+/// two lengthwise edges each (30); the vertices are the three sections' six each (18).
 #[test]
 fn a_run_of_collinear_path_lines_sweeps_as_one_line() {
     rig_fixes();
-    let split = slanted_sweep_cut_back(true);
-    let report = split.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    let whole = slanted_sweep_cut_back(false);
-    let report = whole.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    let (v_split, v_whole) = (split.volume(1e-12).unwrap(), whole.volume(1e-12).unwrap());
-    assert!(rel(v_split, v_whole) < 1e-9, "{v_split} against {v_whole}");
-    assert_eq!(split.counts().unwrap(), whole.counts().unwrap());
+    let area = 27.0 * 12.3 - 50.0;
+    let y_c = (332.1 * -103.5 - 50.0 * (-280.0 / 3.0)) / area;
+    let volume = area * (29.719 + FRAC_PI_2 * (-87.0 - y_c) - (-89.281 - y_c));
+    for split in [true, false] {
+        let body = slanted_sweep_cut_back(split);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "split {split}: {report}");
+        let v = body.volume(1e-12).unwrap();
+        assert!(rel(v, volume) < 1e-9, "split {split}: {v} against {volume}");
+        assert_eq!(body.counts().unwrap(), [14, 30, 18], "split {split}");
+    }
 }
 
 /// The faces of a 10 mm box named by record index through its `Order`: the plane z = 5 (its
