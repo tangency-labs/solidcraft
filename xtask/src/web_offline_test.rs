@@ -1178,9 +1178,11 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "v5's worker starts downloading", |s| s["caches"].get(&name5).is_some())?;
     // Chrome sends a server at most six requests at once: a build with more files has the rest
-    // wait for the first ones. v6 is deployed once all of v5's are asked for (any asked later
-    // would get v6's file, which rightly ends v5's download, but that isn't this step).
-    server.wait_asked_slowly(asked + file_count(&v5)?)?;
+    // wait for the first ones. v6 is deployed once all of v5's files that v6 changes are asked for
+    // (any asked later would get v6's file, which rightly ends v5's download, but that isn't this
+    // step). The others may never be asked for: the worker takes a copy from the browser's HTTP
+    // cache when its SHA-256 is v5's, as a real build's copies share most files.
+    server.wait_asked_slowly(asked + changed_by(&v5, &v6)?)?;
     server.set(Mode::Serve(v6));
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
@@ -1263,13 +1265,18 @@ const STATE_JS: &str = "(async () => {
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
 
-/// Every file this build downloads, including names shared with the next build.
-fn file_count(build: &Path) -> Result<usize, String> {
+/// How many files of `build` `next` changes: has with other bytes, or doesn't have.
+fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
     let path = build.join("build.json");
     let json: Value =
         std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| format!("{}: not readable", path.display()))?;
     let files = json["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str());
-    Ok(files.count())
+    Ok(files.filter(|f| changes(build, next, f)).count())
+}
+
+/// `next` has `file` with other bytes than `build`, or doesn't have it.
+fn changes(build: &Path, next: &Path, file: &str) -> bool {
+    std::fs::read(next.join(file)).ok() != std::fs::read(build.join(file)).ok()
 }
 
 /// The worker's cache for a build of the copy at `path` (sw.js's CACHE_PREFIX + version).
@@ -1446,7 +1453,7 @@ enum Mode {
 struct Server {
     port: u16,
     mode: Arc<Mutex<Mode>>,
-    /// How many files were asked for in Mode::SlowFiles.
+    /// How many files that the next build changes were asked for in Mode::SlowFiles (and files in Mode::FailFast).
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
@@ -1609,11 +1616,14 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
-            if !small && file.is_some() {
+            if let Some(f) = file.filter(|_| !small) {
                 // Count shared names too: switching builds before their requests arrive would
-                // serve the next build's bytes and correctly cancel this download's hash check.
-                seen.slow.fetch_add(1, Ordering::SeqCst);
-                if file.is_some_and(|f| !next.join(f).exists()) {
+                // serve the next build's other bytes and correctly cancel this download's hash
+                // check. A file with the same bytes in both is served the same either way.
+                if changes(&dir, &next, f) {
+                    seen.slow.fetch_add(1, Ordering::SeqCst);
+                }
+                if !next.join(f).exists() {
                     seen.gate.pass();
                 }
             }
