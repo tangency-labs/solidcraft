@@ -4133,6 +4133,34 @@ mod tests {
         }
     }
 
+    /// Release 12 names its release in the header, `$ACADVER` `AC1009`, and declares its layers
+    /// and their linetypes in a TABLES section. A reader that tells the format by its version
+    /// (Adobe Illustrator, #5321) opens it, and every layer reads back with its colour and
+    /// linetype.
+    #[test]
+    fn release_12_names_its_release_and_declares_its_layers() {
+        let file = mixed_file();
+        let text = write_dxf_file_as(&file, DxfOutput { units: DxfUnits::Inches, version: DxfVersion::R12, profile: None }).unwrap();
+        let p = pairs(&text);
+        let sections: Vec<&str> = p.windows(2).filter(|w| (w[0].0, w[0].1.as_str()) == (0, "SECTION")).map(|w| w[1].1.as_str()).collect();
+        assert_eq!(sections, ["HEADER", "TABLES", "ENTITIES"]);
+        let header = [(9, "$ACADVER"), (1, "AC1009"), (9, "$INSUNITS"), (70, "1")].map(|(c, v)| (c, v.to_string()));
+        assert_eq!(p[2..6], header);
+        let names = |table: &str| table_records(&p, table).iter().map(|r| r.iter().find(|(c, _)| *c == 2).unwrap().1.clone()).collect::<Vec<_>>();
+        assert_eq!(names("LTYPE"), ["Continuous", "DASHED"]);
+        assert_eq!(names("LAYER"), ["0", "CUT"]);
+        let back = read_dxf_file(&text).unwrap();
+        let style = |f: &DxfFile<DxfShape>| f.layers().iter().map(|l| (l.name().to_string(), l.color(), l.linetype())).collect::<Vec<_>>();
+        assert_eq!(style(&back), style(&file));
+        assert_eq!(back.entities().len(), file.entities().len());
+        assert!(
+            back.entities()
+                .iter()
+                .zip(file.entities())
+                .all(|(read, wrote)| back.layer(read.layer()).unwrap().name() == file.layer(wrote.layer()).unwrap().name())
+        );
+    }
+
     #[test]
     fn release_12_writes_the_entities_it_holds_and_refuses_the_rest_by_name() {
         let file = mixed_file();
