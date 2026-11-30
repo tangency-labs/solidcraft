@@ -707,8 +707,11 @@ mod tests {
         assert!(bad_plate_key(&[pick(None, "A")], &[]).unwrap().contains("no key"));
     }
 
-    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6) and Wall (20,30,6)-(140,36,66) on its top.
-    fn fixture_f() -> ModelState {
+
+    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top;
+    /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
+    #[test]
+    fn tab_slot_apply_cuts_one_pair_on_fixture_f() {
         use solidcore_record::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
@@ -716,15 +719,6 @@ mod tests {
         let wall = kernel::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
         st.bodies.push(super::super::ModelBody::new("Bottom".into(), bottom, 0));
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
-        st
-    }
-
-    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top;
-    /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
-    #[test]
-    fn tab_slot_apply_cuts_one_pair_on_fixture_f() {
-        use solidcraft_kernel as kernel;
-        let mut st = fixture_f();
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
         apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
@@ -740,7 +734,7 @@ mod tests {
     #[test]
     fn tab_slot_apply_cuts_dogbone_reliefs_on_fixture_f() {
         use solidcraft_kernel as kernel;
-        let mut st = fixture_f();
+        let mut st = fixture_f_with(&[]);
         let k = kind(serde_json::json!({
             "clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10", "relief": "dogbone", "bit_diameter": "3"
         }));
@@ -774,7 +768,13 @@ mod tests {
     /// both plates, in pick order (tab plate first).
     #[test]
     fn tab_slot_apply_reports_the_joint_and_tool_faces_on_fixture_f() {
-        let mut st = fixture_f();
+        use solidcore_record::Vec3;
+        use solidcraft_kernel as kernel;
+        let mut st = ModelState::default();
+        let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
+        let wall = kernel::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
+        st.bodies.push(super::super::ModelBody::new("Bottom".into(), bottom, 0));
+        st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
         let report = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
