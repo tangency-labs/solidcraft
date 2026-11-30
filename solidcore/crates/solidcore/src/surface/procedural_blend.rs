@@ -1821,6 +1821,8 @@ pub enum KeptDefinition {
     SectionBlend(crate::sweep::section_blend::SectionBlendDefinition),
     /// A foot blend's section face's ([`crate::blend::foot_blend`], a weld bead's, #15129).
     FootBlend(Box<crate::blend::foot_blend::FootBlendDefinition>),
+    /// A certified offset sheet's definition `S + d n` ([`crate::surface::offset_definition`]).
+    Offset(crate::surface::offset_definition::OffsetDefinition),
 }
 
 impl KeptDefinition {
@@ -1837,6 +1839,7 @@ impl KeptDefinition {
         match self {
             Self::Sweep(_) => crate::surface::procedural_sweep::ProceduralSweep::follows(scale),
             Self::FootBlend(_) => crate::blend::foot_blend::FootBlendDefinition::follows(scale),
+            Self::Offset(_) => crate::surface::offset_definition::OffsetDefinition::follows(scale),
             Self::Round(_) | Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => true,
         }
     }
@@ -1867,6 +1870,7 @@ impl KeptDefinition {
                 Ok(())
             }
             Self::FootBlend(b) => b.transform(rotate_n_move, scale),
+            Self::Offset(o) => o.transform(k, rotate_n_move, scale, depth),
         }
     }
 
@@ -1877,7 +1881,7 @@ impl KeptDefinition {
     /// its net's own parametrisation, compared in any orientation: it has none.
     #[must_use]
     pub const fn has_parameter_map(&self) -> bool {
-        matches!(self, Self::Round(_) | Self::Sweep(_))
+        matches!(self, Self::Round(_) | Self::Sweep(_) | Self::Offset(_))
     }
 
     /// The net's parameter in `u` (or v) became `w'` with `w = alpha + beta w'`: the map
@@ -1886,6 +1890,7 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.reparametrize_map(u, alpha, beta),
             Self::Sweep(s) => s.reparametrize_map(u, alpha, beta),
+            Self::Offset(o) => o.reparametrize_map(u, alpha, beta),
             Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }
@@ -1895,6 +1900,7 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.swap_map(),
             Self::Sweep(s) => s.swap_map(),
+            Self::Offset(o) => o.swap_map(),
             Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }

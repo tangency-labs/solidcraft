@@ -145,6 +145,20 @@ pub(crate) fn register_exact(engine: &mut Engine) {
         engine.register_fn(name, |x: INT| x);
     }
     engine.register_fn("fraction", |_: INT| 0 as INT);
+    // Match Rhai's parsing semantics: trim surrounding whitespace, decimal by default,
+    // and an explicit radix from 2 through 36. Rust parsing needs no libm.
+    // Registering &str also accepts Rhai strings and method-style calls.
+    engine.register_fn("parse_int", |s: &str| -> Res<INT> { s.trim().parse::<INT>().map_err(|e| fail(format!("parse_int: {e}"))) });
+    engine.register_fn("parse_int", |s: &str, radix: INT| -> Res<INT> {
+        let base =
+            u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| fail(format!("parse_int: radix {radix}; use 2 to 36")))?;
+        INT::from_str_radix(s.trim(), base).map_err(|e| fail(format!("parse_int: {e}")))
+    });
+    engine.register_fn("parse_float", |s: &str| -> Res<FLOAT> {
+        // Like other float helpers, allow non-finite intermediate values. The JSON
+        // boundary rejects them if returned, while is_nan/is_infinite can inspect them.
+        s.trim().parse::<f64>().map_err(|e| fail(format!("parse_float: {e}")))
+    });
     engine.register_fn("to_int", |x: FLOAT| to_int(x, "to_int"));
     engine.register_fn("to_int", |x: INT| x);
     engine.register_fn("to_float", |x: INT| x as FLOAT);

@@ -16,7 +16,7 @@ pub use solidcraft_viewport::grid::{grid_ext, grid_step};
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
-use crate::{Result, SectionPlane, Sel, Session};
+use crate::{EngineError, Result, SectionPlane, Sel, Session};
 
 /// Colours (shared with the GPU viewport).
 pub mod colors {
@@ -1133,16 +1133,34 @@ fn build_scene(
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
-            s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, Rgb(l.color[0], l.color[1], l.color[2]))).collect()
+            let mut out = Vec::new();
+            for (f, l) in s.doc.face_colors(body) {
+                // A face with a look of its own takes that look's finish; a see-through one is
+                // drawn as glass, without one.
+                let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
+                let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
+                out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
+            }
+            out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
         // body is drawn solid but for its display opacity, so the selection colour reads.
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
+        // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
+        // shades the body with it, as the modelling viewport does. A body drawn in another
+        // colour (a selection, a coloured component) or drawn see-through has none.
+        let finish = if selected || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+            None
+        } else {
+            let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
+            if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
+        };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
             face_colors,
+            finish,
             opacity,
             shown,
             closed: body.is_closed(),
@@ -1783,7 +1801,7 @@ mod tests {
         let cam = home_camera(&s).unwrap();
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
-        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c)| *c == Rgb(40, 170, 80))));
+        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

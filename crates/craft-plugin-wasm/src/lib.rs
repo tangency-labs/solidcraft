@@ -229,3 +229,8 @@ pub fn run_export<H: PluginHost + 'static>(host: H, manifest: &Manifest, compone
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires an x86-64 or AArch64 native build".into() }))
     }
 }
+
+/// Shared compile-time input: `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE: &str = include_str!("importer_storage_fixture.wat");
+/// Path for file-based readers of `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/importer_storage_fixture.wat");

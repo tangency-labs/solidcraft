@@ -1155,8 +1155,20 @@ fn an_older_face_extrude_saved_by_its_outline_curves_opens_as_the_whole_face() {
     let curves: Vec<String> = sk.curves.iter().map(|curve| curve.id.clone()).collect();
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     file["features"][index]["profiles"] = json!({"type": "curves", "loops": [curves]});
-    let pending: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|name| name != "face-extrude-whole-face").collect();
-    file["format_pending"] = json!(pending);
+    // A file of the format this change is in, with every other change of that format and without
+    // this one: while it is pending that is the format dev builds write, after a release folds it
+    // the folded number (running the format's other steps too would rewrite this build's output).
+    let formats = &solidcraft_doc::format::DESIGN.formats;
+    let change = "face-extrude-whole-face";
+    let (version, parts) = formats
+        .folded
+        .iter()
+        .copied()
+        .find(|(_, parts)| parts.iter().any(|part| part.name == change))
+        .unwrap_or((formats.current(), formats.pending));
+    let others: Vec<&str> = parts.iter().map(|part| part.name).filter(|name| *name != change).collect();
+    file["format"] = json!(solidcraft_doc::format::format_string(version));
+    file["format_pending"] = json!(others);
     let mut reopened = Session::new(Document::from_json(&file.to_string()).unwrap());
     let FeatureKind::Extrude { profiles, .. } = &reopened.doc.features[index].kind else { panic!("extrude") };
     assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");
@@ -1257,4 +1269,69 @@ fn a_face_extrude_whose_face_outline_cant_be_read_again_fails_instead_of_keeping
     // Only Base is left: 40 x 30 x 20.
     let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
     assert!((got - 24_000.0).abs() < 1e-6, "{got}");
+}
+
+#[test]
+fn a_face_extrude_keeps_its_face_when_a_cut_put_before_it_only_touches_the_face() {
+    // #6065: a cut put earlier in the timeline whose tool only touches the top face (drawn on it,
+    // extruded away from the body) removes nothing, yet leaves the top face no longer told apart
+    // from the tool's cap on its plane. The face is unchanged, so the pad on it is still built.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [5, 5, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    assert!(result(sketch).error.is_none(), "{:?}", result(sketch));
+    assert!(result(pad).error.is_none(), "{:?}", result(pad));
+    // Base and the pad on its whole top: 40 x 30 x (20 + 10).
+    let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((got - 36_000.0).abs() < 1e-6, "{got}");
+}
+
+#[test]
+fn a_face_extrude_is_lost_when_a_cut_put_before_it_only_touches_the_face_and_the_face_changes_radius() {
+    // Found again at its saved point, a face must be the face the sketch holds. A disc's radius is
+    // kept on its circle, not on a point (the centre stays): the same edges it is not.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [0, 0, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |s: &Session, id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // The face is as it was: the disc 10 round, 20 and 10 tall.
+    assert!(result(&s, sketch).error.is_none(), "{:?}", result(&s, sketch).error);
+    assert!(result(&s, pad).error.is_none(), "{:?}", result(&s, pad).error);
+    let want = 30.0 * PI * 100.0;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // 12 round: the circle's centre has not moved, its radius has. The face is not the same one.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    s.refresh();
+    let sketch_result = result(&s, sketch);
+    let failed = sketch_result.error.unwrap_or_else(|| panic!("a face of another radius was taken for unchanged: {:?}", sketch_result.warning));
+    assert!(failed.contains("is lost"), "{failed}");
 }

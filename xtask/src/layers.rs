@@ -47,6 +47,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-api", Class::Layer(0)),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
+    // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
+    // workspace dependencies)
+    ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
@@ -66,6 +69,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("dynamics", Class::Layer(1)),
     ("doc", Class::Layer(2)),
     ("io", Class::Layer(3)),
+    // the stable snapshot analysis tools read designs through (reads designs with io)
+    ("exchange", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
@@ -127,7 +132,8 @@ pub const TABLE: &[(&str, Class)] = &[
 /// Explicit orderings *within* a layer (earlier may be used by later).
 /// The viewport draws display plans the GPU crate evaluates and draws with its pipelines; the MCP
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
-/// Sketch and sheet development reach solidcore's services through the kernel, its adapter.
+/// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
+/// exchange snapshot reads designs and meshes bodies through io.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -136,6 +142,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["step", "kernel"],
     &["kernel", "sketch"],
     &["kernel", "develop"],
+    &["io", "exchange"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -490,7 +497,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
-fn is_solidcore_name(name: &str) -> bool {
+pub fn is_solidcore_name(name: &str) -> bool {
     name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
 }
 

@@ -121,6 +121,9 @@ fn a_shell_keeps_its_rounds_as_blends_of_the_moved_radius() {
                 | solidcore_record::brep::blend::RadiusRecord::EqualSetback => continue,
             },
             solidcore_record::brep::blend::BlendDefinition::ExactRound(d) => d.radius,
+            // an offset sheet is no round: it has no radius
+            solidcore_record::brep::blend::BlendDefinition::Offset(_)
+            | solidcore_record::brep::blend::BlendDefinition::BlendOffset(_) => continue,
         });
     }
     radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -435,6 +438,96 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
         rel(removed, cavity) < 1e-9,
         "the shell took {removed:.17} away, the cavity is {cavity:.17}"
     );
+}
+
+/// A Ø20 x 50 cylinder about +Z with a Ø2.4 x 10 notch cut into its top rim, the notch's axis
+/// on the rim `at` degrees round from +X (#18285), each cylinder's seam turned `seam` radians
+/// about its axis (SolidCraft's cylinders have it at 0.6131).
+#[allow(clippy::disallowed_methods)] // the seams' turn and the notch's place, not ops geometry
+fn notched_cylinder(at: f64, seam: f64) -> Body {
+    let (s, c) = det::sin_cos(seam);
+    let turned = |x: f64, y: f64, z: f64| {
+        [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+    let (sa, ca) = det::sin_cos(at.to_radians());
+    let base = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    base.transform(&turned(0.0, 0.0, 0.0)).unwrap();
+    let notch = make_cylinder([0.0; 3], 1.2, 10.0).unwrap();
+    notch
+        .transform(&turned(10.0 * ca, 10.0 * sa, 40.0))
+        .unwrap();
+    crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The notched cylinder shelled 1 in, open at its top, is the same part wherever the notch
+/// is round the axis (stress corpus S0440, #18285). Before, two seam events refused it:
+/// - The outer side's seam 6.9° to 11.9° round from the notch's middle (the notch's corner on
+///   the rim, 2 asin 0.06, and on the offset rim, acos(176.16 / 180)): the seam's top end moves
+///   off the rim onto the notch's offset floor, and the rim's piece between the seam and the
+///   notch closes to nothing (`LoopGapUncertified`; the notch at 25° and 45° with the seam at
+///   35.13°, at 10° and 350° with it at 0°).
+/// - The notch wall's seam 93.4° to 122.8° round from the notch's outward line (the wall's end
+///   on the rim, acos -0.06, and its offset's, acos(-23.84 / 44)): the wall is split at the seam
+///   into two faces, and the sliver's offset is empty (`EdgeVanishes`; the notch at 135°, 150°
+///   and 280° with the seam at 35.13°, at 120° and 240° with it at 0°).
+///
+/// The shell is the body less the cavity: the r 9 cylinder from z = 1 up to the top less the
+/// notch grown by 1 (r 2.2, from z = 39 up), each section's lens two discs' overlap, so
+/// π·100·50 − 10·L(10, 1.2) − [π·81·49 − 11·L(9, 2.2)] = 3251.0557752506 at every angle.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
+    crate::test_corpus::rig_fixes();
+    let want = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    assert!(
+        rel(want, 3_251.055_775_250_6) < 1e-12,
+        "the closed form {want}"
+    );
+    for (seam, at) in [
+        (0.6131, 0.0),
+        (0.6131, 25.0),
+        (0.6131, 45.0),
+        (0.6131, 90.0),
+        (0.6131, 135.0),
+        (0.6131, 150.0),
+        (0.6131, 280.0),
+        (0.0, 10.0),
+        (0.0, 120.0),
+        (0.0, 240.0),
+        (0.0, 350.0),
+    ] {
+        let body = notched_cylinder(at, seam);
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -1.0)
+            .unwrap_or_else(|e| panic!("seam {seam}, notch at {at}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "seam {seam}, notch at {at}: {}",
+            report.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "seam {seam}, notch at {at}"
+        );
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "seam {seam}, notch at {at}: {got:.13} want {want:.13}"
+        );
+    }
 }
 
 /// A frustum on the z axis, r 10 at z = 0 to r 4 at z = 20 (its side falls 0.3 per mm), with
@@ -858,6 +951,121 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// A neck lofted (degree 1) from a 4 x 4 square to a circle r 2, 16 above it, each square side
+/// ruled to a quarter of the circle, standing on the top of a cylinder r 20, 60 high (its seam
+/// turned 0.6131 rad, as SolidCraft's are) and of a 60 x 40 x 25 block, shelled closed with a
+/// 2.4 wall (#22790). The neck lies between the planes x = -2 and x = 2, 4 apart, so it holds
+/// no cavity and stays solid. On the block the neck is 5 of 11 faces and came off as a
+/// feature; on the cylinder it is 5 of 8, more than half, so it was never tried and the
+/// shell was refused for its folding offset.
+///
+/// The neck: a section at height t is (1 - t) L + t A, so its area is (1 - t)^2 16 +
+/// t^2 4 pi + t (1 - t) times the loop integral of L x A'. Over one side, L = (2, 4s - 2) and A
+/// the rational quarter circle (weight cos 45 degrees on its middle point), that integral is
+/// 4 times the integral of A's x, (sqrt2 + 1) pi / 2 - 2. So the neck is 64 pi (2 + sqrt2) / 3.
+/// The voids: pi 17.6^2 55.2 and 55.2 x 35.2 x 20.2.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_thin_lofted_neck_stays_solid_on_a_cylinder_as_on_a_block() {
+    all_fixes();
+    let corner = |i: usize, z: f64| {
+        let [x, y] = [[2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]][i % 4];
+        [x, y, z]
+    };
+    let neck = |z: f64| {
+        let square = (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: corner(i, z),
+                end: corner(i + 1, z),
+            })
+            .collect::<Vec<_>>();
+        let circle = (0..4u8)
+            .map(|i| crate::sweep::Curve::Arc {
+                center: [0.0, 0.0, z + 16.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: f64::from(i) * PI / 2.0 - PI / 4.0,
+                end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+            })
+            .collect::<Vec<_>>();
+        crate::sweep::loft(&[square, circle], 1, true).unwrap()
+    };
+    let neck_volume = 64.0 * PI * (2.0 + 2f64.sqrt()) / 3.0;
+    assert!(rel(volume(&neck(60.0)), neck_volume) < 1e-9);
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    cylinder
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    for (base, z, whole, void) in [
+        (
+            cylinder,
+            60.0,
+            PI * 400.0 * 60.0,
+            PI * det::powi(17.6_f64, 2) * 55.2,
+        ),
+        (block, 25.0, 60_000.0, 55.2 * 35.2 * 20.2),
+    ] {
+        let b = crate::boolean::boolean(base, neck(z), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(volume(&b), whole + neck_volume) < 1e-9, "{z}");
+        shell(&b, &order(&b), &[], -2.4).unwrap_or_else(|e| panic!("{z}: {e:?}"));
+        let want = whole + neck_volume - void;
+        assert!(rel(volume(&b), want) < 1e-9, "{z}: {} {want}", volume(&b));
+        assert!(b.is_manifold_solid().unwrap(), "{z}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{z}");
+    }
+}
+
+/// The neck of the test above flaring out again, past its circle r 2 at 10 high, to a 12 x 12
+/// square 16 high, on the same cylinder (#22790). Its 9 faces are more than half the body's
+/// 12, and no two planes square to the cylinder's top and 4.8 apart hold it, so it is no
+/// feature the wall fills: the shell is refused for the neck's folding offset, as before, and
+/// the body is left as it was.
+#[test]
+fn a_lofted_neck_flaring_wider_than_twice_the_wall_on_a_cylinder_is_refused() {
+    all_fixes();
+    let square = |h: f64, z: f64| {
+        let p = [[h, -h, z], [h, h, z], [-h, h, z], [-h, -h, z]];
+        (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect::<Vec<_>>()
+    };
+    let circle = (0..4u8)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 70.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: f64::from(i) * PI / 2.0 - PI / 4.0,
+            end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+        })
+        .collect::<Vec<_>>();
+    let neck =
+        crate::sweep::loft(&[square(2.0, 60.0), circle, square(6.0, 76.0)], 1, true).unwrap();
+    let base = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let b = crate::boolean::boolean(base, neck, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    match shell(&b, &order(&b), &[], -2.4) {
+        Err(Error::WallFolds { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), before) < 1e-12);
 }
 
 /// A 1200 x 2400 cylinder (r 600) with a 140 x 140 boss (r 70) on its top whose side touches
@@ -1610,6 +1818,229 @@ fn both_halves_of_a_cylinders_side_move_out_as_one() {
     );
     let both = [[50.0, 0.0, 25.0], [50.0, 0.0, 75.0]];
     moved_to(&b, &both, 4.0, PI * 2916.0 * 100.0, [4, 5, 3]);
+}
+
+/// A block 400 x 300 x 150 with a pocket 340 x 240 open at its top and its floor at z = 30,
+/// the floor edges through `edges` chamfered by their sizes (an equal-distance chamfer on
+/// each, its faces at 45° between the floor and the wall).
+fn chamfered_pocket(edges: &[([f64; 3], f64)]) -> Body {
+    let pocket = make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        pocket,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let picked: Vec<usize> = edges.iter().map(|&(p, _)| edge_at(&b, p)).collect();
+    let sizes: Vec<f64> = edges.iter().map(|&(_, c)| c).collect();
+    blend(&b, Blend::Chamfer, &picked, &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The pocket's floor raised 20 to z = 50, past every chamfer on it: each chamfer lies
+/// between the old floor and the new one, so the raise consumes it and the walls run down
+/// to the raised floor, as on a pocket that had no chamfer. V = 400 300 150 - 340 240 100
+/// = 9840000, with the plain pocket's 11 faces (the block's 6, the top holding the pocket's
+/// rim as its inner loop, 4 walls, the floor), 24 edges (the block's 12, the rim's 4, the
+/// pocket's 4 upright corners, the floor's 4) and 16 vertices.
+const RAISED_POCKET: f64 = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 100.0;
+
+/// tangency-labs/solidcore#3451: the four floor edges chamfered 10 and the floor raised 20.
+/// The chamfers close to nothing at a raise of 10, where their faces meet in a mitre at
+/// each corner; the rest of the raise is the unchamfered pocket's.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_consumes_them() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// One floor edge chamfered 10, its chamfer ending on the two upright walls beside it, and
+/// the floor raised 20: the chamfer is consumed and the pocket is the plain raised one.
+#[test]
+fn a_pocket_floor_raised_past_one_chamfered_edge_consumes_the_chamfer() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// Two opposite floor edges chamfered 5 and 10 and the floor raised 20: the chamfer of 5
+/// closes first, the one of 10 later, and both are consumed.
+#[test]
+fn a_pocket_floor_raised_past_two_chamfers_of_different_sizes_consumes_both() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 5.0), ([200.0, 270.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// A block 30 x 20 x 20 with its four top edges chamfered 5 and its top lowered 10: the
+/// chamfers lie between the top and z = 15, above the lowered top at z = 10, so the move
+/// cuts them away and the block is the plain one 30 x 20 x 10, V = 6000, with 6 faces,
+/// 12 edges and 8 vertices.
+#[test]
+fn a_block_top_lowered_past_its_chamfers_cuts_them_away() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap();
+    let rims = [
+        [15.0, 0.0, 20.0],
+        [15.0, 20.0, 20.0],
+        [0.0, 10.0, 20.0],
+        [30.0, 10.0, 20.0],
+    ];
+    let picked: Vec<usize> = rims.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(&b, Blend::Chamfer, &picked, &[5.0; 4], &[], Corners::Filled).unwrap();
+    moved_to(&b, &[[15.0, 10.0, 20.0]], -10.0, 6000.0, [6, 12, 8]);
+}
+
+/// The block 30 x 20 x 20 with its half x < 15 cut down to z = 10, and the lower top raised
+/// 15, past the upper top at z = 20. The step wall between them reaches the upper top's
+/// plane, a face that stays: that is not a face closing on the way, and moving to it first
+/// would merge the moved top with the upper top and carry both on. Raised, the lower half
+/// stands 25 high beside the upper half's 20, V = 15 20 25 + 15 20 20 = 13500, with the
+/// step's 8 faces, 18 edges and 12 vertices; refused, the call returns an error. Never
+/// another body.
+#[test]
+fn a_step_raised_past_its_upper_top_never_carries_the_upper_top() {
+    all_fixes();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap(),
+        make_box([-1.0, -1.0, 10.0], [16.0, 22.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let o = order(&b);
+    let lower = through(&b, &o, [7.0, 10.0, 10.0]);
+    if offset_faces(&b, &o, &[lower], 15.0).is_ok() {
+        let measured = volume(&b);
+        assert!(rel(measured, 13500.0) < 1e-9, "{measured} vs 13500");
+        assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    }
+}
+
+/// The chamfered pocket's floor raised 130, past its chamfers and past the block's top at
+/// z = 150: once the chamfers are consumed the walls reach the top, a face that stays, so
+/// the rest of the move is one step. Built, the pocket is filled and its floor stands 10
+/// above the top: V = 400 300 150 + 340 240 10 = 18816000, with 11 faces (the block's 6, its
+/// top holding the raised part's foot as its inner loop, the part's 4 walls and top), 24
+/// edges and 16 vertices; refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_and_its_rim_never_carries_the_top() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let o = order(&b);
+    let floor = through(&b, &o, [200.0, 150.0, 30.0]);
+    if offset_faces(&b, &o, &[floor], 130.0).is_ok() {
+        let measured = volume(&b);
+        let v = 400.0 * 300.0 * 150.0 + 340.0 * 240.0 * 10.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [11, 24, 16]);
+    }
+}
+
+/// The chamfered pocket in a block whose strip x < 15 is cut down to z = 140, and the
+/// pocket's floor and the strip's top raised 15 together. The chamfers close at a raise of
+/// 10, where the strip's top reaches the upper top at z = 150, a face that stays: moved
+/// there first, the strip's top would merge with the upper top and carry it on. Built,
+/// the floor is at z = 45 and the strip stands 5 above the upper top, which stays at
+/// z = 150: V = 385 300 150 + 15 300 155 - 340 240 105 = 9454500, with the step's 8 faces,
+/// 18 edges and 12 vertices and the plain pocket's 5 faces, 12 edges and 8 vertices;
+/// refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_and_a_step_raised_together_never_carry_the_upper_top() {
+    all_fixes();
+    let stepped = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        make_box([-1.0, -1.0, 140.0], [16.0, 302.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b = crate::boolean::boolean(
+        stepped,
+        make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let floor_edges = [
+        [200.0, 30.0, 30.0],
+        [200.0, 270.0, 30.0],
+        [30.0, 150.0, 30.0],
+        [370.0, 150.0, 30.0],
+    ];
+    let picked: Vec<usize> = floor_edges.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[10.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let o = order(&b);
+    let mut faces = vec![
+        through(&b, &o, [200.0, 150.0, 30.0]),
+        through(&b, &o, [7.0, 150.0, 140.0]),
+    ];
+    faces.sort_unstable();
+    if offset_faces(&b, &o, &faces, 15.0).is_ok() {
+        let measured = volume(&b);
+        let v = 385.0 * 300.0 * 150.0 + 15.0 * 300.0 * 155.0 - 340.0 * 240.0 * 105.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [13, 30, 20]);
+    }
+}
+
+/// The four chamfers of 10 with the floor raised 6, short of where they close: each keeps
+/// legs of t = 4 from z = 36 up to the wall at z = 40, mitred at the corners. A mitred ring
+/// of one cross-section is its area times the path of the section's centroid, here t / 3
+/// from the walls: (t² / 2)(2 (340 + 240) - 8 t / 3) = 9194.667 on the pocket of floor
+/// z = 36, V = 400 300 150 - 340 240 114 + 9194.667 = 8706794.667. The chamfered pocket's
+/// 15 faces, 32 edges and 20 vertices stay.
+#[test]
+fn a_pocket_floor_raised_short_of_its_chamfers_keeps_them_shorter() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let t = 4.0;
+    let ring = t * t / 2.0 * (2.0 * (340.0 + 240.0) - 8.0 * t / 3.0);
+    let v = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 114.0 + ring;
+    moved_to(&b, &[[200.0, 150.0, 30.0]], 6.0, v, [15, 32, 20]);
 }
 
 /// A sphere r 50's cap above z = 20 moved out 4: the sphere r 54 beside the sphere r 50

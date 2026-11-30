@@ -34,7 +34,10 @@ pub use assert_valid::{
 };
 pub(crate) use pointers::validate_geometry;
 pub(crate) use pointers::GROWTH_PAST_RATIO;
-pub use pointers::{edge_tube_reaches, validate_pointers, vertex_ball_reaches, PointerCheck};
+pub use pointers::{
+    edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
+    PointerCheck,
+};
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
 pub(crate) use soundness::lost_manifold;
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};

@@ -679,21 +679,68 @@ fn ls_extruded_up_and_down_from_one_grid_join() {
     assert!((v - 6000.0).abs() < 1e-6, "{v}");
 }
 
-/// This process's CPU time (all threads) and peak resident memory, where the system says
-/// (Linux: /proc/self); `None` elsewhere. Both are the whole process's: a test that bounds its
-/// own work by them runs alone in a child process ([`in_own_process`]).
-fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64)> {
+/// This process's CPU time (all threads), peak resident memory and current resident set, where
+/// the system says (Linux: /proc/self); `None` elsewhere, or when the resident set is missing.
+/// All three are the whole process's: a test that bounds its own work by them runs alone in a
+/// child process ([`in_own_process`]).
+fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64, u64)> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // utime and stime, in clock ticks (100 a second on Linux), after the command's name.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
-    Some((std::time::Duration::from_millis(ticks * 10), kb * 1024))
+    let peak = proc_status_bytes(&status, "VmHWM")?;
+    let resident = proc_status_bytes(&status, "VmRSS")?;
+    Some((std::time::Duration::from_millis(ticks * 10), peak, resident))
 }
+
+/// One `Vm*:` field from `/proc/self/status`, in bytes (the kB figure times 1024).
+fn proc_status_bytes(status: &str, field: &str) -> Option<u64> {
+    let prefix = format!("{field}:");
+    let kb: u64 = status.lines().find_map(|line| line.strip_prefix(&prefix))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn own_work_memory_error(hwm_before: u64, rss_before: u64, hwm_after: u64, rss_after: u64) -> Option<String> {
+    let peak = hwm_after.saturating_sub(hwm_before);
+    if peak >= (1 << 30) {
+        return Some(format!("the press/pull grew the peak memory by {} MB", peak >> 20));
+    }
+    let resident = rss_after.saturating_sub(rss_before);
+    if resident >= (1 << 30) {
+        return Some(format!("the press/pull grew the resident memory by {} MB", resident >> 20));
+    }
+    None
+}
+
+// The press/pull bound, the extra past it, and the most of the peak-minus-resident gap to cover.
+const MEMORY_BOUND: u64 = 1 << 30;
+const NEIGHBOUR_MARGIN: u64 = 100 << 20;
+const HWM_GAP_CAP: u64 = 1 << 30;
+
+/// Bytes written in the parent while the child measures: the 1 GiB bound, plus this process's
+/// peak-minus-resident gap (capped at 1 GiB, or 0 when `/proc` cannot be read), plus 100 MiB.
+fn neighbour_len() -> usize {
+    let gap = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let hwm = proc_status_bytes(&status, "VmHWM")?;
+            let rss = proc_status_bytes(&status, "VmRSS")?;
+            Some(hwm.saturating_sub(rss).min(HWM_GAP_CAP))
+        })
+        .unwrap_or(0);
+    (MEMORY_BOUND + gap.saturating_sub(FREED_NEIGHBOURS.load(std::sync::atomic::Ordering::Relaxed)) + NEIGHBOUR_MARGIN) as usize
+}
+
+/// Bytes of neighbour this process has already written and freed. Each leaves its size in the
+/// peak-minus-resident gap, which the next neighbour must not cover again (it grew to 2.1 GiB).
+static FREED_NEIGHBOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Set in the child process that [`in_own_process`] runs a test in.
 const OWN_PROCESS: &str = "SOLIDCRAFT_TEST_OWN_PROCESS";
+/// Set only by [`in_own_process`], on the children it spawns. A process that has it and cannot
+/// prove it is the child fails instead of spawning again, so the chain stops at depth 1.
+const OWN_PROCESS_DEPTH: &str = "SOLIDCRAFT_TEST_OWN_PROCESS_DEPTH";
 /// The child's line on stdout when its measurement has started ([`OwnProcess::measuring`]).
 const MEASURING: &str = "own process: measuring";
 
@@ -710,40 +757,198 @@ impl OwnProcess {
     }
 }
 
-/// `Some` in a child process of this test binary that runs `test` alone. Otherwise runs that
-/// child, fails unless it passed, and returns `None`. A test that bounds its own work by the
-/// whole process's peak memory or CPU time measures only that work there: under `cargo test`
-/// every other test in the binary runs in the same process, and one raised the peak by over a
-/// gigabyte. Once the child says it is measuring, this process (where the other tests
-/// run) writes more memory than any such bound before the child goes on: a measurement that is
-/// not the child's own fails every time.
+/// The spawned child: `SOLIDCRAFT_TEST_OWN_PROCESS` is 32 lowercase hex digits and
+/// `solidcraft-own-process-{nonce}` in the temp dir holds `{parent pid}\n{test}`, with that pid
+/// this process's parent. A leaked `1`, an empty value, the test name, uppercase hex, or a nonce
+/// whose proof a dead parent left behind is not a child.
+fn is_own_process_child(test: &str) -> bool {
+    let Ok(nonce) = std::env::var(OWN_PROCESS) else {
+        return false;
+    };
+    if nonce.len() != 32 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Ok(body) = std::fs::read_to_string(own_process_proof_path(&nonce)) else {
+        return false;
+    };
+    let Some((pid, name)) = body.split_once('\n') else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    name == test && parent_pid().is_none_or(|parent| parent == pid)
+}
+
+/// This process's parent where the system says (Unix); `None` elsewhere.
+fn parent_pid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::process::parent_id())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn own_process_proof_path(nonce: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("solidcraft-own-process-{nonce}"))
+}
+
+/// 32 lowercase hex digits. `/dev/urandom` when it can be read; otherwise the pid, the time and
+/// a counter.
+fn own_process_nonce() -> String {
+    static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    if let Ok(mut random) = std::fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut random, &mut bytes).is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let pid = std::process::id();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+        .unwrap_or(0);
+    // Low 32 bits: the formatted nonce is 8 + 16 + 8 hex digits.
+    let n = FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff;
+    format!("{pid:08x}{time:016x}{n:08x}")
+}
+
+/// The proof file. Dropped when the parent returns, so a panic still removes it.
+struct OwnProcessProof {
+    path: std::path::PathBuf,
+}
+
+impl OwnProcessProof {
+    /// Writes `{this pid}\n{test}`. The caller spawns only after this returns.
+    fn create(nonce: &str, test: &str) -> Self {
+        let path = own_process_proof_path(nonce);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let proof = Self { path };
+        std::io::Write::write_all(&mut file, format!("{}\n{test}", std::process::id()).as_bytes()).unwrap();
+        proof
+    }
+}
+
+impl Drop for OwnProcessProof {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `std::process::Command` has no kill-on-drop. The flag is honoured by the spawned child, so a
+/// panicking parent does not leave it blocked on stdin.
+trait CommandKillOnDrop {
+    fn kill_on_drop(&mut self, kill_on_drop: bool) -> OwnProcessSpawn<'_>;
+}
+
+struct OwnProcessSpawn<'a> {
+    command: &'a mut std::process::Command,
+    kill_on_drop: bool,
+}
+
+impl CommandKillOnDrop for std::process::Command {
+    fn kill_on_drop(&mut self, kill_on_drop: bool) -> OwnProcessSpawn<'_> {
+        OwnProcessSpawn { command: self, kill_on_drop }
+    }
+}
+
+impl OwnProcessSpawn<'_> {
+    fn spawn(&mut self) -> std::io::Result<OwnProcessChild> {
+        Ok(OwnProcessChild { child: self.command.spawn()?, kill_on_drop: self.kill_on_drop })
+    }
+}
+
+struct OwnProcessChild {
+    child: std::process::Child,
+    kill_on_drop: bool,
+}
+
+impl OwnProcessChild {
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        // Reaped: dropping the handle must not signal the pid again.
+        self.kill_on_drop = false;
+        Ok(status)
+    }
+}
+
+impl Drop for OwnProcessChild {
+    fn drop(&mut self) {
+        if self.kill_on_drop {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// `Some` only in the child this process spawned to run `test` alone (a leaked env value is not
+/// enough). Otherwise runs that child, fails unless it passed, and returns `None`. A test that
+/// bounds its own work by the whole process's peak memory or CPU time measures only that work
+/// there: under `cargo test` every other test in the binary runs in the same process, and one
+/// raised the peak by over a gigabyte. Once the child says it is measuring, this process
+/// writes a neighbour of the 1 GiB bound plus its peak-minus-resident gap (capped at 1 GiB) plus
+/// 100 MiB, so the peak rises by more than the bound when that gap is within the cap. Resident-set
+/// growth is bounded too, so a reading of this process still fails when the peak was already
+/// higher than the cap.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
     use std::io::{BufRead, Read, Write};
-    if std::env::var_os(OWN_PROCESS).is_some() {
+    if is_own_process_child(test) {
         return Some(OwnProcess);
     }
+    // Only a spawned child has the depth marker: one that could not prove itself fails here
+    // rather than spawning a child of its own (the chain ran past 8,000 processes).
+    assert!(
+        std::env::var_os(OWN_PROCESS_DEPTH).is_none(),
+        "{test}: this process was started by in_own_process but cannot verify its proof file \
+         {OWN_PROCESS}={:?} in {} (unreadable, missing, or not this parent's); refusing to start another own process",
+        std::env::var(OWN_PROCESS).unwrap_or_default(),
+        std::env::temp_dir().display()
+    );
+    let nonce = own_process_nonce();
+    let _proof = OwnProcessProof::create(&nonce, test);
+    // `--include-ignored` always: the parent was selected, ignored or not, and `--` keeps the name
+    // from being read as a flag's value. Nothing in the parent's arguments is copied (`--skip
+    // --ignored` has `--ignored` as a value).
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(OWN_PROCESS, "1")
+        .args(["--include-ignored", "--exact", "--nocapture", "--test-threads=1", "--", test])
+        .env(OWN_PROCESS, &nonce)
+        .env(OWN_PROCESS_DEPTH, "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let mut stderr = child.take_stderr().unwrap();
     let errors = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
     });
-    let mut stdin = child.stdin.take();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.take_stdin();
+    let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
     let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
     while stdout.read_line(&mut line).unwrap_or(0) > 0 {
         // libtest's "test <name> ... " can open the line.
         if line.trim_end().ends_with(MEASURING) {
-            // The other tests in this process: 1.1 GiB written page by page, held until the child exits.
-            neighbour = Some(std::hint::black_box(vec![1u8; (1 << 30) + (100 << 20)]));
+            // Held until the child exits, so this process's neighbour stays inside the measurement.
+            neighbour = Some(std::hint::black_box(vec![1u8; neighbour_len()]));
             if let Some(mut stdin) = stdin.take() {
                 let _ = stdin.write_all(b"go\n");
             }
@@ -753,7 +958,9 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
     }
     drop(stdin);
     let status = child.wait().unwrap();
-    drop(neighbour);
+    if let Some(neighbour) = neighbour.take() {
+        FREED_NEIGHBOURS.fetch_add(neighbour.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     text.push_str(&errors.join().unwrap());
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
     assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
@@ -770,16 +977,17 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
 fn press_pull_on_the_enclosure_lid_is_prompt() {
     let Some(own) = in_own_process("boolean_regression_tests::press_pull_on_the_enclosure_lid_is_prompt") else { return };
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
     let before = total(&s);
     let start = cpu_and_peak_memory();
     own.measuring();
     s.execute("solid.press_pull", &json!({"face": [-12.0, 27.4, 23.0], "distance": 5.0})).unwrap();
-    if let (Some((cpu0, peak0)), Some((cpu1, peak1))) = (start, cpu_and_peak_memory()) {
-        let grew = peak1.saturating_sub(peak0);
-        assert!(grew < 1 << 30, "the press/pull grew the peak memory by {} MB", grew >> 20);
+    if let (Some((cpu0, hwm0, rss0)), Some((cpu1, hwm1, rss1))) = (start, cpu_and_peak_memory()) {
+        let memory_error = own_work_memory_error(hwm0, rss0, hwm1, rss1);
+        assert!(memory_error.is_none(), "{}", memory_error.as_deref().unwrap_or(""));
         assert!(cpu1 - cpu0 < std::time::Duration::from_secs(300), "the press/pull took {:?} of CPU", cpu1 - cpu0);
     }
     assert!(total(&s) > before, "{before} -> {}", total(&s));
@@ -1853,8 +2061,8 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
 
 /// #4434: a Join whose profile stands apart from the body still joins it, as a second piece of
 /// `Body1`, and says so; scripts read it from the reply as History shows it. A join that meets
-/// the body, one that closes a cavity (a void is not a piece) and a Combine of bodies chosen
-/// apart say nothing.
+/// the body or closes a cavity (a void is not a piece) says nothing. Combine of bodies
+/// chosen apart explicitly reports the disconnected result (#18974).
 #[test]
 fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     let apart = "`Body1` is now in 2 separate pieces";
@@ -1904,12 +2112,29 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     assert_eq!(s.model.state().body("Body1").map(|b| b.body.shell_count()), Some(2));
     assert!(lid["warning"].is_null(), "{lid}");
 
-    // Combine joins the bodies it is given, apart or not.
+    // Combine keeps the disconnected pieces in one body and reports them.
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "A"})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [30, 0, 5], "operation": "new", "body_name": "B"})).unwrap();
     let combine = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
-    assert!(combine["warning"].is_null(), "{combine}");
+    assert!(combine["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{combine}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "A") - 2000.0).abs() < 1e-6);
+}
+
+#[test]
+fn combine_join_reports_disconnected_pieces_but_not_a_connected_union() {
+    for keep_tools in [false, true] {
+        for (x, disconnected) in [(5.0, false), (30.0, true)] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"})).unwrap();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new","body_name":"B"})).unwrap();
+            let reply = s.execute("solid.combine", &json!({"target":"A","tools":["B"],"operation":"join","keep_tools":keep_tools})).unwrap();
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), disconnected, "{reply}");
+            assert_eq!(s.model.state().bodies.len(), if keep_tools { 2 } else { 1 });
+            assert!((volume(&s, "A") - if disconnected { 2000.0 } else { 1500.0 }).abs() < 1e-6);
+        }
+    }
 }
 
 /// #12996: a circular pattern of an untargeted cut made in a component, run with another
@@ -2648,6 +2873,104 @@ fn crossed_hollow_twisted_vanes_join() {
     assert!(v > a && v < a + b, "{v} vs {a} + {b}");
 }
 
+/// #19957: a 2 mm thickened ruled loft between a 100 mm line along x at z = 0 and one along y at
+/// z = 100, joined with its copy turned a quarter turn about the z axis. The loft is the saddle
+/// x = (1 - t) w, y = t w, z = 100 t, so each end face of a strip is a saddle too: z = -xy/100 for
+/// the strip, z = xy/100 for its turned copy at the bottom. Those two cross along the x and y axes
+/// and touch at the origin, where both have zero normal curvature along x and y; the coincidence
+/// check took them for one surface, the end faces were never intersected and the join was
+/// refused with the loop left open. Expected values: each strip is the offset of the saddle by
+/// ±1 mm along its normal, whose volume, integrated numerically (Gauss-Legendre over w, t and
+/// the offset), is 17215.0799 mm³; their common part, integrated in the first strip's
+/// coordinates (Gauss-Kronrod, estimated error 3e-6 mm³), is 400.0143 mm³. The same integration
+/// gives 400.0753 mm³ at 89°, where the kernel already built 400.0752.
+#[test]
+fn a_twisted_strip_joins_its_quarter_turned_copy() {
+    let strips = |s: &mut Session| {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Low"})),
+            ("sketch.line", json!({"points": [[50, 0], [-50, 0]]})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "High"})),
+            ("sketch.line", json!({"points": [[0, 50], [0, -50]]})),
+            ("sketch.finish", json!({})),
+            ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
+            ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "body_name": "Strip"})),
+            ("solid.move", json!({"bodies": ["Strip"], "angle": "-90 deg", "origin": [0, 0, 50], "copy": true})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+    };
+    let combined = |operation: &str| {
+        let mut s = Session::default();
+        strips(&mut s);
+        let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
+        assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{a} vs {b}");
+        s.execute("solid.combine", &json!({"target": "Strip", "tools": ["Strip (2)"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let body = state.body("Strip").unwrap();
+        assert!(body.body.validity().is_empty(), "{operation}: {:?}", body.body.validity());
+        assert!(state.body("Strip (2)").is_none(), "{operation}");
+        (a + b, volume(&s, "Strip"))
+    };
+    let (both, common) = combined("intersect");
+    assert!((common - 400.0143).abs() < 1e-5 * common, "{common}");
+    let (_, joined) = combined("join");
+    assert!((joined + common - both).abs() < 1e-6 * both, "{joined} + {common} vs {both}");
+}
+
+/// #19957: a 2 mm thickened ruled loft between a 100 mm line along x at z = 0 and one along y at
+/// z = 100, joined with and intersected with its copy turned about the z axis by 60° and by
+/// 89.9°. Each end face of a strip is a saddle, z = -xy/100 for the strip at the bottom, and
+/// the turned copy's is that saddle turned: the two cross along two lines through the origin,
+/// where they touch with the normal z, a branch point (and so at the top). The intersector
+/// traced each line through it and split it where the normals turn parallel along that line,
+/// so the two lines' pieces ended 6e-6 to 4.5e-5 apart, more than the tolerance; the loop was
+/// left open and both operations were refused. Expected values: each strip is the offset of
+/// the saddle x = (1 - t) w, y = t w, z = 100 t by ±1 mm along its normal, 17215.0799 mm³ by
+/// numerical integration (the kernel's 17215.0775); the common part, integrated in the first
+/// strip's coordinates (adaptive Gauss-Kronrod, estimated error below 2e-7 mm³), is
+/// 461.9442 mm³ at 60° (the rhombus 2 mm by 2 mm at 60° times 100 mm, 400 / sin 60°, less
+/// the ends) and 400.0149 mm³ at 89.9°.
+#[test]
+fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
+    for (angle, common) in [("-60 deg", 461.9442), ("-89.9 deg", 400.0149)] {
+        let strips = |s: &mut Session| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Low"})),
+                ("sketch.line", json!({"points": [[50, 0], [-50, 0]]})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "High"})),
+                ("sketch.line", json!({"points": [[0, 50], [0, -50]]})),
+                ("sketch.finish", json!({})),
+                ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
+                ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "body_name": "Strip"})),
+                ("solid.move", json!({"bodies": ["Strip"], "angle": angle, "origin": [0, 0, 50], "copy": true})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{angle} {command}: {e}"));
+            }
+        };
+        let combined = |operation: &str| {
+            let mut s = Session::default();
+            strips(&mut s);
+            let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
+            assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{angle}: {a} vs {b}");
+            s.execute("solid.combine", &json!({"target": "Strip", "tools": ["Strip (2)"], "operation": operation}))
+                .unwrap_or_else(|e| panic!("{angle} {operation}: {e}"));
+            let state = s.model.state();
+            let body = state.body("Strip").unwrap();
+            assert!(body.body.validity().is_empty(), "{angle} {operation}: {:?}", body.body.validity());
+            assert!(state.body("Strip (2)").is_none(), "{angle} {operation}");
+            (a + b, volume(&s, "Strip"))
+        };
+        let (both, got) = combined("intersect");
+        assert!((got - common).abs() < 1e-5 * common, "{angle}: {got} vs {common}");
+        let (_, joined) = combined("join");
+        assert!((joined + got - both).abs() < 1e-6 * both, "{angle}: {joined} + {got} vs {both}");
+    }
+}
+
 /// A cube with a 20 mm bore through its middle, cut by a Two Sides revolve, 90° each way, of
 /// the bore's own circle about the cube's bottom edge 40 mm away. The torus meets the bore
 /// tangentially along that circle, and the boolean refuses it ("no radial sector of the edge
@@ -2886,4 +3209,455 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
     let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
     assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
     assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
+}
+
+/// #6472: a cradle whose trough, a cylinder of radius 100 along y with its axis at x = 109,
+/// z = 100, touches the bottom plane along x = 109 (where the cradle's bottom is split), is
+/// joined with a box [20, 198] x [20, 70] x [0, 25] that fills the trough. The bottom face of the
+/// cradle inside the box lies on the box's bottom, and every point the union classifies on its
+/// edges is on the box's boundary; a ray fired from the one on the split line runs along the
+/// box's edge there, missed its start and found the box's inside, so the union deleted the face
+/// and refused the join ("the union deleted face 8 and the solid it bounded merged into the
+/// outside"). Points on the other body's boundary are not classified to a region now, and the
+/// join builds. It adds the trough's 50 mm between y = 20 and 70: its cross-section is the
+/// circle's segment below z = 25, 75 from the axis, S = 100² acos(0.75) - 75 sqrt(100² - 75²).
+/// The design is the reporter's `YooPai_FilBox_4L_Cradle` up to that join.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = volume(&s, "Body1");
+    s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+    let cradle = volume(&s, "Body1");
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let want = cradle + 50.0 * segment;
+    assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
+}
+
+/// #24090: the same two bodies as the join above, cut and intersected. Both were refused: the
+/// cradle's bottom faces inside the box lie on the box's bottom, but the edge between them, on
+/// the line where the trough touches the bottom, is a second edge beside the edge between the
+/// trough's two faces, and the box's split line was related to that one. The bottom pairs were
+/// not taken as coincident; the box's bottom was put inside the cradle from the trough's edge,
+/// and the cradle's bottom stayed unclassified, so a cut kept both bottoms and an intersection
+/// kept two copies of one.
+///
+/// Expected, from the geometry: the box is B = 178 x 50 x 25; the part of it in the trough is
+/// 50 S (S as in the join above), so the intersection is B - 50 S, the cut the cradle less that,
+/// and the join and the intersection add up to the cradle and the box. The cut leaves the cradle
+/// apart at y 20 and 70 (two pieces); the intersection fills the box's box. Volumes are SMLib's,
+/// integrated on the exact faces to within 2e-7 of a primitive's closed form
+/// (`solidcraft_smlib::MEASURE_ACCURACY`), the bound below.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    let filled = boxed - 50.0 * segment;
+    let mut results = Vec::new();
+    for operation in ["cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        let joined = volume(&s, "Body1");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}})).unwrap_or_else(|e| panic!("{operation}: {e}"));
+        // (a cut that leaves pieces apart gives each its own body)
+        let state = s.model.state();
+        let pieces: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+                solidcraft_kernel::measure(&b.body).unwrap()
+            })
+            .collect();
+        s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+        let cradle = volume(&s, "Body1");
+        results.push((joined, cradle, pieces));
+    }
+    let (joined, cradle, cut) = &results[0];
+    let want = cradle - filled;
+    let cut_volume: f64 = cut.iter().map(|m| m.volume).sum();
+    assert!(close(cut_volume, want), "cut {cut_volume} against {want} (cradle {cradle})");
+    assert_eq!(cut.len(), 2, "cut: the pieces before y = 20 and after y = 70");
+    let mut ys: Vec<(f64, f64)> = cut.iter().map(|m| (m.bbox.min.y, m.bbox.max.y)).collect();
+    ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(ys[0].0.abs() <= MEASURED * 90.0 && close(ys[0].1, 20.0) && close(ys[1].0, 70.0) && close(ys[1].1, 90.0), "cut pieces in y {ys:?}");
+    assert!(cut.iter().all(|m| m.shells == 1), "cut: one shell each");
+    let common = &results[1].2;
+    assert_eq!(common.len(), 1, "intersect: the two halves touch along the trough's lowest line, as in the cradle");
+    let common = &common[0];
+    assert!(close(common.volume, filled), "intersect {} against {filled}", common.volume);
+    assert!(close(joined + common.volume, cradle + boxed), "join {joined} + intersect {} against cradle {cradle} + box {boxed}", common.volume);
+    let (lo, hi) = (common.bbox.min, common.bbox.max);
+    assert!(
+        close(lo.x, 20.0) && close(hi.x, 198.0) && close(lo.y, 20.0) && close(hi.y, 70.0) && lo.z.abs() <= MEASURED * 25.0 && close(hi.z, 25.0),
+        "intersect box {lo:?} {hi:?}"
+    );
+}
+
+/// #24090 the other way round: the box is the target and the cradle the tool, so the cradle's two
+/// edges on the touching line are in the tool. The join was refused ("the union deleted face 5
+/// and the solid it bounded merged into the outside"): the box's split edge was related to the
+/// trough's edge, not to the edge the cradle's bottom faces share. Expected as above: the join
+/// is the cradle and the trough's 50 mm, 50 S; the cut leaves the box's part in the trough, 50 S;
+/// the intersection is B - 50 S. Bound as above.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_tool() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    for operation in ["join", "cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
+        let cradle = volume(&s, "Body1");
+        assert!(close(volume(&s, "Body2"), boxed), "the box alone: {}", volume(&s, "Body2"));
+        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut total = 0.0;
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+            total += solidcraft_kernel::measure(&b.body).unwrap().volume;
+        }
+        let want = match operation {
+            "join" => cradle + 50.0 * segment,
+            "cut" => 50.0 * segment,
+            _ => boxed - 50.0 * segment,
+        };
+        assert!(close(total, want), "{operation}: {total} against {want} (cradle {cradle})");
+    }
+}
+
+/// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
+fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Stdout and stderr, read only after the child has exited or been killed.
+fn child_pipes(child: &mut std::process::Child) -> (String, String) {
+    use std::io::Read;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout).unwrap();
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    (stdout, stderr)
+}
+
+/// One `Vm*:` field of a `/proc` status file, in bytes.
+fn vm_kib_bytes(status: &str, key: &str) -> u64 {
+    let kb: u64 = status.lines().find_map(|line| line.strip_prefix(key)).unwrap().trim().trim_end_matches("kB").trim().parse().unwrap();
+    kb * 1024
+}
+
+#[test]
+fn own_process_probe_is_isolated() {
+    println!("probe-outer {}", std::process::id());
+    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_is_isolated") else {
+        println!("probe-parent {}", std::process::id());
+        return;
+    };
+    println!("probe-child {}", std::process::id());
+    own.measuring();
+    println!("probe-done");
+}
+
+/// any leaked value, including empty, takes the child branch. An open stdin hangs; `/dev/null` skips isolation.
+#[test]
+fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
+    let probe = "boolean_regression_tests::own_process_probe_is_isolated";
+    let spawn = |value: &str, stdin: std::process::Stdio| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", probe, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_TEST_OWN_PROCESS", value)
+            .stdin(stdin)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Never written: the child branch blocks in `measuring`.
+    let leaked = "1";
+    let mut hung = spawn(leaked, std::process::Stdio::piped());
+    if wait_child_for(&mut hung, std::time::Duration::from_secs(45)).is_none() {
+        let _ = hung.kill();
+        let _ = hung.wait();
+        panic!("leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin");
+    }
+    for value in [leaked, "", probe, "zzzz"] {
+        let mut child = spawn(value, std::process::Stdio::null());
+        let status = child.wait().unwrap();
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(
+            status.success() && stdout.contains("probe-parent"),
+            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn own_process_probe_when_ignored() {
+    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_when_ignored") else {
+        println!("ignored-parent");
+        return;
+    };
+    own.measuring();
+    println!("ignored-child-ran");
+}
+
+/// an ignored test's child is spawned without `--ignored` or `--include-ignored`.
+#[test]
+fn own_process_ignored_child_runs() {
+    let name = "boolean_regression_tests::own_process_probe_when_ignored";
+    for flag in ["--ignored", "--include-ignored"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([flag, "--exact", name, "--nocapture", "--test-threads=1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(90)) {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let (stdout, stderr) = child_pipes(&mut child);
+                panic!("flag {flag} timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
+        };
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.success() && stdout.contains("ignored-parent"), "flag {flag} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    }
+}
+
+/// a ~300 MiB high-water gap keeps the 1.1 GiB neighbour from raising the peak by a full gibibyte.
+#[test]
+fn own_process_neighbour_clears_a_high_water_gap() {
+    let name = "boolean_regression_tests::own_process_neighbour_clears_a_high_water_gap";
+    if std::env::var_os("SOLIDCRAFT_GAP_INNER").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_GAP_INNER", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(120)) {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let (stdout, stderr) = child_pipes(&mut child);
+                panic!("high-water gap child timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
+        };
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.success(), "high-water gap child status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        return;
+    }
+
+    let bump = vec![1u8; 300 << 20];
+    std::hint::black_box(&bump);
+    drop(bump);
+    let status = match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => status,
+        Err(_) => return,
+    };
+    let hwm = vm_kib_bytes(&status, "VmHWM:");
+    let rss = vm_kib_bytes(&status, "VmRSS:");
+    let gap = hwm.saturating_sub(rss);
+    assert!(gap > 200 << 20, "high-water gap is {} MB", gap >> 20);
+
+    let Some(own) = in_own_process(name) else { return };
+    let self_status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let ppid: u64 = self_status.lines().find_map(|line| line.strip_prefix("PPid:")).unwrap().trim().parse().unwrap();
+    let parent = std::fs::read_to_string(format!("/proc/{ppid}/status")).unwrap();
+    let hwm_before = vm_kib_bytes(&parent, "VmHWM:");
+    let rss_before = vm_kib_bytes(&parent, "VmRSS:");
+    let parent_gap = hwm_before.saturating_sub(rss_before);
+    assert!(parent_gap > 200 << 20, "parent high-water gap is {} MB", parent_gap >> 20);
+    own.measuring();
+    let parent = std::fs::read_to_string(format!("/proc/{ppid}/status")).unwrap();
+    let hwm_after = vm_kib_bytes(&parent, "VmHWM:");
+    let rss_after = vm_kib_bytes(&parent, "VmRSS:");
+    let peak = hwm_after.saturating_sub(hwm_before);
+    let resident = rss_after.saturating_sub(rss_before);
+    assert!(peak >= (1 << 30), "neighbour raised the peak by {} MB and the resident by {} MB", peak >> 20, resident >> 20);
+}
+
+#[test]
+fn own_process_memory_bound_counts_resident_growth() {
+    let err = own_work_memory_error(10 << 30, 1 << 30, (10 << 30) + (200 << 20), (1 << 30) + (1100 << 20));
+    assert!(err.is_some(), "1100 MB resident growth must fail the 1 GiB bound when the peak moves only 200 MB, got {err:?}");
+    assert!(own_work_memory_error(100 << 20, 80 << 20, 140 << 20, 110 << 20).is_none());
+    assert!(own_work_memory_error(0, 0, 1 << 30, 0).is_some());
+}
+
+const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
+
+/// A fresh temp dir for one own-process regression run.
+fn own_process_scratch(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-own-process-test-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A proof left by a dead parent, in the old form (the bare name) and the new (a dead pid), plus a
+/// leaked nonce: the top-level process is not a child. It runs as a parent, with isolation.
+#[test]
+fn own_process_stale_proof_with_a_leaked_nonce_is_not_a_child() {
+    let dir = own_process_scratch("stale");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for body in [PROBE.to_string(), format!("2147483646\n{PROBE}")] {
+        std::fs::write(dir.join(format!("solidcraft-own-process-{nonce}")), &body).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", PROBE, "--nocapture", "--test-threads=1"])
+            .env("TMPDIR", &dir)
+            .env(OWN_PROCESS, nonce)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(
+            status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
+            "stale proof {body:?}: status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--ignored` as the value of `--skip` is not the flag: the child still runs the test.
+#[test]
+fn own_process_skip_value_ignored_is_not_the_flag() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", PROBE, "--skip", "--ignored", "--nocapture", "--test-threads=1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (stdout, stderr) = child_pipes(&mut child);
+    assert!(status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+/// A child that cannot read its proof (here a umask without owner read) fails with a message and
+/// spawns nothing. The run is capped: the proofs in its own temp dir are counted, and past three
+/// the whole process group is killed (the chain once ran to 8,000 processes).
+#[cfg(unix)]
+#[test]
+fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
+    use std::os::unix::process::CommandExt;
+    let dir = own_process_scratch("unreadable");
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(r#"umask 0477; exec "$0" --exact "$1" --nocapture --test-threads=1"#)
+        .arg(std::env::current_exe().unwrap())
+        .arg(PROBE)
+        .env("TMPDIR", &dir)
+        .env_remove(OWN_PROCESS)
+        .env_remove(OWN_PROCESS_DEPTH)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = child.id();
+    let start = std::time::Instant::now();
+    let (mut status, mut runaway) = (None, false);
+    while status.is_none() {
+        status = child.try_wait().unwrap();
+        let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+        if status.is_none() && (proofs > 3 || start.elapsed() > std::time::Duration::from_secs(60)) {
+            runaway = true;
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{group}")]).status();
+            let _ = child.kill();
+            status = child.wait().ok();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+    let (stdout, stderr) = child_pipes(&mut child);
+    let as_root = std::process::Command::new("id").arg("-u").output().is_ok_and(|out| out.stdout.starts_with(b"0"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!runaway, "the own-process chain kept spawning (killed)\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    // Root reads the proof whatever the mode, so only a user can see the failure.
+    if !as_root {
+        assert!(
+            status.is_some_and(|s| !s.success()) && format!("{stdout}{stderr}").contains("cannot verify its proof"),
+            "status {status:?}, {proofs} proofs\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+/// Two own-process tests in one process leave a neighbour of about 1.1 GiB each, not a second of
+/// 2.1 GiB: the first one's freed neighbour is not counted again in the peak-minus-resident gap.
+#[test]
+fn own_process_second_neighbour_does_not_grow() {
+    let name = "boolean_regression_tests::own_process_second_neighbour_does_not_grow";
+    if std::env::var_os("SOLIDCRAFT_NEIGHBOUR_INNER").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("SOLIDCRAFT_NEIGHBOUR_INNER", "1")
+            .env_remove(OWN_PROCESS)
+            .env_remove(OWN_PROCESS_DEPTH)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_child_for(&mut child, std::time::Duration::from_secs(180));
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (stdout, stderr) = child_pipes(&mut child);
+        assert!(status.is_some_and(|s| s.success()), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        return;
+    }
+    if let Some(own) = in_own_process(name) {
+        own.measuring();
+        return;
+    }
+    assert!(in_own_process(name).is_none());
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return };
+    let hwm = vm_kib_bytes(&status, "VmHWM:");
+    assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }

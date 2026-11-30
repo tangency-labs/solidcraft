@@ -1277,6 +1277,83 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
     );
 }
 
+/// Rays fired together, over the search structure the body keeps, answer each as `fire_ray`
+/// answers it alone, in order: a face, an edge, misses, a ray that is no ray (its own error,
+/// the others still answered), on a box and on a sphere; no rays, no answers.
+#[test]
+fn rays_fired_together_answer_each_as_fired_alone() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -2.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([f64::NAN, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 20.0], [0.0, 0.0, 1.0]),
+        ([3.0, 4.0, 20.0], [0.0; 3]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+    ];
+    for b in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (_, order) = b.to_record().unwrap();
+        let together = b.fire_rays(&order, &rays).unwrap();
+        let alone: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(together, alone);
+        assert_eq!(together[3], Err(Error::Argument));
+        assert_eq!(together[5], Err(Error::Argument));
+        assert!(together.iter().any(|r| matches!(r, Ok(Some(_)))));
+        assert_eq!(b.fire_rays(&order, &[]).unwrap(), Vec::new());
+    }
+}
+
+/// #24499: a body built from a record has no UV trims yet (each ray's solve prepares the ones
+/// it reaches) and its first ray makes the search structure the body then keeps. Rays fired at
+/// it one after another, over that kept structure, answer as each ray fired at a body of its
+/// own, fresh from the record (no trims, no kept structure): also after a ray that fails part
+/// way (one starting on the box's top face, whose call puts the body back), and again on a
+/// second pass over the same body.
+#[test]
+fn rays_over_a_kept_structure_answer_as_on_a_fresh_body() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 10.0], [0.0, 0.0, -1.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+    ];
+    for made in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (record, _) = made.to_record().unwrap();
+        let (b, order) = Body::from_record(&record, true).unwrap();
+        let kept = b.fire_rays(&order, &rays).unwrap();
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let (f, f_order) = Body::from_record(&record, true).unwrap();
+                f.fire_ray(&f_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert!(kept.iter().any(|r| matches!(r, Ok(Some(_)))));
+        let again: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(again, kept);
+    }
+}
+
 /// Along each straight edge of a 1 x 2 x 3 box, `edge_points` gives `n` points evenly inside
 /// the edge: one point is `edge_middle`'s, and of three points the middle one is at the edge's
 /// middle and each is a quarter of the edge's length from its neighbours, so none is at an end.

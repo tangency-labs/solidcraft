@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # The Python wheel of the `solidcraft` client (python/, docs/python-api.md) and the CLI archives it
-# downloads (python/src/solidcraft/_download.py): each platform's released solidcraft-cli on its
-# own, the same bytes as in the packages (signed where the release is), with the licence files.
+# downloads (python/src/solidcraft/_download.py). The macOS, Linux and FreeBSD packages carry the
+# launcher as solidcraft-cli, so their package jobs write the real CLI alone and this script copies
+# those archives. Windows keeps the real CLI in its package: its archive is made from the portable
+# zip's signed solidcraft-cli.exe.
 #
 #   VERSION=<version> packaging/python/wheels.sh [ARTIFACTS] [OUT]
 #
-# ARTIFACTS holds the release packages (release.yml downloads them there):
-#   solidcraft-<version>-linux-<arch>.tar.gz           -> solidcraft-cli-<version>-linux-<arch>.tar.gz
-#   solidcraft-<version>-freebsd-x86_64.tar.gz         -> solidcraft-cli-<version>-freebsd-x86_64.tar.gz
-#   solidcraft-<version>-windows-<arch>-portable.zip   -> solidcraft-cli-<version>-windows-<arch>.zip
+# ARTIFACTS holds the release packages (release.yml downloads them there), beside the CLI-only
+# archive each package job writes:
+#   solidcraft-cli-<version>-linux-<arch>.tar.gz
+#   solidcraft-cli-<version>-freebsd-x86_64.tar.gz
+#   solidcraft-<version>-windows-<arch>-portable.zip
 # macOS needs none: solidcraft-cli-<version>-macos-universal.zip is already the notarized CLI alone.
 # OUT gets the archives and one py3-none-any wheel, which carries no binary. The bindings are
-# generated from the Linux x86_64 binary, which runs here; every binary of one release has the
-# same commands.
+# generated from the Linux x86_64 CLI, which runs here; every binary of one release has the same
+# commands.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -26,13 +29,6 @@ OUT="$(cd "$OUT" && pwd)"
 
 xtask() { (cd "$ROOT" && cargo run -q --release -p xtask -- "$@"); }
 
-find_one() { # <dir> <file name>: the one file of that name below dir
-  local found
-  found="$(find "$1" -type f -name "$2" | head -n 1)"
-  [ -n "$found" ] || { echo "wheels.sh: no $2 in $1" >&2; exit 1; }
-  printf '%s\n' "$found"
-}
-
 # cli_dir <name> <binary>: $WORK/<name>/ with the binary and the licence files, as the macOS CLI zip has.
 cli_dir() {
   mkdir -p "$WORK/$1"
@@ -41,22 +37,27 @@ cli_dir() {
   cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/NOTICE" "$ROOT/THIRD-PARTY-LICENSES.txt" "$WORK/$1/"
 }
 
+find_one() { # <dir> <file name>: the one file of that name below dir
+  local found
+  found="$(find "$1" -type f -name "$2" | head -n 1)"
+  [ -n "$found" ] || { echo "wheels.sh: no $2 in $1" >&2; exit 1; }
+  printf '%s\n' "$found"
+}
+
 # Linux first: its x86_64 binary generates the bindings the wheel carries.
 generated=false
 for pkg in linux-x86_64 linux-aarch64 freebsd-x86_64; do
-  tarball="$IN/solidcraft-$VERSION-$pkg.tar.gz"
-  [ -f "$tarball" ] || { echo "wheels.sh: missing $tarball" >&2; exit 1; }
+  archive="$IN/solidcraft-cli-$VERSION-$pkg.tar.gz"
+  [ -f "$archive" ] || { echo "wheels.sh: missing $archive" >&2; exit 1; }
   mkdir -p "$WORK/pkg-$pkg"
-  tar -xzf "$tarball" -C "$WORK/pkg-$pkg"
+  tar -xzf "$archive" -C "$WORK/pkg-$pkg"
   cli="$(find_one "$WORK/pkg-$pkg" solidcraft-cli)"
   chmod +x "$cli"
   if [ "$pkg" = linux-x86_64 ]; then
     xtask python --cli "$cli"
     generated=true
   fi
-  name="solidcraft-cli-$VERSION-$pkg"
-  cli_dir "$name" "$cli"
-  tar -C "$WORK" -czf "$OUT/$name.tar.gz" "$name"
+  cp "$archive" "$OUT/"
 done
 $generated || { echo "wheels.sh: the bindings were not generated" >&2; exit 1; }
 
