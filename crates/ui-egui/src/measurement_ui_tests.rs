@@ -679,6 +679,30 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
 }
 
+/// #23600: the Dual units box is remembered: a new Measure, and one after a restart, opens with
+/// the choice last made, until it is unticked again.
+#[test]
+fn dual_measure_choice_is_remembered_across_restarts() {
+    let dual = |app: &crate::SolveApp| {
+        let kind = crate::dialogs::Dialog::for_command(app, "inspect.measure").unwrap().kind;
+        matches!(kind, Kind::Measure { dual_units: true, .. })
+    };
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    assert!(!h.app.preferences.measure_dual_units, "off by default");
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units, "ticking the box sets the preference");
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.measure_dual_units, "the choice survives a restart");
+    assert!(dual(&restored), "Measure opens with Dual units ticked after a restart");
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.preferences.measure_dual_units);
+    restored.load_prefs(&h.app.prefs());
+    assert!(!dual(&restored), "unticked, a new Measure opens with one unit again");
+}
+
 /// Optional full-size UI evidence from the same rendered controls exercised by the test.
 fn dual_measure_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_DUAL_MEASURE_EVIDENCE") else { return };
