@@ -1190,6 +1190,17 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
     };
     let dragged = h.app.session.doc.eval(extent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
     assert!((dragged - 60.0).abs() < 0.5 && spacing == "20", "the arrow dragged to 60 mm gave an extent of {dragged} and a spacing of {spacing}");
+    // Dragged back past the original, an extent stops at zero: it is a length, where a spacing
+    // would turn negative and reverse the direction (#5497).
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    let to = at - dir.expect("a direction") * 10.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    let Some(Kind::SketchModify(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the pattern window") };
+    assert!(!k.pattern_arrow_signed(false) && k.pattern_arrow_signed(true), "Extent stays above zero, Spacing 2 may reverse");
+    let Mod::PatternRect { extent, .. } = k else { panic!("the pattern window") };
+    let back = h.app.session.doc.eval(extent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!(back >= 0.0, "the extent arrow dragged back past the original gave {back}");
     set(&mut h, &|k| {
         if let Mod::PatternRect { extent, .. } = k {
             *extent = "80 mm".into();
@@ -1236,6 +1247,22 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
     let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
     assert_eq!((&p["distance2"], &p["copy_at_end2"], &p["copy_at_end1"]), (&json!("spacing_extent"), &json!(true), &json!(false)), "{p}");
     assert!(p.get("count2").is_none() && p["spacing2"].is_string() && p["extent2"].is_string(), "{p}");
+    // In an inch design a bare gap of a spacing list is inches, as the other lengths are.
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance2, list2, .. } = k {
+            *distance2 = PatternDistance::CountList;
+            *list2 = "1; 2 mm".into();
+        }
+    });
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    let gaps: Vec<f64> = p["spacing_list2"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| h.app.session.doc.eval(gap.as_str().unwrap(), solidcraft_engine::doc::expr::Kind::Length).unwrap())
+        .collect();
+    assert!((gaps[0] - 25.4).abs() < 1e-9 && (gaps[1] - 2.0).abs() < 1e-9, "{p}");
 }
 
 /// Dragging a spacing arrow past its start flips the direction, as typing a negative spacing does

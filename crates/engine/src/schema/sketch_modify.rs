@@ -1272,7 +1272,7 @@ pub struct RectangularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "pattern_distance_schema")]
     pub distance1: Option<String>,
-    /// The distance from the first copy to the last along the first direction, in mm: a number
+    /// The distance from the original to the last copy along the first direction, in mm: a number
     /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extent_schema")]
@@ -1295,7 +1295,7 @@ pub struct RectangularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "pattern_distance_schema")]
     pub distance2: Option<String>,
-    /// The distance from the first copy to the last along the second direction, in mm: a number
+    /// The distance from the original to the last copy along the second direction, in mm: a number
     /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extent_schema")]

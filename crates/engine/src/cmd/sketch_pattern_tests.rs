@@ -1074,3 +1074,34 @@ fn malformed_rectangular_distance_types_roll_back() {
         assert_eq!(s.doc.to_json(), before, "{extra}");
     }
 }
+
+/// #23878 (review): a row's bare number is millimetres whichever values the caller has, so an
+/// inch design's extent `pitch + 1` comes to the same gap from the command, a parameter edit and
+/// the feature evaluation's values; and a row's gap is among the values a parameter edit is
+/// checked by.
+#[test]
+fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted() {
+    let mut s = new_sketch();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    run(&mut s, "parameters.add", json!({"name":"pitch","expression":"25.4","unit":"mm"}));
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[5,5],"radius":1}));
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":"pitch + 1"}));
+    let copy = ids(&out["curves"])[0].clone();
+    assert!(point(&sketch(&s), &format!("{copy}.center")).dist(Vec2::new(31.4, 5.)) < 1e-6);
+    let pattern = sketch(&s).patterns[0].clone();
+    for vals in [s.doc.evaluation_values(), s.doc.param_values().0] {
+        let mut kind = pattern.kind.clone();
+        solidcraft_doc::resolve_sketch_pattern_rows(&vals, &mut kind, &pattern.expressions).unwrap();
+        assert_eq!(kind, pattern.kind, "the row comes to the same gap with either map");
+    }
+    // What a value edit compares before and after: the row's gap is in it, so an edit that
+    // only moves the row reaches the checks that refuse a sketch that stops solving.
+    let before = crate::own_values(&sketch(&s));
+    assert_eq!(before.get(&format!("{}.row.spacing", pattern.id)), Some(&26.4));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"pitch","expression":"50.8"}));
+    let state = s.world_state().unwrap();
+    let after = &state.sketch(1).unwrap().sketch;
+    assert!(point(after, &format!("{copy}.center")).dist(Vec2::new(56.8, 5.)) < 1e-6);
+    assert_ne!(crate::own_values(after), before);
+}

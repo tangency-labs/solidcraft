@@ -17141,6 +17141,10 @@ pub fn pattern_row(
 /// its `offsets` the slots' places when the gaps differ (a spacing list, a copy at the end).
 /// `expressions` are the pattern's count and spacing expressions; a value without one is read
 /// from `kind` (a spacing in mm). A direction set by count and spacing is left as it is.
+///
+/// A bare number in an expression is in millimetres whatever map the caller has, as the sketch
+/// pattern command reads its spacing: `vals` from [`Document::evaluation_values`] would read it
+/// in the design's unit, and the same pattern would come to different gaps by the caller.
 pub fn resolve_sketch_pattern_rows(
     vals: &BTreeMap<String, Value>,
     kind: &mut solidcraft_sketch::SketchPatternKind,
@@ -17161,6 +17165,18 @@ pub fn resolve_sketch_pattern_rows(
     } = kind
     else {
         return Ok(());
+    };
+    if row.distance.is_default() && row2.distance.is_default() {
+        row.offsets.clear();
+        row2.offsets.clear();
+        return Ok(());
+    }
+    let millimetres;
+    let vals = if vals.contains_key(DESIGN_LEN) {
+        millimetres = vals.iter().filter(|(name, _)| name.as_str() != DESIGN_LEN).map(|(name, value)| (name.clone(), *value)).collect();
+        &millimetres
+    } else {
+        vals
     };
     for (count_key, spacing_key, count, spacing, alignment, reversed, row) in
         [("count", "spacing", count, spacing, *alignment, *reversed, row), ("count2", "spacing2", count2, spacing2, *alignment2, *reversed2, row2)]

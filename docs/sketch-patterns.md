@@ -22,7 +22,7 @@ them to its **Entities** input. Each tool previews the result before **OK**;
   a single row. Picked sketch lines remain live references as they change.
   Each direction also has a **Distance Type**, the same four a 3D Rectangular Pattern
   has: **Quantity and Spacing** (the default), **Quantity and Extent** (the quantity is
-  spread evenly from the first copy to the last: 5 over 80 mm stand 20 mm apart),
+  spread evenly from the original to the last copy: 5 over 80 mm stand 20 mm apart),
   **Spacing and Extent** (as many copies as fit in the extent, with **Copy at the end**
   for one more exactly at its end) and **Quantity and List** (a list of gaps separated
   by semicolons, used in turn and from the start again). The fields follow the type,

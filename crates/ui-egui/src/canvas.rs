@@ -923,7 +923,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         | Kind::OffsetFaces { .. } => true,
         // An extent is a length, never below zero.
         Kind::PatternRect { .. } => !pattern_extent,
-        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. } | crate::sketch_modify_ui::Mod::PatternRect { .. }) => true,
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => true,
+        Kind::SketchModify(k @ crate::sketch_modify_ui::Mod::PatternRect { .. }) => k.pattern_arrow_signed(false),
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { mode, .. }) => !crate::sketch_modify_ui::offset_symmetric(*mode),
         _ => false,
     };
@@ -1053,6 +1054,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     if let Some(n2) = pattern_dir2(app, d) {
         let solid_pattern = matches!(d.kind, Kind::PatternRect { .. });
+        // A sketch pattern's Extent 2 stays above zero; its Spacing 2 may reverse (#5497).
+        let signed2 = match &d.kind {
+            Kind::SketchModify(k) => k.pattern_arrow_signed(true),
+            _ => true,
+        };
         let spacing2 = match &mut d.kind {
             Kind::PatternRect { spacing2, .. } if distance2.uses_spacing() => Some(spacing2),
             // A sketch pattern's second arrow sets the length its distance type shows (#23878).
@@ -1073,7 +1079,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     bs,
                     n2,
                     l2,
-                    true,
+                    signed2,
                     egui::Id::unique("sc_manipulator2"),
                     half_height,
                     0.0,

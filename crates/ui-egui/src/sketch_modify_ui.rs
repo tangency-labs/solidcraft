@@ -198,6 +198,15 @@ impl Mod {
         }
     }
 
+    /// Whether a rectangular pattern's drag arrow may go below zero: a spacing does, reversing
+    /// the direction (#5497); an extent is a length the command wants above zero.
+    pub fn pattern_arrow_signed(&self, second: bool) -> bool {
+        match self {
+            Mod::PatternRect { distance, distance2, .. } => !(if second { distance2 } else { distance }).uses_extent(),
+            _ => true,
+        }
+    }
+
     pub fn title(&self) -> &'static str {
         match self {
             Mod::Scale { .. } => "SKETCH SCALE",
@@ -1427,8 +1436,8 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                     p[format!("extent{k}")] = json!(extent.trim());
                 }
                 if distance.uses_list() {
-                    let gaps: Vec<&str> = list.split(';').map(str::trim).filter(|gap| !gap.is_empty()).collect();
-                    p[format!("spacing_list{k}")] = json!(gaps);
+                    // Each gap with the design's unit made explicit, as the other lengths are sent.
+                    p[format!("spacing_list{k}")] = json!(crate::dialogs::spacing_list_values(&app.session.doc, list));
                 }
                 p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
             }

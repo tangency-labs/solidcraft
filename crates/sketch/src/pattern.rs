@@ -96,7 +96,7 @@ pub struct SketchPatternRow {
     /// What the direction is given: the rest is worked out.
     #[serde(default, skip_serializing_if = "PatternDistance::is_default")]
     pub distance: PatternDistance,
-    /// The distance from the first copy to the last, a length expression. Kept when the distance
+    /// The distance from the original to the last copy, a length expression. Kept when the distance
     /// type doesn't use it, so switching back finds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent: Option<String>,
