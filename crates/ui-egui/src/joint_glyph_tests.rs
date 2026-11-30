@@ -1,7 +1,8 @@
 //! Joint glyphs in a crowded assembly (#6404): a rigid joint draws a small square without the
 //! motion axis and ring, glyphs shrink with the parts they join when zoomed out, and glyphs
 //! piled on one another are drawn faint, except a picked one. Hovering a glyph names the joint
-//! and its type.
+//! and its type; clicking one picks the joint before the geometry under it, and right-clicking
+//! opens the joint's menu.
 
 use serde_json::json;
 
@@ -128,4 +129,61 @@ fn moving_onto_a_glyph_needs_a_frame_for_its_tooltip() {
     h.frame_with(vec![egui::Event::PointerMoved(on_glyph)]);
     h.frames(2);
     assert!(h.app.viewport.quiet_motion.is_none(), "the pointer on a glyph: its tooltip follows it");
+}
+
+/// A visible joint takes a click on its glyph before the face, edge or vertex the glyph lies on:
+/// the joint is picked, not the geometry under it. A plain second click keeps it picked, and
+/// Ctrl+click takes it out again.
+#[test]
+fn clicking_a_glyph_picks_its_joint_over_the_geometry_under_it() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    // The hinge's glyph sits on a corner and the glue's on a face centre: either way the joint
+    // is the pick, not the vertex or face under it.
+    for joint in [("Hinge", hinge), ("Glue", glue)] {
+        h.step(&json!({"click": {"handle": format!("joint-glyph:{}", joint.0)}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tree.picked_joints, [joint.1]);
+        assert!(h.app.session.selection.is_empty(), "the joint takes the click, not the geometry under it ({})", joint.0);
+        // Past egui's double-click window, so the next click is a plain one.
+        h.frames(30);
+    }
+    h.step(&json!({"click": {"handle": "joint-glyph:Glue"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tree.picked_joints, [glue], "a plain click on the only pick keeps it");
+    h.frames(30);
+    h.step(&json!({"click": {"handle": "joint-glyph:Glue"}, "ctrl": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.tree.picked_joints.is_empty(), "Ctrl+click takes the joint out");
+}
+
+/// Hovering a glyph lights the joint and leaves the face, edge or vertex under it unlit, so the
+/// click that follows has one obvious target.
+#[test]
+fn hovering_a_glyph_lights_the_joint_not_the_geometry_under_it() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let at = crate::scenario::handle_at("joint-glyph:Hinge").expect("the glyph is drawn and has a handle");
+    h.step(&json!({"move": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.viewport.hover_glyph, Some(hinge));
+    assert!(h.app.viewport.hover.is_none(), "the glyph takes the hover, not the corner under it");
+    let t = solidcraft_theme::Tokens::get();
+    let (core, rim) = crate::dialogs_assembly::glyph_strokes(&h.app, hinge, false, false);
+    assert_eq!((core.color, rim.map(|r| r.color)), (t.hover_edge, Some(t.hover_edge_halo)));
+    h.step(&json!({"move": [5.0, 5.0]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.viewport.hover_glyph, None, "away from the glyph, it is no longer lit");
+}
+
+/// A right-click on a glyph picks the joint and opens the joint's own menu, not the viewport's.
+#[test]
+fn right_clicking_a_glyph_opens_the_joints_menu() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.step(&json!({"click": {"handle": "joint-glyph:Hinge"}, "button": "right"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    assert_eq!(h.app.menu.target, crate::context_menu::Target::Joint { id: hinge });
+    assert!(h.app.viewport.context_menu.is_some());
 }
