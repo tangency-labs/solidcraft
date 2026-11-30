@@ -2607,6 +2607,7 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
 /// - inside by 0.5 or 3 mm it is in the material and refused, whatever the size or the face;
 /// - in the air by 1e-3 or 3 mm it is not taken by the band: it moves along the axis to the face
 ///   and its note says how far.
+///
 /// Every hole that is made starts on the exact surface and its bore ends 3 deep from there.
 #[test]
 fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
