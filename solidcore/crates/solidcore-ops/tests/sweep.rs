@@ -1213,6 +1213,66 @@ fn holes_touching_at_a_tangent_point_extrude_to_a_valid_solid() {
     assert!(rel(b.volume(1e-10).unwrap(), want) < 1e-9, "{want}");
 }
 
+/// #24569: the inside of a 58.3 x 67.3 frame less an L-shaped strip and a slot, with two r 5
+/// circles cut out that touch the frame's sides from inside, at x = 0 and x = 58.3. The outer
+/// loop runs up each side to the point a circle touches, round that circle clockwise, and on up
+/// the side; the strip ends 5e-12 short of the right side, as the sketch solver left it. Each
+/// profile (both circles, only the right one, only the left one) extruded 20 is one closed
+/// solid of 20 times the area it bounds (the circles cut out, not added).
+#[test]
+fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
+    rig_fixes();
+    let (y, r) = (45.3, 5.0);
+    let slot = [
+        arc_about([29.15, 45.3], -1.0, 6.0, PI, TAU),
+        line([35.15, 45.3, 0.0], [35.15, 20.3, 0.0]),
+        arc_about([29.15, 20.3], -1.0, 6.0, 0.0, PI),
+        line([23.15, 20.3, 0.0], [23.15, 45.3, 0.0]),
+    ];
+    for (left, right) in [(true, true), (false, true), (true, false)] {
+        let mut p = vec![
+            line([0.0, 0.0, 0.0], [24.0, 0.0, 0.0]),
+            line([24.0, 0.0, 0.0], [24.0, 8.0, 0.0]),
+            line([24.0, 8.0, 0.0], [53.3, 8.0, 0.0]),
+            line([53.3, 8.0, 0.0], [53.3, 37.3, 0.0]),
+            line([53.3, 37.3, 0.0], [58.29999999999493, 37.3, 0.0]),
+        ];
+        if right {
+            p.push(line([58.29999999999493, 37.3, 0.0], [58.3, y, 0.0]));
+            p.push(arc_about([58.3 - r, y], -1.0, r, 0.0, TAU));
+            p.push(line([58.3, y, 0.0], [58.3, 67.3, 0.0]));
+        } else {
+            p.push(line([58.29999999999493, 37.3, 0.0], [58.3, 67.3, 0.0]));
+        }
+        p.push(line([58.3, 67.3, 0.0], [0.0, 67.3, 0.0]));
+        if left {
+            p.push(line([0.0, 67.3, 0.0], [0.0, y, 0.0]));
+            p.push(arc_about([r, y], -1.0, r, PI, 3.0 * PI));
+            p.push(line([0.0, y, 0.0], [0.0, 0.0, 0.0]));
+        } else {
+            p.push(line([0.0, 67.3, 0.0], [0.0, 0.0, 0.0]));
+        }
+        p.extend(slot.iter().cloned());
+        let b = extrude(&p, Z, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "left {left}, right {right}: {}", report.text);
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+        // A wall per curve and two caps; round each cap an edge per curve, and up the walls an
+        // edge at each of the profile's points (the outer loop's 8, a point per circle, the
+        // slot's 4) and one more where each circle closes on itself; each point on both caps.
+        let circles = usize::from(left) + usize::from(right);
+        let (curves, points) = (p.len(), 12 + circles);
+        assert_eq!(
+            b.counts().unwrap(),
+            [curves + 2, 2 * curves + points + circles, 2 * points],
+            "left {left}, right {right}"
+        );
+        let want = 20.0 * area_bounded(&p);
+        let got = b.volume(1e-10).unwrap();
+        assert!(rel(got, want) < 1e-9, "left {left}, right {right}: volume {got}, want {want}");
+    }
+}
+
 #[test]
 fn arcs_on_one_circle_and_curves_meeting_are_answered_certified() {
     rig_fixes();
