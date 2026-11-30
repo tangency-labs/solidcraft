@@ -19,7 +19,7 @@
 //! of one smooth surface, a spline's spans extruded, grow as one); across a crease it grows only
 //! when that edge is picked as well, and otherwise the extension is refused (it would run past
 //! the face beside it). The lengthened sides must meet again: faces whose extensions part are
-//! refused. Up to a target, the face is extended
+//! refused. Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
 //! past it and trimmed back where the target meets it ([`crate::trim_keep`]: SMLib's exact
 //! intersection). Up to a whole body, it is cut where it first runs into the body's faces as they
 //! are, bounded where they end ([`crate::surface_trim::stop_extension`]). Back to the bounds is the face untrimmed to its surface's box
@@ -225,39 +225,77 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// The faces of `body` continued `distance` past the picked edges (`at`, which `picked` names
 /// with their faces), as `mode` says, and the faces that grew. One face is extended by SMLib
 /// ([`one_face`]); a body of several grows face by face ([`grown`] says which past which edges),
-/// each face extended alone and the faces sewn back together, each the face it was. Faces whose
-/// lengthened sides part (no longer one edge) are refused.
+/// each face extended alone and the faces that shared edges sewn back together, each the face it
+/// was. Faces whose lengthened sides part (no longer one edge) are refused.
 fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
     if body.face_count() == 1 {
         return Ok((one_face(body, at, distance, mode)?, vec![0]));
     }
     let r = body.record();
     let grow = grown(r, picked)?;
-    let mut pieces = Vec::with_capacity(grow.len() + 1);
-    for (&f, edges) in &grow {
-        let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
-        let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
-        let longer = one_face(&alone, &points, distance, mode)?;
-        pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+    let mut shells = Vec::new();
+    for faces in connected_faces(r) {
+        let mut pieces = Vec::new();
+        for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
+            let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
+            let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
+            let longer = one_face(&alone, &points, distance, mode)?;
+            pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+        }
+        let rest: Vec<(usize, bool)> = faces.iter().filter(|f| !grow.contains_key(f)).map(|f| (*f, false)).collect();
+        if !rest.is_empty() {
+            let c = Parts::of(r, &rest)?.canonical()?;
+            let kept = c
+                .faces
+                .iter()
+                .map(|p| rest.get(*p).map(|(f, _)| record::from_face(0, *f, Change::Kept)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| failed("sew", "a face of the rest of the body is missing"))?;
+            pieces.push((c.brep, kept));
+        }
+        shells.push(pieces);
     }
-    let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !grow.contains_key(f)).map(|f| (f, false)).collect();
-    if !rest.is_empty() {
-        let c = Parts::of(r, &rest)?.canonical()?;
-        let kept = c
-            .faces
-            .iter()
-            .map(|p| rest.get(*p).map(|(f, _)| record::from_face(0, *f, Change::Kept)))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| failed("sew", "a face of the rest of the body is missing"))?;
-        pieces.push((c.brep, kept));
-    }
-    let out = crate::surfaces::sheet_of(pieces, true, &[body])?;
+    // Only faces that shared an edge are sewn together: an extension that reaches another part
+    // of the body leaves the two as they are, each face its own.
+    let out = if shells.len() == 1 {
+        crate::surfaces::sheet_of(shells.into_iter().flatten().collect(), true, &[body])?
+    } else {
+        let mut joined = Vec::new();
+        for pieces in shells {
+            if pieces.len() > 1 {
+                joined.push(crate::surfaces::sewn(pieces)?);
+            } else {
+                joined.extend(pieces);
+            }
+        }
+        crate::surfaces::sheet_of(joined, false, &[body])?
+    };
     if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count()) {
         return Err(KernelError::Invalid(
             "the extended faces part along the sides they lengthen: their extensions don't meet again (extend each face on its own)".into(),
         ));
     }
     Ok((out, grow.into_keys().collect()))
+}
+
+/// The faces of `r` in the groups that shared edges connect, each in face order.
+fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
+    let mut group: Vec<usize> = (0..r.faces.len()).collect();
+    for e in &r.edges {
+        let mut uses = e.uses.iter().map(|u| u.face as usize);
+        let Some(first) = uses.next() else { continue };
+        for other in uses {
+            let (Some(&keep), Some(&gone)) = (group.get(first), group.get(other)) else { continue };
+            for g in group.iter_mut().filter(|g| **g == gone) {
+                *g = keep;
+            }
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (f, g) in group.into_iter().enumerate() {
+        out.entry(g).or_default().push(f);
+    }
+    out.into_values().collect()
 }
 
 /// The boundary edges each face grows past (by face): the `picked` ones (edge, face), and those
@@ -698,6 +736,25 @@ mod tests {
     fn parabola() -> Body {
         let p = vec![Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(5.0, 0.0), b: Vec2::new(10.0, -5.0), w: 1.0 }];
         crate::extrude_sheet(&Plane::XZ, &[p], 0.0, 10.0).unwrap()
+    }
+
+    /// Two faces of one body, in the plane y = 0 with a 3 mm gap between them: each corner
+    /// extended 1.5 lands on the plane x = 0 where the other reaches too. They stay two faces,
+    /// each extended as it would be alone.
+    #[test]
+    fn faces_apart_extend_without_taking_each_other_in() {
+        let line = |a: f64, b: f64| vec![Seg2::Line { a: Vec2::new(a, 0.0), b: Vec2::new(b, 0.0) }];
+        let two = crate::extrude_sheet(&Plane::XY, &[line(1.5, 10.0), line(-10.0, -1.5)], 1.5, 10.0).unwrap();
+        assert!(rel(area(&two), 144.5) < 1e-9);
+        let first = extend_surface(&two, &[Vec3::new(1.5, 0.0, 5.0), Vec3::new(5.0, 0.0, 1.5)], &natural(1.5)).unwrap();
+        assert!(rel(area(&first), 172.25) < 1e-9, "{}", area(&first));
+        assert_eq!(first.face_count(), 2);
+        let both = extend_surface(&first, &[Vec3::new(-1.5, 0.0, 5.0), Vec3::new(-5.0, 0.0, 1.5)], &natural(1.5)).unwrap();
+        assert!(rel(area(&both), 200.0) < 1e-9, "{}", area(&both));
+        assert_eq!((both.face_count(), edges(&both)), (2, 8));
+        // The one edge that reaches the other face leaves two faces as well.
+        let inner = extend_surface(&first, &[Vec3::new(-1.5, 0.0, 5.0)], &natural(1.5)).unwrap();
+        assert_eq!((inner.face_count(), edges(&inner)), (2, 8));
     }
 
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges
