@@ -40,6 +40,7 @@ c_hv	false
 c_midpoint	false
 c_parallel	false
 c_perpendicular	false
+c_pierce	false
 c_polygon	false
 c_smooth	false
 c_symmetry	false

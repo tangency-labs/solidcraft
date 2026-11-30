@@ -895,7 +895,7 @@ crates/kernel/src/blend_variable.rs:extension_fits cross,dot,normalized
 crates/kernel/src/body.rs:Body::classify_point closest_on_triangle,triangles
 crates/kernel/src/body.rs:Body::crossed_faces dot
 crates/kernel/src/body.rs:Body::faces cross,dot,normalized,triangles
-crates/kernel/src/body.rs:Body::fire_ray dot,normalized
+crates/kernel/src/body.rs:Body::fire_rays dot,normalized
 crates/kernel/src/body.rs:Body::projected_on_cylinder cross,dot
 crates/kernel/src/body.rs:Body::retained_bytes triangles
 crates/kernel/src/body.rs:Body::transformed_sources cross,dot

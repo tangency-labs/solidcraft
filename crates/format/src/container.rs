@@ -163,13 +163,12 @@ impl Writer {
         if bytes.len() > (self.limits.part_limit)(name) {
             return Err(invalid("part too large"));
         }
-        if !self.names.insert(name.to_owned()) {
+        if self.names.contains(name) {
             return Ok(());
         }
-        self.expanded = self.expanded.checked_add(bytes.len()).ok_or_else(|| invalid("expanded size overflow"))?;
-        if self.expanded > (self.limits.max_expanded)() || self.names.len() > self.limits.max_entries {
-            return Err(invalid("package too large"));
-        }
+        let expanded = self.expanded_with(bytes.len())?;
+        self.names.insert(name.to_owned());
+        self.expanded = expanded;
         if let Some((include, parts)) = &mut self.tracked
             && include(name)
         {
@@ -193,6 +192,15 @@ impl Writer {
             self.zip.write_all(piece).map_err(invalid)?;
         }
         Ok(())
+    }
+
+    /// Check the budget for a new part without changing the writer on refusal.
+    fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
+        let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;
+        if expanded > (self.limits.max_expanded)() || self.names.len() >= self.limits.max_entries {
+            return Err(invalid("package too large"));
+        }
+        Ok(expanded)
     }
 
     /// Would `entries` more optional parts of `extra` bytes, stored uncompressed, still keep the
@@ -248,19 +256,21 @@ impl Writer {
         compressed: bool,
         reuse: Option<&mut Reader<R>>,
     ) -> Result<Value, FormatError> {
-        self.resolved = self
+        let resolved = self
             .resolved
             .checked_add(bytes.len())
             .filter(|&n| n <= (self.limits.max_expanded)())
             .ok_or_else(|| invalid("resolved payloads too large"))?;
         let digest = sha256(bytes);
         let name = format!("blobs/{}.{extension}", hex(&digest));
-        if let Some(reader) = reuse
-            && self.copy_part(reader, &name, bytes, compressed, digest)?
-        {
-            return Ok(Value::String(name));
+        let copied = match reuse {
+            Some(reader) => self.copy_part(reader, &name, bytes, compressed, digest)?,
+            None => false,
+        };
+        if !copied {
+            self.part_with_digest(&name, bytes, compressed, Some(digest))?;
         }
-        self.part_with_digest(&name, bytes, compressed, Some(digest))?;
+        self.resolved = resolved;
         Ok(Value::String(name))
     }
 
@@ -293,10 +303,7 @@ impl Writer {
             }
         }
         let Ok(file) = reader.zip.by_name(name) else { return Ok(false) };
-        self.expanded = self.expanded.checked_add(bytes.len()).ok_or_else(|| invalid("expanded size overflow"))?;
-        if self.expanded > (self.limits.max_expanded)() || self.names.len() >= self.limits.max_entries {
-            return Err(invalid("package too large"));
-        }
+        self.expanded = self.expanded_with(bytes.len())?;
         if let Some((include, parts)) = &mut self.tracked
             && include(name)
         {

@@ -226,6 +226,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.constraint.midpoint",
     "sketch.constraint.parallel",
     "sketch.constraint.perpendicular",
+    "sketch.constraint.pierce",
     "sketch.constraint.polygon",
     "sketch.constraint.symmetry",
     "sketch.constraint.tangent",
