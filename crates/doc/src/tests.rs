@@ -1726,7 +1726,7 @@ fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
     let step: std::sync::Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
-    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let join = serde_json::json!({"type": "box", "corner": [15.0, 25.0, 5.0], "length": "10", "width": "10", "height": "10", "operation": "join"});
@@ -6190,8 +6190,14 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
     assert_eq!(shared.digest().unwrap().sha256, crate::config::payload_digest(&text));
 
     // Wire format inside `FeatureKind::Import` is identical to raw `ImportRecords` JSON.
-    let kind =
-        FeatureKind::Import { file: "tri.FCStd".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: Some(shared.clone()) };
+    let kind = FeatureKind::Import {
+        file: "tri.FCStd".into(),
+        step: "".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: Some(shared.clone()),
+        body_index: None,
+    };
     let encoded = serde_json::to_value(&kind).unwrap();
     assert_eq!(encoded["records"], serde_json::to_value(&raw).unwrap());
     let decoded: FeatureKind = serde_json::from_value(encoded).unwrap();
@@ -6210,6 +6216,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(SharedRecords::new(nan_raw.clone())),
+            body_index: None,
         },
         None,
     )

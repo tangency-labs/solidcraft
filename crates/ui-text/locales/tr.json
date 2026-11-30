@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Kuruluşunuz tarafından ayarlandı",
   "prefs.anti_aliasing_amd_dx12": "Başlangıç testi çoklu örneklemeyle hiçbir şey çizmediği ve 1× ile geçtiği için kenar yumuşatma 1× kullanıyor. Yukarıdan başka bir ayar seçebilirsiniz; test geçerse uygulamak için yeniden başlatın.",
   "prefs.bodies_folders": "Gövde klasörleri",
   "prefs.bodies_folders_several": "Yalnızca birden çok gövde",
@@ -118,5 +119,12 @@
   "prefs.wheel_trackpad": "Tekerlek ve trackpad",
   "prefs.zoom_stop_at_model": "Yakınlaştırmayı modelde durdur",
   "prefs.zoom_stop_at_model_tip": "3B fare ve cihaz uygulaması görünümün ortasındaki yüzeye doğru yakınlaştırır; sürükleyerek yakınlaştırma, sürüklemenin başladığı noktayı sabit tutar. Kapalı: yakınlaştırma modelin içinden geçebilir. Tekerlek ve iki parmakla sıkıştırma ayrı olarak İmlece doğru yakınlaştır ayarını kullanır",
-  "prefs.zoom_toward_cursor": "Yakınlaştırma, imlece doğru"
+  "prefs.zoom_toward_cursor": "Yakınlaştırma, imlece doğru",
+  "ui.colour_vision": "Renk görme",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Mod",
+  "ui.colour_vision_off": "Kapalı",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

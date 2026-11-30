@@ -877,6 +877,20 @@ fn copied_component_status_names_paste_keys_as_the_platform_names_them() {
     assert_eq!(said, format!("Copied Part:1 ({paste} pastes an instance, {paste_new} a new copy)"));
 }
 
+/// Why a copy, cut or paste can't be done is told in the interface language (#22114).
+#[test]
+fn clipboard_refusals_are_translated() {
+    let mut app = plain_app();
+    app.preferences.language = "es".into();
+    let said = |app: &crate::SolveApp| app.status.as_ref().expect("it says why").0.clone();
+    assert!(!super::copy(&mut app));
+    assert_eq!(said(&app), "Seleccione geometría de boceto, cuerpos u operaciones de la cronología para copiar");
+    assert!(!super::cut(&mut app));
+    assert_eq!(said(&app), "Seleccione componentes, cuerpos, bocetos u operaciones de la cronología para cortar");
+    assert!(!super::paste(&mut app, None));
+    assert_eq!(said(&app), "No hay nada que pegar: copie antes cuerpos u operaciones de la cronología");
+}
+
 /// Whatever was copied last is what pastes: a component copied after a body replaces it, and a
 /// body copied after that replaces the component.
 #[test]
