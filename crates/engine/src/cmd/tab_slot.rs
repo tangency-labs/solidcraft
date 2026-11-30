@@ -4,12 +4,13 @@
 //! [`check`], which every writer of the feature runs.
 
 use serde_json::{Map, Value, json};
+use solidcraft_doc::dogbone::DogboneSide;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{Expr, FeatureKind, ModelState};
+use solidcraft_doc::{Expr, FeatureKind, ModelState, TabSlotRelief};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, expr, expr_problem, vec3};
+use crate::params::{bad, bool_, expr, expr_problem, str_, vec3};
 use crate::schema::tab_slot::{TabSlotParams, TabSlotResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -27,7 +28,7 @@ const MAX_SEED: f64 = 9_007_199_254_740_992.0;
 /// The clearance written when none is given.
 const DEFAULT_CLEARANCE: &str = "0.1 mm";
 
-const HELP: &str = "tab_plates: [plate] (the plates that get tabs; a plate is a body name or {body, near: [x,y,z], key?}, near choosing between several contact planes, key a whole number from 1 that names the plate's tabs or slots and is kept on an edit; plates without one get the next free key); slot_plates: [plate] (the plates that get slots); count?: expr (tabs per stretch, a whole number 1 to 100; default: as many as fit); spacing?: expr (center to center between tabs, instead of count); tab_width?: expr (default 3 x the tab plate's thickness); end_distance?: expr (from a stretch's end to the nearest tab; default the tab width); clearance?: expr (the room at each end of a tab in its slot, along the edge; default 0.1 mm); thickness_clearance?: expr (the room each side of a tab's faces in its slot, across the tab plate's thickness; default the clearance); protrusion?: expr (how far a tab stands out past the slot plate's far face; default 0); seed?: expr (whole number, default 1000; the same seed gives the same tab widths); width_jitter?: expr (vary each tab's width by up to this much either way, default 0 = off; not under a tenth of the tab width, never past the end distances, same layout on both plates); tip_chamfer?: expr (chamfers the two outer corners of each tab's free end so tabs enter the slots easily, default 0 = off; the slot is not chamfered; refused at half the tab width or more, or at the tab's length or more); next_plate_key?: integer (the lowest key a new plate may get; stored by the feature so an edit never reuses a removed plate's key); name?. Every tab plate is tried against every slot plate; a pair that cannot be cut is skipped and named. A pair with a sheet metal plate waits for the sheet metal route, not built yet (sheet_route_not_built). Not for mesh bodies";
+const HELP: &str = "tab_plates: [plate] (the plates that get tabs; a plate is a body name or {body, near: [x,y,z], key?}, near choosing between several contact planes, key a whole number from 1 that names the plate's tabs or slots and is kept on an edit; plates without one get the next free key); slot_plates: [plate] (the plates that get slots); count?: expr (tabs per stretch, a whole number 1 to 100; default: as many as fit); spacing?: expr (center to center between tabs, instead of count); tab_width?: expr (default 3 x the tab plate's thickness); end_distance?: expr (from a stretch's end to the nearest tab; default the tab width); clearance?: expr (the room at each end of a tab in its slot, along the edge; default 0.1 mm); thickness_clearance?: expr (the room each side of a tab's faces in its slot, across the tab plate's thickness; default the clearance); protrusion?: expr (how far a tab stands out past the slot plate's far face; default 0); seed?: expr (whole number, default 1000; the same seed gives the same tab widths); width_jitter?: expr (vary each tab's width by up to this much either way, default 0 = off; not under a tenth of the tab width, never past the end distances, same layout on both plates); tip_chamfer?: expr (chamfers the two outer corners of each tab's free end so tabs enter the slots easily, default 0 = off; the slot is not chamfered; refused at half the tab width or more, or at the tab's length or more); relief?: none|dogbone|tbone (router reliefs at the joint's inside corners, so a router bit's round leaves room for the square tab: dogbone, a round across each corner; tbone, a round into one wall of each corner; default none, a laser joint; needs bit_diameter); bit_diameter?: expr (the router bit's diameter, more than 0; only with a relief; a slot the bit is wider than is left out as bit_too_wide, one whose corner reliefs meet along a wall as reliefs_meet); relief_side?: longer|shorter (tbone only: which wall each relief bites, as Dogbone's side; default longer); relief_tab_roots?: bool (also relieve each tab's two roots on the tab plate; only with a relief; default true); next_plate_key?: integer (the lowest key a new plate may get; stored by the feature so an edit never reuses a removed plate's key); name?. Every tab plate is tried against every slot plate; a pair that cannot be cut is skipped and named. A pair with a sheet metal plate waits for the sheet metal route, not built yet (sheet_route_not_built). Not for mesh bodies";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.tab_slot", "Tab and Slot", crate::checked!("solid.tab_slot", tab_slot))
     .icon("tab_slot")
@@ -36,8 +37,19 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.tab_slot", "Tab 
     .params(HELP)];
 
 /// The expression keys of the feature, in the order the command reads them.
-const EXPR_KEYS: [&str; 10] =
-    ["count", "spacing", "tab_width", "end_distance", "clearance", "thickness_clearance", "protrusion", "seed", "width_jitter", "tip_chamfer"];
+const EXPR_KEYS: [&str; 11] = [
+    "count",
+    "spacing",
+    "tab_width",
+    "end_distance",
+    "clearance",
+    "thickness_clearance",
+    "protrusion",
+    "seed",
+    "width_jitter",
+    "tip_chamfer",
+    "bit_diameter",
+];
 
 /// One plate as the stored pick (`{key?, body, near?}`). A `key` is the stored key Edit Feature
 /// sends back, so the plate keeps its names; a plate without one gets a new key later.
@@ -135,7 +147,32 @@ fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
         }
     }
     o.entry("clearance").or_insert_with(|| DEFAULT_CLEARANCE.into());
+    relief_args(cmd, p, &mut o)?;
     serde_json::from_value(Value::Object(o)).map_err(|e| bad(cmd, format!("invalid tab and slot: {e}")))
+}
+
+/// The router relief keys of `p` into the stored feature `o`: `relief` (none is left out),
+/// `relief_side` and `relief_tab_roots`, each read as the Dogbone command reads its style and side.
+/// Whether they fit together is [`check`]'s.
+fn relief_args(cmd: &str, p: &Value, o: &mut Map<String, Value>) -> Result<()> {
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("relief") {
+        let x = str_(p, "relief").ok_or_else(|| bad(cmd, "`relief` must be none, dogbone or tbone"))?.to_ascii_lowercase();
+        if x != "none" {
+            let r = TabSlotRelief::parse(&x).ok_or_else(|| bad(cmd, format!("unknown relief `{x}` (none, dogbone or tbone)")))?;
+            o.insert("relief".into(), r.id().into());
+        }
+    }
+    if given("relief_side") {
+        let x = str_(p, "relief_side").ok_or_else(|| bad(cmd, "`relief_side` must be longer or shorter"))?.to_ascii_lowercase();
+        let side = DogboneSide::parse(&x).ok_or_else(|| bad(cmd, format!("unknown side `{x}` (longer or shorter)")))?;
+        o.insert("relief_side".into(), side.id().into());
+    }
+    if given("relief_tab_roots") {
+        let roots = bool_(p, "relief_tab_roots").ok_or_else(|| bad(cmd, "`relief_tab_roots` must be true or false"))?;
+        o.insert("relief_tab_roots".into(), roots.into());
+    }
+    Ok(())
 }
 
 /// A length's value now, in mm (a bare number means the design's unit).
@@ -179,6 +216,10 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = kind
     else {
@@ -239,6 +280,18 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
         if cv > 0.0 && cv >= wv / 2.0 {
             return Err(bad(cmd, format!("`tip_chamfer` must be less than half the tab width: {cv} mm against {wv} mm")));
         }
+    }
+    match (relief, bit_diameter) {
+        (None, Some(_)) => return Err(bad(cmd, "`bit_diameter` needs a relief style (`relief`: dogbone or tbone)")),
+        (Some(_), None) => return Err(bad(cmd, "the router bit's diameter (`bit_diameter`) is needed for slot reliefs")),
+        _ => {}
+    }
+    length_in(s, bit_diameter.as_ref(), "bit_diameter", cmd, 0.0, true)?;
+    if relief_side.is_some() && *relief != Some(TabSlotRelief::TBone) {
+        return Err(bad(cmd, "`relief_side` is for the tbone relief"));
+    }
+    if relief_tab_roots.is_some() && relief.is_none() {
+        return Err(bad(cmd, "`relief_tab_roots` needs a relief style (`relief`: dogbone or tbone)"));
     }
     if let Some(e) = seed {
         let (vals, _) = s.doc.param_values();
