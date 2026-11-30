@@ -70,9 +70,9 @@ pub(crate) struct LinkBadge {
 
 impl LinkBadge {
     pub(crate) fn tooltip(&self) -> String {
-        let source = format!("{} {}", solidcraft_ui_text::tr("ui.link_source"), self.file);
+        let source = format!("{} {}", tr!("ui.link_source"), self.file);
         match self.note {
-            Some(note) => format!("{source}\n{}", solidcraft_ui_text::tr(note)),
+            Some(note) => format!("{source}\n{}", solidcraft_ui_text::tr_by_id(note)),
             None => source,
         }
     }
@@ -137,7 +137,9 @@ pub(crate) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     if current && !app.tree.links.again {
         return;
     }
-    let copy = app.session.scratch();
+    let mut copy = app.session.scratch();
+    // A scratch copy has no file: its links are read against this session's.
+    copy.path.clone_from(&app.session.path);
     let badges = &mut app.tree.links;
     badges.again = false;
     if !current {

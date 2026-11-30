@@ -1,16 +1,20 @@
 //! The Bill of Materials panel: `assembly.bom`'s rows (flat or top level, grouped by part
 //! number or by definition, a part's sub-parts in its row or not), with Export CSV… and Export
 //! JSON…. Picking a row edits its part
-//! number, description and revision (`metadata::BOM_KEYS`) through one `component.metadata.set`
-//! per definition. The toolbar's Bill of Materials (`ui.start` of `assembly.bom`) opens it.
+//! number, description and revision (`metadata::BOM_KEYS`), a typed-in material and the finish (with a
+//! list of common finishes) through one `component.metadata.set`
+//! per definition, sending only the fields that were edited. The toolbar's Bill of Materials (`ui.start` of `assembly.bom`) opens it.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use egui::RichText;
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::metadata::{self, BOM_KEYS};
+use solidcraft_engine::doc::metadata::{self, BOM_KEYS, FINISH, MATERIAL};
 
 use crate::SolveApp;
+use crate::ui_kit;
+use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_theme::Tokens;
 
 /// The panel's state; the rows come from the engine.
@@ -26,9 +30,13 @@ pub struct BomPanel {
     pub group_children: bool,
     /// The rows for (design revision, top, by_definition, group_children).
     cache: Option<(u64, [bool; 3], Rc<Value>)>,
-    /// The picked row's index, and its fields as edited (one for each of [`BOM_KEYS`]).
+    /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
+    /// its components holds as far as Apply knows: the row's fields when it was picked, then what
+    /// Apply last wrote to that component (by component id). A row grouped by part number shows the
+    /// first value its definitions give, so a field left as it opened says nothing about the others.
     pub picked: Option<usize>,
     pub fields: Vec<String>,
+    opened: BTreeMap<String, Vec<String>>,
     /// The selected definitions, whose row index can change when the table refreshes.
     target: Option<(Value, Value)>,
     /// The last refusal.
@@ -39,10 +47,19 @@ pub struct BomPanel {
 }
 
 impl BomPanel {
+    /// Pick row `i` (as a click on its item does): what it lists is its target, its fields what it says.
+    fn pick_row(&mut self, i: usize, row: &Value) {
+        self.picked = Some(i);
+        self.target = Some((row["components"].clone(), row["definition"].clone()));
+        self.fields = opened_fields(row);
+        self.opened = row["components"].as_array().into_iter().flatten().map(|c| (c.to_string(), self.fields.clone())).collect();
+    }
+
     fn clear_pick(&mut self) {
         self.picked = None;
         self.target = None;
         self.fields.clear();
+        self.opened.clear();
     }
 
     fn reconcile_pick(&mut self, rows: &[Value]) {
@@ -121,56 +138,58 @@ fn text(row: &Value, k: &str) -> String {
     }
 }
 
-/// The grid's headers and the row key each column shows.
-const HEADERS: [&str; 6] = ["Item", "Part number", "Description", "Rev", "Qty", "Definition"];
-const COLUMN_KEYS: [&str; 6] = ["item", "part_number", "description", "revision", "count", "definition"];
-/// The column that takes the space the others leave, truncating its text.
-const DESCRIPTION: usize = 2;
-const COLUMN_SPACING: f32 = 14.0;
+/// The value columns after the item picker.
+const COLUMN_KEYS: [&str; 7] = ["part_number", "description", "count", "revision", "definition", MATERIAL, FINISH];
 
-/// Each column's width: every column fits its widest cell, Description takes what is left.
-fn column_widths(ui: &egui::Ui, rows: &[Value]) -> [f32; 6] {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let width = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x.ceil();
-    // The item cell is a picker button, padded on both sides.
-    let padding = 2.0 * ui.spacing().button_padding.x;
-    let mut widths = HEADERS.map(width);
-    for row in rows.iter().flat_map(|r| std::iter::once(r).chain(r["children"].as_array().into_iter().flatten())) {
-        for (i, key) in COLUMN_KEYS.iter().enumerate() {
-            let w = width(&text(row, key)) + if i == 0 { padding } else { 0.0 };
-            widths[i] = widths[i].max(w);
-        }
-    }
-    let others: f32 = widths.iter().enumerate().filter(|(i, _)| *i != DESCRIPTION).map(|(_, w)| w).sum();
-    let left = ui.available_width() - others - COLUMN_SPACING * (HEADERS.len() - 1) as f32;
-    widths[DESCRIPTION] = left.max(widths[DESCRIPTION]);
-    widths
+/// The keys a picked row edits, in the order of [`BomPanel::fields`]: [`BOM_KEYS`], then the static
+/// material and the finish.
+fn edit_keys() -> impl Iterator<Item = &'static str> {
+    BOM_KEYS.iter().copied().chain([MATERIAL, FINISH])
 }
 
-/// One grid cell exactly `width` wide; text wider than that truncates.
-fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(egui::vec2(width, crate::ui_kit::row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_width(width);
-        add(ui)
-    })
-    .inner
-}
-
-/// The label of one of [`BOM_KEYS`].
+/// The label of one of [`edit_keys`].
 fn field_label(key: &str) -> &str {
-    metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr(k.label))
+    metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr_by_id(k.label))
 }
 
-/// Apply the picked row's fields to each of its definitions (one undo step each).
+/// The fields a row opens with: its part properties, then its static material (what the row says
+/// only when typed in: a material worked out from the bodies is not offered as text to apply) and
+/// its finish.
+fn opened_fields(row: &Value) -> Vec<String> {
+    let typed = row["static"].as_array().is_some_and(|keys| keys.iter().any(|k| k == MATERIAL));
+    edit_keys().map(|k| if k == MATERIAL && !typed { String::new() } else { text(row, k) }).collect()
+}
+
+/// Apply the picked row's fields to each of its definitions (one undo step each). The design is
+/// the part of a design that places nothing (component 0): its properties are the design's own.
+///
+/// What it sends for a component is only what differs from what that component holds as far as Apply
+/// knows ([`BomPanel::opened`]), so a worked-out material is never turned into typed text and a row
+/// grouped by part number never copies its first definition's description or revision onto the
+/// others (#22868); a component with nothing changed gets no command and no undo step. Each
+/// successful write updates that component's baseline, a refused one leaves it, so a value typed back
+/// to what the row opened with is still written after another was applied.
 fn apply(app: &mut SolveApp, d: &mut BomPanel, row: &Value) {
-    let mut params: Map<String, Value> = BOM_KEYS.iter().zip(&d.fields).map(|(k, v)| (k.to_string(), json!(v))).collect();
     for c in row["components"].as_array().into_iter().flatten() {
-        params.insert("component".into(), c.clone());
-        let r = app.run("component.metadata.set", Value::Object(params.clone()));
+        let known = d.opened.get(&c.to_string());
+        let sent = |at: usize, now: &String| known.and_then(|k| k.get(at)) != Some(now);
+        let params: Map<String, Value> =
+            edit_keys().zip(&d.fields).enumerate().filter(|(at, (_, v))| sent(*at, v)).map(|(_, (k, v))| (k.to_string(), json!(v))).collect();
+        if params.is_empty() {
+            continue;
+        }
+        let r = if c.as_u64() == Some(0) {
+            app.run("document.metadata.set", json!({"values": params}))
+        } else {
+            let mut each = params.clone();
+            each.insert("component".into(), c.clone());
+            app.run("component.metadata.set", Value::Object(each))
+        };
         if let Err(e) = r {
             d.refuse(app.session.revision, e);
             return;
         }
+        d.opened.insert(c.to_string(), d.fields.clone());
     }
     d.error = None;
     d.refused = None;
@@ -221,8 +240,8 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
         .min_scrolled_height(0.0)
         .max_height(max.min(REPORT_MAX_HEIGHT))
         .show(ui, |ui| report(app, ui, d));
-    let (row, table_extra) = scroll.inner;
-    let report_extent = (scroll.content_size.y + table_extra).min(REPORT_MAX_HEIGHT);
+    let row = scroll.inner;
+    let report_extent = scroll.content_size.y.min(REPORT_MAX_HEIGHT);
 
     let mut editor_extent = 0.0;
     if row.is_some() || d.error.is_some() {
@@ -262,7 +281,7 @@ fn actions(ui: &mut egui::Ui, selected: bool) -> Option<Action> {
             }
         }
         for (label, ext) in [("Export CSV…", "csv"), ("Export JSON…", "json")] {
-            let response = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(label), crate::ui_kit::Button::Normal);
+            let response = ui.push_id(ext, |ui| crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(label), crate::ui_kit::Button::Normal)).inner;
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
             if response.clicked() {
                 action = Some(Action::Export(ext));
@@ -275,22 +294,34 @@ fn actions(ui: &mut egui::Ui, selected: bool) -> Option<Action> {
 
 fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
     let was = (d.top, d.by_definition, d.group_children);
-    let available = ui.available_width();
+    let available = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     ui.horizontal_wrapped(|ui| {
-        for (option, labels) in [(&mut d.top, ["Parts only", "Top level"]), (&mut d.by_definition, ["By part number", "By definition"])] {
-            let width = labels.iter().map(|label| crate::ui_kit::ContentWidth::button(ui, label)).fold(0.0, f32::max) * 2.0;
+        let mut used = 0.0;
+        for (key, option, labels) in
+            [("bom:levels", &mut d.top, ["Parts only", "Top level"]), ("bom:group-by", &mut d.by_definition, ["By part number", "By definition"])]
+        {
+            let width = labels.iter().map(|label| ui_kit::ContentWidth::button(ui, label)).fold(0.0, f32::max) * 2.0;
             let width = width.min(available);
+            if used > 0.0 && used + width + ui.spacing().item_spacing.x * 3.0 > available {
+                ui.end_row();
+                used = 0.0;
+            }
+            used += width + ui.spacing().item_spacing.x * 3.0;
             let mut selected = usize::from(*option);
-            ui.allocate_ui(egui::vec2(width, crate::ui_kit::row_height()), |ui| {
-                crate::ui_kit::segmented(ui, &mut selected, &labels, Default::default());
-            });
+            let response = ui
+                .push_id(key, |ui| {
+                    ui.allocate_ui(egui::vec2(width, ui_kit::row_height()), |ui| ui_kit::segmented(ui, &mut selected, &labels, Default::default()))
+                })
+                .inner
+                .response;
+            solidcraft_ui_registry::publish_target(key, response.rect);
             *option = selected == 1;
             ui.separator();
         }
     });
-    ui.scope(|ui| {
+    ui.push_id("bom-group-children", |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        let response = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("bom.group_children"), &mut d.group_children);
+        let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     });
     if was != (d.top, d.by_definition, d.group_children) {
@@ -298,70 +329,116 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
     }
 }
 
-fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> (Option<Value>, f32) {
+fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Value> {
     options(ui, d);
     let bom = d.rows(app);
     let rows = bom["rows"].as_array().map_or(&[][..], Vec::as_slice);
     d.reconcile_pick(rows);
     ui.separator();
-    let widths = column_widths(ui, rows);
-    let t = Tokens::get();
-    let summary = crate::ui_kit::row_height() + ui.spacing().item_spacing.y;
-    let scroll =
-        egui::ScrollArea::both().id_salt("table").min_scrolled_height(0.0).max_height((ui.available_height() - summary).max(0.0)).show(ui, |ui| {
-            table(ui, d, rows, widths);
-            ui.add_space(t.space_8);
-        });
-    let table_extra = (scroll.content_size.y.min(REPORT_MAX_HEIGHT) - scroll.inner_rect.height()).max(0.0);
-    ui.label(RichText::new(format!("{} rows, {} placed", rows.len(), text(&bom, "total_occurrences"))).small().color(t.text_dim));
-    (d.picked.and_then(|i| rows.get(i)).cloned(), table_extra)
+    table(ui, d, rows);
+    let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
+    ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
+    d.picked.and_then(|i| rows.get(i)).cloned()
 }
 
-fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value], widths: [f32; 6]) {
+fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     let t = Tokens::get();
-    // The item cell (a picker for a row, dim text for a sub-part) is drawn by the caller.
-    let rest = |ui: &mut egui::Ui, row: &Value| {
-        for (i, key) in COLUMN_KEYS.iter().enumerate().skip(1) {
-            let dim = *key == "definition";
-            cell(ui, widths[i], |ui| ui.label(if dim { RichText::new(text(row, key)).color(t.text_dim) } else { RichText::new(text(row, key)) }));
+    let available = ui.available_width();
+    let (mut item_width, mut part_width, mut qty_width) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (row, picker) in
+        rows.iter().flat_map(|row| std::iter::once((row, true)).chain(row["children"].as_array().into_iter().flatten().map(|child| (child, false))))
+    {
+        item_width =
+            item_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "item")) + if picker { ui.spacing().button_padding.x * 2.0 } else { 0.0 });
+        part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
+        qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
+    }
+    let columns = vec![
+        ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)),
+        ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)),
+        ui_kit::Column::new("Description", 1.0).flex().min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4),
+        ui_kit::Column::new(tr!("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)),
+        ui_kit::Column::new(tr!("bom.column.revision"), 0.0),
+        ui_kit::Column::new(tr!("bom.column.definition"), 0.0),
+        ui_kit::Column::new("Material", 0.0),
+        ui_kit::Column::new("Finish", 0.0),
+    ];
+    let keys = COLUMN_KEYS.to_vec();
+    // Every column stays reachable: a narrow panel scrolls the table sideways.
+    // Inline labels retain native text selection and copying; only parent items pick a part.
+    let rest = |cells: &mut ui_kit::TableRow<'_>, row: &Value| {
+        for key in &keys {
+            cells.cell(|ui| {
+                let mut value = text(row, key);
+                if *key == "description" && value.is_empty() && !keys.contains(&"definition") {
+                    value = text(row, "definition");
+                }
+                let layout =
+                    if *key == "count" { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                ui.with_layout(layout, |ui| ui_kit::text(ui, &value, if *key == "count" { ui_kit::Text::MonoInline } else { ui_kit::Text::Inline }));
+            });
         }
-        ui.end_row();
     };
-    // No minimum column width: padding a narrow column would push the grid wider.
-    egui::Grid::new("sc_bom_grid").num_columns(6).striped(true).min_col_width(0.0).spacing([COLUMN_SPACING, 4.0]).show(ui, |ui| {
-        for (h, w) in HEADERS.iter().zip(widths) {
-            cell(ui, w, |ui| ui.label(RichText::new(*h).strong().color(t.text_dim)));
-        }
-        ui.end_row();
-        for (i, row) in rows.iter().enumerate() {
-            let picked = d.picked == Some(i);
-            let response = cell(ui, widths[0], |ui| crate::ui_kit::list_picker(ui, &i.to_string(), &text(row, "item"), picked));
-            if picked || response.has_focus() {
-                crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-            }
-            if response.clicked() {
-                if picked {
-                    d.clear_pick();
-                } else {
-                    d.picked = Some(i);
-                    d.target = Some((row["components"].clone(), row["definition"].clone()));
-                    d.fields = BOM_KEYS.iter().map(|k| text(row, k)).collect();
+    ui.scope(|ui| {
+        ui.set_max_width(available.min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
+        ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (i, row) in rows.iter().enumerate() {
+                let picked = d.picked == Some(i);
+                table.row(ui, &i.to_string(), picked, |cells| {
+                    cells.cell(|ui| {
+                        let item = text(row, "item");
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let response = ui
+                            .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui_kit::button(
+                                    ui,
+                                    RichText::new(&item).font(egui::FontId::monospace(t.font_body)),
+                                    if picked { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
+                                )
+                            })
+                            .inner
+                            .backing_on_hover_text(&item);
+                        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, &item));
+                        solidcraft_ui_registry::publish_target(&format!("dialog:list:{i}"), response.rect);
+                        if picked || response.has_focus() {
+                            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                        }
+                        if response.clicked() {
+                            if picked {
+                                d.clear_pick();
+                            } else {
+                                d.pick_row(i, row);
+                            }
+                        }
+                    });
+                    rest(cells, row);
+                });
+                for (child, c) in row["children"].as_array().into_iter().flatten().enumerate() {
+                    table.row(ui, &format!("{i}:child:{child}"), false, |cells| {
+                        cells.cell(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui_kit::text(ui, &text(c, "item"), ui_kit::Text::MonoInline)
+                            });
+                        });
+                        rest(cells, c);
+                    });
                 }
             }
-            rest(ui, row);
-            for c in row["children"].as_array().into_iter().flatten() {
-                cell(ui, widths[0], |ui| ui.label(RichText::new(text(c, "item")).color(t.text_dim)));
-                rest(ui, c);
-            }
-        }
+        });
     });
 }
 
 fn details(ui: &mut egui::Ui, d: &mut BomPanel, selected: bool) {
     if selected {
-        for (key, field) in BOM_KEYS.iter().zip(d.fields.iter_mut()) {
+        for (key, field) in edit_keys().zip(d.fields.iter_mut()) {
             let label = field_label(key);
             let name = ui.label(label);
+            if key == FINISH {
+                // The pick list sits beside the text, which keeps what is typed as it is.
+                crate::finish_field::editor(ui, "bom_panel", field);
+                continue;
+            }
             let response = crate::ui_kit::cell_editor(ui, ui.make_persistent_id(key), field, label, false).labelled_by(name.id);
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         }
@@ -376,6 +453,7 @@ mod tests {
     use serde_json::json;
 
     use crate::scenario::Harness;
+    use crate::ui_kit::test_support;
 
     fn open_report(h: &mut Harness) {
         h.call("ui.resize", json!({"width":1600,"height":1000}));
@@ -483,13 +561,13 @@ mod tests {
         h.app.run("component.metadata.set", json!({"component": "Plate", "part_number": "PL-100", "revision": "A"})).unwrap();
         open_report(&mut h);
         h.frames(2);
-        // The grid's own column says "Rev"; "Revision" is the edit field's label, from the table.
+        // The report column says "Rev"; "Revision" is the edit field's label.
         assert!(h.widget("Revision").is_none());
         h.step(&json!({"widget": "1"})).unwrap();
         h.frames(2);
         assert!(h.widget("Revision").is_some());
         let d = h.app.bom.as_mut().unwrap();
-        assert_eq!(d.fields, ["PL-100", "", "A"], "the row's fields, in the bill of materials' order");
+        assert_eq!(d.fields, ["PL-100", "", "A", "", ""], "the row's fields, in the bill of materials' order, then material and finish");
         d.fields[1] = "Plate, 3 mm".into();
         d.fields[2] = "B".into();
         h.frames(2);
@@ -498,54 +576,305 @@ mod tests {
         assert_eq!((&m["part_number"], &m["description"], &m["revision"]), (&json!("PL-100"), &json!("Plate, 3 mm"), &json!("B")), "{m}");
     }
 
-    /// `column_widths` for `rows` in a grid `width` wide, and the measured width of each text.
-    fn widths_in(width: f32, rows: &[serde_json::Value], texts: &[&str]) -> ([f32; 6], Vec<f32>) {
-        let ctx = egui::Context::default();
-        let mut out = ([0.0; 6], Vec::new());
-        // The first frame loads the fonts.
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.allocate_ui(egui::vec2(width, 100.0), |ui| {
-                ui.set_max_width(width);
-                let font = egui::TextStyle::Body.resolve(ui.style());
-                let measure = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
-                out = (super::column_widths(ui, rows), texts.iter().map(|s| measure(s)).collect());
-            });
-        })
-        .textures_delta
-        .clear();
-        out
-    }
-
+    /// A picked row edits its static material and its finish beside the bill of materials' keys: a
+    /// material the row only works out from its bodies is not offered as typed text, so Apply never
+    /// turns it into a static one.
     #[test]
-    fn columns_fit_their_contents_and_the_description_takes_the_rest() {
-        let short =
-            [json!({"item": 1, "part_number": "ISO 4762 M5x16", "description": "Bolt", "revision": "A", "count": 12, "definition": "SHCS M5x16"})];
-        let (w, text) = widths_in(800.0, &short, &["ISO 4762 M5x16", "SHCS M5x16"]);
-        assert!(w[1] >= text[0] && w[5] >= text[1], "part number and definition are not cut: {w:?} {text:?}");
-        let used = w.iter().sum::<f32>() + super::COLUMN_SPACING * 5.0;
-        assert!((used - 800.0).abs() < 0.5, "the description fills the grid: {w:?} uses {used}");
-
-        let long = [json!({"item": 1, "part_number": "P", "description": "Socket head cap screw ".repeat(20), "count": 1})];
-        let (w, _) = widths_in(800.0, &long, &[]);
-        assert!(w[2] > 800.0, "a long description can be reached by horizontal scrolling: {w:?}");
-
-        let (w, header) = widths_in(10.0, &short, &["Description"]);
-        assert!(w.iter().all(|x| x.is_finite() && *x >= 0.0), "{w:?}");
-        assert!(w[2] >= header[0], "the description keeps its header in a narrow grid: {w:?}");
-    }
-
-    #[test]
-    fn the_description_column_takes_the_available_panel_width() {
+    fn a_picked_row_edits_its_material_and_finish() {
         let mut h = Harness::new();
         h.app.run("component.create", json!({"name": "Plate"})).unwrap();
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
         h.app.run("component.activate", json!({"component": 0})).unwrap();
-        h.app.run("component.metadata.set", json!({"component": "Plate", "part_number": "PL-100", "description": "Plate"})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]})).unwrap();
         open_report(&mut h);
         h.frames(2);
-        let (Some(desc), Some(rev)) = (h.widget("Description"), h.widget("Rev")) else { panic!("the grid's headers are drawn") };
-        assert!(rev[0] > desc[0], "Revision follows the Description column: {desc:?}, {rev:?}");
+        h.step(&json!({"widget": "1"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Finish").is_some() && h.widget("Material").is_some(), "both are edit fields");
+        let d = h.app.bom.as_mut().unwrap();
+        assert_eq!(d.fields, ["", "", "", "", ""], "the worked-out material is not a typed one");
+        d.fields[3] = "304, 2 mm".into();
+        d.fields[4] = "Powder coat, RAL 9005, matt".into();
+        h.frames(2);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        let m = h.app.session.execute("component.metadata", &json!({"component": "Plate"})).unwrap();
+        assert_eq!((&m["material"], &m["finish"]), (&json!("304, 2 mm"), &json!("Powder coat, RAL 9005, matt")), "{m}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+        h.frames(2);
+        assert!(h.widget("Powder coat, RAL 9005, matt").is_some(), "the list follows the change");
+    }
+
+    /// A design of one part is its own row, and the design holds what a part would: Apply on it sets
+    /// the design's properties, not a component's.
+    #[test]
+    fn the_row_of_a_single_part_design_edits_the_design() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        open_report(&mut h);
+        h.frames(2);
+        // The Qty cell reads "1" too, so the row is picked as a click on its item would: no widget name tells them apart.
+        let row = h.app.session.execute("assembly.bom", &json!({})).unwrap()["rows"][0].clone();
+        assert_eq!(row["components"], json!([0]), "the design is the part: {row}");
+        let d = h.app.bom.as_mut().unwrap();
+        d.pick_row(0, &row);
+        d.fields[0] = "SP-1".into();
+        d.fields[3] = "CRS, 16 ga".into();
+        d.fields[4] = "Zinc plate, clear".into();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        assert_eq!(h.app.bom.as_ref().unwrap().error, None);
+        let m = &h.app.session.doc.metadata;
+        assert_eq!((m.part_number(), m.text("material"), m.text("finish")), (Some("SP-1"), Some("CRS, 16 ga"), Some("Zinc plate, clear")));
+    }
+
+    /// What Apply sent is what the design holds, so the next Apply compares with that, not with what the
+    /// row had when it was picked: material B applied to a row that opened with A, then A typed back,
+    /// puts A back. A refused Apply changes nothing the next one compares with.
+    #[test]
+    fn apply_compares_with_what_it_last_wrote_not_with_what_the_row_opened_with() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        h.app.run("document.metadata.set", json!({"values": {"material": "A", "finish": "Mill finish"}})).unwrap();
+        open_report(&mut h);
+        h.frames(2);
+        let row = h.app.session.execute("assembly.bom", &json!({})).unwrap()["rows"][0].clone();
+        h.app.bom.as_mut().unwrap().pick_row(0, &row);
+        let material = |h: &Harness| h.app.session.doc.metadata.text("material").map(str::to_string);
+        let set = |h: &mut Harness, text: &str| {
+            h.app.bom.as_mut().unwrap().fields[3] = text.into();
+            h.frames(2);
+            h.step(&json!({"widget": "Apply"})).unwrap();
+        };
+        assert_eq!(h.app.bom.as_ref().unwrap().fields[3], "A");
+        set(&mut h, "B");
+        assert_eq!((material(&h), h.app.bom.as_ref().unwrap().error.clone()), (Some("B".into()), None));
+        set(&mut h, "A");
+        assert_eq!((material(&h), h.app.bom.as_ref().unwrap().error.clone()), (Some("A".into()), None), "A is written back");
+        // A refused write leaves the design, and what the next Apply compares with, as they were.
+        set(&mut h, &"x".repeat(5000));
+        assert!(h.app.bom.as_ref().unwrap().error.is_some());
+        assert_eq!(material(&h), Some("A".into()));
+        set(&mut h, "B");
+        assert_eq!((material(&h), h.app.bom.as_ref().unwrap().error.clone()), (Some("B".into()), None));
+        set(&mut h, "A");
+        assert_eq!(material(&h), Some("A".into()));
+    }
+
+    /// A row grouped by part number covers several definitions and shows the first description and
+    /// revision they give. Apply writes only what was edited (#22868): untouched, it changes nothing,
+    /// and a finish typed in reaches every definition while each keeps its own description and revision.
+    #[test]
+    fn apply_on_a_grouped_row_writes_only_the_edited_fields() {
+        let mut h = Harness::new();
+        for (name, rev) in [("Bracket A", "A"), ("Bracket B", "B")] {
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5})).unwrap();
+            let description = format!("{name} description");
+            h.app
+                .run("component.metadata.set", json!({"component": name, "part_number": "BR-100", "description": description, "revision": rev}))
+                .unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+        }
+        open_report(&mut h);
+        h.frames(2);
+        assert!(h.widget("1 rows, 2 placed").is_some(), "one row for both brackets");
+        h.step(&json!({"click": {"handle": "dialog:list:0"}})).unwrap();
+        assert_eq!(h.app.bom.as_ref().unwrap().fields, ["BR-100", "Bracket A description", "A", "", ""], "the first definition's");
+        let meta = |h: &mut Harness, name: &str| {
+            let m = h.app.session.execute("component.metadata", &json!({"component": name})).unwrap();
+            [&m["part_number"], &m["description"], &m["revision"], &m["finish"]].map(|v| v.as_str().unwrap_or_default().to_string())
+        };
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        assert_eq!(h.app.bom.as_ref().unwrap().error, None);
+        assert_eq!(meta(&mut h, "Bracket B"), ["BR-100", "Bracket B description", "B", ""], "nothing edited, nothing written");
+        assert_eq!(meta(&mut h, "Bracket A"), ["BR-100", "Bracket A description", "A", ""]);
+        assert_eq!(h.app.session.undo.len(), undo, "no undo step for an Apply that changes nothing");
+        h.app.bom.as_mut().unwrap().fields[4] = "Zinc plated".into();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        assert_eq!(h.app.bom.as_ref().unwrap().error, None);
+        assert_eq!(meta(&mut h, "Bracket A"), ["BR-100", "Bracket A description", "A", "Zinc plated"]);
+        assert_eq!(meta(&mut h, "Bracket B"), ["BR-100", "Bracket B description", "B", "Zinc plated"], "only the finish reaches Bracket B");
+        assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step per definition");
+    }
+
+    #[test]
+    fn the_table_keeps_every_column_and_scrolls_sideways_in_narrow_panels() {
+        let h = Harness::new();
+        let ctx = h.ctx.clone();
+        let rows = [
+            json!({"item": 1234, "part_number": "PL-100", "description": "Socket head cap screw ".repeat(20), "count": 12}),
+            json!({"item": 4321, "part_number": "HG-200", "description": "Bolt", "count": 34}),
+        ];
+        for width in [720.0, 420.0, 280.0, 250.0, 240.0] {
+            let mut painted = Vec::new();
+            for _ in 0..2 {
+                solidcraft_ui_registry::clear_handles();
+                painted = test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    super::table(ui, &mut super::BomPanel::default(), &rows);
+                })
+                .shapes;
+            }
+            let viewport = solidcraft_ui_registry::rect_of("dialog:table:bom:viewport").unwrap();
+            let content = solidcraft_ui_registry::count_of("dialog:table:bom:content_width").unwrap() as f32;
+            assert!(viewport.width() <= width, "the card stays inside the panel: {viewport:?}");
+            assert!(content + 1.0 >= viewport.width(), "the table is never narrower than its card: {width}, {content}, {viewport:?}");
+            for column in ["Rev", "Definition"] {
+                assert!(solidcraft_ui_registry::rect_of(&format!("dialog:column:bom:{column}")).is_some(), "{column} stays reachable at {width}");
+            }
+            let item = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Item").unwrap();
+            let picker = solidcraft_ui_registry::rect_of("dialog:list:0").unwrap();
+            assert!(item.contains_rect(picker), "the item picker fits its cell");
+            assert!((item.right() - picker.right()).abs() < 1.0, "item numbers align to the right");
+            let qty = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Qty").unwrap();
+            let value = solidcraft_ui_registry::rect_of("dialog:inline:12").unwrap();
+            assert!((qty.right() - value.right()).abs() < 1.0, "quantity is right aligned: {qty:?}, {value:?}");
+            let other = solidcraft_ui_registry::rect_of("dialog:inline:34").unwrap();
+            assert!((value.right() - other.right()).abs() < 1.0 && (value.width() - other.width()).abs() < 1.0, "quantities use tabular alignment");
+            let mut numbers = 0;
+            let mut truncated_description = false;
+            for shape in &painted {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.text() == "Description" && width >= 420.0 {
+                        assert!(!text.galley.elided, "the Description header keeps its full label");
+                    }
+                    if text.galley.text().starts_with("Socket head cap screw") {
+                        assert!(text.galley.elided, "long descriptions use an ellipsis, not viewport clipping");
+                        truncated_description = true;
+                    }
+                    if matches!(text.galley.text(), "1234" | "4321" | "12" | "34") {
+                        assert!(text.galley.job.sections.iter().all(|s| s.format.font_id.family == egui::FontFamily::Monospace));
+                        numbers += 1;
+                    }
+                }
+            }
+            assert!(numbers >= 2, "the item numbers are painted at {width}, and quantities when not scrolled out");
+            assert!(truncated_description, "the description is painted at {width}");
+        }
+    }
+
+    #[test]
+    fn several_rows_and_option_controls_have_no_widget_id_clashes() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.ctx.options_mut(|options| options.warn_on_id_clash = true);
+        h.app.run("component.create", json!({"name":"Plate"})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app
+            .run(
+                "component.metadata.set",
+                json!({"component":"Plate","part_number":"PL-100","description":"Plate, 3 mm","material":"304, 2 mm","finish":"Brushed"}),
+            )
+            .unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        for x in [50, 100] {
+            h.app.run("occurrence.copy", json!({"component":"Plate","translate":[x,0,0]})).unwrap();
+        }
+        h.app.run("component.create", json!({"name":"Hinge"})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":8,"height":4})).unwrap();
+        h.app.run("component.metadata.set", json!({"component":"Hinge","part_number":"HG-200"})).unwrap();
+        h.app.run("component.create", json!({"name":"Pin"})).unwrap();
+        h.app.run("solid.box", json!({"length":2,"width":2,"height":8})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.step(&json!({"start":"assembly.bom"})).unwrap();
+        h.app.bom.as_mut().unwrap().group_children = true;
+        for width in [280, 420, 560, 720, 900] {
+            if width == 900 {
+                h.call("ui.resize", json!({"width":1600,"height":720}));
+                h.frames(2);
+            }
+            h.app
+                .run_panel_command(
+                    "panel.resize",
+                    &json!({
+                        "target":{"type":"instance","id":"bom"},"size":{"width":width,"height":500},"thickness_only":true
+                    }),
+                )
+                .unwrap();
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"dialog:list:0"}})).unwrap();
+            h.frames(2);
+            let warnings: Vec<_> = h
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains("use of ") && text.galley.text().contains(" ID ") => {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(warnings.is_empty(), "panel width {width}: {warnings:?}");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let ids: Vec<_> = ["Parts only", "By part number"]
+                .iter()
+                .map(|value| {
+                    tree.nodes.iter().find(|(_, node)| node.label() == Some(*value) || node.value() == Some(*value)).map(|(id, _)| *id).unwrap()
+                })
+                .collect();
+            assert_ne!(ids[0], ids[1], "the two option controls have different native IDs");
+            let cached = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2;
+            assert_eq!(cached["rows"].as_array().unwrap().len(), 2);
+            assert_eq!(cached["total_occurrences"], 5);
+            let viewport = solidcraft_ui_registry::rect_of("dialog:table:bom:viewport").unwrap();
+            let section = h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|section| section.instance.0 == "bom").unwrap();
+            assert!((section.outer.size.width - width as f32).abs() <= 1.0, "the test exercises the requested whole-panel width {width}");
+            let panel = crate::panel_runtime::egui_rect(section.outer).expand(1.0);
+            assert!(panel.contains_rect(viewport), "the table stays inside the whole panel at {width}: {viewport:?} {panel:?}");
+            for key in ["bom:levels", "bom:group-by", "dialog:note:bom-summary"] {
+                let rect = solidcraft_ui_registry::rect_of(key).unwrap();
+                assert!(panel.contains_rect(rect), "{key} stays inside the whole panel at {width}: {rect:?}, {panel:?}");
+            }
+            for label in ["Sub-parts in their part's row", "Export CSV…", "Export JSON…"] {
+                let [x, y] = h.widget(label).unwrap();
+                assert!(panel.contains(egui::pos2(x as f32, y as f32)), "{label} stays inside the whole panel at {width}");
+            }
+            let quantity = solidcraft_ui_registry::rect_of("dialog:column:bom:Qty").unwrap();
+            assert!(viewport.expand(1.0).contains_rect(quantity), "quantity is visible at panel width {width}");
+            let part = solidcraft_ui_registry::rect_of("dialog:column:bom:Part number").unwrap();
+            assert!(viewport.expand(1.0).contains_rect(part), "part numbers are visible at panel width {width}");
+            if width == 900 {
+                let rows = cached["rows"].as_array().unwrap();
+                let index = rows.iter().position(|row| row["part_number"] == "PL-100").unwrap();
+                for (column, value) in [("Material", "304, 2 mm"), ("Finish", "Brushed")] {
+                    let cell = solidcraft_ui_registry::rect_of(&format!("dialog:table:bom:{index}:cell:{column}")).unwrap();
+                    let caption = solidcraft_ui_registry::rect_of(&format!("dialog:inline:{value}")).unwrap();
+                    // The report scrolls vertically beside the editor; column fit concerns X.
+                    let visible = viewport.expand(1.0);
+                    assert!(
+                        cell.left() >= visible.left() && cell.right() <= visible.right(),
+                        "the wide table retains main's {column} column horizontally: viewport={viewport:?}, cell={cell:?}"
+                    );
+                    assert!(cell.contains_rect(caption), "{column} contains its whole caption: cell={cell:?}, caption={caption:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn report_text_can_be_selected_and_copied_without_editing_a_part() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let description = "Plate, 3 mm";
+        h.app.run("component.metadata.set", json!({"component": "Plate", "description": description})).unwrap();
+        open_report(&mut h);
+        let undo = h.app.session.undo.len();
+        for value in [description, "1"] {
+            let rect = solidcraft_ui_registry::rect_of(&format!("dialog:inline:{value}")).unwrap();
+            h.frame_with(test_support::pointer(rect.left_center(), true));
+            h.frame_with(vec![egui::Event::PointerMoved(rect.right_center())]);
+            h.frame_with(test_support::pointer(rect.right_center(), false));
+            h.frame_with(vec![egui::Event::Copy]);
+            assert!(h.output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == value)), "copy {value}");
+        }
+        assert_eq!(h.app.bom.as_ref().unwrap().picked, None);
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]

@@ -5,15 +5,29 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{HostError, Result, RuntimeManifest, invalid, plain, valid_id};
+use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plain, valid_command_name, valid_id};
 
-pub const UI_VERSION: u32 = 1;
+#[path = "ui_controls.rs"]
+mod controls;
+pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
+
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
+pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
+/// Layout files have budgets independent of plugin.json.
+pub const MAX_LAYOUT_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_LAYOUT_FILES_BYTES: usize = 1024 * 1024;
+
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_CHART_SERIES: usize = 8;
 pub const MAX_CHART_POINTS: usize = 20_000;
+/// The longest a workspace's enter or exit hook may run.
+pub const WORKSPACE_HOOK_DEADLINE_MS: u64 = 1_000;
+pub const MAX_WORKSPACES: usize = 2;
+pub const MAX_WORKSPACE_RIBBON_TABS: usize = 6;
+pub const MAX_WORKSPACE_RIBBON_ENTRIES: usize = 60;
 pub const MAX_TABLE_ROW_INDENT: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -66,6 +80,8 @@ pub enum Widget {
     Text(String),
     Progress(String),
     EmptyState(String),
+    /// A tree of the app's own UI kit controls (UI version 2).
+    Controls(ControlsSpec),
     Unknown,
 }
 impl<'de> Deserialize<'de> for Widget {
@@ -91,6 +107,7 @@ impl<'de> Deserialize<'de> for Widget {
             "text" => serde_json::from_value(payload).map(Self::Text),
             "progress" => serde_json::from_value(payload).map(Self::Progress),
             "empty-state" => serde_json::from_value(payload).map(Self::EmptyState),
+            "controls" => serde_json::from_value(payload).map(Self::Controls),
             _ => Ok(Self::Unknown),
         };
         result.map_err(serde::de::Error::custom)
@@ -237,7 +254,7 @@ pub struct RibbonTab {
     pub name: String,
     pub groups: Vec<RibbonGroup>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DesignKind {
     Part,
@@ -252,10 +269,15 @@ pub struct WorkspaceSpec {
     pub name: String,
     pub icon: String,
     pub applies_to: Vec<DesignKind>,
+    #[serde(default)]
     pub ribbon: Vec<RibbonTab>,
+    #[serde(default)]
     pub panels: Vec<(DockZone, Vec<String>)>,
+    #[serde(default)]
     pub builtin_panels: Vec<String>,
+    #[serde(default)]
     pub on_enter: Option<String>,
+    #[serde(default)]
     pub on_exit: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -355,14 +377,67 @@ fn check_path(path: &str) -> Result<()> {
     }
     Ok(())
 }
+fn command_entry(runtime: &RuntimeManifest, name: &str) -> bool {
+    runtime.entries.iter().any(|entry| entry.kind == EntryKind::Command && entry.name == name)
+}
+
+fn validate_ribbon(workspace: &WorkspaceSpec, runtime: &RuntimeManifest) -> Result<()> {
+    let mut count = 0usize;
+    if workspace.ribbon.len() > MAX_WORKSPACE_RIBBON_TABS {
+        return Err(limit("ui.workspace.ribbon: at most 6 tabs and 60 entries"));
+    }
+    let mut tabs = BTreeSet::new();
+    for tab in &workspace.ribbon {
+        if !plain(&tab.name, 80) || !tabs.insert(&tab.name) || tab.groups.len() > MAX_WORKSPACE_RIBBON_ENTRIES {
+            return Err(invalid("runtime.ui.workspaces.ribbon", "distinct printable tab names and at most 60 groups per tab"));
+        }
+        let mut groups = BTreeSet::new();
+        for group in &tab.groups {
+            if !plain(&group.name, 80) || !groups.insert(&group.name) {
+                return Err(invalid("runtime.ui.workspaces.ribbon", "distinct printable group names are required"));
+            }
+            count = count.saturating_add(group.entries.len());
+            if count > MAX_WORKSPACE_RIBBON_ENTRIES {
+                return Err(limit("ui.workspace.ribbon: at most 6 tabs and 60 entries"));
+            }
+            if group.entries.iter().any(|entry| !command_entry(runtime, entry)) {
+                return Err(invalid("runtime.ui.workspaces.ribbon", "each ribbon entry must name a declared command entry"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Result<()> {
+    let mut zones = BTreeSet::new();
+    let mut placed = BTreeSet::new();
+    if workspace.panels.len() > 3 {
+        return Err(invalid("runtime.ui.workspaces.panels", "at most one placement per dock zone"));
+    }
+    for (zone, ids) in &workspace.panels {
+        if !zones.insert(zone) || ids.len() > MAX_PANELS {
+            return Err(invalid("runtime.ui.workspaces.panels", "distinct dock zones and at most 8 panels per zone"));
+        }
+        for id in ids {
+            if !placed.insert(id) || !panels.iter().any(|panel| panel.id == *id && panel.zones.contains(zone)) {
+                return Err(invalid("runtime.ui.workspaces.panels", "each panel appears once in one of its declared dock zones"));
+            }
+        }
+    }
+    let mut builtin = BTreeSet::new();
+    if workspace.builtin_panels.len() > 32 || workspace.builtin_panels.iter().any(|id| !valid_id(id) || !builtin.insert(id)) {
+        return Err(invalid("runtime.ui.workspaces.builtin_panels", "at most 32 distinct host panel ids"));
+    }
+    Ok(())
+}
+
 impl Declarations {
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
         check_bytes(self, "ui.declarations: at most 1 MiB")?;
         if self.panels.len() > MAX_PANELS {
             return Err(limit("ui.panels: at most 8 panels"));
         }
-        // Workspaces belong to phase 3 and remain inert in this host.
-        if self.workspaces.len() > 2 {
+        if self.workspaces.len() > MAX_WORKSPACES {
             return Err(limit("ui.workspaces: at most 2 workspaces"));
         }
         let mut ids = BTreeSet::new();
@@ -374,12 +449,31 @@ impl Declarations {
                 return Err(invalid("runtime.ui.panels.zones", "distinct dock zones required"));
             }
             panel.layout.validate(runtime)?;
+            let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
+            if controls > 0 && self.ui_version < CONTROLS_SINCE {
+                return Err(invalid("runtime.ui.ui_version", "a controls widget needs ui_version 2"));
+            }
+            // Node ids, handles and events are per panel, so a panel has one tree.
+            if controls > 1 {
+                return Err(invalid("runtime.ui.controls", "at most one controls widget per panel"));
+            }
         }
+        ids.clear();
         for workspace in &self.workspaces {
-            if workspace.ribbon.len() > 6
-                || workspace.ribbon.iter().flat_map(|t| &t.groups).fold(0usize, |total, g| total.saturating_add(g.entries.len())) > 60
-            {
-                return Err(limit("ui.workspace.ribbon: at most 6 tabs and 60 entries"));
+            if !valid_id(&workspace.id) || !ids.insert(&workspace.id) || !plain(&workspace.name, 80) || !valid_command_name(&workspace.icon) {
+                return Err(invalid("runtime.ui.workspaces", "distinct lowercase ids, printable names and icon registry names are required"));
+            }
+            let kinds: BTreeSet<_> = workspace.applies_to.iter().collect();
+            if kinds.is_empty() || kinds.len() != workspace.applies_to.len() {
+                return Err(invalid("runtime.ui.workspaces.applies_to", "requires 1..4 distinct design kinds"));
+            }
+            validate_ribbon(workspace, runtime)?;
+            validate_placements(workspace, &self.panels)?;
+            for hook in [&workspace.on_enter, &workspace.on_exit].into_iter().flatten() {
+                let entry = runtime.entries.iter().find(|entry| entry.name == *hook);
+                if !entry.is_some_and(|entry| entry.kind == EntryKind::Command && entry.effect == Effect::Read) {
+                    return Err(invalid("runtime.ui.workspaces.hooks", "enter and exit hooks must name declared read-only command entries"));
+                }
             }
         }
         Ok(())
@@ -408,6 +502,7 @@ impl Declarations {
                 table.on_select.as_deref()
             }
             (Widget::Table(table), EventKind::Edit) if event.path == table.bind => table.on_edit.as_deref(),
+            (Widget::Controls(controls), _) => controls.entry_for(event),
             _ => None,
         }
         .ok_or_else(|| invalid("ui.event", "the widget has no declared action for this event"))?;
@@ -429,6 +524,8 @@ impl Layout {
                 Widget::Toolbar(buttons) => buttons.len(),
                 Widget::Form(form) => form.fields.len(),
                 Widget::Table(table) => table.columns.len(),
+                // serde_json's recursion limit bounds the walk before validation.
+                Widget::Controls(controls) => controls.count().saturating_sub(1),
                 _ => 0,
             })
         });
@@ -554,6 +651,7 @@ impl Layout {
                 return Err(invalid("runtime.ui.text", "at most 4096 printable bytes"));
             }
             Some(Widget::Progress(path)) => check_path(path)?,
+            Some(Widget::Controls(controls)) => controls.validate(runtime)?,
             Some(Widget::Tabs(tabs)) if tabs.iter().any(|tab| !plain(&tab.label, 240)) => {
                 return Err(invalid("runtime.ui.tabs", "printable labels required"));
             }
@@ -704,4 +802,46 @@ impl PanelData {
     pub fn json(&self) -> Result<Value> {
         serde_json::to_value(&self.values).map_err(|error| HostError::InvalidInput { field: "ui.data".into(), reason: error.to_string() })
     }
+}
+
+/// Resolve only panel declarations: workspace placements refer to these same panels.
+pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Vec<(usize, String)>> {
+    let mut resolved = Vec::new();
+    let mut files = BTreeMap::<String, Value>::new();
+    let mut total = 0usize;
+    let Some(panels) = manifest.pointer_mut("/runtime/ui/panels").and_then(Value::as_array_mut) else { return Ok(resolved) };
+    for (index, panel) in panels.iter_mut().enumerate() {
+        let Some(layout) = panel.get_mut("layout") else { continue };
+        let Some(file) = layout.get("file") else { continue };
+        let file = file.as_str().ok_or_else(|| invalid("runtime.ui.layout.file", "must name a package file"))?.to_string();
+        let refuse = |reason: String| invalid(format!("layout {file}"), reason);
+        if layout.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(refuse("file cannot be combined with inline layout fields".into()));
+        }
+        // Use the icon path alphabet and component rules, with a JSON extension.
+        let safe = file.strip_suffix(".json").is_some_and(|stem| crate::images::valid_path(&format!("{stem}.svg")));
+        if file.len() > 128 || !safe {
+            return Err(refuse("must be a relative .json path inside the package, with no . or .. components".into()));
+        }
+        let value = if let Some(value) = files.get(&file) {
+            value.clone()
+        } else {
+            let bytes = read(&file).map_err(|e| refuse(e.to_string()))?;
+            if bytes.len() > MAX_LAYOUT_FILE_BYTES {
+                return Err(refuse("layout file exceeds 256 KiB".into()));
+            }
+            total += bytes.len();
+            if total > MAX_LAYOUT_FILES_BYTES {
+                return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
+            // Report a malformed layout against its file, before manifest deserialization.
+            serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;
+            files.insert(file.clone(), value.clone());
+            value
+        };
+        *layout = value;
+        resolved.push((index, file));
+    }
+    Ok(resolved)
 }

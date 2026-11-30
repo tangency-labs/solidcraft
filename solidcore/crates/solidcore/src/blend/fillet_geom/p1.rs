@@ -76,9 +76,10 @@
 //!   fillet B-rep ([`BlendFailure::FilletEdgeMatchesNoBrepEdge`]), two rails whose crossing
 //!   the local solve did not find ([`BlendFailure::RailCrossingNotConverged`]). A mate's
 //!   face whose surface is not of a B-spline class is an unsupported kind
-//!   ([`BlendFailure::MateFaceSurfaceNotBSpline`]). The surface drop's miss stays
-//!   [`BlendFailure::StageFailed`] (`SM_ERR`), not reviewed yet: its only caller swallows
-//!   it, so it is control flow, to become a value.
+//!   ([`BlendFailure::MateFaceSurfaceNotBSpline`]). The surface drop's miss (upstream's
+//!   `SM_ERR` "Unable to drop point") is control flow, not a failure: every caller takes
+//!   it as "no curve through these points", so [`surface_drop_point`] and
+//!   [`two_pnts_intersection`] answer it with `None`.
 //! - **A rail the fillet B-rep splits** (WR-19502, not upstream).
 //!   [`FilletBrep::fillet_brep_pieces_along`] finds the edges of the stitched fillet B-rep
 //!   that cover a rail end to end where none matches it whole, so that the edge map can
@@ -211,6 +212,7 @@
 //! - **Bounds.** `sm_ExamineNFixFilletGeoms` copies at most the smaller control net
 //!   row; indices are checked. No input-driven recursion.
 
+use crate::math::det;
 use std::collections::BTreeMap;
 
 use crate::blend::fillet_classification::FilletClassObject;
@@ -1492,6 +1494,50 @@ impl FilletGeom {
         self.rails.get(rail_index).copied().flatten()
     }
 
+    /// (Not upstream; #19502, #23835) The side (0 or 1) whose rails hold `rail`, its main rail
+    /// or one of its other rails; `None` for a rail not this geometry's.
+    #[must_use]
+    pub fn rail_side(&self, rail: EdgeId) -> Option<usize> {
+        (0..2).find(|&side| {
+            self.rail(side) == Some(rail)
+                || if side == 0 {
+                    self.other_rails1.contains(&rail)
+                } else {
+                    self.other_rails2.contains(&rail)
+                }
+        })
+    }
+
+    /// (Not upstream; #19502, #23835) Puts `pieces`, split off the end of `rail` in the order
+    /// they follow it, among the other rails of `rail`'s side right after it: before the
+    /// side's other rails when `rail` is the side's main rail. A side's rails then still run
+    /// in order from the main rail's start, as the face reads them
+    /// (`FilletBrep::make_face_brep`). `false`, and nothing changed, for a rail not this
+    /// geometry's.
+    pub fn insert_rail_pieces_after(
+        &mut self,
+        rail: EdgeId,
+        pieces: impl IntoIterator<Item = EdgeId>,
+    ) -> bool {
+        let Some(side) = self.rail_side(rail) else {
+            return false;
+        };
+        let others = if side == 0 {
+            &mut self.other_rails1
+        } else {
+            &mut self.other_rails2
+        };
+        let at = others.iter().position(|&o| o == rail).map_or(0, |k| k + 1);
+        *others = others
+            .iter()
+            .take(at)
+            .copied()
+            .chain(pieces)
+            .chain(others.iter().skip(at).copied())
+            .collect();
+        true
+    }
+
     /// `GetOffsetSurface(lRailIndex)`: this geometry's offset surface for the rail,
     /// else the solver's (`SmFilletSolver::GetSurface`, read from the co-ported
     /// `solver`, the geometry's [`FilletSolver`]).
@@ -2592,18 +2638,12 @@ impl FilletBrep {
             let (Some(ta), Some(tb)) = (on_rail(a, tol)?, on_rail(b, tol)?) else {
                 continue;
             };
-            // the edge follows the rail over the piece: a bound over the whole of both,
-            // never samples (`coincidence_bound`, the booleans' test for coincident edges:
-            // exact for lines, certified for B-splines on one parameterisation; any other
-            // pair has none, and is not taken)
+            // the edge follows the rail over the piece: proved over the whole of both, never
+            // sampled (`Curve::proved_together`: lines, B-splines rational or not, and
+            // conics; the glued edge may carry the other rail's curve, a rational circle
+            // where a round meets a boss's round, #23835)
             let piece = Extent1d::from_min_max(ta.min(tb), ta.max(tb));
-            let bound = crate::boolean::api_brep::coincidence_bound(
-                edge_curve,
-                &edge.interval,
-                curve_3d,
-                &piece,
-            );
-            if !bound.is_some_and(|d| d <= tol) {
+            if !edge_curve.proved_together(k, &edge.interval, curve_3d, &piece, tol, &[])? {
                 continue;
             }
             pieces.push((piece.min(), piece.max(), tol));
@@ -2909,10 +2949,14 @@ pub fn evaluate_mate(k: &Kernel, brep: &Brep, face: FaceId, uv: Point2) -> Resul
 /// starting at `approx_tol / 100` and multiplied by 10 up to four times until a solution
 /// is found.
 ///
+/// `None` when no tolerance finds a solution (upstream's `SM_ERR` "Unable to drop
+/// point"): the point is not on the surface after all. Its callers take that as "no
+/// curve here" and go on, so it is an answer, not a failure.
+///
 /// # Errors
 ///
-/// A blend failure (`SM_ERR`) when no tolerance finds a solution; those of the
-/// point solve.
+/// A blend failure (`SM_ERR_NULL_POINTER`) when the surface cache cannot be built; those
+/// of the point solve.
 ///
 /// `handle` names `surface` in the solutions (upstream's solutions point at it).
 pub fn surface_drop_point<O: SolutionObject>(
@@ -2921,7 +2965,7 @@ pub fn surface_drop_point<O: SolutionObject>(
     handle: Option<O>,
     pnt: Point3,
     approx_tol: f64,
-) -> Result<SolutionArray<O>> {
+) -> Result<Option<SolutionArray<O>>> {
     // the surface cache the solves below use; a surface whose cache cannot be built
     // (its Bezier decomposition fails, UB-166's u direction) is a null pointer here
     if let Err(e) = get_surface_cache(k, surface, handle) {
@@ -2959,13 +3003,13 @@ pub fn surface_drop_point<O: SolutionObject>(
             SolutionRequested::All,
         )?;
         if !solutions.is_empty() {
-            return Ok(solutions);
+            return Ok(Some(solutions));
         }
         dropping_tol *= 10.0;
     }
 
     // Unable to drop point
-    Err(stage_failed(OP_SURFACE_DROP_POINT))
+    Ok(None)
 }
 
 /// Whether the surface is closed in `param` over `domain` (`IsClosed`).
@@ -2990,6 +3034,10 @@ fn is_closed(
 /// `solutions.len() == 2` seam test (cpp:286) counts what upstream counts (review of
 /// #264; with the object-less handle the tolerance was only `100 * EFF_ZERO * (1 + |s|)`).
 ///
+/// `None` when a point does not drop onto a surface ([`surface_drop_point`]'s `None`,
+/// upstream's `SM_ERR` from that drop), before `direction` is touched: there is no curve
+/// through the points.
+///
 /// # Errors
 ///
 /// Those of the point drops ([`surface_drop_point`]) and of
@@ -3005,7 +3053,7 @@ pub fn two_pnts_intersection(
     surf1: &Surface,
     surf2: &Surface,
     tol_3d: f64,
-) -> Result<PointIntersection> {
+) -> Result<Option<PointIntersection>> {
     // surface size locals
     let domain1 = surf1.natural_uv_domain_with_nurb(k)?;
     let domain2 = surf2.natural_uv_domain_with_nurb(k)?;
@@ -3018,13 +3066,16 @@ pub fn two_pnts_intersection(
     let mut surface1_points: Vec<Point2> = Vec::new();
     let mut surface2_points: Vec<Point2> = Vec::new();
     // (the solutions name the surface they were dropped onto, as upstream's do)
-    let solutions = surface_drop_point(
+    let Some(solutions) = surface_drop_point(
         k,
         surf1,
         Some(SurfaceHandle(surf1)),
         start_pnt,
         dropping_tol,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let mut index11 = 0;
     // Please note that it is possible that this point lies on the seam of a closed surface.
     if solutions.len() == 2 {
@@ -3040,13 +3091,16 @@ pub fn two_pnts_intersection(
     let uv11 = solution_uv(&solutions, index11);
 
     // Drop start point onto surf2 - watch for closed surfaces
-    let solutions = surface_drop_point(
+    let Some(solutions) = surface_drop_point(
         k,
         surf2,
         Some(SurfaceHandle(surf2)),
         start_pnt,
         dropping_tol,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let mut index21 = 0;
     if solutions.len() == 2 {
         // Closed surface
@@ -3067,8 +3121,11 @@ pub fn two_pnts_intersection(
     // when given a stop point - drop it onto the surfaces
     if let Some(end_pnt) = opt_end_pnt {
         // Drop end point onto surf1 - watch for closed surfaces
-        let solutions =
-            surface_drop_point(k, surf1, Some(SurfaceHandle(surf1)), end_pnt, dropping_tol)?;
+        let Some(solutions) =
+            surface_drop_point(k, surf1, Some(SurfaceHandle(surf1)), end_pnt, dropping_tol)?
+        else {
+            return Ok(None);
+        };
         let mut index12 = 0;
         if solutions.len() == 2 {
             // Closed surface
@@ -3084,8 +3141,11 @@ pub fn two_pnts_intersection(
         let uv12 = solution_uv(&solutions, index12);
 
         // Drop end point onto surf2 - watch for closed surfaces
-        let solutions =
-            surface_drop_point(k, surf2, Some(SurfaceHandle(surf2)), end_pnt, dropping_tol)?;
+        let Some(solutions) =
+            surface_drop_point(k, surf2, Some(SurfaceHandle(surf2)), end_pnt, dropping_tol)?
+        else {
+            return Ok(None);
+        };
         let mut index22 = 0;
         if solutions.len() == 2 {
             // Closed surface
@@ -3114,18 +3174,20 @@ pub fn two_pnts_intersection(
         }
     };
 
-    surf1.point_based_surface_intersect(
-        k,
-        &domain1,
-        surf2,
-        &domain2,
-        &surface1_points,
-        &surface2_points,
-        [false, false],
-        [Some(*direction), opt_end_direction],
-        Some(ssi_tol),
-        Some(angle_tol),
-    )
+    surf1
+        .point_based_surface_intersect(
+            k,
+            &domain1,
+            surf2,
+            &domain2,
+            &surface1_points,
+            &surface2_points,
+            [false, false],
+            [Some(*direction), opt_end_direction],
+            Some(ssi_tol),
+            Some(angle_tol),
+        )
+        .map(Some)
 }
 
 /// `DropVectors(uv, TRUE, TRUE, 1, &direction, &uv_dir)`.
@@ -3435,7 +3497,7 @@ pub fn interpolate_endpts_and_tangents(
             // Make circular arc
             let vec = end_pnt - start_pnt;
             let angle = vec.angle_between(*start_vec)?;
-            weights[1] = angle.cos();
+            weights[1] = det::cos(angle);
             BSplineCurve::create_canonical(&CanonicalData {
                 dim: curve_dim,
                 degree: 2,
@@ -3638,13 +3700,13 @@ pub fn create_cubic_rail_rail_interpolant(
     let vec = uv_pnt - start_pnt;
     let len = bulge_factor * vec.length();
     let angle = start_tangent.angle_between(vec)?;
-    let len1 = (len / angle.cos()).abs();
+    let len1 = (len / det::cos(angle)).abs();
     let p1 = start_pnt + start_tangent * len1;
     let vec = uv_pnt - end_pnt;
     let len = bulge_factor * vec.length();
 
     let angle = end_tangent.angle_between(vec)?;
-    let len1 = (len / angle.cos()).abs();
+    let len1 = (len / det::cos(angle)).abs();
     let p2 = end_pnt + end_tangent * len1;
 
     let cntrl_poly = [start_pnt, p1, uv_pnt, p2, end_pnt];
@@ -3714,7 +3776,9 @@ pub fn cleanup_noise(uv: Point2) -> Point2 {
 /// does not (reversed when the surfaces run in opposite directions; end points only
 /// when the rows differ in length) and rebuilds the adjusted surface's rails as its
 /// iso-curves. Only cubic-or-higher B-spline fillet surfaces are examined; nothing is
-/// done when neither surface needs adjusting.
+/// done when neither surface needs adjusting. Not upstream (#23151): a round kept as its
+/// definition needs none either where both vertices lie on it within `dist_tol`, inside
+/// its domain: the shared section then runs across it.
 ///
 /// # Errors
 ///
@@ -3758,6 +3822,7 @@ pub fn examine_n_fix_fillet_geoms(
         dist_tol,
         [solver1.map(|s| &s.solver), solver2.map(|s| &s.solver)],
     )
+    .map(|_| ())
 }
 
 /// [`examine_n_fix_fillet_geoms`] with the geometries' `SmFilletSolver` bases
@@ -3766,9 +3831,15 @@ pub fn examine_n_fix_fillet_geoms(
 /// offset distance set to `0` (upstream sets it on the solver's surface and restores it
 /// after the drop, which itself runs on a copy here).
 ///
+/// Returns the round the shared section runs across short of its end, if there is one
+/// (not upstream, #23151): a round kept as its definition that holds both vertices away
+/// from its end row. It is not adjusted; its trim there is the section lifted onto it
+/// ([`crate::blend::blend_corner::proved_trim::lifted_trim`]), which the caller makes.
+///
 /// # Errors
 ///
-/// As [`examine_n_fix_fillet_geoms`].
+/// As [`examine_n_fix_fillet_geoms`]; `Unsupported` where the section runs across one
+/// round and is not the other's end row either.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn examine_n_fix_fillet_geoms_with_solvers(
     k: &Kernel,
@@ -3781,7 +3852,9 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     end_fv: VertexId,
     dist_tol: f64,
     solvers: [Option<&FilletSolver>; 2],
-) -> Result<()> {
+) -> Result<Option<FilletGeomId>> {
+    // the round the shared section runs across, short of its end
+    let mut crossed = None;
     let start_pnt = fb.vertex_point(start_fv)?;
     let end_pnt = fb.vertex_point(end_fv)?;
 
@@ -3804,7 +3877,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             || !surface2.is_kind_of(BSplineSurface::TYPE)?
         {
             // Can only fix non-analytic nurb fillets
-            return Ok(());
+            return Ok(crossed);
         }
     }
 
@@ -3835,23 +3908,62 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
         let mut start_dist = start_pnt.distance(pnt1);
         let dist2 = start_pnt.distance(pnt2);
         let end_dist;
+        // the corner of the end row each vertex is matched with
+        let (start_uv, end_uv);
         if start_dist < dist2 {
             end_dist = end_pnt.distance(pnt2);
+            (start_uv, end_uv) = (uv1, uv2);
         } else {
             start_dist = dist2;
             end_dist = end_pnt.distance(pnt1);
             *orient_i = OrientType::Opposite;
+            (start_uv, end_uv) = (uv2, uv1);
         }
 
         if start_dist < dist_tol && end_dist < dist_tol {
             *adjust = false;
+        } else if matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+            // Not upstream (#23151): a round by its definition that holds both vertices is
+            // not adjusted either. Two rounds meeting at a slight angle `a` share the first
+            // one's section (a Join over the second, `blend_corner::join_gap`): the second
+            // round's own end row stands its reach times `sin a` from that section along
+            // its rail on the face they share, while the section lies on its surface to
+            // second order in `a`. The section is then a curve across the round, lifted
+            // onto it and proved against the edge by the cross section's step; moving the
+            // end row onto it would move the round off its definition by the first-order
+            // distance.
+            let mut held = true;
+            for (pnt, uv, dist) in [
+                (start_pnt, start_uv, start_dist),
+                (end_pnt, end_uv, end_dist),
+            ] {
+                held = held
+                    && (dist < dist_tol
+                        || crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
+                            .filter(|&foot| domain.contains_point(foot, 0.0))
+                            .map(|foot| surface.evaluate_point(k, foot))
+                            .transpose()?
+                            .is_some_and(|on| pnt.distance(on) < dist_tol));
+            }
+            if held {
+                *adjust = false;
+                crossed = Some(geom);
+            }
         }
     }
 
     let [adjust0, adjust1] = adjust_surf;
+    if crossed.is_some() && (adjust0 || adjust1) {
+        // the section is the end row of neither round: there is no row to share
+        return Err(SolidError::Unsupported {
+            operation: OP_EXAMINE,
+            reason: "two rounds that meet at a corner apart by more than the tolerance: \
+                     the section they would share is the end of neither",
+        });
+    }
     if !adjust0 && !adjust1 {
         // Nothing need to be adjusted
-        return Ok(());
+        return Ok(crossed);
     }
     if adjust0 && adjust1 {
         // Can not adjust both surfaces
@@ -3871,7 +3983,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             .fillet_surface_mut(None)?
             .ok_or_else(|| broken_link(OP_EXAMINE, GEOM_NO_SURFACE))?;
         let Some(bs) = b_spline_net_mut(from_surface) else {
-            return Ok(());
+            return Ok(crossed);
         };
         let gw = bs.get_or_create_gw_nurb()?;
         let row_index = if from_at_start { 0 } else { gw.n() };
@@ -3907,7 +4019,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             **pb = edited;
         } else {
             let Some(bs) = b_spline_net_mut(to_surface) else {
-                return Ok(());
+                return Ok(crossed);
             };
             write_end_row(bs, &from_row, to_at_start, orient)?;
         }
@@ -3957,7 +4069,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
         drop_rail_onto_offset_surface(k, fb, adjust_solver, kk, rail, dist_tol)?;
     }
 
-    Ok(())
+    Ok(crossed)
 }
 
 /// `sm_ExamineNFixFilletGeoms`'s copy of the good fillet's end row (`from_row`) into the
@@ -4406,13 +4518,6 @@ pub fn set_surface_closure(k: &Kernel, surf: &Surface, domain: &Extent2d) -> Res
     Ok(ret)
 }
 
-/// A step that could not go on, not reviewed yet: a stage failure keeping `SM_ERR`. Only
-/// the surface drop's miss builds it, which its only caller swallows.
-#[track_caller]
-fn stage_failed(op: &'static str) -> SolidError {
-    SolidError::blend(op, BlendFailure::StageFailed)
-}
-
 /// A defect ([`BlendFailure::Defect`]) with the status `SM_ERR` of the `SER` it replaces.
 #[track_caller]
 fn defect(op: &'static str, why: &'static str) -> SolidError {
@@ -4847,6 +4952,140 @@ mod tests {
         assert!(check_seam_on(&s, &mut uv, 1e-9, SurfParamType::V));
         assert_eq!(uv, Point2::new(0.3, 0.0));
         assert!(!check_seam_on(&s, &mut uv, 1e-9, SurfParamType::Neither));
+    }
+
+    /// A flat bilinear patch over [0,3] x [0,2] at height `z`.
+    fn flat_patch(z: f64) -> Surface {
+        let net = vec![
+            vec![CPoint::new(0.0, 0.0, z, NOW), CPoint::new(0.0, 2.0, z, NOW)],
+            vec![CPoint::new(3.0, 0.0, z, NOW), CPoint::new(3.0, 2.0, z, NOW)],
+        ];
+        let nurb = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// #19827 (TE-B-F1): a point that no tolerance drops onto the surface is an answer,
+    /// `None`, not an error (upstream's `SM_ERR` "Unable to drop point"); a point on the
+    /// surface drops.
+    #[test]
+    fn a_point_off_the_surface_drops_to_none() {
+        let k = &Kernel::default();
+        let s = bilinear_patch();
+        let miss = surface_drop_point(
+            k,
+            &s,
+            Some(SurfaceHandle(&s)),
+            Point3::new(1.0, 1.0, 5.0),
+            1e-3,
+        )
+        .unwrap();
+        assert!(miss.is_none());
+        let hit = surface_drop_point(
+            k,
+            &s,
+            Some(SurfaceHandle(&s)),
+            Point3::new(0.0, 0.0, 0.0),
+            1e-3,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!hit.is_empty());
+    }
+
+    /// #19827 (TE-B-F1): a start point that drops onto one surface but not the other gives
+    /// no curve (`None`), before the direction is unitised, as upstream returns the drop's
+    /// status before `Unitize`.
+    #[test]
+    fn two_points_off_a_surface_give_no_curve_and_keep_the_direction() {
+        let k = &Kernel::default();
+        let s1 = flat_patch(0.0);
+        let s2 = flat_patch(10.0);
+        // off both surfaces: the first drop misses
+        let mut dir = Vec3::new(0.0, 2.0, 0.0);
+        let r = two_pnts_intersection(
+            k,
+            Point3::new(1.0, 1.0, 5.0),
+            None,
+            &mut dir,
+            None,
+            &s1,
+            &s2,
+            1e-6,
+        )
+        .unwrap();
+        assert!(r.is_none());
+        assert_eq!(dir, Vec3::new(0.0, 2.0, 0.0));
+        // on the first surface only: the second drop misses
+        let r = two_pnts_intersection(
+            k,
+            Point3::new(1.0, 1.0, 0.0),
+            None,
+            &mut dir,
+            None,
+            &s1,
+            &s2,
+            1e-6,
+        )
+        .unwrap();
+        assert!(r.is_none());
+        assert_eq!(dir, Vec3::new(0.0, 2.0, 0.0));
+        // a start on both and an end off both: the end drop onto the first surface misses
+        let r = two_pnts_intersection(
+            k,
+            Point3::new(1.0, 1.0, 0.0),
+            Some(Point3::new(2.0, 1.0, 3.0)),
+            &mut dir,
+            None,
+            &s1,
+            &s1,
+            1e-6,
+        )
+        .unwrap();
+        assert!(r.is_none());
+        assert_eq!(dir, Vec3::new(0.0, 2.0, 0.0));
+        // the plane x = 1 over y in [0,2], z in [-1,1]: the start (1,1,0) is on both
+        // surfaces, the end (2,1,0) on the first only, so the end drop onto the second misses
+        let net = vec![
+            vec![
+                CPoint::new(1.0, 0.0, -1.0, NOW),
+                CPoint::new(1.0, 0.0, 1.0, NOW),
+            ],
+            vec![
+                CPoint::new(1.0, 2.0, -1.0, NOW),
+                CPoint::new(1.0, 2.0, 1.0, NOW),
+            ],
+        ];
+        let wall = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(
+                net,
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            false,
+        ));
+        let r = two_pnts_intersection(
+            k,
+            Point3::new(1.0, 1.0, 0.0),
+            Some(Point3::new(2.0, 1.0, 0.0)),
+            &mut dir,
+            None,
+            &s1,
+            &wall,
+            1e-6,
+        )
+        .unwrap();
+        assert!(r.is_none());
+        assert_eq!(dir, Vec3::new(0.0, 2.0, 0.0));
     }
 
     #[test]

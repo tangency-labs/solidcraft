@@ -120,7 +120,7 @@ pub(crate) fn transport_availability(app: &SolveApp, control: crate::ui_kit::His
         }
         return playback_ready(app);
     }
-    let command = solidcraft_engine::find_command("timeline.roll_to").ok_or_else(|| solidcraft_ui_text::tr("cmd.timeline_roll_to").to_owned())?;
+    let command = solidcraft_engine::find_command("timeline.roll_to").ok_or_else(|| tr!("cmd.timeline_roll_to").to_owned())?;
     let info = command.info(&app.session);
     if info.enabled { Ok(()) } else { Err(info.disabled_reason.unwrap_or_else(|| info.label.to_owned())) }
 }
@@ -140,8 +140,11 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
                 && section.tabs.iter().any(|instance| instance.0 == "history")
         })
     });
-    if side_history || app.preferences.history_in_browser || !app.preferences.history_steps_component {
+    if app.preferences.history_in_browser || !app.preferences.history_steps_component {
         return crate::timeline_fold::View::of(doc, None, true);
+    }
+    if side_history {
+        return crate::timeline_fold::View::of(doc, None, app.tree.history_show_hidden);
     }
     let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
     crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden)
@@ -152,19 +155,16 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
 /// History, greyed out while the History shows nothing to delete (#15969).
 pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let show = !app.preferences.history_play_button;
-    let label = solidcraft_ui_text::tr(if show { "ui.history_play_button_show" } else { "ui.history_play_button_hide" });
+    let label = if show { tr!("ui.history_play_button_show") } else { tr!("ui.history_play_button_hide") };
     let mut items = vec![crate::ui_kit::Item::action("ui.historyPlayButton", label, "timeline_play").with(json!({ "show": show }))];
     if app.session.doc.components.iter().any(|c| c.history_hidden) {
         let show_hidden = !app.tree.history_show_hidden;
-        let label = solidcraft_ui_text::tr(if show_hidden { "ui.history_show_hidden" } else { "ui.history_hide_hidden" });
+        let label = if show_hidden { tr!("ui.history_show_hidden") } else { tr!("ui.history_hide_hidden") };
         items.push(crate::ui_kit::Item::action("ui.historyShowHidden", label, "eye").with(json!({ "show": show_hidden })));
     }
     let (features, groups) = clear_targets(app);
     items.push(crate::ui_kit::Item::sep());
-    items.push(
-        crate::ui_kit::Item::action("ui.historyClear", solidcraft_ui_text::tr("ui.history_clear"), "delete")
-            .on(!features.is_empty() || !groups.is_empty()),
-    );
+    items.push(crate::ui_kit::Item::action("ui.historyClear", tr!("ui.history_clear"), "delete").on(!features.is_empty() || !groups.is_empty()));
     items
 }
 
@@ -271,7 +271,10 @@ impl TimelineKind {
     pub(crate) fn of(kind: &FeatureKind) -> Self {
         match kind {
             FeatureKind::Sketch { .. } => Self::Sketch,
-            FeatureKind::Extrude { sketch, .. } | FeatureKind::Revolve { sketch, .. } | FeatureKind::Sweep { sketch, .. } => Self::Profile(*sketch),
+            FeatureKind::Extrude { sketch, .. }
+            | FeatureKind::Revolve { sketch, .. }
+            | FeatureKind::Sweep { sketch, .. }
+            | FeatureKind::Coil { sketch: Some(sketch), .. } => Self::Profile(*sketch),
             // Sheet metal drawn from a sketch: the base flange's outline and the contour flange's chain.
             FeatureKind::SheetBase { sketch, .. } | FeatureKind::SheetContour { sketch, .. } => Self::Profile(*sketch),
             _ => Self::Other,
@@ -284,6 +287,19 @@ impl TimelineKind {
             _ => None,
         }
     }
+}
+
+/// What an Edit Profile Sketch button or menu entry says on hover: the sketch it opens, by the
+/// name the Browser shows it under (#20405).
+pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> {
+    let name = crate::i18n::tr_name(&app.session.doc.feature(sketch)?.name);
+    Some(tr!("browser.edit_profile_sketch_of", sketch = &name))
+}
+
+/// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
+/// after this, takes the hover's place.
+pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Item, sketch: Option<u64>) -> Item {
+    Item { tip: sketch.and_then(|sketch| profile_sketch_tip(app, sketch)), ..item }
 }
 
 /// The History menus' edit item, label and icon: a sketch says Edit Sketch, as its Browser row
@@ -306,21 +322,26 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceSweep { .. } => "surface_sweep",
         FeatureKind::SurfaceLoft { .. } => "surface_loft",
         FeatureKind::SurfaceOffset { .. } => "surface_offset",
+        FeatureKind::SurfaceMidsurface { .. } => "surface_offset",
         FeatureKind::SurfaceRuled { .. } => "surface_ruled",
         FeatureKind::SurfaceUntrim { .. } => "surface_untrim",
         FeatureKind::SurfaceBlend { .. } => "surface_blend",
         FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "surface_boundary",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
+        FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
         FeatureKind::Fillet { .. } => "fillet",
         FeatureKind::Chamfer { .. } => "chamfer",
+        FeatureKind::Dogbone { .. } => "dogbone",
         FeatureKind::Box { .. } => "box",
         FeatureKind::Cylinder { .. } => "cylinder",
+        FeatureKind::Form { .. } => "surface_patch",
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
         FeatureKind::Combine { .. } => "combine",
+        FeatureKind::FingerJoint { .. } => "finger_joint",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. }, .. } => "pattern_rect",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { .. }, .. } => "pattern_path",
         FeatureKind::Pattern { .. } => "pattern_circ",
@@ -342,13 +363,16 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::AlongPath { .. } => "point_along_path",
             PointDef::Average { .. } => "c_midpoint",
         },
+        FeatureKind::Hole { hardware: Some(_), .. } => "press_in_hardware",
         FeatureKind::Hole { .. } => "hole",
         FeatureKind::Loft { .. } => "loft",
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Shell { .. } => "shell",
+        FeatureKind::Dome { .. } => "dome",
         FeatureKind::Draft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
-        FeatureKind::Move { .. } => "move",
+        FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
+        FeatureKind::CapturePosition { .. } => "capture",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
         FeatureKind::MeshReduce { .. } => "mesh_reduce",
         FeatureKind::BodyTransfer { .. } => "move",
@@ -363,7 +387,9 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",
+        FeatureKind::FrameCope { .. } => "frame_cope",
         FeatureKind::FrameMemberTurn { .. } => "rotate_member",
+        FeatureKind::FrameTrim { .. } => "frame_trim",
         FeatureKind::FramePlate { .. } => "frame_plate",
         FeatureKind::Emboss { .. } => "emboss",
         FeatureKind::ReplaceFace { .. } => "replace_face",
@@ -371,12 +397,17 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Coil { .. } => "coil",
         FeatureKind::SheetPerforate { .. } => "perforate",
         FeatureKind::CellGrid { .. } => "perforate",
+        FeatureKind::ShaftSpline { .. } => "shaft_spline",
+        FeatureKind::SheetBead { .. } => "rib",
+        // Borrowed until tab_slot.svg is drawn (A7).
+        FeatureKind::TabSlot { .. } => "tab_slot",
         FeatureKind::BoundaryFill { .. } => "boundary_fill",
         FeatureKind::Patch { .. } => "surface_patch",
         FeatureKind::Stitch { .. } => "surface_stitch",
         FeatureKind::Thicken { .. } => "surface_thicken",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
         FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }
 }
@@ -535,7 +566,7 @@ pub(crate) struct MenuRule {
 /// The [`MenuRule`] of the menu opened on feature `id`.
 pub(crate) fn menu_rule(app: &SolveApp, id: u64) -> MenuRule {
     let many = app.preferences.feature_menus_act_on_selection && menu_targets(app, id).len() > 1;
-    MenuRule { many, one_off: many.then(|| solidcraft_ui_text::tr("timeline.select_one_feature").to_string()) }
+    MenuRule { many, one_off: many.then(|| tr!("timeline.select_one_feature").to_string()) }
 }
 
 impl MenuRule {
@@ -544,34 +575,13 @@ impl MenuRule {
     pub(crate) fn one(&self, item: Item) -> Item {
         item.off_because(self.one_off.clone())
     }
-
-    /// The same entry as a row of the vertical History's menu: `row` draws it, enabled or not
-    /// as it is told, and the reason goes on its hover.
-    pub(crate) fn one_row(&self, row: impl FnOnce(bool) -> egui::Response) -> egui::Response {
-        use crate::ui_kit::BackingTooltipExt as _;
-        let row = row(self.one_off.is_none());
-        match &self.one_off {
-            Some(why) => row.backing_on_hover_text(why.as_str()),
-            None => row,
-        }
-    }
 }
 
 /// Delete's label in a feature's menu: how many features it deletes when that is more than one.
 pub(crate) fn delete_label(count: usize) -> String {
     match count {
         1 => solidcraft_ui_text::tr_label("Delete").to_string(),
-        n => solidcraft_ui_text::format("timeline.delete_many", &[("count", &n.to_string())]),
-    }
-}
-
-/// Delete in a feature's menu, in both timelines: the selected features when the right-clicked
-/// one is among them, labelled with how many, else that feature alone (#5005).
-pub(crate) fn delete_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    let targets = menu_targets(app, id);
-    if crate::ui_kit::menu::button(ui, &delete_label(targets.len()), "delete").clicked() {
-        delete_features(app, targets);
-        ui.close();
+        n => tr!("timeline.delete_many", count = &n.to_string()),
     }
 }
 
@@ -604,27 +614,25 @@ fn features_from(app: &SolveApp, from: usize, shown: Option<&[usize]>) -> Vec<u6
 /// ones when the timeline is filtered to a component, with the entry's label, for one delete
 /// through [`delete_features`] so the confirmation still lists what would fail. Not offered
 /// before the marker, nor when the menu acts on several selected features: an entry that acts
-/// partly on the selection and partly beyond it is hard to read.
+/// partly on the selection and partly beyond it is hard to read. Nor when the feature itself is
+/// all it would delete: Delete beside it does the same (#23191).
 fn after_marker(app: &SolveApp, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) -> Option<(String, Vec<u64>)> {
     if index < marker || menu_targets(app, id).len() > 1 {
         return None;
     }
     let ids = features_from(app, marker, shown);
     // A feature the bar's filter leaves out has nothing shown after the marker to delete.
-    if ids.is_empty() {
+    if ids.is_empty() || ids == [id] {
         return None;
     }
     let key = if ids.len() == 1 { "timeline.delete_after_marker_one" } else { "timeline.delete_after_marker_other" };
     Some((solidcraft_ui_text::format(key, &[("count", &ids.len().to_string())]), ids))
 }
 
-/// The [`after_marker`] entry as a button.
-pub(crate) fn delete_after_marker_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) {
-    let Some((label, ids)) = after_marker(app, id, index, marker, shown) else { return };
-    if crate::ui_kit::menu::button(ui, &label, "delete").clicked() {
-        delete_features(app, ids);
-        ui.close();
-    }
+/// The optional delete-after-marker entry as menu data.
+pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, marker: usize, shown: Option<&[usize]>) -> Option<Item> {
+    after_marker(app, id, index, marker, shown)
+        .map(|(label, ids)| Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({"features":ids})))
 }
 
 /// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, roll back,
@@ -632,9 +640,13 @@ pub(crate) fn delete_after_marker_button(app: &mut SolveApp, ui: &mut egui::Ui, 
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
-    let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
     let rule = menu_rule(app, id);
-    let mut v = vec![rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id })))];
+    let refined_weld = matches!(&feature.kind, FeatureKind::Stitch { form_seam: Some(_), .. });
+    let mut v = Vec::new();
+    if !refined_weld {
+        let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
+        v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
+    }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         let redefine =
             crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
@@ -642,11 +654,13 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.extend(redefine);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
-        v.push(rule.one(Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }))));
+        let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
+        v.push(rule.one(naming_profile_sketch(app, item, Some(sketch.0))));
+        v.push(rule.one(Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
     }
     // Its own message, not a literal: no catalog held the literal, so the item stayed English
     // in every language (#8301).
-    let suppress = if feature.suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
+    let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
     let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
@@ -659,7 +673,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
-        v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr(suppress), "suppress").with(json!({ "feature": id })));
+        v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
     }
     if let Some((label, params)) = suppress_selected(app, id) {
         v.push(Item::action("timeline.suppress", &label, "suppress").with(params));
@@ -680,7 +694,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
     v.push(Item::sep());
-    v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    if refined_weld && targets.as_slice() == [id] {
+        v.push(Item::action("form.refined_weld.remove", tr!(app, "cmd.form.refined_weld.remove"), "delete").with(json!({ "feature": id })));
+    } else {
+        v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    }
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The features the bar shows (`timeline_scope`), as it draws them.
     let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
@@ -695,19 +713,6 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// The timeline anchor of a feature: the last one clicked, where a Shift+click range starts.
 pub(crate) fn anchor_key(id: u64) -> String {
     format!("f:{id}")
-}
-
-/// Copy and Paste in a feature's timeline menu. Paste puts the copies at the history marker.
-pub(crate) fn clipboard_buttons(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label("Copy"), "copy").clicked() {
-        let features = menu_targets(app, id);
-        let _ = app.run("timeline.copy", json!({ "features": features }));
-        ui.close();
-    }
-    if crate::ui_kit::menu::button_enabled(ui, solidcraft_ui_text::tr_label("Paste"), "paste", !app.session.clipboard.is_empty()).clicked() {
-        let _ = app.run("timeline.paste", json!({}));
-        ui.close();
-    }
 }
 
 /// A feature tooltip's (and its copied message's) name, type, error and warning: an import's
@@ -750,15 +755,19 @@ pub(crate) fn feature_tooltip(
 ) -> StatusTip {
     // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
     // user sees "Fillet", not "FilletFeature".
-    let kind = solidcraft_ui_text::tr_label(ty.strip_suffix("Feature").unwrap_or(ty));
+    let kind_name = match ty.strip_suffix("Feature").unwrap_or(ty) {
+        "CapturePosition" => "Capture Position",
+        other => other,
+    };
+    let kind = solidcraft_ui_text::tr_label(kind_name);
     let mut lines = Vec::new();
     // Greyed out says only "not shown": say why (#8100).
     if rolled {
-        lines.push(solidcraft_ui_text::tr("timeline.feature_rolled_back").to_string());
+        lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
     lines.extend(sketch_state.map(|state| state.text()));
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
-    lines.push(solidcraft_ui_text::tr("timeline.feature_hint").to_string());
+    lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
 }
 
@@ -816,7 +825,7 @@ pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
-        tip.tail.push_str(solidcraft_ui_text::tr("import_report.details"));
+        tip.tail.push_str(tr!("import_report.details"));
         for issue in &report.issues {
             tip.tail.push('\n');
             tip.tail.push_str(&issue.detail);
@@ -875,6 +884,19 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     })
 }
 
+/// The window shows a design's results without waiting for SMLib's check of the bodies its last
+/// features keep: the checks end beside the window, and a check that refuses a feature's bodies
+/// fails that feature, as it would have failed had the evaluation waited
+/// ([`solidcraft_engine::Session::set_background_checks`]). A frame is asked for while a check
+/// runs, so its outcome lands within a frame of its end.
+pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
+    app.session.set_background_checks(true);
+    app.session.settle_feature_checks(false);
+    if app.session.model.checking_features() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
 /// what it found joins the import's result, so its History chip warns, and a part to repair is
 /// said on the status line, once per import, in history order.
@@ -920,7 +942,7 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
         |key: &str, n: usize| solidcraft_ui_text::format(&format!("{key}_{}", if n == 1 { "one" } else { "other" }), &[("count", &n.to_string())]);
     let mut out = Vec::new();
     if report.parts > 1 && report.solids < report.parts {
-        out.push(solidcraft_ui_text::format("import_report.solids", &[("solids", &report.solids.to_string()), ("parts", &report.parts.to_string())]));
+        out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
     let sentences = [
         ("import_report.not_imported", parts_of(IssueKind::NotImported)),
@@ -936,47 +958,9 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     out.extend(sentences.iter().filter(|(_, n)| *n > 0).map(|(key, n)| counted(key, *n)));
     let lost = [IssueKind::NotImported, IssueKind::Refused, IssueKind::ImportedAsSurfaces, IssueKind::FaceLeftOut, IssueKind::OpenBody];
     if lost.iter().any(|k| parts.contains_key(k)) {
-        out.push(solidcraft_ui_text::tr("import_report.hint").to_string());
+        out.push(tr!("import_report.hint").to_string());
     }
     out.join(" ")
-}
-
-/// Copy Error Message (or Copy Warning Message) in the menu of a feature that has one. It is
-/// one feature's message, so the [`MenuRule`] leaves it out for several selected features.
-pub(crate) fn message_button(app: &SolveApp, ui: &mut egui::Ui, id: u64) {
-    if menu_rule(app, id).many {
-        return;
-    }
-    let Some(text) = feature_message(app, id) else { return };
-    let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
-    let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
-    if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label(label), "copy").clicked() {
-        ui.ctx().copy_text(text);
-        ui.close();
-    }
-}
-
-/// Reuse the Browser action so both History layouts edit the same sketch attachment.
-pub(crate) fn sketch_plane_button(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
-    if !matches!(app.session.doc.feature(id).map(|feature| &feature.kind), Some(FeatureKind::Sketch { .. })) {
-        return;
-    }
-    let Some(item) =
-        crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().find(|item| item.id == "ui.redefineSketch")
-    else {
-        return;
-    };
-    use crate::ui_kit::BackingTooltipExt as _;
-    // The item says why it is off: it takes one sketch, so it is off for several selected features.
-    let response = crate::ui_kit::menu::button_enabled(ui, &item.label, &item.icon, item.enabled);
-    let response = match &item.tip {
-        Some(tip) => response.backing_on_hover_text(tip.as_str()),
-        None => response,
-    };
-    if response.clicked() {
-        crate::context_menu::run_item(app, &item, response.rect.center());
-        ui.close();
-    }
 }
 
 /// Shift+click on a feature: select the features from the anchor (the last feature clicked, or
@@ -1087,11 +1071,11 @@ fn playback_blocked(app: &SolveApp) -> bool {
 
 fn playback_ready(app: &SolveApp) -> Result<(), String> {
     if app.computing_since().is_some() || playback_blocked(app) {
-        return Err(solidcraft_ui_text::tr("ui.history_play_finish_action").into());
+        return Err(tr!("ui.history_play_finish_action").into());
     }
     let n = app.session.doc.features.len();
     if app.session.doc.marker.unwrap_or(n) >= n && !play_starts_over(app) {
-        return Err(solidcraft_ui_text::tr("ui.history_play_roll_back").into());
+        return Err(tr!("ui.history_play_roll_back").into());
     }
     Ok(())
 }
@@ -1174,16 +1158,20 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them.
-pub(crate) fn edit_holes_item(app: &mut SolveApp, ui: &mut egui::Ui, folder: u64) {
-    if crate::hole_folder::holes(app, folder).is_none() {
-        return;
+pub(crate) fn edit_holes_item(app: &SolveApp, folder: u64) -> Option<Item> {
+    crate::hole_folder::holes(app, folder).map(|_| Item::action("ui.history.editHoles", "Edit Holes", "hole").with(json!({"folder":folder})))
+}
+
+pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
+    if item.id != "ui.history.editHoles" {
+        return false;
     }
-    if crate::ui_kit::menu::button(ui, "Edit Holes", "hole").clicked() {
-        if let Err(why) = crate::hole_folder::open(app, folder) {
-            app.set_status(why, true);
-        }
-        ui.close();
+    if let Some(folder) = item.params.as_ref().and_then(|p| p.get("folder")).and_then(Value::as_u64)
+        && let Err(why) = crate::hole_folder::open(app, folder)
+    {
+        app.set_status(why, true);
     }
+    true
 }
 
 /// Where the bottom History strip publishes its marker and feature chips.
@@ -1336,15 +1324,15 @@ impl BarResults {
 /// The History Play control's names: SolidCraft's commands that play and stop History, and
 /// "Play from the start" while Play starts over (#10798).
 pub(crate) fn play_labels(app: &SolveApp) -> crate::ui_kit::PlayLabels<'static> {
-    let play = if play_starts_over(app) { "ui.history_play_from_start" } else { "cmd.timeline_play" };
-    crate::ui_kit::PlayLabels { play: solidcraft_ui_text::tr(play), stop: solidcraft_ui_text::tr("cmd.timeline_stop") }
+    let play = if play_starts_over(app) { tr!("ui.history_play_from_start") } else { tr!("cmd.timeline_play") };
+    crate::ui_kit::PlayLabels { play, stop: tr!("cmd.timeline_stop") }
 }
 
 /// The bar as SolidCraft describes it; the strip sets the marker's slot and the step count.
 fn bar(app: &SolveApp, floating: bool) -> history_bar::Bar<'static> {
     let t = Tokens::get();
     history_bar::Bar {
-        marker_tip: solidcraft_ui_text::tr("ui.history_marker_tip"),
+        marker_tip: tr!("ui.history_marker_tip"),
         accent: crate::workspace::tab_accent(&t, &app.ui.tab),
         drag_accent: crate::workspace::tab_accent(&t, "SKETCH"),
         marker: 0,
@@ -1377,7 +1365,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     // edited or picked component's features, after the path to it (`timeline_scope`).
     let strip = crate::timeline_fold::Strip { marker, from_view, floating, accent };
     crate::timeline_scope::follow(app);
-    let history = crate::timeline_fold::history(app, &strip);
+    let history = crate::timeline_fold::cached(app, ui, &strip);
     // The edited component's last feature, scrolled into view once (`timeline_scope`): the
     // folded chip holding it, its component's own chip, or the feature itself. Read before the
     // path, whose click asks for it in what the next frame shows.
@@ -1395,8 +1383,20 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     // The features scroll horizontally in the space right of the playback controls.
     let strip_rect = Rect::from_min_max(pos2(x, r.top()), r.right_bottom());
     let rows = BarRows::cached(app, ui);
+    let mut heads = Vec::new();
+    let mut tails = Vec::new();
     let out = {
-        let mut steps = BarSteps { app: &mut *app, history: &history, strip: &strip, rows: &rows, reveal, marker, marker_view };
+        let mut steps = BarSteps {
+            app: &mut *app,
+            history: &history,
+            strip: &strip,
+            rows: &rows,
+            reveal,
+            marker,
+            marker_view,
+            heads: &mut heads,
+            tails: &mut tails,
+        };
         history_bar::strip(ui, &bar, r, strip_rect, ("history_strip", history.within), &mut steps)
     };
     crate::semantic_content::set_timeline_feature_hover(app, out.hovered);
@@ -1436,8 +1436,13 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
                 let _ = app.run_heavy("timeline.roll_to", if slot >= n { json!({}) } else { json!({ "position": slot }) });
             }
             // Crossing the marker rolls the feature back or forward, in the same step.
+            // Dropped on an open folder's chip or past it, a feature may join it at its start; in
+            // its tray right of its last feature, at its end (#24332).
             history_bar::Action::Reorder { step, slot, before } => {
-                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n));
+                let x = ui.input(|i| i.pointer.hover_pos()).map_or(f32::NEG_INFINITY, |p| p.x);
+                let past: Vec<u64> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
+                let within: Vec<u64> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
+                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past, &within);
             }
         }
     }
@@ -1471,6 +1476,10 @@ struct BarSteps<'a> {
     /// The marker's design position, and its slot among the features shown.
     marker: usize,
     marker_view: usize,
+    /// Each open folder's id and its chip's left edge, as drawn.
+    heads: &'a mut Vec<(u64, f32)>,
+    /// Each open folder's id and its tray's right edge, as drawn.
+    tails: &'a mut Vec<(u64, f32)>,
 }
 
 impl history_bar::Contents for BarSteps<'_> {
@@ -1495,6 +1504,8 @@ impl history_bar::Contents for BarSteps<'_> {
             .chain(app.dialog.as_ref().map(|dialog| dialog.items()).unwrap_or_default().iter().filter_map(feature_of))
             .collect();
         let editing = crate::timeline_scope::focus(app).unwrap_or(0);
+        // The open runs and folders the entries are in, innermost last: a folder's id, a run's none.
+        let mut open: Vec<Option<u64>> = Vec::new();
         for entry in history.entries.iter().copied() {
             let i = match entry {
                 crate::timeline_fold::Entry::Feature(i) => i,
@@ -1502,6 +1513,9 @@ impl history_bar::Contents for BarSteps<'_> {
                     let rect = s.chip(group.start, group.end, group.open, group.depth, |ui, p, at| {
                         crate::timeline_fold::group_chip(app, ui, p, at, &group, history, strip)
                     });
+                    if group.open {
+                        open.push(None);
+                    }
                     let holds = self.reveal.is_some_and(|k| group.start <= k && k < group.end && (!group.open || group.component == editing));
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
                         app.tree.timeline_reveal = None;
@@ -1512,6 +1526,10 @@ impl history_bar::Contents for BarSteps<'_> {
                     let rect = s.chip(folder.start, folder.end, folder.open, folder.depth, |ui, p, at| {
                         crate::timeline_folders::folder_chip(app, ui, p, at, &folder, history, strip)
                     });
+                    if folder.open {
+                        self.heads.push((folder.id, rect.left()));
+                        open.push(Some(folder.id));
+                    }
                     let holds = self.reveal.is_some_and(|k| folder.start <= k && k < folder.end && !folder.open);
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
                         app.tree.timeline_reveal = None;
@@ -1525,7 +1543,10 @@ impl history_bar::Contents for BarSteps<'_> {
                     continue;
                 }
                 crate::timeline_fold::Entry::End(_) => {
-                    s.end_tray();
+                    let right = s.end_tray();
+                    if let (Some(Some(id)), Some(right)) = (open.pop(), right) {
+                        self.tails.push((id, right));
+                    }
                     continue;
                 }
             };
@@ -1582,6 +1603,15 @@ impl history_bar::Contents for BarSteps<'_> {
 /// (Preferences › Layout), the first body is also found there, as Find in Browser on a body
 /// does: the rows down to it open.
 pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
+    // A construction plane, axis or point is found in its Construction folder (#15355).
+    if let [id] = ids
+        && app.session.doc.feature(*id).is_some_and(|f| {
+            matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+        })
+    {
+        crate::browser::reveal_construction(app, *id);
+        return;
+    }
     let st = crate::open_meshing::session_world(&app.session);
     let mut bodies: Vec<String> = Vec::new();
     let mut items: Vec<serde_json::Value> = Vec::new();
@@ -2020,6 +2050,7 @@ mod tests {
             ("surface.fair", json!({"type":"surface_fair", "body":"A", "tolerance":"0.001"})),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
+            ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),
         ];
         for (id, definition) in cases {
             let feature: solidcraft_engine::doc::FeatureKind = serde_json::from_value(definition).unwrap();
@@ -2032,14 +2063,18 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            body_name_template: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
             components: Vec::new(),
             occurrences: Vec::new(),
+            join: false,
             pattern: PatternKind::Path {
                 path_sketch: solidcraft_engine::doc::SketchId(0),
                 path: Vec::new(),
+                path_body: None,
+                path_edges: Vec::new(),
                 count: "2".into(),
                 spacing: "10".into(),
                 extent: false,
@@ -2051,6 +2086,28 @@ mod tests {
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+    }
+
+    #[test]
+    fn capture_position_history_icon_and_tooltip_translate() {
+        crate::i18n::install();
+        use solidcraft_engine::doc::FeatureKind;
+        let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new() };
+        let cmd = solidcraft_engine::find_command("component.capture_position").unwrap();
+        let icon = super::icon_of(&feature);
+        assert_eq!(icon, "capture");
+        assert_eq!(icon, cmd.icon);
+        assert!(!crate::icon_svg::resolve(icon).placeholder);
+
+        let _en = solidcraft_ui_text::scope("en");
+        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
+        assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
+
+        let _ja = solidcraft_ui_text::scope("ja");
+        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
+        assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
 
     fn two_boxes(left: bool) -> Harness {
@@ -2092,19 +2149,19 @@ mod tests {
         let play = |h: &Harness| {
             crate::context_menu::items(&h.app, &folder).into_iter().find(|i| i.id == "ui.historyTransport" && i.icon == "timeline_play")
         };
-        assert_eq!(play(&h).map(|i| i.label).as_deref(), Some(solidcraft_ui_text::tr("ui.history_play_from_start")));
+        assert_eq!(play(&h).map(|i| i.label).as_deref(), Some(solidcraft_ui_text::tr_by_id("ui.history_play_from_start")));
         // The bar's controls menu follows a separator.
         let items = crate::context_menu::items(&h.app, &folder);
         assert!(items.iter().any(|i| i.is_sep()) && items.iter().any(|i| i.id == "ui.historyPlayButton"));
         // A right-click on the folder opens the menu; Go to beginning rolls to the start.
-        h.step(&json!({"click": {"browser": solidcraft_ui_text::tr("ui.history_title")}, "button": "right"})).unwrap();
+        h.step(&json!({"click": {"browser": solidcraft_ui_text::tr_by_id("ui.history_title")}, "button": "right"})).unwrap();
         assert_eq!(h.app.menu.target, folder);
-        h.call("ui.menuPick", json!({"item": solidcraft_ui_text::tr("ui.history_first")}));
+        h.call("ui.menuPick", json!({"item": solidcraft_ui_text::tr_by_id("ui.history_first")}));
         h.frames(4);
         assert_eq!(h.app.session.doc.marker, Some(0));
         assert_eq!(enabled(&h), state([("first", false), ("back", false), ("play", true), ("forward", true), ("last", true)]));
         // One step forward leaves every control something to do.
-        let forward = crate::context_menu::items(&h.app, &folder).into_iter().find(|i| i.label == solidcraft_ui_text::tr("ui.history_forward"));
+        let forward = crate::context_menu::items(&h.app, &folder).into_iter().find(|i| i.label == solidcraft_ui_text::tr_by_id("ui.history_forward"));
         crate::context_menu::run_item(&mut h.app, &forward.unwrap(), egui::Pos2::ZERO);
         h.frames(4);
         assert_eq!(h.app.session.doc.marker, Some(1));
@@ -2263,13 +2320,17 @@ mod tests {
     fn playback_at_the_end_starts_over_from_the_first_feature() {
         let mut h = two_boxes(false);
         assert_eq!(h.app.session.doc.marker, None);
-        assert_eq!(super::play_labels(&h.app).play, solidcraft_ui_text::tr("ui.history_play_from_start"));
+        assert_eq!(super::play_labels(&h.app).play, solidcraft_ui_text::tr_by_id("ui.history_play_from_start"));
         h.app.start("timeline.play");
         h.frames(2);
         assert_eq!(h.app.session.doc.marker, Some(0), "back to the start first");
         assert_eq!(h.app.session.model.state().bodies.len(), 0);
         assert!(h.app.timeline_playback.is_some());
-        assert_eq!(super::play_labels(&h.app).play, solidcraft_ui_text::tr("cmd.timeline_play"), "away from the end, Play is Play History again");
+        assert_eq!(
+            super::play_labels(&h.app).play,
+            solidcraft_ui_text::tr_by_id("cmd.timeline_play"),
+            "away from the end, Play is Play History again"
+        );
         h.frames(10);
         assert_eq!(h.app.session.doc.marker, Some(0), "leave time to see the start");
         h.frames(40);
@@ -2353,14 +2414,14 @@ mod tests {
             right_click(&mut h, "history:back");
             assert!(h.app.viewport.context_menu.is_some() && h.app.menu.target == Target::HistoryControls, "{dock} {width}");
             let items = crate::context_menu::items(&h.app, &Target::HistoryControls);
-            assert_eq!(items[0].label, solidcraft_ui_text::tr("ui.history_play_button_hide"));
+            assert_eq!(items[0].label, solidcraft_ui_text::tr_by_id("ui.history_play_button_hide"));
             crate::context_menu::run_item(&mut h.app, &items[0], egui::Pos2::ZERO);
             assert!(!h.app.preferences.history_play_button);
             h.frames(2);
             assert!(crate::scenario::handle_at("history:play").is_none(), "the four controls again; {dock} {width}");
 
             let items = crate::context_menu::items(&h.app, &Target::HistoryControls);
-            assert_eq!(items[0].label, solidcraft_ui_text::tr("ui.history_play_button_show"));
+            assert_eq!(items[0].label, solidcraft_ui_text::tr_by_id("ui.history_play_button_show"));
             crate::context_menu::run_item(&mut h.app, &items[0], egui::Pos2::ZERO);
             h.frames(2);
             assert!(crate::scenario::handle_at("history:play").is_some(), "and Play back; {dock} {width}");
@@ -4128,6 +4189,77 @@ mod tests {
         assert!(folder_names(&h, &[("Mid", &["B", "A", "C"])]), "dropped inside the open folder, it joins it: {:?}", folders(&h));
     }
 
+    /// An open folder of one feature has no gap between two of its features, so a feature
+    /// dropped on its chip, or between its chip and its feature, joins it at its start; dropped
+    /// left of the folder, it goes before it (#18471).
+    #[test]
+    fn a_feature_dropped_on_an_open_one_feature_folder_joins_it() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = boxes(&["A", "B", "C", "D"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "Solo", "features": ["B"]})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "timeline-folder-chip:Solo"}})).unwrap();
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Between the chip and its feature.
+        let chip = rect_of("timeline-folder-chip:Solo").unwrap();
+        let (b, d) = (handle_at("timeline:B").unwrap(), handle_at("timeline:D").unwrap());
+        h.step(&json!({"drag": [[d.x, d.y], [(chip.right() + b.x - 14.0) / 2.0, chip.center().y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "D", "B", "C"]);
+        assert!(folder_names(&h, &[("Solo", &["D", "B"])]), "dropped after the chip, it joins it: {:?}", folders(&h));
+
+        // On the chip.
+        h.app.run("timeline.group", json!({"name": "One", "features": ["C"]})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "timeline-folder-chip:One"}})).unwrap();
+        let chip = rect_of("timeline-folder-chip:One").unwrap();
+        let a = handle_at("timeline:A").unwrap();
+        h.step(&json!({"drag": [[a.x, a.y], [chip.center().x, chip.center().y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["D", "B", "A", "C"]);
+        assert!(folder_names(&h, &[("Solo", &["D", "B"]), ("One", &["A", "C"])]), "dropped on the chip, it joins it: {:?}", folders(&h));
+
+        // Left of the folder: before it, outside.
+        h.app.run("timeline.ungroup", json!({"group": h.app.session.doc.timeline_groups[0].id})).unwrap();
+        h.frames(2);
+        let chip = rect_of("timeline-folder-chip:One").unwrap();
+        let d = handle_at("timeline:D").unwrap();
+        h.step(&json!({"drag": [[d.x, d.y], [chip.left() - 6.0, chip.center().y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["B", "D", "A", "C"]);
+        assert!(folder_names(&h, &[("One", &["A", "C"])]), "dropped left of the folder, it stays out: {:?}", folders(&h));
+    }
+
+    /// A feature dropped on the right half of an open folder's last feature, inside its tray,
+    /// joins the folder at its end; dropped past the tray, before the next feature, it stays out
+    /// (#24332).
+    #[test]
+    fn a_feature_dropped_after_an_open_folders_last_feature_joins_it_at_its_end() {
+        use crate::scenario::handle_at;
+        let mut h = boxes(&["A", "B", "C", "D", "E"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "Mid", "features": ["B", "C"]})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "timeline-folder-chip:Mid"}})).unwrap();
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Past the tray, on D's left half: after the folder, as before.
+        let (d, e) = (handle_at("timeline:D").unwrap(), handle_at("timeline:E").unwrap());
+        h.step(&json!({"drag": [[e.x, e.y], [d.x - 12.0, d.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "E", "D"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C"])]), "dropped past the tray, it stays out: {:?}", folders(&h));
+
+        // On C's right half, inside the tray: last in the folder.
+        let (c, d) = (handle_at("timeline:C").unwrap(), handle_at("timeline:D").unwrap());
+        h.step(&json!({"drag": [[d.x, d.y], [c.x + 12.0, c.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "D", "E"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C", "D"])]), "dropped after the last feature in the tray, it joins it: {:?}", folders(&h));
+    }
+
     /// An assembly's STEP file (here one cylinder placed twice) shows as one folded chip named
     /// Group #1, holding its Import feature; one rigid group keeps its parts in place, so there
     /// are no joints to show. A file with one object shows its Import feature as before.
@@ -4730,5 +4862,73 @@ mod tests {
             assert_eq!(h.app.viewport.hover_feature, None, "left={left}");
             assert_eq!(super::from_view(&h.app), [None, None], "left={left}");
         }
+    }
+
+    #[test]
+    fn left_docked_capture_position_double_click_and_context_menu_actions() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_timeline = true;
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        let occ = h.app.run("component.create", json!({"name": "PartA", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxA"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ, "translate": [20, 0, 0], "capture": false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+        h.frames(3);
+
+        // Double-click CapturePosition1 in the left-docked timeline -> opens CapturePosition dialog.
+        h.step(&json!({"click": {"handle": "timeline:CapturePosition1"}, "double": true})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::CapturePosition(_))));
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none());
+
+        // Right-click menu picks: Suppress Feature -> Unsuppress Feature -> Roll History Marker Here -> Go to End -> Delete.
+        h.step(&json!({"click": {"handle": "timeline:CapturePosition1"}, "button": "right"})).unwrap();
+        h.step(&json!({"widget": "Suppress Feature"})).unwrap();
+        h.settle();
+        assert!(h.app.session.doc.find_feature("CapturePosition1").unwrap().suppressed);
+
+        h.step(&json!({"click": {"handle": "timeline:CapturePosition1"}, "button": "right"})).unwrap();
+        h.step(&json!({"widget": "Unsuppress Feature"})).unwrap();
+        h.settle();
+        assert!(!h.app.session.doc.find_feature("CapturePosition1").unwrap().suppressed);
+
+        h.step(&json!({"click": {"handle": "timeline:Box1"}, "button": "right"})).unwrap();
+        h.step(&json!({"widget": "Roll Back Here"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.marker, Some(1));
+
+        h.step(&json!({"click": {"handle": "timeline:CapturePosition1"}, "button": "right"})).unwrap();
+        h.step(&json!({"widget": "Roll Back Here"})).unwrap();
+        h.settle();
+        assert!(matches!(h.app.session.doc.marker, None | Some(2)), "{:?}", h.app.session.doc.marker);
+
+        h.step(&json!({"click": {"handle": "timeline:CapturePosition1"}, "button": "right"})).unwrap();
+        h.step(&json!({"widget": "Delete"})).unwrap();
+        h.settle();
+        assert!(h.app.session.doc.find_feature("CapturePosition1").is_none());
+    }
+
+    #[test]
+    fn capture_position_in_active_subcomponent_appears_in_bottom_timeline() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_timeline = true;
+        h.app.run("view.history_layout", json!({"dock": "bottom"})).unwrap();
+        let frame_comp = h.app.run("component.create", json!({"name": "frame", "grounded": true})).unwrap()["component"].as_u64().unwrap();
+        let child_occ = h.app.run("component.create", json!({"name": "frame_z", "parent": frame_comp, "grounded": false})).unwrap()["occurrence"]
+            .as_u64()
+            .unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxZ"})).unwrap();
+        h.app.run("component.activate", json!({"component": frame_comp})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": child_occ, "translate": [20, 0, 0], "capture": false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+        let cp = h.app.session.doc.find_feature("CapturePosition1").expect("CapturePosition1 created");
+        assert_eq!(cp.component, frame_comp, "CapturePosition belongs to active subcomponent");
+        let names = shown(&mut h);
+        assert!(names.contains(&"timeline:CapturePosition1".to_string()), "CapturePosition1 visible in active subcomponent timeline: {names:?}");
     }
 }
