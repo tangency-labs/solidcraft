@@ -36,6 +36,9 @@ pub struct SectionParams {
     pub show: Option<PlaneIds>,
     /// The Analysis folder's eye: false hides the planes on show until true brings them back.
     pub folder: Option<bool>,
+    /// Keep the plane made or moved as a saved section of this name (one plane, on show),
+    /// replacing a saved section of that name, in the same undo step.
+    pub save: Option<String>,
 }
 /// One plane's id or a list of them.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -80,9 +83,23 @@ pub struct SectionPlaneState {
 pub struct SectionSaveParams {
     /// The name, 1 to 128 characters once surrounding spaces are cut.
     pub name: String,
+    /// Keep only this plane of the section (by id), as one on show, instead of the whole section.
+    pub plane: Option<u64>,
 }
 
-/// Show a saved section in place of the one on show (`inspect.section.show`).
+/// Show a saved section (`inspect.section.show`): in place of the one on show, or with `add`
+/// beside the planes on show.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionShowParams {
+    /// The saved section, by name.
+    pub section: String,
+    /// Add its planes to the section on show (a plane already there stays as it is) instead of
+    /// replacing the section.
+    pub add: Option<bool>,
+}
+
+/// A saved section by name (`inspect.section.delete`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionNamedParams {

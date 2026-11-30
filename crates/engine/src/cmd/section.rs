@@ -14,7 +14,7 @@ use crate::{Result, SectionPlane, Session};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
-const SHOW: TypedContract<contract::SectionNamedParams> = TypedContract::new();
+const SHOW: TypedContract<contract::SectionShowParams> = TypedContract::new();
 const RENAME: TypedContract<contract::SectionRenameParams> = TypedContract::new();
 const DELETE: TypedContract<contract::SectionNamedParams> = TypedContract::new();
 const LIST: TypedContract<contract::SectionListParams> = TypedContract::new();
@@ -24,12 +24,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("section")
         .contract(&SAVE)
         .output(output_schema_for::<contract::SectionSaved>)
-        .params("name: what to call the Section Analysis on show (its planes, hidden ones too, and its hatch); a saved section of that name is replaced. Saved with the design"),
+        .params("name: what to call the Section Analysis on show (its planes, hidden ones too, and its hatch); a saved section of that name is replaced. Saved with the design; plane?: a plane's id, to keep only that plane (as one on show)"),
     CommandSpec::new("inspect.section.show", "Show Saved Section Analysis", crate::checked!("inspect.section.show", show))
         .icon("section")
         .contract(&SHOW)
         .output(output_schema_for::<contract::SectionShown>)
-        .params("section: a saved section's name; it replaces the section on show, so the planes follow it. One undo step"),
+        .params("section: a saved section's name; it replaces the section on show, so the planes follow it; add?: bool, add its planes to the section on show instead (a plane already in the section is shown, not added twice; at most 6 planes). One undo step"),
     CommandSpec::new("inspect.section.rename", "Rename Saved Section Analysis", crate::checked!("inspect.section.rename", rename))
         .icon("rename")
         .contract(&RENAME)
@@ -61,15 +61,31 @@ pub static COMMANDS: &[CommandSpec] = &[
          (take that plane out; the last turns the section off); or hide / show: a plane's id or [ids] (a hidden plane stays in the \
          section and cuts nothing until shown); or folder: false (hide the Analysis folder: the planes on show stop cutting and \
          come back with folder: true; while it is hidden, hide and show change only which planes come back, and a plane added or \
-         moved shows it again, with them); or clear: true (all planes). Each change is one undo step; the design is untouched. \
+         moved shows it again, with them); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
+         section of that name too (one plane; replaces a saved section of that name; saved with the design). Each change is one \
+         undo step; the design is untouched unless `save` is given. \
          Returns section: the plane made {id, origin, normal, hatch, and for a named plane axis and at} \
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden}], every plane \
          of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
     )];
 
 fn section(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.section";
+    let save = match p.get("save").filter(|v| !v.is_null()) {
+        Some(_) => {
+            let name = name_of(p, "save", cmd)?;
+            room_for(s, &name, cmd)?;
+            Some(name)
+        }
+        None => None,
+    };
     let before: Vec<u64> = s.section.iter().map(|c| c.id).collect();
     let made = change(s, p)?;
+    if let Some(name) = save {
+        let id = made.get("id").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`save` keeps the plane made or moved: give it with `plane`"))?;
+        let c = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied().ok_or_else(|| bad(cmd, "no plane to save"))?;
+        keep(s, name, vec![SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false }]);
+    }
     // A plane on show shows the folder again, with the planes it hid.
     if !s.section.is_empty()
         && let Some(back) = s.section_folder.take()
@@ -390,17 +406,41 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(c, hidden)| SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden })
         .collect();
     planes.sort_by_key(|c| c.id);
+    // One plane of the section, kept as one on show.
+    if let Some(v) = p.get("plane").filter(|v| !v.is_null()) {
+        let id = v.as_u64().ok_or_else(|| bad(cmd, "`plane` must be the id of one of the section's planes"))?;
+        planes.retain(|c| c.id == id);
+        if planes.is_empty() {
+            return Err(bad(cmd, format!("the section has no plane {id}")));
+        }
+        for c in &mut planes {
+            c.hidden = false;
+        }
+    }
     if planes.is_empty() {
         return Err(bad(cmd, "there is no Section Analysis to save: make a section first"));
     }
-    let known = s.doc.saved_sections.iter().position(|x| x.name == name);
-    if known.is_none() && s.doc.saved_sections.len() >= MAX_SAVED_SECTIONS {
+    room_for(s, &name, cmd)?;
+    let count = planes.len();
+    keep(s, name.clone(), planes);
+    serde_json::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Whether a saved section called `name` can be kept: one of that name is replaced, else there
+/// must be room for one more.
+fn room_for(s: &Session, name: &str, cmd: &str) -> Result<()> {
+    if !s.doc.saved_sections.iter().any(|x| x.name == name) && s.doc.saved_sections.len() >= MAX_SAVED_SECTIONS {
         return Err(bad(cmd, "too many saved sections"));
     }
-    let count = planes.len();
-    let saved = SavedSection { name: name.clone(), planes, hatch: s.section_hatch };
+    Ok(())
+}
+
+/// Keep `planes` as the saved section `name` (checked by [`room_for`]), with the section's hatch,
+/// replacing one of that name.
+fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) {
+    let saved = SavedSection { name, planes, hatch: s.section_hatch };
     let d = s.doc_mut();
-    match known {
+    match d.saved_sections.iter().position(|x| x.name == saved.name) {
         Some(i) => {
             if let Some(slot) = d.saved_sections.get_mut(i) {
                 *slot = saved;
@@ -408,7 +448,6 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => d.saved_sections.push(saved),
     }
-    serde_json::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Show a saved section in place of the one on show.
@@ -417,9 +456,44 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let i = saved_index(s, p, cmd)?;
     let saved = s.doc.saved_sections.get(i).cloned().ok_or_else(|| bad(cmd, "no such saved section"))?;
     let state = state_of(&saved).map_err(|m| bad(cmd, m))?;
-    s.set_section_state(state);
+    if bool_(p, "add").unwrap_or(false) {
+        add_planes(s, &state.planes, cmd)?;
+        s.section_hatch = saved.hatch;
+        s.refresh_display();
+        s.status_slot(crate::status_items::StatusId::Section, !s.section.is_empty());
+        s.status_activated(crate::status_items::StatusId::Section);
+    } else {
+        s.set_section_state(state);
+    }
     serde_json::to_value(contract::SectionShown { section: saved.name, planes: plane_states(s), hatch: s.section_hatch, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Put `planes` on show beside the section's own: one the section has already (the same origin
+/// and normal) is shown, the others join it with the lowest free ids. A hidden Analysis folder
+/// shows again, with the planes it hid.
+fn add_planes(s: &mut Session, planes: &[SectionPlane], cmd: &str) -> Result<()> {
+    if let Some(back) = s.section_folder.take() {
+        set_shown(s, &back, true);
+    }
+    let same =
+        |a: &SectionPlane, b: &SectionPlane| (a.normal - b.normal).len() <= 1e-9 && (a.origin - b.origin).len() <= 1e-9 * (1.0 + a.origin.len());
+    for c in planes {
+        if s.section.iter().any(|o| same(o, c)) {
+            continue;
+        }
+        if let Some(id) = s.section_hidden.iter().find(|o| same(o, c)).map(|o| o.id) {
+            set_shown(s, &[id], true);
+            continue;
+        }
+        if s.section.len() + s.section_hidden.len() >= MAX_SECTION_PLANES {
+            return Err(bad(cmd, format!("a section cuts with at most {MAX_SECTION_PLANES} planes; hide one first")));
+        }
+        let id = free_id(s);
+        s.section.push(SectionPlane { id, origin: c.origin, normal: c.normal });
+        s.section.sort_by_key(|c| c.id);
+    }
+    Ok(())
 }
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {

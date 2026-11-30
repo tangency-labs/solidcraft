@@ -1997,7 +1997,7 @@ fn section_details_show_the_planes_name_and_its_angles_and_an_angle_turns_it() {
     let mut h = Harness::new();
     h.app.run("inspect.section", json!({"plane":"XZ","at":10,"hatch":false})).unwrap();
     let id = h.app.session.section[0].id;
-    h.app.tree.section_names.insert(id, "Mid cut".into());
+    h.app.run("inspect.section.save", json!({"name": "Mid cut", "plane": id})).unwrap();
     let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
     let details = crate::viewport_details::description(&h.app, &effect);
     assert_eq!(details.caption.as_deref(), Some("Mid cut"));
@@ -2111,7 +2111,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
-        h.step(&json!({"widget":"OK"})).unwrap();
+        h.step(&json!({"widget":"Save"})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
         let cut = h.app.session.section.clone();

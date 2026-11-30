@@ -1848,15 +1848,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             enter |= expr_row(ui, "X Angle", rx);
             enter |= expr_row(ui, "Y Angle", ry);
             ui_kit::options(ui, "feature_options", &mut [("Flip", flip), (tr!("section.hatch_lines"), hatch)]);
+            // One section: a new one joins those on show, one opened again moves in place.
             if edit.is_some() {
                 ui_kit::text(ui, tr!("section.edit_hint"), ui_kit::Text::Hint("section_edit"));
-            } else if *add {
+            } else if *add && !app.session.section.is_empty() {
                 ui_kit::text(ui, tr!("section.add_hint"), ui_kit::Text::Hint("section_add"));
-            } else if section_turns_off(&app.session, d.extra.contains_key("plane"), &d.inputs) {
-                ui_kit::text(ui, tr!("section.off_hint"), ui_kit::Text::Hint("section_off"));
             }
-            section_plane_rows(app, d, ui);
-            add_plane_row(app, d, ui);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             form_row(ui, "Name", |ui| {
@@ -1868,166 +1865,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
     enter
-}
-
-/// Add plane: the plane picked goes into the section as OK would put it there, and the dialog
-/// stays open, empty, for the next plane, as Section View on a face opens it. Off until a plane
-/// is picked, and once the section would have its most planes.
-fn add_plane_row(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
-    let Kind::Section { add, edit, .. } = &d.kind else { return };
-    let now = app.session.section.len() + app.session.section_hidden.len();
-    let after = if *add {
-        now + 1
-    } else if edit.is_some() {
-        now
-    } else {
-        1
-    };
-    let picked = apply_commands(app, d).is_ok_and(|cmds| cmds.first().is_some_and(|(_, p)| p.get("plane").is_some()));
-    let ok = picked && after < solidcraft_engine::view::MAX_SECTION_PLANES;
-    if !ui_kit::button(ui, tr!("section.add_plane"), ui_kit::Button::Enabled(ok)).clicked() || !ok {
-        return;
-    }
-    if let Err(why) = run_dialog(app, d) {
-        app.set_status(why, true);
-        return;
-    }
-    next_plane(app, d);
-}
-
-/// The dialog empty, adding the next plane to the section.
-fn next_plane(app: &SolveApp, d: &mut Dialog) {
-    let offset = length_default(&app.session, "0");
-    if let Kind::Section { offset: o, flip, add, edit, rx, ry, .. } = &mut d.kind {
-        (*o, *flip, *add, *edit) = (offset, false, true, None);
-        (*rx, *ry) = ("0 deg".into(), "0 deg".into());
-    }
-    if let Some(input) = d.inputs.first_mut() {
-        input.items.clear();
-    }
-    d.extra.remove("plane");
-    d.extra.remove("plane_off");
-}
-
-/// The section's planes, a row each: a box to show or hide it, its name and what it was picked
-/// on (a click loads it into the dialog to edit it, a double-click renames it), and × to take it
-/// out of the section (the same actions as its row in the Analysis folder). The plane the dialog
-/// is making has its own row, highlighted, from the start: the next free number when adding,
-/// else Section 1, as OK then makes the section anew (the planes it replaces are not listed);
-/// its box unticked, it joins the section hidden. Under the highlighted row, the origin planes
-/// to pick with one click.
-fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
-    let Kind::Section { edit, add, .. } = &d.kind else { return };
-    let (edit, add) = (*edit, *add);
-    let all: Vec<(solidcraft_engine::SectionPlane, bool)> =
-        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
-    let mut planes = if !add && edit.is_none() { Vec::new() } else { all.clone() };
-    let free = (1..).find(|id| !planes.iter().any(|(c, _)| c.id == *id)).unwrap_or(1);
-    let making = edit.is_none().then_some(free);
-    // Names of planes gone from the section go with them.
-    app.tree.section_names.retain(|id, _| making == Some(*id) || all.iter().any(|(c, _)| c.id == *id));
-    planes.sort_unstable_by_key(|(c, _)| c.id);
-    let mut rows: Vec<(u64, Option<(solidcraft_engine::SectionPlane, bool)>)> = planes.into_iter().map(|p| (p.0.id, Some(p))).collect();
-    rows.extend(making.map(|id| (id, None)));
-    rows.sort_unstable_by_key(|(id, _)| *id);
-    let making_off = d.extra.get("plane_off").and_then(Value::as_bool) == Some(true);
-    let rename_key = ui.scope_id().with("section_plane_rename");
-    let mut renaming: Option<(u64, String)> = ui.data(|m| m.get_temp(rename_key));
-    ui_kit::text(ui, tr!("section.planes_title"), ui_kit::Text::Hint("section_planes"));
-    let (mut act, mut load, mut quick, mut making_box, mut renamed) = (None, None, None, None, false);
-    for (id, plane) in rows {
-        let picked = match plane {
-            Some((plane, _)) => crate::dialogs::section_draft(app, plane).and_then(|last| last.plane.first()),
-            None => d.inputs.first().and_then(|input| input.items.first()),
-        };
-        let selected = plane.is_none() || edit == Some(id);
-        ui.horizontal_wrapped(|ui| {
-            let was = plane.map_or(!making_off, |(_, cutting)| cutting);
-            let mut shown = was;
-            ui_kit::checkbox(ui, "", &mut shown).backing_on_hover_text(tr!("section.plane_shown"));
-            if shown != was {
-                match plane {
-                    Some(_) => act = Some(if shown { json!({ "show": id }) } else { json!({ "hide": id }) }),
-                    None => making_box = Some(shown),
-                }
-            }
-            match renaming.as_mut().filter(|(r, _)| *r == id) {
-                Some((_, name)) => renamed = ui_kit::text_field(ui, name, tr!("section.saved_name")).0,
-                None => {
-                    let look = if selected { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-                    let r = ui_kit::button(ui, plane_row_label(app, id, picked), look);
-                    if r.double_clicked() {
-                        renaming = Some((id, app.tree.section_names.get(&id).cloned().unwrap_or_default()));
-                    } else if r.clicked() && plane.is_some() {
-                        load = Some(id);
-                    }
-                }
-            }
-            if plane.is_some() && ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("section.plane_remove")).clicked() {
-                act = Some(json!({ "remove": id }));
-            }
-        });
-        if selected {
-            ui.horizontal_wrapped(|ui| {
-                // By the axis the plane is square to, as the Section status names it.
-                for (axis, name) in [("X", "YZ"), ("Y", "XZ"), ("Z", "XY")] {
-                    let origin = Sel::Plane { name: name.into() };
-                    let look = if picked == Some(&origin) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-                    if ui_kit::button(ui, axis, look).backing_on_hover_text(crate::select_other::label(app, &origin)).clicked() {
-                        quick = Some(origin);
-                    }
-                }
-            });
-        }
-    }
-    if renamed && let Some((id, name)) = renaming.take() {
-        // Enter saves the name; it does not also OK the dialog.
-        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        match name.trim() {
-            "" => app.tree.section_names.remove(&id),
-            name => app.tree.section_names.insert(id, name.to_string()),
-        };
-    }
-    ui.data_mut(|m| match renaming {
-        Some(r) => {
-            m.insert_temp(rename_key, r);
-        }
-        None => m.remove::<(u64, String)>(rename_key),
-    });
-    if let Some(shown) = making_box {
-        d.extra.insert("plane_off".into(), json!(!shown));
-    }
-    if let Some(origin) = quick {
-        if let Some(input) = d.inputs.first_mut() {
-            input.items = vec![origin];
-        }
-        d.extra.remove("plane");
-    }
-    if let Some(params) = act {
-        if let Err(why) = app.run("inspect.section", params) {
-            app.set_status(why, true);
-        }
-        // The plane the dialog was editing is gone: the dialog adds a new one instead.
-        let gone = |id: u64| !app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-        if matches!(&d.kind, Kind::Section { edit: Some(id), .. } if gone(*id)) {
-            next_plane(app, d);
-        }
-    } else if let Some(id) = load {
-        crate::dialogs::load_section_plane(app, d, Some(id));
-    }
-}
-
-/// A plane's row in the dialog: its name ("Section 2", or the one it was given), with what was
-/// picked for it, if anything.
-fn plane_row_label(app: &SolveApp, id: u64, picked: Option<&Sel>) -> String {
-    let name = match app.tree.section_names.get(&id) {
-        Some(name) => name.clone(),
-        None => tr!("section.plane_row", n = &id.to_string()).to_string(),
-    };
-    match picked {
-        Some(sel) => format!("{name} · {}", crate::select_other::label(app, sel)),
-        None => name,
-    }
 }
 
 /// The spacing of three or more round items in the Measure panel (#10170): what their centres

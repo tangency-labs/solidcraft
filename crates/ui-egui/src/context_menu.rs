@@ -691,7 +691,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
-        Target::SavedSection { name } => crate::browser::saved_section_items(name),
+        Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::Link { index } => link_items(app, *index),
@@ -2977,22 +2977,28 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.newView" => drop(crate::browser::save_view(app, None)),
-        // Saved sections (the browser's Analysis folder): a new one is named, then renamed in place.
+        // Saved sections (the browser's Analysis folder): a plane kept as one is named, then
+        // renamed in place.
         "ui.saveSection" => {
-            if let Some(name) = crate::browser::save_section(app) {
+            if let Some(plane) = p.get("plane").and_then(Value::as_u64)
+                && let Some(name) = crate::browser::save_section_plane(app, plane)
+            {
                 start_rename(app, RenameWhat::SavedSection(name), at);
             }
         }
-        "ui.showSavedSection" | "ui.editSavedSection" => {
+        "ui.editSavedSection" => {
             if let Some(name) = p.get("section").and_then(Value::as_str) {
-                crate::browser::show_saved_section(app, name, item.id == "ui.editSavedSection");
+                crate::dialogs::edit_saved_section(app, name);
+            }
+        }
+        "ui.savedSectionVisible" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::set_saved_section_shown(app, name, p.get("visible").and_then(Value::as_bool).unwrap_or(true));
             }
         }
         "ui.deleteSavedSection" => {
-            if let Some(name) = p.get("section").and_then(Value::as_str)
-                && let Err(why) = app.run("inspect.section.delete", json!({ "section": name }))
-            {
-                app.set_status(why, true);
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::delete_saved_section(app, name);
             }
         }
         "ui.restoreView" => {
@@ -3224,7 +3230,8 @@ fn section_view(app: &mut SolveApp, face: Sel) {
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
     {
-        (*add, *flip) = (adding, false);
+        // A new section, beside any on show; it starts with their hatch.
+        (*add, *flip) = (true, false);
         if adding {
             *hatch = section_hatch;
         }
