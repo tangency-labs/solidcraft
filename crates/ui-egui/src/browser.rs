@@ -689,7 +689,7 @@ pub(crate) fn scope_shows(app: &SolveApp, scope: &str, component: u64) -> bool {
 /// features, go into its component (that placement), and into the group.
 fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<u64>) -> Item {
     let mut item = Item::action("ui.paste", "Paste", "paste")
-        .key("Ctrl+V")
+        .key(&crate::ui_kit::chord_label("Ctrl+V"))
         .with(json!({ "component": component, "path": scope_path(scope), "group": group, "folder": folder }));
     item.enabled = if folder == "sketches" { crate::edit_clipboard::pasting_features(app) } else { crate::edit_clipboard::pasting_bodies(app) };
     item
@@ -2282,7 +2282,8 @@ fn occurrence_rows_inner(
         name: true,
         rename: true,
         selected,
-        dim: faded || !visible || !matches,
+        // A disabled placement (or one inside it) is greyed, as it is drawn see-through.
+        dim: faded || !visible || !matches || !app.session.occurrence_enabled(path),
         cut,
         radio: Some(active),
         badges,

@@ -2629,3 +2629,58 @@ fn horizontal_and_vertical_take_the_selection_without_a_mode() {
     let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
     assert!((at.x - (a.x + b.x) / 2.0).abs() < 1e-6, "{at:?} {a:?} {b:?}");
 }
+
+/// Two points and an origin axis, selected in any order, take Symmetry about the axis: the
+/// sketch's own `x` / `y` it lies along. An axis that isn't one of them, or an `x` / `y` id that a
+/// curve of the sketch has, gives nothing, as the tool doesn't take that axis either.
+#[test]
+fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
+    use crate::Sel;
+    let spec = crate::find_command("sketch.constraint.symmetry").unwrap();
+    let axis = |name: &str| Sel::Axis { name: name.into() };
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    for (name, line) in [("Y", "y"), ("X", "x")] {
+        for order in [[0, 1, 2], [0, 2, 1], [2, 0, 1]] {
+            let picks = [point("p"), point("q"), axis(name)];
+            s.selection = order.iter().map(|i| picks[*i].clone()).collect();
+            assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": line})), "{name} {order:?}");
+        }
+    }
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    let params = spec.for_selection(&s).unwrap();
+    run(&mut s, "sketch.constraint.symmetry", params);
+    let sk = sketch(&s);
+    let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+    let (p, q) = (at("p"), at("q"));
+    assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?}");
+    // The Z axis runs through an XY sketch, not along it.
+    s.selection = vec![point("p"), point("q"), axis("Z")];
+    assert_eq!(spec.for_selection(&s), None);
+
+    // In an XZ sketch the Z axis is the sketch's own y.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    s.selection = vec![axis("Z"), point("p"), point("q")];
+    assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": "y"})));
+
+    // A sketch 10 above XY: the Y axis lies outside it.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    assert_eq!(spec.for_selection(&s), None);
+
+    // A line with the id `y`: the command would read that line, not the axis.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["y"]}));
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    assert_eq!(spec.for_selection(&s), None);
+}

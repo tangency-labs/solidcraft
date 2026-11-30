@@ -61,9 +61,19 @@ const drop = (name, unwanted) =>
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
+async function download(file, sha256, mode, signal) {
+  const response = await fetch(new Request(url(file), { cache: mode }), { signal });
+  if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+  const body = await response.arrayBuffer();
+  if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
+  return [body, response.headers];
+}
+
 /**
- * Keep every file of a build (an earlier partial download is resumed); resolves to its cache's
- * name. The first file that fails cancels the others.
+ * Keep every file of a build (an earlier partial download is resumed, and what a first visit's page
+ * already kept is used: index.html puts only files with this build's SHA-256 here); resolves to
+ * its cache's name. The first file that fails cancels the others.
  */
 function keep(version, files) {
   const name = CACHE_PREFIX + version;
@@ -76,12 +86,12 @@ function keep(version, files) {
       files.map(async ({ file, sha256 }) => {
         try {
           if (await cache.match(url(file))) return;
-          // `no-cache`: revalidate with the server, so a stale HTTP-cached page never mixes builds.
-          const response = await fetch(new Request(url(file), { cache: "no-cache" }), { signal: cancel.signal });
-          if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
-          const body = await response.arrayBuffer();
-          if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
-          await cache.put(url(file), new Response(body, { headers: response.headers }));
+          // The browser's HTTP cache first (the page has just loaded most files), which saves asking
+          // the server. A copy only counts when its SHA-256 is this build's, so a stale one never mixes
+          // builds; anything else is revalidated with the server (`no-cache`).
+          const cached = await download(file, sha256, "force-cache", cancel.signal).catch(() => null);
+          const [body, headers] = cached || (await download(file, sha256, "no-cache", cancel.signal));
+          await cache.put(url(file), new Response(body, { headers }));
         } catch (error) {
           cancel.abort();
           throw error;
