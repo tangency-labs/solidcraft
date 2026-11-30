@@ -25,6 +25,14 @@ fn invalid(message: &str) -> EngineError {
     EngineError::Other(message.to_string())
 }
 
+/// The world names of the bodies inside disabled placements, for the paths and revision they were
+/// worked out for ([`Session::body_disabled`]).
+pub(crate) struct DisabledCache {
+    revision: u64,
+    paths: Vec<Vec<u64>>,
+    bodies: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
 pub(crate) struct VisibilityCache {
     revision: u64,
     paths: Vec<Vec<u64>>,
@@ -1024,6 +1032,56 @@ impl Session {
         self.visibility.hidden_occurrences.iter().any(|hidden| hidden == path)
     }
 
+    /// Is this placement turned off itself (Enable/Disable)? A placement above it may still
+    /// disable it: [`Session::occurrence_enabled`].
+    pub fn occurrence_disabled(&self, path: &[u64]) -> bool {
+        self.visibility.disabled_occurrences.iter().any(|off| off == path)
+    }
+
+    /// Is this placement enabled: neither it nor a placement above it turned off?
+    pub fn occurrence_enabled(&self, path: &[u64]) -> bool {
+        !self.visibility.disabled_occurrences.iter().any(|off| path.starts_with(off))
+    }
+
+    /// Is body `name` (its world name) inside a disabled placement? Such a body is drawn
+    /// see-through, and a click on its faces goes through to an enabled body behind it.
+    pub fn body_disabled(&self, name: &str) -> bool {
+        !self.visibility.disabled_occurrences.is_empty() && self.disabled_bodies().contains(name)
+    }
+
+    /// The world names of every body inside a disabled placement, worked out once per design
+    /// and list: the viewport asks about every body several times a frame.
+    pub fn disabled_bodies(&self) -> std::sync::Arc<std::collections::HashSet<String>> {
+        let paths = &self.visibility.disabled_occurrences;
+        if paths.is_empty() {
+            return Default::default();
+        }
+        let Ok(mut cache) = self.disabled_cache.lock() else {
+            // The lock is poisoned: worked out each time.
+            return std::sync::Arc::new(self.work_out_disabled_bodies());
+        };
+        if let Some(c) = cache.as_ref()
+            && c.revision == self.revision
+            && &c.paths == paths
+        {
+            return c.bodies.clone();
+        }
+        let bodies = std::sync::Arc::new(self.work_out_disabled_bodies());
+        *cache = Some(DisabledCache { revision: self.revision, paths: paths.clone(), bodies: bodies.clone() });
+        bodies
+    }
+
+    fn work_out_disabled_bodies(&self) -> std::collections::HashSet<String> {
+        let paths = &self.visibility.disabled_occurrences;
+        let st = self.model.state();
+        self.doc
+            .body_frames_with_source(&st)
+            .into_iter()
+            .filter(|(_, _, _, path, _)| !path.is_empty() && paths.iter().any(|off| path.starts_with(off)))
+            .map(|(name, ..)| name)
+            .collect()
+    }
+
     /// Number of placements affected by editing this shared occurrence definition.
     pub fn occurrence_scope_count(&self, path: &[u64]) -> Result<usize> {
         let id = self.occurrence_placement(path)?.occurrence;
@@ -1528,7 +1586,8 @@ impl Session {
         // of the model, while still pruning paths that were actually deleted.
         let shown = std::mem::take(&mut self.visibility.shown_component_origins);
         let opacity = self.visibility.opacity.clone();
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() {
+        let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
+        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -1541,10 +1600,12 @@ impl Session {
         };
         let hidden = hidden.into_iter().filter(&kept).collect();
         let shown = shown.into_iter().filter(&kept).collect();
+        let disabled = disabled.into_iter().filter(&kept).collect();
         let mut pruned = (*opacity).clone();
         pruned.retain_placements(kept);
         self.visibility.hidden_occurrences = hidden;
         self.visibility.shown_component_origins = shown;
+        self.visibility.disabled_occurrences = disabled;
         if pruned != *opacity {
             self.visibility.opacity = pruned.into();
         }

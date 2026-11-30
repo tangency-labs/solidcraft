@@ -436,6 +436,11 @@ are drawn by the same renderer as `solidcraft-cli snapshot`, on a copy of the de
 changed. A GIF keeps one palette for all its frames, so colours don't flicker, and stores only
 what changed from one frame to the next. Frames are capped: at most 1000, and a GIF holds at most
 2^26 pixels of frames (about 160 frames of 800 × 500).
+An automatic exploded view moves the occupied sibling groups immediately below their common
+enclosing occurrence. If all the parts are inside one subassembly, the view separates those parts
+rather than moving the enclosing subassembly as a whole. Each group's centre moves away from the
+mean of their centres by the chosen scale times its offset. At least two occupied groups are needed.
+
 An exploded view animates the same way: give its name or id as `view` (instead of a `study` or a
 `joint`) and the parts come apart at a steady pace, from the assembled placement to where the view
 shows them; `back: true` brings them back together, exploded at the middle frame. That takes 41
@@ -624,6 +629,31 @@ parameters}` changes a rail's `length` and the part is rebuilt, within the limit
 configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
 value outside it, naming the rule). The part's own file is never changed. Ordering-code
 generators (`generator.insert`) use exactly this.
+
+When a part changes, the designs that link it, and the ones that link those, are out of date.
+`inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of
+every `.sc` design under `root` (no geometry is opened), and answers each design that links `path`
+directly or through others once, with its depth, and the order that puts children before parents.
+`assembly.propagate` (same keys, and `dry_run?`, true by default) follows that order: a dry run
+opens each design in memory and reports what updating it would do (changes, joint conflicts,
+features that would fail), writing nothing; with `dry_run: false` each design is opened on its own, its
+links updated as `component.update_links` does, and saved, so the master reads the subassembly
+after the subassembly has read the part. The design open in the session is never replaced or
+changed; it is skipped when it is one of those to update, as is a design another tab or app has
+open or a newer SolidCraft saved (a dry run shows both as skipped). A design with a link read by
+an importer plugin is skipped too: the plugin's code runs only with your go, so update its links
+in the app (`component.update_links`). A design with a link it can't
+read, or whose update makes a feature fail that did not fail before, is not saved and is reported
+as failed; the designs that link a failed or skipped design are not updated either (they are
+reported as skipped and named in a warning). A dry run evaluates each parent against its children
+as they are on disk, not as the run would update them, so above the first level its `updated`
+list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
+`unreadable_count`), since one of them may link the changed design. A cancelled run
+may already have saved the first designs, which go in bottom-up order: a dry run shows what is
+left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders, 32
+folder levels, 10000 links a design and 100000 links in all, inside the folders the caller may use, and says when a cap cut it short. It skips
+folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
+drawing's sources, plain `.json` designs and drawings are not scanned.
 
 A linked design that has components of its own can come in as a **linked subassembly**. As
 shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its

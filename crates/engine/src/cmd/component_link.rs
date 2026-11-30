@@ -25,14 +25,14 @@ use super::CommandSpec;
 use super::design_link::{
     LinkState, absolute, inside_design_folder, link_presence, link_target, read_linked_file, real_file, resolve, same_file, stored,
 };
-use crate::params::{bad, str_, vec3};
+use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
     MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult,
     UpdateLinksParams, UpdateLinksResult,
 };
-use crate::schema::{TypedContract, output_schema_for};
+use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 #[path = "component_extract.rs"]
@@ -2775,7 +2775,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
     let translate = match p.get("translate") {
         None => solidcore_record::Vec3::ZERO,
-        Some(v) => vec3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
+        Some(v) => move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
     };
     let axis = super::component::move_vector(p, "axis", solidcore_record::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {
@@ -2802,6 +2802,15 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.insert_design";
     let selection = configuration_key(p, None, cmd)?;
+    // Refuse unsupported inputs even when optional session contract checking is off. Use the
+    // published keys so a future supported parameter needs no separate allowlist.
+    if let Some(params) = p.as_object() {
+        let allowed = INSERT_DESIGN_CONTRACT.allowed_keys();
+        if let Some(key) = params.keys().find(|key| !allowed.contains(*key)) {
+            let key: String = key.chars().take(64).collect();
+            return Err(bad(cmd, format!("unknown parameter `{key}`")));
+        }
+    }
     let given_parameters = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
     // The design to link: a file, or the design the caller holds in memory (one open in this
     // session that has no file yet, #16829).

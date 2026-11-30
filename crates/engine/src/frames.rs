@@ -94,6 +94,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
         "solid.sweep" => &[("face", Pick), ("face_body", Body)],
+        // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
+        "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
         // revolve has no entry, so it is taken into the active frame whole (`to_active_frame`),
         // picked edge and face axes too.
@@ -819,6 +821,12 @@ fn remember(local: Vec3, world: Vec3, names: Vec<String>) {
 /// first is the body under the pick, and more than one means the pick is ambiguous.
 pub(crate) fn picked(point: Vec3) -> Option<Vec<String>> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.bodies.clone()))
+}
+
+/// The bodies whose faces meet at the running command's `nth` pick seen at `point` (counting from
+/// 0, as [`picked_world`] does), when it was picked on a face.
+pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.bodies.clone()))
 }
 
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
@@ -1637,7 +1645,7 @@ fn map_local_with_input(
                     // through untouched so the command keeps its persistent reference.
                     // Coil takes a bare direction in vector, expression, or letter form (#21098).
                     // Use its parser to distinguish a direction from a saved axis reference.
-                    if vec3(v).is_some() || (id == "solid.coil" && crate::cmd::axis_dir_form(v).is_ok()) {
+                    if crate::params::direction3(v).is_some() || (id == "solid.coil" && crate::cmd::axis_dir_form(v).is_ok()) {
                         m.dir(v)
                     } else if id == "solid.coil" && crate::cmd::axis_expr_form(v).is_ok() {
                         let frame = m.first.unwrap_or(m.f.active);

@@ -435,6 +435,7 @@ mod tests {
             edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
             edge_faces: m.edge_faces.clone(),
             seams: m.seams.clone(),
+            ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
         Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))

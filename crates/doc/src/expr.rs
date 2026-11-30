@@ -1191,7 +1191,7 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     }
     let n = e.v;
     let k = if (n - n.round()).abs() < 1e-12 && n.abs() < 16.0 { n.round() as i8 } else { 0 };
-    if !base.unitless() && k == 0 {
+    if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
     Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
@@ -1820,6 +1820,33 @@ mod tests {
         // Unchanged: a unit alone, and a unit after a parenthesis.
         assert_eq!(ev("width / mm", Kind::Unitless).unwrap(), 40.0);
         assert_eq!(ev("(10 / 2) mm", Kind::Length).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn a_zero_exponent_cancels_every_unit() {
+        let lookup = |n: &str| match n {
+            "width" => Ok(Value::length(40.0)),
+            "count" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        for expression in [
+            "(2 mm)^0",
+            "(2 deg)^0",
+            "(2 kg)^0",
+            "(2 mm^2)^0",
+            "(2 mm^3)^0",
+            "(2 kg / (1 mm)^3)^0",
+            "pow(2 mm, 0)",
+            "pow(2 kg, -0)",
+            "width^(count - 3)",
+            "2 mm^0",
+        ] {
+            let expected = if expression == "2 mm^0" { 2.0 } else { 1.0 };
+            assert_eq!(eval_with(expression, &lookup).unwrap(), Value::num(expected), "{expression}");
+        }
+        for expression in ["width^0.5", "width^1e-13", "width^-1e-13", "width^16", "width^-16", "width^(1/0)"] {
+            assert!(eval_with(expression, &lookup).is_err(), "{expression}");
+        }
     }
 
     #[test]

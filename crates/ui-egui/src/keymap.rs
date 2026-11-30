@@ -393,7 +393,7 @@ pub(crate) fn chord_keys(input: &egui::InputState) -> Vec<ChordKey> {
     chord_keys_on(input, cfg!(target_os = "windows"))
 }
 
-fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
+pub(crate) fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
     let mut altgr = altgr_at_start(input);
     input
         .events
@@ -1366,9 +1366,15 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
     if let Some(m) = &app.keymap.message {
         ui_kit::text(ui, m, ui_kit::Text::Report("keymap_message", true));
     }
-    if let Some((_, key, _, _)) = app.keymap.conflict.clone() {
+    if let Some((id, key, _, holders)) = app.keymap.conflict.clone() {
+        // Says what the one click does (#24303): the key leaves the commands that hold it and
+        // goes to the one being changed.
+        let name = |c: &str| solidcraft_engine::find_command(c).map(|spec| app.tr_command(spec.id, spec.label).to_string());
+        let from: Vec<String> = holders.iter().filter(|o| o.as_str() != id && clash(o, &id)).filter_map(|o| name(o)).collect();
+        let label =
+            tr!("keymap.move_key", key = &crate::ui_kit::chord_label(&key), from = &from.join(", "), to = &name(&id).unwrap_or_else(|| id.clone()));
         ui.horizontal_wrapped(|ui| {
-            let replace = ui_kit::button(ui, tr!("keymap.use_anyway", key = &crate::ui_kit::chord_label(&key)), ui_kit::Button::Normal);
+            let replace = ui_kit::button(ui, label, ui_kit::Button::Primary);
             crate::scenario::publish_target("keymap:replace", replace.rect);
             if replace.clicked() {
                 chosen = Some("replace");
@@ -2025,6 +2031,131 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+Z is Ctrl+Alt+Z");
     }
 
+    /// A harness with one box body, for the Ctrl+Alt chord tests below.
+    fn box_harness() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        h
+    }
+
+    /// #23867: New, Save and Preferences answer Ctrl+N, Ctrl+S and Ctrl+Comma only. A chord with
+    /// Alt (left Ctrl+Alt, or AltGr on Windows) goes to the keymap, so a binding on it runs.
+    #[test]
+    fn built_in_ctrl_keys_leave_ctrl_alt_chords_to_the_keymap() {
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+N", true).unwrap();
+        let done = h.app.session.undo.len();
+        h.step(&json!({"key": "N", "cmd": true, "alt": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1, "Ctrl+Alt+N makes no new design");
+        assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Alt+N runs the command bound to it");
+        h.step(&json!({"key": "Comma", "cmd": true, "alt": true})).unwrap();
+        h.frames(2);
+        assert!(!h.app.prefs_window.shell.open, "Ctrl+Alt+Comma doesn't open Preferences");
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
+    }
+
+    /// A key press, the text the layout typed with it, and its release, in one frame's order as
+    /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
+    fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
+        h.app.synthetic.extend([
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Text(text.into()),
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]);
+        h.frames(1);
+        h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.frames(2);
+    }
+
+    /// #23867: a Ctrl+Alt chord that runs a command doesn't type: AltGr+Q bound to command search
+    /// opens it with an empty field, not with the `@` the layout typed.
+    #[test]
+    fn a_ctrl_alt_chord_that_runs_a_command_types_nothing() {
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Q", true).unwrap();
+        typed_key(&mut h, egui::Key::Q, egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }, "@");
+        assert!(h.app.ui.palette_open, "Ctrl+Alt+Q opens command search");
+        assert_eq!(h.app.sbox.text, "", "the typed @ goes nowhere");
+        // Z and Y have their own Undo and Redo branch: a command bound there drops its text too.
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Z", true).unwrap();
+        typed_key(&mut h, egui::Key::Z, egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }, "ż");
+        assert!(h.app.ui.palette_open, "Ctrl+Alt+Z opens command search");
+        assert_eq!(h.app.sbox.text, "", "the typed ż goes nowhere");
+    }
+
+    /// #23867: the shortcut pass takes the character a Ctrl+Alt chord typed out of the frame when
+    /// the chord runs a command, so nothing drawn later in the frame gets it. Z and Y go through
+    /// their own Undo and Redo branch, Q through the general one.
+    #[test]
+    fn the_shortcut_pass_drops_the_text_of_a_ctrl_alt_chord_that_runs_a_command() {
+        let ctrl_alt = egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        for (key, chord, text) in [(egui::Key::Q, "Ctrl+Alt+Q", "@"), (egui::Key::Z, "Ctrl+Alt+Z", "ż"), (egui::Key::Y, "Ctrl+Alt+Y", "ÿ")] {
+            let mut h = box_harness();
+            bind(&mut h.app, "ui.palette", chord, true).unwrap();
+            let ctx = crate::fonts::test_context();
+            let events = vec![
+                egui::Event::ModifiersChanged(ctrl_alt),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl_alt },
+                egui::Event::Text(text.into()),
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: ctrl_alt },
+            ];
+            let mut left = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::toolbar::shortcuts(&mut h.app, ui.ctx());
+                left = ui
+                    .input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect::<Vec<_>>());
+            });
+            out.textures_delta.clear();
+            assert!(h.app.ui.palette_open, "{chord} opens command search");
+            assert!(left.is_empty(), "{chord}: the typed {text} is still in the frame: {left:?}");
+        }
+    }
+
+    /// #23867 on Windows: AltGr+N runs a Ctrl+Alt+N binding, not New; AltGr+Q bound to command
+    /// search opens it empty; and with a menu open, AltGr+Q runs the menu's Show/Hide when that
+    /// is on Ctrl+Alt+Q.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn altgr_chords_reach_bindings_menus_and_drop_their_character_on_windows() {
+        // AltGr as winit reports it on Windows: the right Alt key, then the key and its text with
+        // no modifiers at all.
+        let altgr = |h: &mut crate::scenario::Harness, key: egui::Key, text: &str| {
+            h.step(&json!({"key": "AltRight", "pressed": true})).unwrap();
+            typed_key(h, key, egui::Modifiers::NONE, text);
+            h.step(&json!({"key": "AltRight", "pressed": false})).unwrap();
+            h.frames(2);
+        };
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+N", true).unwrap();
+        let done = h.app.session.undo.len();
+        altgr(&mut h, egui::Key::N, "");
+        assert_eq!(h.app.docs.count(), 1, "AltGr+N makes no new design");
+        assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+N is Ctrl+Alt+N");
+
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Q", true).unwrap();
+        altgr(&mut h, egui::Key::Q, "@");
+        assert!(h.app.ui.palette_open, "AltGr+Q opens command search");
+        assert_eq!(h.app.sbox.text, "", "the @ AltGr+Q typed goes nowhere");
+
+        let mut h = box_harness();
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        bind(&mut h.app, "ui.toggle_visibility", "Ctrl+Alt+Q", true).unwrap();
+        crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::Body { name: body.clone() });
+        h.frames(2);
+        altgr(&mut h, egui::Key::Q, "@");
+        assert!(h.app.session.visibility.hidden_bodies.contains(&body), "AltGr+Q runs the menu's Show/Hide");
+        assert!(h.app.viewport.context_menu.is_none(), "the menu closes as after a click");
+    }
+
     #[test]
     fn recorder_accumulates_late_modifiers_and_settles_for_one_second() {
         let mut a = app();
@@ -2156,8 +2287,11 @@ mod tests {
         assert_eq!(conflict, Some(("sketch.constraint.fix", "P")), "{:?}", h.app.keymap.message);
         // The search shows why, and the choice, above the shortcuts it found.
         let message = h.app.keymap.message.clone().unwrap_or_default();
-        assert!(h.widget(&message).is_some() && h.widget("Use P here anyway").is_some(), "{message}");
-        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("use P anyway");
+        let label = |id: &str| solidcraft_engine::find_command(id).map(|c| c.label).unwrap_or_default();
+        let holders: Vec<&str> = commands_for(&h.app, "P").into_iter().filter(|o| clash(o, "sketch.constraint.fix")).map(label).collect();
+        let button = format!("Move P from {} to {}", holders.join(", "), label("sketch.constraint.fix"));
+        assert!(h.widget(&message).is_some() && h.widget(&button).is_some(), "{message} / {button}");
+        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("move P");
         assert_eq!(effective(&h.app, "sketch.constraint.fix").as_deref(), Some("P"));
 
         h.step(&json!({"click": {"handle": "shortcut:sketch.constraint.fix:1"}})).expect("record a second key");
@@ -2167,6 +2301,27 @@ mod tests {
         h.frames(2);
         assert!(h.app.keymap.capturing.is_none(), "typing in the search stops the recording");
         assert_eq!(h.app.prefs_window.shell.filter, "unfixx");
+    }
+
+    /// A key another command uses moves in one click (#24303): the button names the key, the
+    /// command losing it and the one getting it, and nothing changes until it is clicked.
+    #[test]
+    fn a_key_another_command_uses_moves_to_this_one_in_one_click() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_for(&mut h.app, "solid.chamfer");
+        h.frames(2);
+        h.step(&json!({"key": "M", "pressed": true})).unwrap();
+        h.step(&json!({"key": "M", "pressed": false})).unwrap();
+        h.frames(65);
+        assert!(h.app.keymap.conflict.is_some(), "{:?}", h.app.keymap.message);
+        assert_eq!(effective(&h.app, "solid.move").as_deref(), Some("M"), "nothing moves before the click");
+        assert_eq!(effective(&h.app, "solid.chamfer"), None);
+        assert!(h.widget("Move M from Move/Copy to Chamfer").is_some(), "{:?}", h.app.keymap.message);
+        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("move M");
+        assert_eq!(effective(&h.app, "solid.chamfer").as_deref(), Some("M"));
+        assert!(!keys(&h.app, "solid.move").iter().any(|k| k == "M"), "Move/Copy lost M");
+        assert!(h.app.keymap.conflict.is_none() && h.app.keymap.message.is_none());
     }
 
     /// Dialog OK (`ui.dialog_ok`, #17416) has no default key: a Preferences search finds it on

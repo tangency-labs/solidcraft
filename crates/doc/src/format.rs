@@ -3843,7 +3843,13 @@ mod tests {
     /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
     #[test]
     fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
-        assert!(!DESIGN.needs_upgrade(FORMAT, Some(&pending_names())));
+        // The header the writer gives a current design: `format_pending` only while changes are
+        // pending (`to_json`), so right after a release folds them it is absent, not `[]`.
+        let pending = pending_names();
+        let applied = (!pending.is_empty()).then_some(pending.as_slice());
+        let pending_field =
+            if pending.is_empty() { String::new() } else { format!(r#","format_pending":{}"#, serde_json::to_string(&pending).unwrap()) };
+        assert!(!DESIGN.needs_upgrade(FORMAT, applied));
         assert!(DESIGN.needs_upgrade(1, None));
 
         let mut d = Document::new("Streaming");
@@ -3870,19 +3876,15 @@ mod tests {
 
         // Streaming depth & float range checks preserve exact error contracts.
         let deep = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"Deep","params":[],"features":[],"x":{}1{}}}"#,
+            r#"{{"format":"{}"{},"name":"Deep","params":[],"features":[],"x":{}1{}}}"#,
             format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap(),
+            pending_field,
             "[".repeat(70),
             "]".repeat(70)
         );
         assert_eq!(read(&deep).unwrap_err().to_string(), "damaged design: nested too deeply");
 
-        let huge_float = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"Huge","params":[],"features":[],"x":1e10}}"#,
-            format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap()
-        );
+        let huge_float = format!(r#"{{"format":"{}"{},"name":"Huge","params":[],"features":[],"x":1e10}}"#, format_string(FORMAT), pending_field);
         let why = read(&huge_float).unwrap_err().to_string();
         assert!(why.starts_with("damaged design: the number ") && why.ends_with(" is out of range"), "{why}");
 
@@ -3903,11 +3905,8 @@ mod tests {
         assert_eq!(upgraded.appearances.bodies.get("Body1").map(|l| l.color), Some([51, 102, 153]));
 
         // Over-cap inline `drawings` arrays are rejected while streaming without collecting all items.
-        let mut too_many = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"TooManyDrawings","params":[],"features":[],"drawings":["#,
-            format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap()
-        );
+        let mut too_many =
+            format!(r#"{{"format":"{}"{},"name":"TooManyDrawings","params":[],"features":[],"drawings":["#, format_string(FORMAT), pending_field);
         for i in 0..=crate::drawing::MAX_DRAWINGS {
             if i > 0 {
                 too_many.push(',');

@@ -210,7 +210,7 @@ fn cache_path(key: &str) -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.ctime(), meta.ctime_nsec()).hash(&mut h);
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut h);
     }
     Some(pictures_dir()?.join(format!("{:016x}.png", h.finish())))
 }
@@ -682,7 +682,7 @@ pub fn open_recent(app: &mut SolveApp, path: &str) {
             restore(path);
             return;
         }
-        app.set_status(format!("{} is no longer there", crate::display_user_path(path)), true);
+        app.set_localized_status(format!("{} is no longer there", crate::display_user_path(path)), true);
         return;
     }
     app.open_chosen_file(path);
@@ -1311,28 +1311,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn library_cache_identity_tracks_replacements_with_preserved_mtime() {
+        use std::os::unix::fs::MetadataExt;
+
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("replaced.sc");
+        let replacement = h.dir.join("replacement.sc");
         std::fs::write(&path, b"old").unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let original = std::fs::metadata(&path).unwrap();
         let before = cache_path(path.to_str().unwrap()).unwrap();
-        // The change time ticks at the kernel's coarse clock (one jiffy, often 4 ms or more), so a
-        // replacement inside the same tick is indistinguishable by metadata. Replace until it ticks.
-        use std::os::unix::fs::MetadataExt;
-        let ctime = |p: &std::path::Path| std::fs::metadata(p).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
-        let first = ctime(&path);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            std::fs::write(&path, b"new").unwrap();
-            std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
-            if ctime(&path) != first || std::time::Instant::now() > deadline {
-                break;
-            }
-        }
-        assert_ne!(ctime(&path), first, "the change time never moved");
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
-        assert_ne!(cache_path(path.to_str().unwrap()).unwrap(), before);
+        // Keep both files alive until rename, so their inodes cannot be reused.
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), after.len());
+        assert_eq!(original.modified().unwrap(), after.modified().unwrap());
+        assert_ne!((original.dev(), original.ino()), (after.dev(), after.ino()));
+        assert_ne!(before, cache_path(path.to_str().unwrap()).unwrap());
     }
 
     #[test]
@@ -2223,5 +2223,23 @@ mod tests {
         click_file(&mut h, "home:new_inches");
         assert_eq!(h.app.docs.count(), 2);
         assert_eq!(h.app.session.doc.units, "in");
+    }
+
+    /// A recent design that is gone says so with its file name as it is in German: a name that
+    /// reads like an engine sentence is not translated.
+    #[test]
+    fn german_recent_design_gone_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "de".into();
+        let path = std::env::temp_dir().join(format!("{sentence}-gone-{}.sc", std::process::id())).to_string_lossy().into_owned();
+        super::open_recent(&mut app, &path);
+        let status = app.status.clone().map(|s| s.0).unwrap_or_default();
+        assert_eq!(status, format!("{} is no longer there", crate::display_user_path(&path)));
+        assert!(!status.contains(&stitch), "{status}");
     }
 }
