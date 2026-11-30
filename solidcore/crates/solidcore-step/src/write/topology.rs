@@ -636,7 +636,19 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
 
 /// Write `b`'s solids and sheets, each item named `name`.
 pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
-    let b = &*analytic_rounds(b)?;
+    brep_with_forms(g, b, name, |_| false)
+}
+
+/// As [`brep`], but keep the parameter surface of faces whose analytic label the target
+/// format cannot express. Do this after analytic recognition, before orienting any trims.
+pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
+    let mut record = analytic_rounds(b)?;
+    if record.faces.iter().any(|face| use_form(&face.surface)) {
+        for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+        }
+    }
+    let b = record.as_ref();
     let layout = layout(b)?;
     let mut w = BrepWriter {
         g,

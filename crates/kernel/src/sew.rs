@@ -1065,6 +1065,13 @@ fn join_touching_loops(faces: &mut [PartFace], edges: &[PartEdge]) -> Result<()>
         Ok(if u.forward { e.vertices[0] } else { e.vertices[1] })
     };
     for f in faces {
+        // Loops that share no vertex (a perforated plate's thousands of holes) need no join: one
+        // pass over the face's edges says so, rather than a search of every pair of its loops.
+        let mut first: HashMap<u32, usize> = HashMap::new();
+        let mut uses = f.loops.iter().enumerate().flat_map(|(li, l)| l.iter().map(move |u| (li, u)));
+        if !uses.try_fold(false, |shared, (li, u)| Ok::<_, KernelError>(shared || *first.entry(start(u)?).or_insert(li) != li))? {
+            continue;
+        }
         // Each join takes one loop away.
         'join: while f.loops.len() > 1 {
             for a in 0..f.loops.len() {
@@ -1761,6 +1768,46 @@ mod tests {
             record.faces.iter().filter(|f| f.loops.len() == 1 && matches!(&f.loops[0], b::Loop::Edges { edges } if edges.len() == 8)).collect();
         assert_eq!(caps.len(), 2, "each cap one loop of the outline's five edges and the cut-out's three");
         assert_eq!(record.vertices.len(), 14, "the corner one vertex on each cap");
+        let v = crate::validity(&body);
+        assert!(v.ok(), "{v:?}");
+    }
+
+    /// A 40 x 40 x 1 plate with a grid of 400 square holes, as a perforated sheet's caps carry
+    /// them: the holes touch nothing, so each cap keeps its outline and every hole as a loop of
+    /// its own, and no wall's vertex is shared with another loop.
+    #[test]
+    fn a_plate_of_many_holes_keeps_each_hole_a_loop_of_its_own() {
+        let n = 20;
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let ring = |pts: &[(f64, f64)], z: f64| -> Vec<EdgeSpec> {
+            (0..pts.len())
+                .map(|i| EdgeSpec::Line { a: at(pts[i].0, pts[i].1, z), b: at(pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1, z) })
+                .collect()
+        };
+        let down = |l: Vec<EdgeSpec>| -> Vec<EdgeSpec> { l.into_iter().rev().map(|e| e.reversed()).collect() };
+        let side = 2.0 * n as f64;
+        let outline = vec![(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        // Clockwise: holes, 1 x 1 on a 2 mm grid.
+        let holes: Vec<Vec<(f64, f64)>> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (2.0 * i as f64 + 0.5, 2.0 * j as f64 + 0.5)))
+            .map(|(x, y)| vec![(x, y), (x, y + 1.0), (x + 1.0, y + 1.0), (x + 1.0, y)])
+            .collect();
+        let loops = std::iter::once(&outline).chain(&holes);
+        let mut faces = vec![
+            FaceSpec { loops: loops.clone().map(|l| ring(l, 1.0)).collect(), surface: SurfSpec::Plane, probe: None },
+            FaceSpec { loops: loops.clone().map(|l| down(ring(l, 0.0))).collect(), surface: SurfSpec::Plane, probe: None },
+        ];
+        for pts in loops {
+            for i in 0..pts.len() {
+                let ((ax, ay), (bx, by)) = (pts[i], pts[(i + 1) % pts.len()]);
+                faces.push(quad(at(ax, ay, 0.0), at(bx, by, 0.0), at(bx, by, 1.0), at(ax, ay, 1.0)));
+            }
+        }
+        let body = sew_touching(&faces).unwrap();
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.faces.len(), 2 + 4 + 4 * n * n);
+        assert_eq!(record.faces.iter().filter(|f| f.loops.len() == 1 + n * n).count(), 2, "each cap: the outline and every hole");
+        assert_eq!(record.vertices.len(), 8 * (1 + n * n), "no vertex shared between loops");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");
     }

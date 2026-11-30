@@ -379,7 +379,7 @@ where
                             position: index(position),
                         };
                         let pole = surface
-                            .pole_within(*start, reach)
+                            .pole_if_certified(*start, reach)
                             .map_err(|err| unevaluable(record, err))?;
                         for d in 0..2 {
                             let (Some(Some(p)), Some(false)) = (period.get(d), pole.get(d)) else {
@@ -484,7 +484,7 @@ where
 }
 
 /// Signed area of a closed polygon in (u, v): positive counter-clockwise.
-fn signed_area(ring: &[[f64; 2]]) -> f64 {
+pub fn signed_area(ring: &[[f64; 2]]) -> f64 {
     0.5 * ring
         .iter()
         .zip(ring.iter().cycle().skip(1))

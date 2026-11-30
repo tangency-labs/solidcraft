@@ -6689,6 +6689,54 @@ fn mirrored_tabs_join_opposite_curved_wall_of_hollow_cylinder() {
     );
 }
 
+/// tangency-labs/solidcore#3432: a box joined flush onto a bar that already carries a
+/// separate cylinder keeps the cylinder a solid lump. Joining the box splits the space
+/// around the bar; the cylinder's shell is then nested by a ray from one of its points, and
+/// for the cylinder made by extruding a circle seamed at 0.6131 that ray crosses the bar and
+/// meets the box's cap from inside it. The bar's region was taken as the cylinder's, which
+/// made the cylinder a void in the bar (a bad inner shell, 2 x 180 pi missing from the
+/// volume). The answer is exact: bar 180 x 24 x 7, cylinder pi 6^2 x 5, and the 12 x 24 x 2
+/// of the box above the bar.
+#[test]
+fn flush_box_join_keeps_a_separate_extruded_cylinder_solid() {
+    all_fixes();
+    let bar = || make_box([-90.0, -12.0, 125.0], [180.0, 24.0, 7.0]).unwrap();
+    let cap = || make_box([-76.0, -12.0, 126.0], [12.0, 24.0, 8.0]).unwrap();
+    let extruded = || {
+        let circle = [Curve::Arc {
+            center: [-80.0, -25.0, 120.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 6.0,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            5.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let primitive = || solidcore_ops::make_cylinder([-80.0, -25.0, 120.0], 6.0, 5.0).unwrap();
+    let expected = 180.0 * 24.0 * 7.0 + PI * 36.0 * 5.0 + 12.0 * 24.0 * 2.0;
+    for (name, cylinder) in [("extruded", extruded()), ("primitive", primitive())] {
+        let two = boolean(bar(), cylinder, BooleanOp::Union).unwrap().unwrap();
+        assert_eq!(two.solid_count().unwrap(), 2, "{name}");
+        let joined = boolean(two, cap(), BooleanOp::Union).unwrap().unwrap();
+        assert_eq!(joined.solid_count().unwrap(), 2, "{name}");
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        assert!(
+            (volume(&joined) - expected).abs() <= 1e-6 * expected,
+            "{name}: {} vs {expected}",
+            volume(&joined)
+        );
+    }
+}
+
 /// solidcraft#19692 (stress corpus S7991): a ball r 1080 less a cylinder r 235, 960 high from
 /// z = -360, whose axis stands at x = 844.9999 or 844.9998, so its far side is 1e-4 or 2e-4
 /// inside the sphere where the sphere's seam meridian (+X) runs. The surfaces cross there at

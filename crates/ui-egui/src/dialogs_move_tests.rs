@@ -3191,3 +3191,28 @@ fn point_to_point_copies_to_each_to_point() {
     one.extra.remove("copy");
     assert!(!several_destinations(&one));
 }
+
+/// #24384: three clicks on one face are three To points, and the list shows each as its own row,
+/// told apart by where it is; taking one row out leaves the other two.
+#[test]
+fn the_to_list_shows_each_point_picked_on_one_face() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("solid.move");
+    let mut d = app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 20.0) };
+    for (x, y) in [(5.0, 5.0), (10.0, 5.0), (15.0, 15.0)] {
+        d.inputs[2].toggle(vec![on_face(x, y)]);
+    }
+    let rows = d.listed_items(&app.session, 2);
+    assert_eq!(rows, vec![on_face(5.0, 5.0), on_face(10.0, 5.0), on_face(15.0, 15.0)], "a row for each point, not one for the face");
+    let names = app.preferences.origin_plane_names;
+    let labels: Vec<String> = rows.iter().map(|r| crate::dialogs::selection_label(&app.session, names, &d, &d.inputs[2], r)).collect();
+    assert_eq!(labels[1], "Body1 · face 0 · (10.00, 5.00, 20.00) mm", "a row says where its point is");
+    assert!(labels[0] != labels[1] && labels[1] != labels[2], "the rows can be told apart: {labels:?}");
+    d.remove_listed(&app.session, 2, 1, &rows[1]);
+    assert_eq!(d.inputs[2].items, vec![on_face(5.0, 5.0), on_face(15.0, 15.0)], "only that row's point goes");
+}

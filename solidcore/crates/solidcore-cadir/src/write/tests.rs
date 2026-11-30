@@ -807,7 +807,14 @@ fn kernel_cases_read_back_as_written(share: usize) {
             if w.regions.len() == 1 {
                 // One region read whole: the record as written, all of it CADIR carries.
                 let Some(read) = whole.first() else { continue };
-                let all = differences(&as_cadir_holds_it(&r), &read.solid.brep, 1e-9);
+                // The reader returns the record as the current version: a stored older record is
+                // one the current reader accepts (`validate_built`) and reads as itself in the current
+                // version, every other field as stored (the record's own contract, see
+                // `a_version_4_record_reads_exactly_as_before`).
+                let mut held = as_cadir_holds_it(&r);
+                r.validate_built().unwrap_or_else(|e| panic!("{what}: {e}"));
+                held.version = solidcore_record::brep::VERSION;
+                let all = differences(&held, &read.solid.brep, 1e-9);
                 compared += 1;
                 if !all.is_empty() {
                     wrong.push(format!("{what}: {}", all.join("; ")));
@@ -2226,7 +2233,8 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
     let bound = |f: &solidcore_record::brep::Face| match &f.surface {
         S::Blend { definition } => match definition.as_ref() {
             BlendDefinition::Procedural(d) => Some(d.bound),
-            BlendDefinition::ExactRound(_) => None,
+            BlendDefinition::Offset(o) => Some(o.bound),
+            BlendDefinition::ExactRound(_) | BlendDefinition::BlendOffset(_) => None,
         },
         _ => None,
     };

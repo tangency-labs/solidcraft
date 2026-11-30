@@ -1,16 +1,85 @@
 //! The joint between two mid-sheets for an application: the line two halfway planes meet in, and
-//! a sheet's boundary edge moved onto it ([`solidcore::surface::mid_joint`], at the kernel's
-//! angular and zone tolerances). Ops converts the arrays; the kernel computes.
+//! a sheet's boundary edge moved onto it; the curve a halfway plane meets a halfway cylinder (or a
+//! bore) in, an ellipse read in a sheet's frame as exact quarters, and a round sheet's end carried
+//! along its axis ([`solidcore::surface::mid_joint`], at the kernel's angular and zone
+//! tolerances). Ops converts the arrays; the kernel computes. [`join_on_circles`] is the
+//! construction of a flat sheet's circle joints: the kernel's regions about each circle and its
+//! coverage test, sequenced with the exact planar booleans.
 
+use solidcore::prism::profile as kp;
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_joint::{
-    move_edge_onto_line as kernel_move_edge, planes_meeting as kernel_planes_meeting, Line3,
+    along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
+    circle_joint_bands, circle_on_plane as kernel_circle_on_plane,
+    ellipse_in_frame as kernel_ellipse_in_frame, move_edge_onto_line as kernel_move_edge,
+    onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
+    planes_meeting as kernel_planes_meeting, Coverage, Ellipse3, JointCircle as KernelJointCircle,
+    Line3, PlaneCylinder as KernelPlaneCylinder,
 };
+use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
+use solidcore_convert as convert;
+use solidcore_record::brep::{Brep, Curve};
+use solidcore_record::{Region2, Vec2};
 
+use crate::boolean::BooleanOp;
+use crate::error::status;
 use crate::face_pair::OutwardPlane;
-use crate::session::run;
+use crate::mid_sheet::Frame;
+use crate::prism::planar_regions_boolean;
+use crate::session::{run, Answer};
 use crate::Result;
+
+/// An ellipse in space: its centre and two semi-axes at right angles (a circle when they are
+/// equally long).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ellipse {
+    /// The centre.
+    pub centre: [f64; 3],
+    /// The first semi-axis, the longer one.
+    pub major: [f64; 3],
+    /// The second semi-axis, at right angles to the first.
+    pub minor: [f64; 3],
+}
+
+/// Where a plane meets a cylinder ([`plane_meets_cylinder`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaneCylinder {
+    /// The plane runs along the axis (to working precision): the lines it cuts the cylinder in
+    /// (one where it touches).
+    Lines(Vec<Line>),
+    /// The plane crosses the axis: the exact ellipse, whatever the tilt.
+    Ellipse {
+        /// The curve.
+        ellipse: Ellipse,
+        /// Whether a circle-only joint may be made on it: the radius times the tangent of the
+        /// plane's tilt from square to the axis is within the zone tolerance, so the circle of the
+        /// radius square to the axis (a round sheet's end) lies within it of the plane and of the
+        /// ellipse.
+        square: bool,
+        /// Whether the plane is tilted from square to the axis at all, to working precision (a
+        /// bore so tilted opens a wall's two faces in two ellipses side by side), however small
+        /// the tilt.
+        tilted: bool,
+    },
+}
+
+impl Answer for PlaneCylinder {}
+
+/// A rational quadratic arc in a plane frame: from `a` to `b`, control point `apex` weighted `w`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conic {
+    /// Its start.
+    pub a: [f64; 2],
+    /// Its control point.
+    pub apex: [f64; 2],
+    /// Its end.
+    pub b: [f64; 2],
+    /// The control point's weight.
+    pub w: f64,
+}
+
+impl Answer for [Conic; 4] {}
 
 /// A line: a point on it and its unit direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,9 +147,486 @@ pub fn move_edge_onto_line(
     })
 }
 
+fn line(l: &Line3) -> Line {
+    Line {
+        point: array(l.point),
+        direction: array(l.direction),
+    }
+}
+
+/// Where `plane` meets the cylinder of `radius` about the axis through `axis_point` along `axis`
+/// ([`solidcore::surface::mid_joint::plane_meets_cylinder`]): lines when the plane runs along the
+/// axis, an ellipse (a circle when square) when it crosses it. `None` when it runs along the axis
+/// clear of the cylinder.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a plane, axis or radius that is not finite,
+/// a radius that is not positive, a normal or axis of zero length, or a crossing too shallow to
+/// place.
+pub fn plane_meets_cylinder(
+    on: &OutwardPlane,
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+) -> Result<Option<PlaneCylinder>> {
+    run("mid_joint::plane_meets_cylinder", |k| {
+        let met = kernel_plane_meets_cylinder(k, &plane(on), vec(axis_point), vec(axis), radius)?;
+        Ok(met.map(|m| match m {
+            KernelPlaneCylinder::Lines(lines) => {
+                PlaneCylinder::Lines(lines.iter().map(line).collect())
+            }
+            KernelPlaneCylinder::Ellipse {
+                ellipse,
+                square,
+                tilted,
+            } => PlaneCylinder::Ellipse {
+                ellipse: Ellipse {
+                    centre: array(ellipse.centre),
+                    major: array(ellipse.major),
+                    minor: array(ellipse.minor),
+                },
+                square,
+                tilted,
+            },
+        }))
+    })
+}
+
+/// `ellipse` read in frame `f` as four exact quarters running counter-clockwise
+/// ([`solidcore::surface::mid_joint::ellipse_in_frame`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of an ellipse or frame that is not finite, or
+/// an ellipse edge-on to the frame's plane.
+pub fn ellipse_in_frame(f: &Frame, ellipse: &Ellipse) -> Result<[Conic; 4]> {
+    let frame = KernelFrame {
+        origin: vec(f.origin),
+        x: vec(f.x),
+        y: vec(f.y),
+    };
+    let ellipse = Ellipse3 {
+        centre: vec(ellipse.centre),
+        major: vec(ellipse.major),
+        minor: vec(ellipse.minor),
+    };
+    run("mid_joint::ellipse_in_frame", |_| {
+        Ok(kernel_ellipse_in_frame(&frame, &ellipse)?.map(|q| Conic {
+            a: q.a,
+            apex: q.apex,
+            b: q.b,
+            w: q.w,
+        }))
+    })
+}
+
+/// How far `point` lies from `plane` along `axis`, signed
+/// ([`solidcore::surface::mid_joint::along_axis_to_plane`]); `None` when the axis runs along the
+/// plane.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of input that is not finite, or a normal or
+/// axis of zero length.
+pub fn along_axis_to_plane(
+    on: &OutwardPlane,
+    point: [f64; 3],
+    axis: [f64; 3],
+) -> Result<Option<f64>> {
+    run("mid_joint::along_axis_to_plane", |k| {
+        kernel_along_axis(k, &plane(on), vec(point), vec(axis))
+    })
+}
+
+/// Whether some open edge of `sheet` (an edge with one use: its rim, not a seam) is a circle lying
+/// whole within `tol` of `on`: the kernel's exact bound of the circle's distance from the plane
+/// ([`solidcore::surface::mid_joint::circle_on_plane`]), no points sampled. An edge that is not a
+/// circle answers no (an arc is bounded by its whole circle).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a plane or circle that is not finite, a
+/// normal of zero length, a circle frame with no normal, or a tolerance that is not finite or is
+/// negative.
+pub fn rim_on_plane(sheet: &Brep, on: &OutwardPlane, tol: f64) -> Result<bool> {
+    run("mid_joint::rim_on_plane", |_| {
+        for edge in sheet.edges.iter().filter(|e| e.uses.len() == 1) {
+            let Curve::Circle { frame, radius } = &edge.curve else {
+                continue;
+            };
+            let (centre, x, y) = (vec(frame.origin), vec(frame.x_axis), vec(frame.y_axis));
+            if kernel_circle_on_plane(&plane(on), centre, x, y, *radius, tol)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// `point` moved straight out from (or in toward) the axis onto the cylinder of `radius`
+/// ([`solidcore::surface::mid_joint::onto_cylinder`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of input that is not finite, a radius that is
+/// not positive, an axis of zero length, or a point on the axis.
+pub fn onto_cylinder(
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    point: [f64; 3],
+) -> Result<[f64; 3]> {
+    run("mid_joint::onto_cylinder", |_| {
+        Ok(array(kernel_onto_cylinder(
+            vec(axis_point),
+            vec(axis),
+            radius,
+            vec(point),
+        )?))
+    })
+}
+
+/// A circle a flat sheet is to be joined to a round wall on, in the flat sheet's frame: its
+/// centre (on the wall's axis), the joint's radius (the wall's halfway radius) and the round
+/// wall's inner and outer radii.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointCircle {
+    /// The centre, on the round wall's axis.
+    pub centre: Vec2,
+    /// The joint's radius: the round wall's halfway radius.
+    pub radius: f64,
+    /// The round wall's inner radius.
+    pub inner: f64,
+    /// The round wall's outer radius.
+    pub outer: f64,
+}
+
+/// A flat sheet with its circle joints made ([`join_on_circles`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircleJoints {
+    /// What the sheet covers, ended on each circle joined.
+    pub shared: Vec<Region2>,
+    /// What of it is still filled over openings (mm²).
+    pub filled_over: f64,
+    /// The circles it was joined on (indices into those given).
+    pub joined: Vec<usize>,
+    /// The circles it was not joined on because the flat wall does not reach all the way round
+    /// the round wall (indices into those given).
+    pub partial: Vec<usize>,
+}
+
+/// The tolerance the joints' region booleans close their loops to (mm).
+const JOIN_TOLERANCE: f64 = 1e-7;
+
+/// How much of `band` the sheet `shared` covers: the kernel's `band_coverage` of the two
+/// intersected.
+fn covers(shared: &[Region2], band: &kp::Region2, tol: f64) -> Result<Coverage> {
+    let touched = planar_regions_boolean(
+        shared,
+        &[convert::record_region2(band)],
+        BooleanOp::Intersect,
+        JOIN_TOLERANCE,
+    )?;
+    let touched: Vec<kp::Region2> = touched.iter().map(convert::region2).collect();
+    kernel_band_coverage(&touched, band, tol).map_err(status)
+}
+
+/// A flat sheet `shared` (with `filled`, where it is filled over openings, `filled_over` mm² of
+/// them) ended on each of `circles`, on the side the flat wall lies: a plate a tube stands on (or
+/// a ring round a tube) reaches in to the circle from outside (`(shared ∪ disc(outer)) −
+/// disc(radius)`), the floor of a bore (a cup's bottom) out to it from inside (`(shared −
+/// (disc(outer) − disc(inner))) ∪ (disc(radius) − disc(inner))`: only the wall's foot is taken
+/// away, so the sheet's other parts are kept, and only the ring from the floor's rim at the bore
+/// out to the circle is added, so holes in the floor stay open). What the faces left open of the
+/// round wall's foot is the joint's, not an opening filled over. The regions are the kernel's
+/// ([`circle_joint_bands`](solidcore::surface::mid_joint::circle_joint_bands)), combined by exact
+/// planar booleans ([`planar_regions_boolean`]); `tol` (a length) is how small an area counts as
+/// none.
+///
+/// Only a flat wall that reaches all the way round the round wall is joined to it: the sheet
+/// covers the whole band a wall thickness wide beside the wall (outside it for a plate, inside
+/// the bore for a floor; [`band_coverage`](solidcore::surface::mid_joint::band_coverage)). A
+/// plate the tube stands at the edge of would otherwise gain the tube's foot past its own
+/// outline; such a circle is `partial`, and the sheet keeps its own edge there. A circle whose
+/// bands the sheet does not touch is neither joined nor partial. Once the sheet is empty the
+/// circles left are neither.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a circle that is not finite or whose radii
+/// are not ordered, or of a malformed region; those of [`planar_regions_boolean`].
+pub fn join_on_circles(
+    shared: &[Region2],
+    filled: &[Region2],
+    filled_over: f64,
+    circles: &[JointCircle],
+    tol: f64,
+) -> Result<CircleJoints> {
+    let regions = |x: &[Region2], y: &kp::Region2, op: BooleanOp| {
+        planar_regions_boolean(x, &[convert::record_region2(y)], op, JOIN_TOLERANCE)
+    };
+    let mut out = shared.to_vec();
+    let mut left = filled.to_vec();
+    let mut joined = Vec::new();
+    let mut partial = Vec::new();
+    for (i, c) in circles.iter().enumerate() {
+        if out.is_empty() {
+            break;
+        }
+        let bands = circle_joint_bands(&KernelJointCircle {
+            centre: convert::vec2(c.centre),
+            radius: c.radius,
+            inner: c.inner,
+            outer: c.outer,
+        })
+        .map_err(status)?;
+        let outside = covers(&out, &bands.outside, tol)?;
+        let inside = if outside == Coverage::Clear {
+            covers(&out, &bands.inside, tol)?
+        } else {
+            Coverage::Clear
+        };
+        if outside == Coverage::Part || inside == Coverage::Part {
+            partial.push(i);
+            continue;
+        }
+        if outside == Coverage::Whole {
+            let closed = regions(&out, &bands.outer_disc, BooleanOp::Union)?;
+            out = regions(&closed, &bands.joint_disc, BooleanOp::Subtract)?;
+            if !left.is_empty() {
+                left = regions(&left, &bands.outer_disc, BooleanOp::Subtract)?;
+            }
+        } else if inside == Coverage::Whole {
+            // Only the wall's foot is taken away: the floor keeps what lies inside the bore, and
+            // the sheet's other parts (clear of the band outside the wall, so not this floor) are
+            // kept for the circles after.
+            let kept = regions(&out, &bands.foot, BooleanOp::Subtract)?;
+            // The ring between the floor's rim (the bore) and the circle: the floor's own holes
+            // are left as they are.
+            out = regions(&kept, &bands.rim, BooleanOp::Union)?;
+            if !left.is_empty() {
+                left = regions(&left, &bands.foot, BooleanOp::Subtract)?;
+            }
+        } else {
+            continue;
+        }
+        joined.push(i);
+    }
+    let filled_over = if joined.is_empty() || filled.is_empty() {
+        filled_over
+    } else {
+        let left: Vec<kp::Region2> = left.iter().map(convert::region2).collect();
+        area_left(&left, tol).map_err(status)?
+    };
+    Ok(CircleJoints {
+        shared: out,
+        filled_over,
+        joined,
+        partial,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tubes_halfway_cylinder_meets_a_plates_halfway_plane_in_a_circle_through_ops() {
+        let half = OutwardPlane {
+            point: [0.0, 0.0, 2.0],
+            outward: [0.0, 0.0, 1.0],
+        };
+        let met = plane_meets_cylinder(&half, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 9.0).unwrap();
+        let Some(PlaneCylinder::Ellipse {
+            ellipse,
+            square,
+            tilted,
+        }) = met
+        else {
+            panic!("{met:?}");
+        };
+        assert!(square && !tilted);
+        assert_eq!(ellipse.centre, [0.0, 0.0, 2.0]);
+        let frame = Frame {
+            origin: [0.0, 0.0, 2.0],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+        };
+        let quarters = ellipse_in_frame(&frame, &ellipse).unwrap();
+        for q in &quarters {
+            // 9 from the centre: 81 squared.
+            assert!((q.a[0] * q.a[0] + q.a[1] * q.a[1] - 81.0).abs() < 1e-10);
+        }
+        let d = along_axis_to_plane(&half, [10.0, 0.0, 4.0], [0.0, 0.0, 1.0]).unwrap();
+        assert!(d.is_some_and(|d| (d + 2.0).abs() < 1e-12));
+        let p = onto_cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 9.0, [10.0, 0.0, 4.0]).unwrap();
+        assert!((p[0] - 9.0).abs() < 1e-12 && p[1].abs() < 1e-12 && (p[2] - 4.0).abs() < 1e-12);
+        assert!(onto_cylinder([0.0; 3], [0.0, 0.0, 1.0], 9.0, [0.0, 0.0, 4.0]).is_err());
+        let rib = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [1.0, 0.0, 0.0],
+        };
+        let met = plane_meets_cylinder(&rib, [0.0; 3], [0.0, 0.0, 1.0], 9.0).unwrap();
+        assert!(matches!(met, Some(PlaneCylinder::Lines(l)) if l.len() == 2));
+        // A radius-1 bore tilted 1 in 4096: tilted, and no circle (r·tan θ = 1/4096).
+        let bore = OutwardPlane {
+            point: [0.0, 0.0, 2.0],
+            outward: [0.0, 1.0, 4096.0],
+        };
+        let met = plane_meets_cylinder(&bore, [0.0; 3], [0.0, 0.0, 1.0], 1.0).unwrap();
+        assert!(matches!(
+            met,
+            Some(PlaneCylinder::Ellipse {
+                square: false,
+                tilted: true,
+                ..
+            })
+        ));
+    }
+
+    /// A clockwise circle of `r` about `c`: a hole.
+    fn hole(c: Vec2, r: f64) -> solidcore_record::Loop2 {
+        solidcore_record::Loop2 {
+            segs: vec![solidcore_record::Seg2::Arc {
+                center: c,
+                radius: r,
+                start: 0.0,
+                sweep: -std::f64::consts::TAU,
+            }],
+        }
+    }
+
+    fn square(half: f64, holes: Vec<solidcore_record::Loop2>) -> Region2 {
+        Region2 {
+            outer: solidcore_record::Loop2::polygon(&[
+                Vec2::new(-half, -half),
+                Vec2::new(half, -half),
+                Vec2::new(half, half),
+                Vec2::new(-half, half),
+            ]),
+            holes,
+        }
+    }
+
+    fn area(regions: &[Region2]) -> f64 {
+        regions
+            .iter()
+            .map(|r| crate::prism::region_area(r).unwrap().value)
+            .sum()
+    }
+
+    /// A tube of radii 8 and 10 about `c`, joined on its halfway radius 9.
+    fn tube(c: Vec2) -> JointCircle {
+        JointCircle {
+            centre: c,
+            radius: 9.0,
+            inner: 8.0,
+            outer: 10.0,
+        }
+    }
+
+    #[test]
+    fn a_plates_sheet_is_ended_on_the_circle_of_the_tube_it_carries() {
+        use std::f64::consts::PI;
+        // A plate's sheet 60 x 60 with the bore's hole (radius 8): 3600 - 64 pi, filled over the
+        // tube's foot (radii 8 to 10, 36 pi). Joined on radius 9: 3600 - 81 pi, one hole, the
+        // foot the joint's.
+        let o = Vec2::new(0.0, 0.0);
+        let foot = Region2 {
+            outer: solidcore_record::Loop2::circle(o, 10.0),
+            holes: vec![hole(o, 8.0)],
+        };
+        let plate = square(30.0, vec![hole(o, 8.0)]);
+        let made = join_on_circles(&[plate], &[foot], 36.0 * PI, &[tube(o)], 1e-6).unwrap();
+        assert_eq!(
+            (made.joined.as_slice(), made.partial.as_slice()),
+            (&[0][..], &[][..])
+        );
+        assert_eq!(made.shared.len(), 1, "{made:?}");
+        assert_eq!(made.shared[0].holes.len(), 1, "{made:?}");
+        let a = area(&made.shared);
+        assert!((a - (3600.0 - 81.0 * PI)).abs() < 1e-9, "{a}");
+        assert_eq!(made.filled_over, 0.0, "{made:?}");
+    }
+
+    #[test]
+    fn a_cups_floor_reaches_out_to_the_circle_and_keeps_its_own_holes() {
+        use std::f64::consts::PI;
+        // A cup's floor sheet: radius 18 (the bore), a hole of radius 2 at (8, 0). Its wall of
+        // radii 18 and 20 is joined on 19: the floor gains the rim 18..19, its hole stays open:
+        // 361 pi - 4 pi = 357 pi.
+        let o = Vec2::new(0.0, 0.0);
+        let floor = Region2 {
+            outer: solidcore_record::Loop2::circle(o, 18.0),
+            holes: vec![hole(Vec2::new(8.0, 0.0), 2.0)],
+        };
+        let wall = JointCircle {
+            centre: o,
+            radius: 19.0,
+            inner: 18.0,
+            outer: 20.0,
+        };
+        let made = join_on_circles(&[floor], &[], 0.0, &[wall], 1e-6).unwrap();
+        assert_eq!(made.joined, vec![0], "{made:?}");
+        let a = area(&made.shared);
+        assert!((a - 357.0 * PI).abs() < 1e-9, "{a}");
+        assert_eq!(made.shared[0].holes.len(), 1, "{made:?}");
+    }
+
+    #[test]
+    fn joining_one_cups_floor_keeps_the_other_floor_and_joins_it_too() {
+        use std::f64::consts::PI;
+        // Two floors of radius 18, about (0, 0) and (100, 0), each in a wall of radii 18 and 20
+        // joined on 19. Joining the first must not drop the second: both are kept and both
+        // joined, each reaching out to 19: 2 x 361 pi.
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0));
+        let floor = |c: Vec2| Region2 {
+            outer: solidcore_record::Loop2::circle(c, 18.0),
+            holes: vec![],
+        };
+        let wall = |c: Vec2| JointCircle {
+            centre: c,
+            radius: 19.0,
+            inner: 18.0,
+            outer: 20.0,
+        };
+        let made =
+            join_on_circles(&[floor(a), floor(b)], &[], 0.0, &[wall(a), wall(b)], 1e-6).unwrap();
+        assert_eq!(
+            (made.joined.as_slice(), made.partial.as_slice()),
+            (&[0, 1][..], &[][..]),
+            "{made:?}"
+        );
+        assert_eq!(made.shared.len(), 2, "{made:?}");
+        for r in &made.shared {
+            let one = area(std::slice::from_ref(r));
+            assert!((one - 361.0 * PI).abs() < 1e-9, "{one}");
+        }
+    }
+
+    #[test]
+    fn a_tube_at_a_plates_edge_is_partial_and_the_sheet_keeps_its_edge() {
+        use std::f64::consts::PI;
+        // The tube at (19, 0): the ring a wall thickness outside it (10 to 12) runs past the
+        // plate's edge x = 30. Not joined: partial, the sheet as it was (3600 - 64 pi), and the
+        // filled-over area as given. A circle the sheet does not touch at all (at (100, 0)) is
+        // neither joined nor partial.
+        let c = Vec2::new(19.0, 0.0);
+        let plate = square(30.0, vec![hole(c, 8.0)]);
+        let made = join_on_circles(
+            &[plate],
+            &[],
+            5.0,
+            &[tube(c), tube(Vec2::new(100.0, 0.0))],
+            1e-6,
+        )
+        .unwrap();
+        assert_eq!((made.joined.len(), made.partial.as_slice()), (0, &[0][..]));
+        let a = area(&made.shared);
+        assert!((a - (3600.0 - 64.0 * PI)).abs() < 1e-9, "{a}");
+        assert_eq!(made.filled_over, 5.0);
+        // Radii out of order are the kernel's refusal.
+        let bad = JointCircle {
+            inner: 12.0,
+            ..tube(c)
+        };
+        assert!(join_on_circles(&[square(30.0, vec![])], &[], 0.0, &[bad], 1e-6).is_err());
+    }
 
     #[test]
     fn an_l_brackets_leg_is_extended_to_the_joint_line_through_ops() {
@@ -133,5 +679,74 @@ mod tests {
             [0.0, 2.0, 0.0],
         ];
         assert!(move_edge_onto_line(&sheet, 0, &line).is_err());
+    }
+
+    /// A record holding only edges: circles of radius 1 about the origin in frame (`x`, `y`), each
+    /// with `uses` uses.
+    fn circle_edges(edges: &[([f64; 3], [f64; 3], usize)]) -> Brep {
+        use solidcore_record::brep::{Edge, EdgeUseRef, Frame as RecordFrame};
+        let edge = |(x_axis, y_axis, uses): ([f64; 3], [f64; 3], usize)| Edge {
+            curve: Curve::Circle {
+                frame: RecordFrame {
+                    origin: [0.0, 0.0, 0.0],
+                    x_axis,
+                    y_axis,
+                },
+                radius: 1.0,
+            },
+            nurbs: None,
+            interval: [0.0, 6.0],
+            vertices: [0, 0],
+            tolerance: 1e-7,
+            uses: vec![
+                EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                };
+                uses
+            ],
+        };
+        Brep {
+            version: 1,
+            screw_owners: Vec::new(),
+            tolerance: 1e-7,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: edges.iter().copied().map(edge).collect(),
+            vertices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sheets_rim_is_checked_whole_against_the_plane_through_ops() {
+        // Against z = 0. A circle square to z: 0 off, on the plane at any tolerance. The frame
+        // x = (2, 1, 2) / 3, y = (-2, 2, 1) / 3 tilts it: its farthest point lies √5 / 3 =
+        // 0.745 off (the kernel's closed form), past 0.72 although its points at every eighth of
+        // a turn lie within √2 / 2 = 0.707. An edge of two faces is no rim.
+        let floor = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, 0.0, 1.0],
+        };
+        let square = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let third = 1.0 / 3.0;
+        let tilted = (
+            [2.0 * third, third, 2.0 * third],
+            [-2.0 * third, 2.0 * third, third],
+        );
+        assert!(rim_on_plane(&circle_edges(&[(square.0, square.1, 1)]), &floor, 0.0).unwrap());
+        assert!(!rim_on_plane(&circle_edges(&[(square.0, square.1, 2)]), &floor, 0.0).unwrap());
+        let tilted_rim = circle_edges(&[(tilted.0, tilted.1, 1)]);
+        assert!(!rim_on_plane(&tilted_rim, &floor, 0.72).unwrap());
+        assert!(rim_on_plane(&tilted_rim, &floor, 0.75).unwrap());
+        assert!(rim_on_plane(
+            &circle_edges(&[(tilted.0, tilted.1, 1), (square.0, square.1, 1)]),
+            &floor,
+            0.72
+        )
+        .unwrap());
+        assert!(rim_on_plane(&tilted_rim, &floor, f64::NAN).is_err());
     }
 }

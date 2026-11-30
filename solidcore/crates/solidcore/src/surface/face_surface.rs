@@ -604,7 +604,11 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
 
 /// A B-spline surface's NURBS as the record's spline (every weight 1) or rational spline
 /// (homogeneous points copied as NLib holds them), rows along u.
-fn spline_record(s: &BSplineSurface) -> Result<Record> {
+///
+/// # Errors
+///
+/// `InvalidInput` for a B-spline surface without its NURB.
+pub fn spline_record(s: &BSplineSurface) -> Result<Record> {
     use crate::nurbs::math::NOW;
     let nurb = s
         .gw_nurb()

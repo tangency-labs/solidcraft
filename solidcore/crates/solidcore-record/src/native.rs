@@ -12,7 +12,8 @@ mod binary;
 
 // 01/02 were development-only prototypes; independent metadata records start at 03; 04 stores
 // procedural intersections and placed revolutions exactly, and the measured runtime values; 05
-// nests geometry schema 4 (regions, unbounded geometry, pcurves, canonical order).
+// nests geometry schema 4 or 5 (regions, unbounded geometry, pcurves, canonical order; the
+// record carries its own version, and 5 adds the offset definitions).
 /// The file's first eight bytes.
 pub const MAGIC: &[u8; 8] = b"SCBREP05";
 // A body's own limits. A design's cache holds many bodies within the container's budgets, and
@@ -241,7 +242,7 @@ fn source_finite(mut source: &envelope::FaceSource) -> bool {
 
 // The binary reader bounds allocation before deserialization. Geometry semantics
 // are checked by the independent schema validator, not by backend serde internals.
-/// A value's nesting, string sizes, numbers and array sizes within the file's budgets.
+/// A value's nesting, string sizes, numbers and collection sizes within the file's budgets.
 pub fn check_value(v: &Value) -> Result<()> {
     value_within(v, 0)
 }
@@ -266,7 +267,13 @@ fn value_within(v: &Value, depth: usize) -> Result<()> {
             }
         }
         Value::Object(o) => {
-            for x in o.values() {
+            if o.len() > MAX_ITEMS {
+                return Err(invalid("object budget"));
+            }
+            for (key, x) in o {
+                if key.len() > 1 << 20 {
+                    return Err(invalid("string budget"));
+                }
                 value_within(x, depth + 1)?;
             }
         }
@@ -813,6 +820,26 @@ mod tests {
             decode(&bytes).err().map(|e| e.to_string()),
             Some("native B-rep: runtime values".into())
         );
+    }
+
+    #[test]
+    fn object_keys_obey_the_same_string_budget_when_written_and_read() {
+        for n in [1 << 20, (1 << 20) + 1] {
+            let mut map = Map::new();
+            map.insert("k".repeat(n), Value::Null);
+            let v = Value::Object(map);
+            let mut bytes = Vec::new();
+            if n == 1 << 20 {
+                check_value(&v).unwrap();
+                binary::write_serialized(&v, &mut bytes).unwrap();
+                let mut input = bytes.as_slice();
+                assert_eq!(read_value(&mut input, &mut 2).unwrap(), v);
+                assert!(input.is_empty());
+            } else {
+                assert!(check_value(&v).is_err());
+                assert!(binary::write_serialized(&v, &mut bytes).is_err());
+            }
+        }
     }
 
     #[test]

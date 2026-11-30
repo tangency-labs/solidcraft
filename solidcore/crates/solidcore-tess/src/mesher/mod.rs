@@ -3449,7 +3449,14 @@ fn plan_face(
     if !planar {
         // Which nodes are poles, asked once per node over both passes.
         let poles = sag::Poles::new(s, reach);
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, MAX_REFINE);
+        let limits = sag::RefineLimits {
+            points: MAX_REFINE,
+            seam_periods: match purpose {
+                Purpose::Display => [None; 2],
+                Purpose::Mesh(_) => uv::domain(s).period,
+            },
+        };
+        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }

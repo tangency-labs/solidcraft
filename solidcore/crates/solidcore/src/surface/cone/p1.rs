@@ -162,6 +162,7 @@ use crate::topology::database_io::{DatabaseReader, FileType};
 
 const OP_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical";
 const OP_CYL_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical_cylinder";
+const OP_CYL_BOUNDED_CANONICAL: &str = "surface::cone::p1::Cone::create_canonical_bounded_cylinder";
 const OP_ADJUST: &str = "surface::cone::p1::Cone::adjust_step_uv_domain";
 const OP_ISO: &str = "surface::cone::p1::Cone::create_iso_parametric_curve";
 const OP_TO_NURBS: &str = "surface::cone::p1::Cone::convert_uv_from_step_to_nurbs";
@@ -1126,6 +1127,42 @@ impl Cone {
         cylinder.finish_canonical(k, OP_CYL_CANONICAL)
     }
 
+    /// The cylinder of `radius` about the placement's Z axis over the angles
+    /// `start_angle..end_angle` (degrees) and the height `[0, height]` along it, with its NURB.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` for a radius not above `SM_EFF_ZERO` (or NaN) and when the NURB cannot be made;
+    /// those of [`Self::new_cylinder_bounded`].
+    pub fn create_canonical_bounded_cylinder(
+        k: &Kernel,
+        origin: &Axis2Placement,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        height: f64,
+    ) -> Result<Self> {
+        if radius.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Greater) {
+            return Err(SolidError::surface(
+                OP_CYL_BOUNDED_CANONICAL,
+                SurfaceFailure::RadiusNotPositive,
+            ));
+        }
+        let cylinder = Self::new_cylinder_bounded(
+            origin.origin(),
+            origin.x_axis(),
+            origin.y_axis(),
+            radius,
+            start_angle,
+            end_angle,
+            height,
+            false,
+            false,
+            false,
+        );
+        cylinder.finish_canonical(k, OP_CYL_BOUNDED_CANONICAL)
+    }
+
     // ---- access ---------------------------------------------------------------------
 
     /// The `SmSurfOfRevolution` base object.
@@ -1346,7 +1383,31 @@ impl Cone {
         }
         let height = -self.base_radius / det::tan(self.semi_angle_deg * PI / 180.0);
         let point = self.rev.position.origin() + height * self.rev.position.z_axis();
-        let param = self.gen()?.step_inversion(k, point)?;
+        // Not upstream (#3386): a generator line that starts in the base plane with an
+        // axial speed of 1 has the height along the axis as its STEP parameter (a cone
+        // builds it so, and `transform` keeps it so), and the apex's is its height;
+        // upstream inverts the apex point on the line, whose world coordinates round with
+        // the distance the cone was moved (1e-12 inside the domain at 1e4). Both tests
+        // allow the rounding of those coordinates (`EFF_ZERO` of the distance from the
+        // world origin), within which the two answers differ only by that rounding. Any
+        // other generator is inverted as upstream does.
+        let gen = self.gen()?;
+        let origin = self.rev.position.origin();
+        let z_axis = self.rev.position.z_axis();
+        let on_height = match gen.kind() {
+            CurveKind::Line(line) => {
+                let c = line.canonical();
+                let rounding = EFF_ZERO * (1.0 + origin.length() + c.point.length());
+                (c.point - origin).dot(z_axis).abs() <= rounding
+                    && are_same_to_tol(c.vector.dot(z_axis), 1.0, rounding)
+            }
+            _ => false,
+        };
+        let param = if on_height {
+            height
+        } else {
+            gen.step_inversion(k, point)?
+        };
         Ok(Apex {
             is_cylinder,
             point,
@@ -2070,6 +2131,18 @@ impl Cone {
                     gen_line.set_line_scale(speed);
                     gen_line.set_analytic_domain(v_ivl);
                 }
+            } else {
+                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
+                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
+                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
+                // half angle and failed "Bad Cone Line Scale". A speed off by more than
+                // the check's own rounding term is the semi-angle's again; the domain
+                // already has the height domain's length.)
+                let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
+                let line_scale = gen_line.line_scale();
+                if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
+                    gen_line.set_line_scale(speed);
+                }
             }
         }
         Ok(())
@@ -2569,6 +2642,38 @@ mod tests {
         assert!((d.min().y + 1.0).abs() < 1e-12);
         assert_eq!(d.max().y, INFINITE_PARAMETER);
         assert!(c.rev().base().gw_nurb().is_some());
+    }
+
+    /// A bounded cylinder's analytic points lie on its radius within its height, its NURB is made,
+    /// and a zero height is refused.
+    #[test]
+    fn bounded_cylinder_shape_and_refusal() {
+        let kern = k();
+        let c =
+            Cone::create_canonical_bounded_cylinder(&kern, &std_placement(), 2.0, 0.0, 90.0, 5.0)
+                .unwrap();
+        assert!(c.rev().base().gw_nurb().is_some());
+        let d = c.rev().step_uv_domain();
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let uv = Point2::new(
+                    d.min().x + (d.max().x - d.min().x) * f64::from(i) / 4.0,
+                    d.min().y + (d.max().y - d.min().y) * f64::from(j) / 4.0,
+                );
+                let p = c.evaluate_step_point(uv).unwrap();
+                assert!(((p.x * p.x + p.y * p.y).sqrt() - 2.0).abs() < 1e-9);
+                assert!(p.z > -1e-9 && p.z < 5.0 + 1e-9);
+            }
+        }
+        assert!(Cone::create_canonical_bounded_cylinder(
+            &kern,
+            &std_placement(),
+            2.0,
+            0.0,
+            90.0,
+            0.0
+        )
+        .is_err());
     }
 
     #[test]

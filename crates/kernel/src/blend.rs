@@ -78,16 +78,17 @@ fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-/// A body's record as the blends' checks read it: the record and each face's side in its shell.
+/// A body's record as the blends' checks read it: the record (the body's own, shared with it, not
+/// a copy) and each face's side in its shell.
 pub(crate) struct Faces {
-    pub(crate) rec: Brep,
+    pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
 }
 
 impl Faces {
     pub(crate) fn of(body: &Body) -> Result<Faces> {
-        let rec = crate::native::brep_record(body)?;
+        let rec = crate::native::shared_brep_record(body)?;
         let mut forward = vec![None; rec.faces.len()];
         for sh in &rec.shells {
             if let Shell::Faces { faces, .. } = sh {
@@ -2387,14 +2388,27 @@ mod tests {
         let mut last = before;
         for c in [10.01, 10.02, 12.0] {
             let r = c * half.tan();
-            assert!(matches!(fillet(&body, &[WALL_EDGE], r), Err(KernelError::TooLarge(_))), "{wedge}°: SMLib refuses r {r}");
+            let plain = fillet(&body, &[WALL_EDGE], r);
+            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
+            let onto_edge = wedge == 60.0 && c == 12.0;
+            match &plain {
+                Ok(_) if onto_edge => {}
+                Err(KernelError::TooLarge(_)) if !onto_edge => {}
+                other => panic!("{wedge}°, r {r}: SMLib gave {:?}", other.as_ref().map(|_| ())),
+            }
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
-            let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);
-            let w = c - 10.0;
-            let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).asin();
+            let full = if onto_edge {
+                let plain = plain.unwrap();
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, r {r}");
+                20.0 * wall_round_on_the_tops_end(wedge, r)
+            } else {
+                let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);
+                let w = c - 10.0;
+                let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).asin();
+                20.0 * (section - past)
+            };
             let m = crate::measure(&out).unwrap();
-            let full = 20.0 * (section - past);
             assert!(
                 m.shells == 1 && m.volume > last && (full - (m.volume - before)).abs() < 1e-6,
                 "{wedge}°, r {r}: added {} of {full}",
@@ -2409,6 +2423,28 @@ mod tests {
         }
     }
 
+    /// The section of [`walled_plate`]'s round of radius `r` whose ball touches the wall and the
+    /// top's sharp end at (30, 10): its centre `C = E + s u + r n` (E the edge, u up the wall, n
+    /// off it into the wedge) with `|C - (30, 10)| = r`; the section is the quad of the edge, the
+    /// wall contact, the centre and the end less the sector between the two contacts.
+    fn wall_round_on_the_tops_end(wedge: f64, r: f64) -> f64 {
+        let (sin, cos) = wedge.to_radians().sin_cos();
+        let (u, n) = ((cos, sin), (sin, -cos));
+        // E + r n - P, with E (20, 10) and P (30, 10)
+        let a = (r * n.0 - 10.0, r * n.1);
+        let b = a.0 * u.0 + a.1 * u.1;
+        let s = -b + (b * b - (a.0 * a.0 + a.1 * a.1 - r * r)).sqrt();
+        let t = (s * u.0, s * u.1);
+        let centre = (t.0 + r * n.0, t.1 + r * n.1);
+        let end = (10.0, 0.0);
+        // shoelace of (0, 0), t, centre, end, in the edge's frame
+        let quad = 0.5 * ((t.0 * centre.1 - centre.0 * t.1) + (centre.0 * end.1 - end.0 * centre.1)).abs();
+        let to_t = (t.0 - centre.0, t.1 - centre.1);
+        let to_end = (end.0 - centre.0, end.1 - centre.1);
+        let angle = ((to_t.0 * to_end.0 + to_t.1 * to_end.1) / (r * r)).acos();
+        quad - 0.5 * r * r * angle
+    }
+
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
     /// it continues the blend SMLib builds below it.
@@ -2419,7 +2455,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did.
+    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp
+    /// end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
