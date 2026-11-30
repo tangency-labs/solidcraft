@@ -2622,7 +2622,7 @@ struct ImportLayout {
 
 impl ImportLayout {
     fn of(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, shared: u64, digests: &ImportDigests) -> Option<Self> {
-        let FeatureKind::Import { components, step, records: None, skip, .. } = &f.kind else { return None };
+        let FeatureKind::Import { components, step, records: None, skip, body_index: None, .. } = &f.kind else { return None };
         if components.is_empty() || step.is_empty() || digests.has_digest_only_heal(f.id) {
             return None;
         }
@@ -2713,7 +2713,8 @@ impl ImportHeal {
 /// removed features and never trusts an address without retaining and checking its Arc.
 #[derive(Clone, Debug, Default)]
 struct ImportDigests {
-    steps: std::collections::HashMap<u64, (Arc<str>, u64)>,
+    /// Each STEP import's text, its digest and the body occurrence it selects.
+    steps: std::collections::HashMap<u64, (Arc<str>, u64, Option<usize>)>,
     /// An import kept as records: its records and their digest, computed once per records.
     records: std::collections::HashMap<u64, (kernel::SharedRecords, u64)>,
     meshes: std::collections::HashMap<u64, Vec<MeshDigest>>,
@@ -2749,11 +2750,15 @@ impl ImportDigests {
         let mut out = ImportDigests { heal_off: !heal, ..ImportDigests::default() };
         for f in &doc.features {
             match &f.kind {
-                FeatureKind::Import { step, records, .. } => {
+                FeatureKind::Import { step, records, body_index, .. } => {
                     let digest = known.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-                    out.steps.insert(f.id, (step.clone(), digest));
-                    // Kept while the heal preference is on: off, the import is its parts as read.
-                    if let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest && heal) {
+                    out.steps.insert(f.id, (step.clone(), digest, *body_index));
+                    // Kept while the heal preference is on (off, the import is its parts as read)
+                    // and the import selects the same body: a heal is of the bodies it was read as.
+                    if heal
+                        && known.steps.get(&f.id).is_none_or(|(_, _, index)| index == body_index)
+                        && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest)
+                    {
                         out.heals.insert(f.id, heals.clone());
                     }
                     if let Some(r) = records {
@@ -2799,7 +2804,7 @@ impl ImportDigests {
     }
 
     fn get(&self, id: u64, step: &Arc<str>) -> Option<u64> {
-        self.steps.get(&id).filter(|(text, _)| Arc::ptr_eq(text, step)).map(|(_, digest)| *digest)
+        self.steps.get(&id).filter(|(text, _, _)| Arc::ptr_eq(text, step)).map(|(_, digest, _)| *digest)
     }
 
     fn records_digest(&self, id: u64, records: &kernel::SharedRecords) -> Option<u64> {
@@ -6820,7 +6825,7 @@ impl Model {
             }
             if let Some(heals) = heals
                 && !known
-                && let Some((_, text)) = digests.steps.get(&r.id)
+                && let Some((_, text, _)) = digests.steps.get(&r.id)
             {
                 digests.heals.insert(r.id, (*text, ImportHeal::Bodies(heals)));
                 stale_from = Some(stale_from.map_or(i, |s| s.min(i)));
@@ -14157,6 +14162,16 @@ fn feature_tools_with_constructor(
             // A vertex or an edge point where a plane the extrusion runs along meets another face:
             // its own level is the end (#12968), not the surface of one of the faces there.
             let to_end_face = to_face.filter(|face| !extent.to.is_some_and(|p| on_edge_without_cap(&tst, *face, p.0, n)));
+            // Extended, a pick on the edge between a wall the extrusion runs along and a face that can end
+            // it (the pick snaps onto the wall) takes that face, as the plain To does: its surface is the
+            // one carried on, not the wall's. A design saved before it keeps the face the pick snapped to.
+            let (to_face, to_end_face) = match (to_face, extent.to) {
+                (Some(face), Some(p)) if extent.extend_to_face && !extent.to_snapped_face => match edge_pick(&tst, face, p.0, n) {
+                    kernel::points::EdgeEnd::Face(end) => (Some((face.0, end)), Some((face.0, end))),
+                    kernel::points::EdgeEnd::NotEdge | kernel::points::EdgeEnd::Both => (to_face, to_end_face),
+                },
+                _ => (to_face, to_end_face),
+            };
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
@@ -20209,6 +20224,21 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
+/// What an extended To pick `p` on face `face` stands for when it is made on or near an edge
+/// between faces: the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the
+/// body's edges within the pick's own reach ([`crate::appearance::pick_tolerance`]), and from the
+/// faces' exact surfaces, which of them the extrusion along `n` runs along. A mesh body, or a
+/// record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
+/// did before edge picks took the face that ends the cut.
+fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel::points::EdgeEnd {
+    let Some(b) = st.bodies.get(face.0) else { return kernel::points::EdgeEnd::NotEdge };
+    if b.body.is_mesh() {
+        return kernel::points::EdgeEnd::NotEdge;
+    }
+    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], crate::appearance::pick_tolerance(b))
+        .unwrap_or(kernel::points::EdgeEnd::NotEdge)
+}
+
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
 /// Object must follow its shape.
 fn curved_face(st: &ModelState, face: Option<(usize, usize)>, n: Option<Vec3>) -> Option<usize> {
@@ -23265,7 +23295,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Import { file, step, skip, records, .. } => {
+        FeatureKind::Import { file, step, skip, records, body_index, .. } => {
             if let Some((layout, old)) = previous_import
                 && layout.append_subset(old, f, skip, st)
             {
@@ -23283,9 +23313,12 @@ fn eval_feature_kind(
             }
             let (imp, digest) = match prepared_import {
                 Some((imp, digest)) => (imp.clone(), digest.clone()),
-                None => match records {
-                    Some(r) => (kernel::records_import_shared(r)?, r.digest()?.sha256.clone()),
-                    None => (kernel::step_import_shared(step)?, crate::config::payload_digest(step)),
+                None => match (records, body_index) {
+                    (Some(r), None) => (kernel::records_import_shared(r)?, r.digest()?.sha256.clone()),
+                    (None, index) => (kernel::step_import_selection_shared(step, *index)?, crate::config::payload_digest(step)),
+                    (Some(_), Some(_)) => {
+                        return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
+                    }
                 },
             };
             // Its check may heal parts after it shows: the model holds the read until then.
@@ -24986,14 +25019,24 @@ mod world_placement_cache_tests {
     fn an_imports_body_is_asked_for_its_own_slots_name() {
         let mut doc = Document::new("names");
         let id = doc
-            .add_feature(FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: vec![0], records: None }, None)
+            .add_feature(
+                FeatureKind::Import {
+                    file: "x.step".into(),
+                    step: "".into(),
+                    components: Vec::new(),
+                    skip: vec![0],
+                    records: None,
+                    body_index: None,
+                },
+                None,
+            )
             .unwrap();
         doc.feature_mut(id).unwrap().body_names = vec!["A".into(), "B".into()];
         let mut state = ModelState::default();
         state.bodies.push(ModelBody::new("B (2)".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), id));
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("B"));
         doc.feature_mut(id).unwrap().kind =
-            FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: None };
+            FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("A"));
     }
 

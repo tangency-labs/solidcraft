@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Görgő és érintőpad",
   "prefs.zoom_stop_at_model": "Nagyítás megállítása a modellnél",
   "prefs.zoom_stop_at_model_tip": "A 3D-egér és az eszközalkalmazás a nézet közepén lévő felület felé nagyít; a húzásos nagyítás a húzás kezdőpontját tartja meg. Ki: a nagyítás áthaladhat a modellen. A görgő és a csippentés ettől függetlenül a Nagyítás a kurzorhoz beállítást követi",
-  "prefs.zoom_toward_cursor": "Nagyítás a kurzor irányába"
+  "prefs.zoom_toward_cursor": "Nagyítás a kurzor irányába",
+  "ui.colour_vision": "Színlátás",
+  "ui.colour_vision_deutan": "Deután",
+  "ui.colour_vision_mode": "Mód",
+  "ui.colour_vision_off": "Ki",
+  "ui.colour_vision_protan": "Protán",
+  "ui.colour_vision_tritan": "Tritán",
+  "ui.theme": "Téma"
 }

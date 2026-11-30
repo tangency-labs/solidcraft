@@ -2384,3 +2384,44 @@ fn many_edge_circles_exceed_the_polyline_budget() {
     let error = parse_kicad_board(source.as_bytes(), "many.kicad_pcb").unwrap_err();
     assert!(error.to_string().contains("Edge.Cuts polyline points"), "{error}");
 }
+
+#[test]
+fn outline_strokes_charge_the_segment_limit_before_appending() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) };
+    let mut out = vec![line; MAX_OUTLINE_SEGMENTS - 2];
+    let stroke = KicadStroke {
+        circular: None,
+        layer: "Edge.Cuts".into(),
+        points: vec![[0.0, 0.0], [2.0, 1.0], [3.0, 4.0]],
+        closed: true,
+        filled: false,
+        width: 0.1,
+    };
+    let m = board_to_world();
+    let error = push_stroke_segments(&stroke, &m, &mut out).unwrap_err();
+    assert!(error.to_string().contains("Edge.Cuts segments"));
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS - 2);
+    let open = KicadStroke { closed: false, ..stroke };
+    push_stroke_segments(&open, &m, &mut out).unwrap();
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+    assert_eq!(
+        &out[MAX_OUTLINE_SEGMENTS - 2..],
+        &[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(2.0, -1.0) }, Seg2::Line { a: Vec2::new(2.0, -1.0), b: Vec2::new(3.0, -4.0) },]
+    );
+    assert!(push_stroke_segments(&open, &m, &mut out).is_err());
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+    for circular in [vec![[0.0, 0.0], [1.0, 0.0]], vec![[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]] {
+        let curved = KicadStroke { circular: Some(circular), ..open.clone() };
+        let mut expected = Vec::new();
+        push_stroke_segments(&curved, &m, &mut expected).unwrap();
+        assert!(!expected.is_empty());
+        let mut limited = vec![line; MAX_OUTLINE_SEGMENTS - expected.len() + 1];
+        let before = limited.len();
+        assert!(push_stroke_segments(&curved, &m, &mut limited).is_err());
+        assert_eq!(limited.len(), before);
+        limited.pop();
+        push_stroke_segments(&curved, &m, &mut limited).unwrap();
+        assert_eq!(limited.len(), MAX_OUTLINE_SEGMENTS);
+        assert_eq!(&limited[MAX_OUTLINE_SEGMENTS - expected.len()..], expected.as_slice());
+    }
+}

@@ -7218,6 +7218,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         }
         crate::hole_place::PickMove::No => crate::dialogs_frame::pick_hit(app, &mut d, hit, sel.clone()),
         crate::hole_place::PickMove::Moved | crate::hole_place::PickMove::Spent => {
+            // A hole added, moved or taken out by the pick goes back with Undo as a pick does.
+            d.drag_undo.picked();
             d.focus = true;
             d.awaiting_pick = false;
             d.pick_refused = None;
