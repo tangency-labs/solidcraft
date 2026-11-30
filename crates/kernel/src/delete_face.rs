@@ -1376,6 +1376,10 @@ impl Gap {
             planes.get(&f).is_some_and(|plane| on_plane(p, *plane, size * 1e-6)) || movers.get(&f).is_some_and(|w| w.on_wall(arr(p), size * 1e-6))
         };
         let nb: Vec<(Vec3, f64)> = neighbours.iter().filter_map(|f| planes.get(f).copied()).collect();
+        let mover_ends: BTreeMap<usize, Vec<Vec3>> = movers
+            .keys()
+            .map(|m| (*m, gap_vertices.iter().filter(|v| vfaces.get(v).is_some_and(|fs| fs.contains(m))).filter_map(|v| asm.point(*v)).collect()))
+            .collect();
         let mut corners: Vec<Vec3> = Vec::new();
         for (i, a) in nb.iter().enumerate() {
             for (j, b) in nb.iter().enumerate().skip(i + 1) {
@@ -1394,12 +1398,14 @@ impl Gap {
                     continue;
                 };
                 let (p0, u) = (Vec3::from(p0), Vec3::from(u));
-                for w in movers.values() {
-                    for x in w.line_hits(arr(p0), arr(u), size * 1e-6).into_iter().map(Vec3::from) {
-                        if x.is_finite() && near_gap.contains(x) {
-                            corners.push(x);
-                        }
-                    }
+                for (m, w) in &movers {
+                    let hits: Vec<Vec3> =
+                        w.line_hits(arr(p0), arr(u), size * 1e-6).into_iter().map(Vec3::from).filter(|x| x.is_finite() && near_gap.contains(*x)).collect();
+                    // The line meets the cylinder twice; a root is a corner only where the
+                    // mover's own gap corners run to it, not on the far side of its circle.
+                    let ends = mover_ends.get(m).map(Vec::as_slice).unwrap_or_default();
+                    let nearest = |p: Vec3| hits.iter().copied().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+                    corners.extend(hits.iter().copied().filter(|x| hits.len() < 2 || ends.is_empty() || ends.iter().any(|p| nearest(*p) == Some(*x))));
                 }
             }
         }
