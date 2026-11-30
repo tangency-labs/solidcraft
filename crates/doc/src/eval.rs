@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::brep::part::Contact;
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
@@ -9136,7 +9136,7 @@ pub fn emboss_placement(regions: Vec<Region2>, shift: Vec2, angle: f64) -> Resul
         to += middle - solidcraft_geom::Similarity2::new(1.0, angle, Vec2::ZERO).ok_or_else(out_of_range)?.apply(middle);
     }
     let by = solidcraft_geom::Similarity2::new(1.0, angle, to).ok_or_else(out_of_range)?;
-    let placed = |l: &solidcore_record::Loop2| solidcore_record::Loop2 { segs: l.segs.iter().map(|s| s.similar(&by)).collect() };
+    let placed = |l: &Loop2| Loop2 { segs: l.segs.iter().map(|s| s.similar(&by)).collect() };
     Ok(regions.iter().map(|r| Region2 { outer: placed(&r.outer), holes: r.holes.iter().map(placed).collect() }).collect())
 }
 
@@ -9146,7 +9146,7 @@ pub fn emboss_placement(regions: Vec<Region2>, shift: Vec2, angle: f64) -> Resul
 /// none without a profile. The Emboss handles outline it while they drag.
 pub fn emboss_box(regions: &[Region2], shift: Vec2, angle: f64) -> Result<Vec<Vec2>> {
     let Some((lo, hi)) = crate::frame::profile_bounds(regions) else { return Ok(Vec::new()) };
-    let bounds = Region2 { outer: solidcore_record::Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
+    let bounds = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
     Ok(emboss_placement(vec![bounds], shift, angle)?.iter().flat_map(|r| r.outer.segs.iter().map(|s| s.start())).collect())
 }
 
@@ -13071,7 +13071,7 @@ const RUN_ON_CLEAR: f64 = 0.2;
 /// effort: where the kernel cannot answer for a body (or for the column), that body keeps the
 /// run-on in its way as before, so a hole that drilled before never fails over a neighbour.
 fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Vec<(Body, f64)>) {
-    let disc = Region2 { outer: solidcore_record::Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
+    let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
     let Some(column) = kernel::extrude(plane, &[disc], 0.0, top).ok().and_then(|mut c| c.pop()) else { return (top, Vec::new()) };
     let column_box = more::exact_box(&column);
     let (o, n, x) = (plane.origin, plane.normal(), plane.x);
@@ -13449,7 +13449,7 @@ fn hole_tools_reaching(
     let seam = std::cell::Cell::new(0.0);
     let disc = |rad: f64| {
         seam.set(seam.get() + 0.613);
-        Region2 { outer: solidcore_record::Loop2::circle_from(Vec2::ZERO, rad, seam.get()), holes: vec![] }
+        Region2 { outer: Loop2::circle_from(Vec2::ZERO, rad, seam.get()), holes: vec![] }
     };
     let cyl = |rad: f64, lo: f64, hi: f64, part: &'static str| -> Result<(Traced, Option<more::PrimitivePrism>)> {
         let tool = kernel::extrude(&plane, &[disc(rad)], lo, hi)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
@@ -13470,7 +13470,7 @@ fn hole_tools_reaching(
                 let side = up.any_perp();
                 let rp = Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
                 let pts = [Vec2::new(0.0, top), Vec2::new(r, top), Vec2::new(r, bottom), Vec2::new(0.0, bottom - tip)];
-                let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
+                let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
                 return Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
                     .into_iter()
                     .map(|tool| (crate::lineage::part_tool(tool, "bore"), None))
@@ -13532,7 +13532,7 @@ fn hole_tools_reaching(
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
             let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
-            let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
+            let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
                     .into_iter()
@@ -13617,7 +13617,7 @@ fn far_seat_tools(
             }
             // The frame turned about: its normal out of the material at the far face.
             let plane = Plane::from_normal(*exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let disc = Region2 { outer: solidcore_record::Loop2::circle_from(Vec2::ZERO, rc, 1.9), holes: vec![] };
+            let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, rc, 1.9), holes: vec![] };
             let tool = kernel::extrude(&plane, &[disc], -dc, fr.top)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
             let axis = plane.normal();
             let prism = more::PrimitivePrism::Cylinder {
@@ -13648,7 +13648,7 @@ fn far_seat_tools(
             let r_end = rc - len * half.tan();
             let rp = Plane::new(*exit_at, dir.any_perp(), dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
             let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, fr.top), Vec2::new(rc, fr.top)];
-            let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
+            let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
                 .into_iter()
                 .map(|tool| (crate::lineage::part_tool(tool, "far_csink"), None))
@@ -13692,7 +13692,7 @@ fn bridge_tools(plane: &Plane, r: f64, rc: f64, dc: f64, bottom: f64, layer: f64
     // The slot ends on the counterbore's wall: two lines and two arcs of its circle.
     let a = (rc * rc - q * q).sqrt();
     let phi = q.atan2(a);
-    let slot = solidcore_record::Loop2 {
+    let slot = Loop2 {
         segs: vec![
             solidcore_record::Seg2::Line { a: Vec2::new(-a, -q), b: Vec2::new(a, -q) },
             solidcore_record::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: -phi, sweep: 2.0 * phi },
@@ -13700,7 +13700,7 @@ fn bridge_tools(plane: &Plane, r: f64, rc: f64, dc: f64, bottom: f64, layer: f64
             solidcore_record::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: std::f64::consts::PI - phi, sweep: 2.0 * phi },
         ],
     };
-    let square = solidcore_record::Loop2::polygon(&[Vec2::new(-q, -q), Vec2::new(q, -q), Vec2::new(q, q), Vec2::new(-q, q)]);
+    let square = Loop2::polygon(&[Vec2::new(-q, -q), Vec2::new(q, -q), Vec2::new(q, q), Vec2::new(-q, q)]);
     let mut tools = Vec::new();
     for (outline, lo, hi) in [(slot, t1, -dc), (square, t2, t1)] {
         let region = Region2 { outer: outline, holes: vec![] };
@@ -15498,16 +15498,16 @@ fn feature_tools_with_constructor(
             let plane = Plane { origin: *base, x, y };
             let c = Vec2::new(r, 0.0);
             let outer = match section {
-                crate::CoilSection::Circular => solidcore_record::Loop2::circle(c, s / 2.0),
+                crate::CoilSection::Circular => Loop2::circle(c, s / 2.0),
                 crate::CoilSection::Square => {
                     let h = s / 2.0;
-                    solidcore_record::Loop2::polygon(&[c + Vec2::new(-h, -h), c + Vec2::new(h, -h), c + Vec2::new(h, h), c + Vec2::new(-h, h)])
+                    Loop2::polygon(&[c + Vec2::new(-h, -h), c + Vec2::new(h, -h), c + Vec2::new(h, h), c + Vec2::new(-h, h)])
                 }
                 crate::CoilSection::Triangle => {
                     // Centred on the diameter across its depth: the point toward the axis, the
                     // side of length `s` along it, outward.
                     let (h, half) = (depth / 2.0, s / 2.0);
-                    solidcore_record::Loop2::polygon(&[c + Vec2::new(-h, 0.0), c + Vec2::new(h, -half), c + Vec2::new(h, half)])
+                    Loop2::polygon(&[c + Vec2::new(-h, 0.0), c + Vec2::new(h, -half), c + Vec2::new(h, half)])
                 }
             };
             let region = Region2 { outer, holes: Vec::new() };
@@ -15731,11 +15731,11 @@ fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr
             if !(wt > 0.0 && wt < r) {
                 return Err(DocError::Invalid("the wall must be thinner than the radius".into()));
             }
-            vec![solidcore_record::Loop2::circle(Vec2::ZERO, r - wt).reversed()]
+            vec![Loop2::circle(Vec2::ZERO, r - wt).reversed()]
         }
         None => Vec::new(),
     };
-    Ok(Region2 { outer: solidcore_record::Loop2::circle(Vec2::ZERO, r), holes })
+    Ok(Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes })
 }
 
 pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
