@@ -103,7 +103,7 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path", "output_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "root", "out", "output", "filename", "target_path", "output_path"];
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
 /// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
@@ -112,6 +112,7 @@ const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source"];
 
 /// File extensions that make a bare word a file name.
 const FILE_EXTENSIONS: &[&str] = &[
+    "sc",
     "solidcraft",
     "json",
     "csv",
@@ -183,27 +184,100 @@ fn looks_like_file(s: &str) -> bool {
     s.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// The first file or folder a request's parameters name, for the question and the decision.
-/// `id`: the command (empty for methods that are not commands).
+/// Deepest nesting of parameters the gate reads; anything deeper is taken to name a file.
+const MAX_PARAM_DEPTH: usize = 32;
+/// Most values the gate reads in one request's parameters; past that it takes them to name a file.
+const MAX_PARAM_VALUES: usize = 100_000;
+
+/// The files or folders a request's parameters name (at most three, for the question and the
+/// decision), at any depth: a file key's value, an ambiguous key's value that reads like a file
+/// (any value, for a command that is about files by its nature), in nested objects and arrays as
+/// well. Parameters too deep or too large to read through count as naming a file. `id`: the
+/// command (empty for methods that are not commands).
 fn names_a_file(id: &str, params: &Value) -> Option<String> {
-    let o = params.as_object()?;
-    let shown = |s: &str| s.chars().take(200).collect::<String>();
-    let by_nature = is_file_verb(id);
-    let first = |v: &Value, any: bool| -> Option<String> {
-        match v {
-            Value::String(s) if any && !s.is_empty() => Some(shown(s)),
-            Value::String(s) if looks_like_file(s) => Some(shown(s)),
-            Value::Array(a) => {
-                let names: Vec<&str> = a.iter().filter_map(Value::as_str).filter(|s| (any && !s.is_empty()) || looks_like_file(s)).take(3).collect();
-                (!names.is_empty()).then(|| names.join(", "))
-            }
-            _ => None,
+    struct Walk {
+        by_nature: bool,
+        names: Vec<String>,
+        seen: usize,
+        too_big: bool,
+    }
+    impl Walk {
+        fn full(&self) -> bool {
+            self.names.len() >= 3 || self.too_big
         }
-    };
-    FILE_KEYS
-        .iter()
-        .find_map(|k| o.get(*k).and_then(|v| first(v, true)))
-        .or_else(|| AMBIGUOUS_KEYS.iter().find_map(|k| o.get(*k).and_then(|v| first(v, by_nature))))
+        fn step(&mut self, depth: usize) -> bool {
+            self.seen += 1;
+            if depth > MAX_PARAM_DEPTH || self.seen > MAX_PARAM_VALUES {
+                self.too_big = true;
+            }
+            !self.full()
+        }
+        /// A value that holds a file: its strings (`any`: every non-empty one, else those that
+        /// read like a file), at any depth.
+        fn file_value(&mut self, v: &Value, any: bool, depth: usize) {
+            if !self.step(depth) {
+                return;
+            }
+            match v {
+                Value::String(s) if (any && !s.is_empty()) || looks_like_file(s) => self.names.push(s.chars().take(200).collect()),
+                Value::Array(a) => a.iter().for_each(|x| self.file_value(x, any, depth + 1)),
+                Value::Object(_) => self.any_value(v, depth + 1),
+                _ => {}
+            }
+        }
+        /// Any other value: the file keys of the objects in it, at any depth.
+        fn any_value(&mut self, v: &Value, depth: usize) {
+            if !self.step(depth) {
+                return;
+            }
+            match v {
+                Value::Object(o) => {
+                    for k in FILE_KEYS {
+                        if let Some(x) = o.get(*k) {
+                            self.file_value(x, true, depth + 1);
+                        }
+                    }
+                    for k in AMBIGUOUS_KEYS {
+                        if let Some(x) = o.get(*k) {
+                            self.file_value(x, self.by_nature, depth + 1);
+                        }
+                    }
+                    for (k, x) in o {
+                        if !FILE_KEYS.contains(&k.as_str()) && !AMBIGUOUS_KEYS.contains(&k.as_str()) && (x.is_object() || x.is_array()) {
+                            self.any_value(x, depth + 1);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().filter(|x| x.is_object() || x.is_array()).for_each(|x| self.any_value(x, depth + 1)),
+                _ => {}
+            }
+        }
+    }
+    let mut walk = Walk { by_nature: is_file_verb(id), names: Vec::new(), seen: 0, too_big: false };
+    walk.any_value(params, 0);
+    if walk.too_big {
+        return Some("(parameters too large to check)".into());
+    }
+    (!walk.names.is_empty()).then(|| walk.names.join(", "))
+}
+
+/// What a request's or a command's parameters are when they are not named fields, or `None`
+/// when they are (an object, or none at all). The engine also reads a list as a command's fields
+/// in their declared order, and a bare value can reach a command too; the gate reads files by
+/// field name, so any other shape is refused before it runs, for every command.
+fn not_named_fields(params: &Value) -> Option<&'static str> {
+    match params {
+        Value::Object(_) | Value::Null => None,
+        Value::Array(_) => Some("a list"),
+        Value::String(_) => Some("text"),
+        Value::Number(_) => Some("a number"),
+        Value::Bool(_) => Some("true or false"),
+    }
+}
+
+fn refuse_shape(what: &str, kind: &str) -> Verdict {
+    let what: String = what.chars().filter(|c| !c.is_control()).take(120).collect();
+    Verdict::Refuse(format!("`{what}`: parameters must be an object of named fields, not {kind}"))
 }
 
 /// One command as the agent would run it. `undo_left`: steps this turn may still undo without
@@ -216,6 +290,11 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
     }
     if id.starts_with("app.") || id.starts_with("prefs.") {
         return Verdict::Refuse(format!("`{id}` is not available in the agent chat"));
+    }
+    // Files are found by field name: parameters sent any other way (a list, which the engine
+    // reads as the fields in order, or a bare value) never run unchecked.
+    if let Some(kind) = not_named_fields(params) {
+        return refuse_shape(id, kind);
     }
     // External executable code always needs a user decision; the digest is not consent by itself.
     if id == "plugin.run" {
@@ -253,6 +332,11 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
 
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
 pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
+    // A method's params are read as named fields too (a list fills them in order): any other
+    // shape would get past every check below that reads a field by name.
+    if let Some(kind) = not_named_fields(params) {
+        return refuse_shape(method, kind);
+    }
     if !METHODS.contains(&method) && !(method == "ui.help" && params.get("item").is_none_or(Value::is_null)) {
         return Verdict::Refuse(format!("`{method}` is not available in the agent chat"));
     }
@@ -262,7 +346,9 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
             command(id, params.get("params").unwrap_or(&Value::Null), undo_left)
         }
         "engine.batch" => {
-            let Some(steps) = params.get("commands").and_then(Value::as_array) else { return Verdict::Run { change: false } };
+            let Some(steps) = params.get("commands").and_then(Value::as_array) else {
+                return Verdict::Refuse("`engine.batch`: `commands` must be a list of steps".into());
+            };
             let mut asks = Vec::new();
             let mut change = false;
             // A batch can undo as many steps as it has: count down as it goes.
@@ -469,6 +555,91 @@ mod tests {
         for p in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
             assert!(!matches!(exec("motion.simulate", p.clone()), Verdict::Ask(_)), "{p}");
         }
+    }
+
+    /// Params sent as anything but named fields never run: the engine reads a list as a
+    /// command's fields in order, so `library.export` with `[path, id, …]` would write the file
+    /// with no question in the default mode. Every shape, alone and as a batch step, for file
+    /// commands and modelling ones alike.
+    #[test]
+    fn params_that_are_not_named_fields_are_refused() {
+        let file = "/home/u/Documents/victim.json";
+        let shapes = [json!([file, "lib", "Lib", {"license": "X"}, true]), json!([]), json!(file), json!(3), json!(true)];
+        for p in &shapes {
+            for id in ["library.export", "file.save", "solid.box", "inspect.measure", "sketch.export_dxf", "FILE.SAVE"] {
+                assert!(matches!(exec(id, p.clone()), Verdict::Refuse(e) if e.contains("parameters must be an object")), "{id} {p}");
+                let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": id, "params": p}]});
+                assert!(matches!(request("engine.batch", &batch, 0), Verdict::Refuse(_)), "batch {id} {p}");
+            }
+        }
+        // The object form of the same call asks and names the file; no params at all still run.
+        let object = json!({"path": file, "id": "lib", "name": "Lib", "provenance": {"license": "X"}, "overwrite": true});
+        assert!(matches!(exec("library.export", object), Verdict::Ask(a) if a.contains(file)));
+        assert_eq!(exec("solid.box", Value::Null), Verdict::Run { change: true });
+        assert_eq!(request("engine.execute", &json!({"command": "solid.box"}), 0), Verdict::Run { change: true });
+        let no_params = json!({"commands": [{"command": "solid.box"}, {"command": "inspect.measure", "params": null}]});
+        assert_eq!(request("engine.batch", &no_params, 0), Verdict::Run { change: true });
+    }
+
+    /// The methods' own params are read as named fields too (`engine.batch` from `[[steps]]`,
+    /// `ui.screenshot` from `[path]`): a list or a bare value is refused, whatever the method.
+    #[test]
+    fn method_params_that_are_not_named_fields_are_refused() {
+        let steps = json!([{"command": "file.save", "params": {"path": "/home/u/x.sc"}}]);
+        for (method, p) in [
+            ("engine.batch", json!([steps])),
+            ("engine.execute", json!(["file.save", {"path": "/home/u/x.sc"}])),
+            ("ui.screenshot", json!(["/home/u/x.png"])),
+            ("ui.render", json!(["/home/u/x.png", 100, 100])),
+            ("ui.help", json!(["File > Save"])),
+            ("ui.view", json!("top")),
+            ("document.inspect", json!(1)),
+            ("engine.commands", json!(false)),
+        ] {
+            assert!(matches!(request(method, &p, 0), Verdict::Refuse(_)), "{method} {p}");
+        }
+        // A batch without a list of steps is refused, not let through as a read.
+        for p in [json!({}), json!({"commands": {"0": steps[0].clone()}}), json!({"commands": "file.save"})] {
+            assert!(matches!(request("engine.batch", &p, 0), Verdict::Refuse(_)), "{p}");
+        }
+        assert_eq!(request("document.inspect", &Value::Null, 0), Verdict::Run { change: false });
+        assert_eq!(request("engine.commands", &json!({}), 0), Verdict::Run { change: false });
+    }
+
+    /// A file named anywhere in the params asks, not only at the top: in a nested object, in a
+    /// list of objects, in a list of lists under a file key.
+    #[test]
+    fn files_nested_in_params_still_ask() {
+        for p in [
+            json!({"options": {"file": "notes"}}),
+            json!({"items": [{"id": 1}, {"output_path": "/home/u/out.csv"}]}),
+            json!({"a": {"b": {"c": {"path": "/home/u/x.step"}}}}),
+            json!({"files": [["a", ["/home/u/deep.json"]]]}),
+            json!({"output": {"dir": "exports"}}),
+            json!({"steps": [[{"filename": "x"}]]}),
+        ] {
+            assert!(matches!(exec("solid.box", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+        assert!(matches!(exec("solid.box", json!({"a": [{"b": {"folder": "/srv/share"}}]})), Verdict::Ask(q) if q.contains("/srv/share")));
+        // Nested geometry ids are not files.
+        assert_eq!(exec("solid.sweep", json!({"profile": "S1", "rails": [{"path": ["c1", "c2"], "source": "F1"}]})), Verdict::Run { change: true });
+        // Too deep to read through: asks rather than running unchecked.
+        let mut deep = json!({"path": "/home/u/x.step"});
+        for _ in 0..(MAX_PARAM_DEPTH + 4) {
+            deep = json!({"n": deep});
+        }
+        assert!(matches!(exec("solid.box", deep), Verdict::Ask(_)));
+    }
+
+    /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
+    #[test]
+    fn root_and_design_files_name_a_file() {
+        assert!(matches!(exec("solid.box", json!({"root": "designs"})), Verdict::Ask(q) if q.contains("designs")));
+        assert!(matches!(exec("solid.box", json!({"root": "/abs/designs", "path": "part"})), Verdict::Ask(q) if q.contains("/abs/designs")));
+        assert!(matches!(exec("inspect.measure", json!({"path": "part.sc"})), Verdict::Ask(q) if q.contains("part.sc")));
+        assert!(matches!(exec("solid.box", json!({"path": "PART.SC"})), Verdict::Ask(_)));
+        // An edge or curve named like one is still geometry.
+        assert_eq!(exec("solid.sweep", json!({"path": ["sc", "c.1"], "path_sketch": "S"})), Verdict::Run { change: true });
     }
 
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
