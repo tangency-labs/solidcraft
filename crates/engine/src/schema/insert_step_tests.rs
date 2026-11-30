@@ -13,7 +13,23 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
-        &["envelope", "flatten", "folder", "history", "link", "matrix", "name", "names", "path", "reader", "tolerance", "up"],
+        &[
+            "envelope",
+            "flatten",
+            "folder",
+            "history",
+            "link",
+            "matrix",
+            "name",
+            "names",
+            "overwrite",
+            "path",
+            "reader",
+            "split_folder",
+            "split_to_files",
+            "tolerance",
+            "up",
+        ],
     );
 }
 
@@ -327,6 +343,21 @@ fn replies_match_the_output_schema() {
     let enveloped = run(json!({"path": frame, "envelope": "box", "matrix": [1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]}));
     assert_eq!(enveloped["envelope"], json!(format!("{} Envelope", enveloped["component_name"].as_str().unwrap_or(""))), "{enveloped}");
     run(json!({"path": block, "envelope": null}));
+
+    // Split to files: still a `file.insert_step` reply (system, content_sha256, …), plus split_*.
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = run(json!({
+        "path": frame,
+        "split_to_files": true,
+        "split_folder": parts.to_string_lossy(),
+        "overwrite": true,
+    }));
+    assert_eq!(split["path"], json!(frame), "{split}");
+    assert!(split["system"].is_string() && split["content_sha256"].is_string(), "{split}");
+    assert!(split["content_sha256"].as_str().unwrap().len() == 64, "{split}");
+    assert!(split["split_root"].is_string() && split["split_files"].as_array().is_some_and(|f| f.len() >= 2), "{split}");
+    assert!(split["component"].is_u64() && split["occurrence"].is_u64(), "{split}");
 
     // A misspelt key still runs in Warn, says so, and the reply still matches.
     let warned = s.execute("file.insert_step", &json!({"path": block, "toleranc": 1})).unwrap_or_else(|e| panic!("{e}"));

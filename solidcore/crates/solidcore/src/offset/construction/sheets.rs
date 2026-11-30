@@ -70,6 +70,7 @@ use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
@@ -140,6 +141,10 @@ struct Patch {
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
 }
+
+/// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
+/// (`b > 0`).
+pub(crate) type AxisMap = (f64, f64);
 
 /// The distinct breakpoints of the knots `k` of degree `deg` over the domain, with the
 /// multiplicity of each interior one.
@@ -601,7 +606,7 @@ fn joint_meets(
             // coefficients (each component within the hull of its coefficients)
             let cmax = x
                 .iter()
-                .map(|f| f.max_abs_coefficient().powi(2))
+                .map(|f| det::powi(f.max_abs_coefficient(), 2))
                 .sum::<f64>()
                 .sqrt();
             let floor = |v: f64| (v - ry).max(0.0).sqrt();
@@ -613,7 +618,7 @@ fn joint_meets(
             let first = |f: &Bernstein2| f.coefficients().first().copied().unwrap_or(0.0);
             let last = |f: &Bernstein2| f.coefficients().last().copied().unwrap_or(0.0);
             let norm = |pick: &dyn Fn(&Bernstein2) -> f64| {
-                x.iter().map(|f| pick(f).powi(2)).sum::<f64>().sqrt()
+                x.iter().map(|f| det::powi(pick(f), 2)).sum::<f64>().sqrt()
             };
             let creased = |dv: f64, cv: f64, yv: f64| dv <= -rd || cv - rc > s * (yv + ry).sqrt();
             if creased(first(&dd), norm(&first), first(&y))
@@ -852,6 +857,92 @@ impl ErrorForms {
     }
 }
 
+/// The error forms of the patch `gpatch` of `G` over `range` against the base patch of
+/// `S` (patches `ps` on the breakpoints `ub`, `vb`) under it, restricted to `range`. The
+/// range lies in one patch of `S`: `G`'s breakpoints hold `S`'s.
+fn error_forms(
+    ub: &[f64],
+    vb: &[f64],
+    ps: &[Vec<Patch>],
+    range: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    b: &Binomials,
+) -> Result<ErrorForms> {
+    let [a, bb, c, e] = range;
+    let spatch = ps
+        .get(span_of(ub, 0.5 * (a + bb)))
+        .and_then(|r| r.get(span_of(vb, 0.5 * (c + e))))
+        .ok_or_else(|| invalid("no base patch under an offset patch"))?;
+    let restricted = restrict_patch(spatch, range);
+    ErrorForms::new(&restricted, gpatch, d, b)
+}
+
+/// Not upstream (#22809): the certified bound of `|G(u, v) - (S + d n)(u, v)|` over `G`'s
+/// domain for a given polynomial B-spline `G` in `S`'s parametrisation, by the forms
+/// [`certified_offset`] certifies its own `G` with (Elber and Cohen's bound on every
+/// Bezier patch of `G`); infinite where a patch is not certified (its side or a
+/// denominator not proved). Every breakpoint of `S` inside `G`'s domain must be one of
+/// `G`'s, and `G`'s domain inside `S`'s, so each patch of `G` lies on one patch of `S`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a zero distance, a rational `G`, a `G` whose breakpoints do not
+/// refine `S`'s or whose domain leaves it; those of the decompositions.
+pub fn offset_bound(k: &Kernel, s: &Nurb, g: &Nurb, d: f64) -> Result<f64> {
+    if !positive(d.abs()) {
+        return Err(invalid("a zero offset distance"));
+    }
+    if g.is_rational() {
+        return Err(invalid("a rational offset net"));
+    }
+    let b = Binomials::new();
+    let (ub, vb, ps) = patches(s)?;
+    let (gp_deg, gq_deg) = g.degrees();
+    let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
+    let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
+    // each of S's breakpoints inside G's domain is one of G's, and G's domain is inside S's
+    let refines = |sb: &[f64], gb: &[f64]| match (sb.first(), sb.last(), gb.first(), gb.last()) {
+        (Some(&s0), Some(&s1), Some(&g0), Some(&g1)) => {
+            s0 <= g0
+                && g1 <= s1
+                && sb
+                    .iter()
+                    .filter(|&&x| x > g0 && x < g1)
+                    .all(|x| gb.contains(x))
+        }
+        _ => false,
+    };
+    if !refines(&ub, &gub) || !refines(&vb, &gvb) {
+        return Err(invalid(
+            "an offset net whose patches do not refine its base's",
+        ));
+    }
+    let gp = offset_patches(g)?;
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+            return Err(invalid("offset u breakpoint"));
+        };
+        k.check_cancelled(OP)?;
+        for (iv, gpatch) in row.iter().enumerate() {
+            let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                return Err(invalid("offset v breakpoint"));
+            };
+            let forms = error_forms(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, &b)?;
+            let bound = forms.bound(d);
+            // (a NaN bound stays NaN, which no acceptance passes)
+            if bound
+                .partial_cmp(&worst)
+                .is_none_or(std::cmp::Ordering::is_gt)
+            {
+                worst = bound;
+            }
+        }
+    }
+    Ok(worst)
+}
+
 /// The non-rational Bezier patches of `g` (whose breakpoints are `gu`, `gv`).
 fn offset_patches(g: &Nurb) -> Result<Vec<Vec<Bernstein3>>> {
     let mut out = Vec::new();
@@ -879,6 +970,168 @@ fn offset_patches(g: &Nurb) -> Result<Vec<Vec<Bernstein3>>> {
         out.push(prow);
     }
     Ok(out)
+}
+
+/// The base patch `spatch` restricted to the range `sub = [u0, u1, v0, v1]` of the
+/// surface's domain, in its own local coordinates.
+fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    Patch {
+        range: sub,
+        p: restrict3(&spatch.p, s0, s1, t0, t1),
+        w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+    }
+}
+
+/// The certified bound of one offset patch `gpatch` (local coordinates over `sub`) against
+/// the base patch `spatch` restricted to `sub`, and the splits a patch above `tol` asks for:
+/// the u breakpoint at `mid.0` and/or the v breakpoint at `mid.1`, returned per direction.
+/// The bound is the sheet's own certificate on the patch, or the smaller of it and the
+/// quarter patches' when the patch is above `tol`.
+fn patch_bound(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+    mid: (f64, f64),
+) -> Result<(f64, [Option<f64>; 2])> {
+    let restricted = restrict_patch(spatch, sub);
+    let forms = ErrorForms::new(&restricted, gpatch, d, b)?;
+    let mut bound = forms.bound(d);
+    let mut splits = [None, None];
+    if bound > tol {
+        let (quarters, by_u, by_v) = forms.split_bounds(d);
+        bound = bound.min(quarters);
+        if bound > tol {
+            if by_u <= by_v {
+                splits[0] = Some(mid.0);
+            } else {
+                splits[1] = Some(mid.1);
+            }
+            if !by_u.is_finite() && !by_v.is_finite() {
+                splits = [Some(mid.0), Some(mid.1)];
+            }
+        }
+    }
+    Ok((bound, splits))
+}
+
+/// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
+/// all exactly one is the polynomial net itself (the homogeneous coordinates `(x, y, z, 1)` are the
+/// points): dropping the weights changes no number, so the certificate reads it as one, with no
+/// tolerance on the weights. A net with a weight other than one is rational, which the certificate
+/// does not cover.
+fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+    if !g.is_rational() {
+        return Ok(std::borrow::Cow::Borrowed(g));
+    }
+    if g.cpts().iter().flatten().any(|c| c.w != 1.0) {
+        return Err(invalid("a net is a polynomial spline, not rational"));
+    }
+    let rows = g
+        .cpts()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| CPoint::new(c.x, c.y, c.z, NOW))
+                .collect()
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(Nurb::new(
+        rows,
+        g.p(),
+        g.q(),
+        g.u_knots().to_vec(),
+        g.v_knots().to_vec(),
+    )?))
+}
+
+/// `offset_net_bound`: the distance of the net `g` from the offset `S + d n` of the base `s`,
+/// proved from the two numbers alone: the sheet's certificate on each patch, the smaller of the
+/// patch's bound and its quarter patches' (no tolerance, so a writer and a reader that hold the
+/// same numbers prove the same value). `g`'s parameters reach `s`'s by `map` (the affine map of
+/// each direction, `(a, b)` with `b > 0`, the orientation the offset definition gives the net).
+/// Each patch of `g` must lie in one patch of `s` once mapped; a net whose patch crosses a base
+/// breakpoint is refused, not certified.
+///
+/// # Errors
+///
+/// `InvalidInput` for a net with a weight other than one, a net not bicubic, a non-finite or zero distance, or a
+/// patch that crosses a breakpoint of the base; `Degenerate` where a normal vanishes; a
+/// cancel.
+pub(crate) fn offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
+    if !(d.is_finite() && d != 0.0) {
+        return Err(invalid("an offset distance is finite and not zero"));
+    }
+    let g = polynomial_form(g)?;
+    let g = g.as_ref();
+    if g.degrees() != (DEGREE, DEGREE) {
+        return Err(invalid("a net is a bicubic spline"));
+    }
+    let b = Binomials::new();
+    let (ub, vb, ps) = patches(s)?;
+    let gp = offset_patches(g)?;
+    let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
+    let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
+    // The map `a + scale x` is enclosed with the rounding of computing it. A net breakpoint whose
+    // enclosure holds a breakpoint of the base is that breakpoint: the map sends a stored knot to the
+    // joint it was made at, and the rounding must not read as a patch crossing it.
+    let to_base = |(a, scale): AxisMap, x: f64, breaks: &[f64]| {
+        let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+        breaks
+            .iter()
+            .copied()
+            .find(|&t| at.lo <= t && t <= at.hi)
+            .unwrap_or(0.5 * (at.lo + at.hi))
+    };
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+            return Err(invalid("net u breakpoint"));
+        };
+        let (a, bb) = (to_base(map[0], a, &ub), to_base(map[0], bb, &ub));
+        for (iv, gpatch) in row.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                return Err(invalid("net v breakpoint"));
+            };
+            let (c, e) = (to_base(map[1], c, &vb), to_base(map[1], e, &vb));
+            let (ui, vi) = (span_of(&ub, a), span_of(&vb, c));
+            let piece_fits = matches!(
+                (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
+                (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
+                    if u0 <= a && bb <= u1 && v0 <= c && e <= v1
+            );
+            if !piece_fits {
+                return Err(invalid("a net patch crosses a breakpoint of the base"));
+            }
+            let spatch = ps
+                .get(ui)
+                .and_then(|r| r.get(vi))
+                .ok_or_else(|| invalid("no base patch under a net patch"))?;
+            // Both are certified upper bounds of one quantity, the distance of this patch of the net
+            // from the offset: the patch's own certificate, and the certificate over its four quarter
+            // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
+            // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
+            // same value.
+            let restricted = restrict_patch(spatch, [a, bb, c, e]);
+            let forms = ErrorForms::new(&restricted, gpatch, d, &b)?;
+            let (quarters, _, _) = forms.split_bounds(d);
+            let bound = forms.bound(d).min(quarters);
+            worst = worst.max(bound);
+        }
+    }
+    Ok(worst)
 }
 
 /// The certified offset of `s` by `d` along its normal (`S_u x S_v`, as the NURB's),
@@ -956,30 +1209,10 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (s0, t0) = local(spatch.range, a, c);
-                let (s1, t1) = local(spatch.range, bb, e);
-                let restricted = Patch {
-                    range: [a, bb, c, e],
-                    p: restrict3(&spatch.p, s0, s1, t0, t1),
-                    w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
-                };
-                let forms = ErrorForms::new(&restricted, gpatch, d, &b)?;
-                let mut bound = forms.bound(d);
-                if bound > tol {
-                    let (quarters, by_u, by_v) = forms.split_bounds(d);
-                    bound = bound.min(quarters);
-                    if bound > tol {
-                        if by_u <= by_v {
-                            split_u.push(um);
-                        } else {
-                            split_v.push(vm);
-                        }
-                        if !by_u.is_finite() && !by_v.is_finite() {
-                            split_u.push(um);
-                            split_v.push(vm);
-                        }
-                    }
-                }
+                let (bound, splits) =
+                    patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                split_u.extend(splits[0]);
+                split_v.extend(splits[1]);
                 worst = worst.max(bound);
             }
         }
@@ -2151,7 +2384,7 @@ mod tests {
     /// regular, and a 15 one folds, naming that radius.
     #[test]
     fn a_fold_off_the_face_is_not_the_faces() {
-        let at_quarter = 10.0 * 1.25f64.powf(1.5);
+        let at_quarter = 10.0 * det::powf(1.25f64, 1.5);
         for two in [false, true] {
             let s = parabola(two);
             let k = Kernel::default();
@@ -2200,7 +2433,7 @@ mod tests {
     /// 15 offset folds there.
     #[test]
     fn a_sliver_between_the_samples_is_sized() {
-        let least = 10.0 * 1.1444f64.powf(1.5);
+        let least = 10.0 * det::powf(1.1444f64, 1.5);
         for two in [false, true] {
             let s = parabola(two);
             let Regularity::Folds { largest } =
