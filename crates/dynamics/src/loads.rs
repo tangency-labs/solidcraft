@@ -7,7 +7,7 @@
 //! Units are the caller's: the cut works in the solver's (mm, kg, s, so forces in mN and moments
 //! in mN·mm), the bolt split in whatever its numbers are in.
 
-use solidcore_record::Vec3;
+use crate::Vec3;
 use solidcraft_geom::prelude::*;
 
 use crate::math::Mat3;

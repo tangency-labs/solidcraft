@@ -6,10 +6,10 @@
 use std::f64::consts::TAU;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::IDENTITY;
 use solidcraft_doc::joints::{JointOrigin, Snap};
 use solidcraft_dynamics::Mat3;
+use solidcraft_kernel::api::Vec3;
 
 use super::math;
 use super::{Edge, PartFrame, Pose, axis_of, body_now, faces_of, reach, settings_of};

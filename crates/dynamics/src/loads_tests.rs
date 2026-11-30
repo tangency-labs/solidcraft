@@ -2,7 +2,7 @@
 //! a uniformly turning arm and of anisotropic bodies, wrenches moved between points, frames and
 //! springs, and bolt groups (moved here with the mechanics from `motion.load_case`, #24244).
 
-use solidcore_record::Vec3;
+use crate::Vec3;
 
 use crate::Mat3;
 use crate::loads::*;

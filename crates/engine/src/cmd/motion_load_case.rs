@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, JointOrigin, Snap};
 use solidcraft_doc::{Document, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_dynamics as dyn_;
 use solidcraft_dynamics::{Force, Mat3, Model, STANDARD_GRAVITY, Settings};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 
 use super::{MAX_DURATION, Placed, arr, frame_parts, inputs, model_of};
 use crate::cmd::CommandSpec;
