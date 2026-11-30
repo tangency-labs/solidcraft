@@ -196,7 +196,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
-             design (applied) and those never sent (not_run). The usual way to build a part: sketch, draw, dimension, \
+             design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
+             that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
+             the design stays as built. The usual way to build a part: sketch, draw, dimension, \
              finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
              file and passed as `path` instead of `commands`. Give `expect` {volume_mm3, tol, bodies, bbox} with the numbers \
              you computed beforehand: after the last step the design is measured and compared, so no separate measure call is \
@@ -2175,10 +2177,14 @@ fn finish_dry_run(
     step_failed: bool,
     expect: Option<&Expect>,
     before: Option<&crate::batch_report::Snapshot>,
+    failures: Option<&crate::batch_report::Failures>,
 ) -> BatchOutcome {
     let expectation = expect.filter(|_| !step_failed).map(|e| evaluate_expect(b, e));
-    // The report measures the simulated design, so it is built before the restore.
+    // The report and the failing features read the simulated design, so they come before the restore.
     if !step_failed {
+        if let Some(failures) = failures {
+            note_failing(b, failures, &mut reply);
+        }
         crate::batch_report::attach(b, before, &mut reply);
     }
     match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
@@ -2248,13 +2254,53 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
-    if dry_run {
-        return match outcome.expectation {
+    let failing = outcome.reply.get("failing").cloned();
+    let result = if dry_run {
+        match outcome.expectation {
             Some(expectation) => attach_expectation(outcome.reply, expectation, true, opts),
             None => text_result(&outcome.reply, false, opts),
-        };
+        }
+    } else {
+        with_expectation(b, outcome.reply, expect, opts)
+    };
+    flag_failing(result, failing.as_ref(), dry_run)
+}
+
+/// Add `failing` to the reply of a batch whose steps all went through: the features that fail now
+/// and did not fail before the batch (`before`), when there are any (#24349).
+fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, reply: &mut Value) {
+    let failing = before.newly_failing(&crate::batch_report::Failures::read(b));
+    if failing.is_empty() {
+        return;
     }
-    with_expectation(b, outcome.reply, expect, opts)
+    if !reply.is_object() {
+        *reply = json!({"result": reply.take()});
+    }
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("failing".into(), Value::Array(failing));
+    }
+}
+
+/// A batch that left features failing (`failing`) is a tool error whose first block names them, as
+/// an unmet `expect` is (#24349): a step such as `parameters.change` goes through when it makes an
+/// earlier feature fail. The design stays as built, as it does for `expect`.
+fn flag_failing(mut result: Value, failing: Option<&Value>, dry_run: bool) -> Value {
+    let Some(list) = failing.and_then(Value::as_array).filter(|list| !list.is_empty()) else { return result };
+    let named: Vec<String> =
+        list.iter().map(|f| format!("{} ({})", f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default())).collect();
+    let tail = if dry_run {
+        "The dry run was rolled back, so the design is unchanged."
+    } else {
+        "The design is kept as built: inspect it, then fix it (timeline.edit, undo) or carry on."
+    };
+    let note = format!("features fail after this batch that did not fail before it: {}. {tail}", named.join("; "));
+    if let Some(o) = result.as_object_mut() {
+        o.insert("isError".into(), Value::Bool(true));
+        if let Some(content) = o.get_mut("content").and_then(Value::as_array_mut) {
+            content.insert(0, json!({"type": "text", "text": note}));
+        }
+    }
+    result
 }
 
 fn layout_step(step: &Value) -> bool {
@@ -2467,7 +2513,8 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
                 return match dry_checkpoint {
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref()),
+                    // The app names the features its batch left failing (`failing`) itself.
+                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
                     None => {
                         let mut reply = reply;
                         if !is_err {
@@ -2540,6 +2587,9 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
         return preflight_refusal(refusal, steps.len(), rollback, dry_run);
     }
     let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    // Every feature's error before the first step, to name the features the batch leaves failing.
+    // (An app that runs the whole batch names them itself.)
+    let failures = crate::batch_report::Failures::read(b);
     let mut results = Vec::with_capacity(steps.len());
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
@@ -2614,7 +2664,7 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None);
+                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
                     }
                     let (went_back, undone) = start.rollback(b, i);
                     // Only a rollback asked for is reported as one.
@@ -2644,8 +2694,9 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect, before.as_ref());
+        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), Some(&failures));
     }
+    note_failing(b, &failures, &mut reply);
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b);
     BatchOutcome::ok(reply)
@@ -2680,7 +2731,7 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None);
+        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None, None);
     }
     let (went_back, undone) = start.rollback(b, completed);
     let rolled_back = rollback && went_back;
@@ -2745,12 +2796,15 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
             )
         }
     };
-    // The app timed the steps where they ran.
+    // The app timed the steps where they ran, and names the features its batch left failing.
     if let Some(o) = reply.as_object_mut() {
         for k in ["timings", "total_ms"] {
             if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
                 o.insert(k.into(), v.clone());
             }
+        }
+        if !error && let Some(v) = r.get("failing").filter(|v| v.as_array().is_some_and(|list| !list.is_empty())) {
+            o.insert("failing".into(), v.clone());
         }
     }
     (reply, error)

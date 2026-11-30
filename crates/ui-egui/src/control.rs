@@ -472,6 +472,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::errors(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
@@ -517,7 +518,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(batch_done(&app.session, &failing_before, results), timed, rows, clock.ms()))
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -2453,6 +2454,7 @@ fn batch_background(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::errors(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
     for run in batch_params::plan(steps, coalesce) {
@@ -2505,7 +2507,21 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(batch_done(session, &failing_before, results), timed, rows, clock.ms()))
+}
+
+/// The reply of a batch whose steps all went through, with the features it left failing that did
+/// not fail before it (`failing`, #24349) when there are any: a step such as `parameters.change`
+/// goes through when it makes an earlier feature fail.
+fn batch_done(session: &solidcraft_engine::Session, before: &std::collections::BTreeMap<u64, Option<String>>, results: Vec<Value>) -> Value {
+    let mut reply = json!({"completed": results.len(), "results": results, "undone": 0});
+    let failing = solidcraft_engine::batch_failing::newly_failing(before, session);
+    if !failing.is_empty()
+        && let Some(o) = reply.as_object_mut()
+    {
+        o.insert("failing".into(), Value::Array(failing));
+    }
+    reply
 }
 
 fn script_background(
@@ -4761,6 +4777,33 @@ pub(crate) mod tests {
         assert_eq!(after["undo"], before["undo"], "{after}");
         assert_eq!(after["bodies"], before["bodies"]);
         assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+    }
+
+    /// #24349: a batch whose steps all go through names the features it leaves failing that did
+    /// not fail before it (`failing`), so the MCP server can tell from its one request. A
+    /// parameter change makes the shell's wall thicker than the box.
+    #[test]
+    fn engine_batch_names_the_features_it_leaves_failing() {
+        let mut h = crate::scenario::Harness::new();
+        let shelled = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+                {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+                {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+            ]}),
+        );
+        assert!(shelled["result"]["completed"] == 3 && shelled["result"].get("failing").is_none(), "{shelled}");
+        let v = batch(&mut h, json!({"commands": [{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]}));
+        let r = &v["result"];
+        assert_eq!((&r["completed"], &r["failed"]), (&json!(1), &Value::Null), "every step went through: {v}");
+        let failing = r["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "{v}");
+        assert_eq!((&failing[0]["name"], &failing[0]["type"], &failing[0]["new_feature"]), (&json!("Hollow"), &json!("ShellFeature"), &json!(false)), "{v}");
+        assert!(failing[0]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{v}");
+        // The shell already failed: a batch that leaves it so names nothing.
+        let v = batch(&mut h, json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+        assert!(v["result"]["completed"] == 1 && v["result"].get("failing").is_none(), "{v}");
     }
 
     #[test]

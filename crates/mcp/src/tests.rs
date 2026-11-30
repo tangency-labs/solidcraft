@@ -1688,6 +1688,15 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
     let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
     assert_ne!(r["result"]["isError"], true, "{r}");
     assert!(!r.to_string().contains("failing"), "{r}");
+    // Bridged, the app's one `engine.batch` names them itself, and the server reads nothing more.
+    let hollow = json!({"id": 2, "name": "Hollow", "type": "ShellFeature", "error": "too thick", "new_feature": false});
+    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "undone": 0, "failing": [hollow.clone()]})) };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}]}));
+    assert_eq!(methods(&b), ["engine.batch"]);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."), "{r}");
+    let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["failing"], json!([hollow]), "{body}");
 }
 
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
@@ -4057,7 +4066,8 @@ fn bridged_rollback_batch_refuses_commands_that_can_switch_design_tabs() {
 
         let (b, body, is_error) = recorded_batch(unavailable, json!({"commands": steps, "rollback": false}));
         assert!(!is_error, "{body}");
-        assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute"]);
+        // Step by step: every feature's error is read before the first step and after the last (#24349).
+        assert_eq!(methods(&b), ["engine.batch", "document.inspect", "engine.execute", "engine.execute", "document.inspect"]);
         assert_eq!(body["results"][1]["ran"].as_str().unwrap().trim().to_ascii_lowercase(), command, "{body}");
     }
 
@@ -4103,7 +4113,7 @@ fn bridged_rollback_batch_checks_command_ids_before_sequential_execution() {
 
     let (b, body, is_error) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"commands": steps, "rollback": false}));
     assert!(!is_error, "{body}");
-    assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute", "engine.execute"]);
+    assert_eq!(methods(&b), ["engine.batch", "document.inspect", "engine.execute", "engine.execute", "engine.execute", "document.inspect"]);
     assert_eq!(body["results"][2]["ran"], "view.future_tab", "{body}");
 }
 
