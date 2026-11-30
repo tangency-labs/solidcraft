@@ -141,7 +141,10 @@ fn round_r0_4_beside_the_pins_seam_equals_its_twin() {
 
 #[test]
 fn round_r0_5_of_a_centred_hole_beside_the_pins_seam_equals_its_twin() {
-    equals_twin(0.0, Blend::Round, 0.5, SEAM + 90.0, SEAM);
+    // the opening's sides on the pin r 3 are at acos(1 / 3) = 70.5 and 109.5 degrees
+    let build = |seam| cross_hole(pin(), seam, 0.0);
+    let seams = [56.0, 60.0, 64.0, 68.0, 112.0, 116.0, 120.0, 124.0];
+    sweep(&build, [20.0, -9.0, 8.0], 0.5, &seams, -90.0);
 }
 
 #[test]
