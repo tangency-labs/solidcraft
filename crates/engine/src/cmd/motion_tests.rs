@@ -1856,6 +1856,88 @@ fn export_animation_camera_keys_exact_time_axes_zoom_and_sequence_upfront() {
     assert_eq!(std::fs::read(&keep).unwrap(), b"existing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn export_animation_supports_backgrounds_and_apng_streaming() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("bg_apng");
+    let apng_path = dir.join("push.apng");
+
+    // 1. Dark theme palette populates scene background with Palette::DARK.
+    let seen_bg: Arc<Mutex<Option<solidcraft_viewport::Rgb>>> = Arc::new(Mutex::new(None));
+    let bg_rec: Box<crate::capture::Renderer> = Box::new({
+        let seen_bg = Arc::clone(&seen_bg);
+        move |scene, cam, w, h| {
+            *seen_bg.lock().unwrap() = scene.background.map(|(top, _)| top);
+            cpu(scene, cam, w, h)
+        }
+    });
+    let r = super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": apng_path.to_string_lossy(), "background": "dark", "samples": 3, "width": 16, "height": 16, "fps": 25}),
+        Some(&*bg_rec),
+    )
+    .unwrap();
+    assert_eq!(r["format"], "apng");
+    assert_eq!(r["frames"], 3);
+    assert_eq!(r["fps"], 25.0);
+    assert_eq!(*seen_bg.lock().unwrap(), Some(crate::view::Palette::DARK.background.0));
+    let bytes = std::fs::read(&apng_path).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 2. Gradient + middle colour passes through to Scene.
+    let seen_mid: Arc<Mutex<Option<solidcraft_viewport::Rgb>>> = Arc::new(Mutex::new(None));
+    let grad_rec: Box<crate::capture::Renderer> = Box::new({
+        let seen_mid = Arc::clone(&seen_mid);
+        move |scene, cam, w, h| {
+            *seen_mid.lock().unwrap() = scene.background_middle;
+            cpu(scene, cam, w, h)
+        }
+    });
+    super::animation::export_with(
+        &s,
+        &json!({
+            "study": "Push",
+            "path": apng_path.to_string_lossy(),
+            "background": {"top": [10, 20, 30], "bottom": [40, 50, 60], "middle": [25, 35, 45]},
+            "samples": 2,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*grad_rec),
+    )
+    .unwrap();
+    assert_eq!(*seen_mid.lock().unwrap(), Some(solidcraft_viewport::Rgb(25, 35, 45)));
+
+    // 3. Transparent APNG produces alpha 0 corners in decoded frames; transparent GIF is refused.
+    let gif_path = dir.join("nope.gif");
+    let err = super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": gif_path.to_string_lossy(), "background": "transparent", "samples": 2, "width": 16, "height": 16}),
+        Some(&cpu),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("transparent background"), "{err}");
+
+    super::animation::export_with(
+        &s,
+        &json!({"study": "Push", "path": apng_path.to_string_lossy(), "background": "transparent", "grid": false, "axes": false, "samples": 2, "width": 32, "height": 32}),
+        Some(&cpu),
+    )
+    .unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(std::fs::read(&apng_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!(reader.info().animation_control().unwrap().num_frames, 2);
+    let mut frame0 = vec![0u8; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut frame0).unwrap();
+    assert_eq!(frame0[3], 0, "corner pixel should be transparent");
+    assert!(frame0.as_chunks::<4>().0.iter().any(|px| px[3] > 200), "model pixels should be opaque");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A grounded Base plate, an Arm turning on it about Z (joint `Pivot`) and a Head fixed to the
 /// arm. The Arm's slot sketch projects the arm's own edge and its axis, the Head's bore sketch
 /// an edge of the arm (they move together). With `in_context`, the slot sketch also projects an
