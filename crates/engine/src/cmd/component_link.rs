@@ -25,7 +25,7 @@ use super::CommandSpec;
 use super::design_link::{
     LinkState, absolute, inside_design_folder, link_presence, link_target, read_linked_file, real_file, resolve, same_file, stored,
 };
-use crate::params::{bad, str_, vec3};
+use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
@@ -2728,7 +2728,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
     let translate = match p.get("translate") {
         None => solidcore_record::Vec3::ZERO,
-        Some(v) => vec3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
+        Some(v) => move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
     };
     let axis = super::component::move_vector(p, "axis", solidcore_record::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {

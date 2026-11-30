@@ -440,6 +440,19 @@ pub trait Develop: Backend {
         holes: &[(Vec2, f64)],
         t: f64,
     ) -> Result<Vec<HoleMass>, HoleRefusal>;
+    /// The middle of a bend's zone in the flat: the mean of its edges' ends.
+    fn zone_middle(&self, zone: &Zone) -> Vec2;
+    /// Whether the lines of two bends in the flat cross: both have a length and they are not
+    /// parallel.
+    fn zones_cross(&self, a: &Zone, b: &Zone) -> bool;
+    /// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
+    /// where they overlap (`common`, their common part): across the bend, away from it on `a`'s
+    /// side, how far `a`'s far end lies past where `common` begins, and how far `common` reaches.
+    /// `None` for a zone of no length.
+    fn overlap_across(&self, a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)>;
+    /// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
+    /// is `zone`, and across it. `None` for a zone of no length.
+    fn shared_edge_ways(&self, a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)>;
     /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
     /// through each.
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2>;

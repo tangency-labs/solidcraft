@@ -572,9 +572,18 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         egui::ScrollArea::vertical().id_salt("loft_rails").max_height(rail_list_height).show(ui, |ui| {
             input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..d.inputs.len());
         });
-    } else {
-        input_rows(d, ui, &app.session, app.preferences.origin_plane_names);
+    } else if d.inputs.is_empty() {
         crate::command_sketch::offer_row(app, d, ui);
+    } else {
+        // One scope for the pick rows (#24287): egui numbers the widgets below them after the
+        // rows above, so a row that comes or goes (Extrude's Target Bodies, which follows the
+        // automatic operation as a value is typed) gave every field below a new id, and the
+        // field being typed in lost the keyboard to the shortcuts. A scope counts as one row,
+        // however many it holds.
+        ui.scope(|ui| {
+            input_rows(d, ui, &app.session, app.preferences.origin_plane_names);
+            crate::command_sketch::offer_row(app, d, ui);
+        });
     }
     // When a pick field is active (no widget holds keyboard focus), Tab enters the first
     // control after the pick inputs (e.g. Direction in Extrude) instead of jumping to the app bar.

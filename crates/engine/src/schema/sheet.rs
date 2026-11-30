@@ -22,7 +22,9 @@ use solidcore_record::Vec3;
 use solidcraft_doc::FlangeEdge;
 
 use super::check::whole;
-use super::types::{AngleExpr, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present};
+use super::types::{
+    AngleExpr, Direction3, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present,
+};
 
 /// A persistent central edge name, obtained from the built body's naming engine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -683,7 +685,7 @@ pub struct HardwareParams {
     pub position: Option<Point3>,
     /// The way into the sheet (single holes and positions). Default: against the face's normal.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The bodies to drill (as `solid.hole`'s `targets`). Default: the sheet the points lie on.
     #[serde(default)]
     pub targets: Option<StringList>,

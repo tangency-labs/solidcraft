@@ -49,7 +49,8 @@ pub(crate) fn move_to_window_menu() -> Item {
 }
 
 pub(crate) fn tab_menu_item(id: &str, label: &str, key: &str, icon: &str) -> Item {
-    Item::action(id, label, icon).key(key)
+    // The key as the platform names it (Cmd on macOS); an empty key stays empty.
+    Item::action(id, label, icon).key(&crate::ui_kit::chord_label(key))
 }
 
 pub(crate) fn tab_menu_rules(mut item: Item, rules: &[&str]) -> Item {
@@ -571,6 +572,14 @@ mod tests {
         let view = view_menu_definition();
         let starts: Vec<&str> = view.windows(2).filter(|pair| pair[0].is_sep()).map(|pair| pair[1].id.as_str()).collect();
         assert_eq!(starts, ["view.compass", VIEW_CLOSE, DESIGN_CLOSE]);
+    }
+
+    #[test]
+    fn tab_and_view_menu_rows_name_their_keys_as_the_platform_names_them() {
+        let close = view_menu_definition().into_iter().find(|item| item.id == VIEW_CLOSE).expect("the view menu closes a view");
+        assert_eq!(close.shortcut, crate::ui_kit::chord_label("Ctrl+W"), "the row names its key for the platform");
+        let reopen = plus_menu(false).into_iter().find(|item| item.id == PLUS_REOPEN).expect("the plus menu reopens a view");
+        assert_eq!(reopen.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+T"), "and so does that one");
     }
 
     #[test]

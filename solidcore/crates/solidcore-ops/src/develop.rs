@@ -397,6 +397,34 @@ pub fn hole_masses(
     Ok(masses.iter().map(cv::record_hole_mass).collect())
 }
 
+/// The middle of a bend's zone in the flat ([`solidcore::develop::zone_middle`]).
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    record_vec2(k::zone_middle(&cv::zone(zone)))
+}
+
+/// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    k::zones_cross(&cv::zone(a), &cv::zone(b))
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
+/// part `common` it shares with another piece: its overrun and their overlap
+/// ([`solidcore::develop::overlap_across`]).
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    let common: Vec<_> = common.iter().map(region2).collect();
+    k::overlap_across(&region2(a), &common, &cv::zone(zone))
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
+/// is `zone`, and across it ([`solidcore::develop::shared_edge_ways`]).
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    k::shared_edge_ways(&region2(a), &region2(b), &cv::zone(zone))
+}
+
 /// A developed sheet folded ([`fold`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fold {
