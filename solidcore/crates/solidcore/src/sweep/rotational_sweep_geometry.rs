@@ -72,6 +72,11 @@
 //!   times the largest coordinate along its sides of its surface of revolution's control
 //!   points where one lies outside it, so that the plane's drop of each trim arc stays its
 //!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
+//! - **An edge ending on the axis.** A line or B-spline edge with one end taken as on the
+//!   axis (its vertex sweeps no arc) is revolved from that end moved onto the axis
+//!   (`ends_on_axis`, which the full revolve uses too), so the surface closes to a point on
+//!   its boundary, not a rounding error past or short of it
+//!   (tangency-labs/solidcraft#24712). Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -358,6 +363,84 @@ fn check_edge_vertices_on_axis(
 
     // all done
     Ok(out)
+}
+
+/// `curve` with each end that lies within `tolerance` of the axis through `axis_base` along
+/// `axis`, but off it, put exactly on it, at its foot on the axis: a B-spline's end control
+/// point (the end of a curve clamped there) moved there, its weight kept, and a line rebuilt
+/// between its ends so moved, over the same interval. `None` for another curve, or when no
+/// end moves. Not upstream (tangency-labs/solidcraft#17204 for B-splines, the full turn;
+/// tangency-labs/solidcraft#24712 for lines, the partial turn).
+///
+/// Within that tolerance the end is on the axis for the body: its vertex sweeps no circle,
+/// and the surface is meant to close to a point there. Revolved as it is, a curve whose end lies a
+/// hair off the axis (a sketch solver's 1e-10 mm) gives a surface with a circle of that
+/// radius where its pole belongs: a B-spline surface's last row of control points, or the
+/// apex of a line's cone that hair past or short of the end, so the section edge's drop onto
+/// the cone runs through the apex and folds back there. The curve moves by at most
+/// `tolerance`, and only at that end.
+///
+/// # Errors
+///
+/// Those of the curve's ends and control points; `InvalidInput` for a line whose ends
+/// coincide once moved.
+pub(crate) fn ends_on_axis(
+    k: &Kernel,
+    curve: &Curve,
+    axis_base: Point3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<Option<Curve>> {
+    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
+    let off_axis = |end: Point3| {
+        let (dist, _) = line_point_distance(axis_base, axis, end);
+        (dist > 0.0 && dist <= tolerance)
+            .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
+    };
+    let ends = curve.ends(k)?;
+    match curve.kind() {
+        CurveKind::BSpline(spline) => {
+            let count = spline.nurb_ref()?.cpts().len();
+            let rational = spline
+                .nurb_ref()?
+                .cpts()
+                .first()
+                .is_some_and(|c| c.w != crate::nurbs::math::NOW);
+            let form = if rational {
+                ControlPointForm::EuclideanRational
+            } else {
+                ControlPointForm::NonRational
+            };
+            let mut moved: Option<BSplineCurve> = None;
+            for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
+                let (Some(index), Some(foot)) = (index, off_axis(end)) else {
+                    continue;
+                };
+                let (point, weight) = spline.control_point(form, index)?;
+                // the end is that control point only where the curve is clamped
+                if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
+                    continue;
+                }
+                let target = moved.get_or_insert_with(|| spline.clone());
+                target.set_control_point(form, index, foot, weight)?;
+            }
+            Ok(moved.map(Curve::from))
+        }
+        CurveKind::Line(_) => {
+            let (start, end) = (off_axis(ends.start), off_axis(ends.end));
+            if start.is_none() && end.is_none() {
+                return Ok(None);
+            }
+            let line = Line::create_line_segment(
+                3,
+                start.unwrap_or(ends.start),
+                end.unwrap_or(ends.end),
+                Some(&curve.natural_interval()),
+            )?;
+            Ok(Some(Curve::from(line)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// `sm_CheckEdgeOnAxis`: whether the edge is coincident with the rotation axis.
@@ -1013,6 +1096,20 @@ impl RotationalSweepGeometry {
             eps,
             self.axis_reach(eps),
         )?;
+
+        // Not upstream: an edge with one end taken as on the axis is revolved from that end
+        // on the axis, so its surface closes to a point there ([`ends_on_axis`])
+        if on_axis.start_on != on_axis.end_on {
+            if let Some(moved) = ends_on_axis(
+                k,
+                &copied_orig_edge_curve,
+                self.base_pt,
+                self.axis,
+                self.axis_reach(eps),
+            )? {
+                copied_orig_edge_curve = moved;
+            }
+        }
 
         // This setting seems to be needed for CreateLinearSweep
         let start_trim_curve_param = SurfParamType::U;

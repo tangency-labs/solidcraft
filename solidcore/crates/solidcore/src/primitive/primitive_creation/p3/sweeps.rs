@@ -62,7 +62,7 @@ use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
 use crate::sweep::analytic_revolution::analytic_revolution;
-use crate::sweep::rotational_sweep_geometry::RotationalSweepGeometry;
+use crate::sweep::rotational_sweep_geometry::{ends_on_axis, RotationalSweepGeometry};
 use crate::sweep::topology_sweep::{
     engine::{check_sweep_repetitions, SweepTargets},
     geometry::SweepGeometry,
@@ -639,7 +639,7 @@ impl PrimitiveCreation {
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
-                        let profile = spline_ends_on_axis(
+                        let profile = ends_on_axis(
                             a.kernel(brep)?,
                             curve,
                             axis_base,
@@ -973,61 +973,6 @@ fn turn_keeps_face_in_plane(
             + (1.0 + std::f64::consts::SQRT_2) * normal.cross(direction).length() * reach;
         Ok(lift.is_finite() && lift <= tolerance)
     })
-}
-
-/// Not upstream (#17204): `curve`, a B-spline, with each end that lies within `tolerance`
-/// of the axis through `axis_base` along `axis` but off it put exactly on it (the end's
-/// control point, which is the end of a curve clamped there, moved to its foot on the axis,
-/// its weight kept). Within the B-rep's tolerance the end is on the axis for the body; left
-/// a hair off it (a sketch solver's 3e-11 mm), its surface of revolution's last row of
-/// control points is a circle of that radius, no pole, and the face's degenerate edge there
-/// is a gap in its loop. `None` for another curve, or when no end moves.
-///
-/// # Errors
-///
-/// Those of the curve's ends and control points.
-fn spline_ends_on_axis(
-    k: &Kernel,
-    curve: &Curve,
-    axis_base: Point3,
-    axis: Vec3,
-    tolerance: f64,
-) -> Result<Option<Curve>> {
-    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
-    let CurveKind::BSpline(spline) = curve.kind() else {
-        return Ok(None);
-    };
-    let ends = curve.ends(k)?;
-    let count = spline.nurb_ref()?.cpts().len();
-    let rational = spline
-        .nurb_ref()?
-        .cpts()
-        .first()
-        .is_some_and(|c| c.w != crate::nurbs::math::NOW);
-    let form = if rational {
-        ControlPointForm::EuclideanRational
-    } else {
-        ControlPointForm::NonRational
-    };
-    let mut moved: Option<BSplineCurve> = None;
-    for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
-        let Some(index) = index else {
-            continue;
-        };
-        let (dist, _) = line_point_distance(axis_base, axis, end);
-        if !(dist > 0.0 && dist <= tolerance) {
-            continue;
-        }
-        let (point, weight) = spline.control_point(form, index)?;
-        // the end is that control point only where the curve is clamped
-        if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
-            continue;
-        }
-        let foot = axis_base + line_closest_point(axis_base, axis, end) * axis;
-        let target = moved.get_or_insert_with(|| spline.clone());
-        target.set_control_point(form, index, foot, weight)?;
-    }
-    Ok(moved.map(Curve::from))
 }
 
 #[cfg(test)]
