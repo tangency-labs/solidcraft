@@ -726,6 +726,25 @@ fn the_gate_refuses_and_limits() {
 }
 
 #[test]
+fn the_chat_may_read_the_design_revision_without_a_notice_or_change() {
+    for mode in agents::Mode::ALL {
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = mode;
+        let expected = app.session.execute("document.revision", &json!({})).unwrap();
+        let items_before = app.agent_chat.items.len();
+        let undo_before = app.session.undo.len();
+        let reply = ask(&tx, "document.revision", json!({}));
+        frame(&mut app);
+        let response = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(response["ok"], true, "{mode:?}: {response}");
+        assert_eq!(response["result"], expected, "{mode:?}: {response}");
+        assert_eq!(app.session.undo.len(), undo_before);
+        assert_eq!(app.agent_chat.items.len(), items_before, "revision reads must not add refusal notices");
+        assert_eq!(app.agent_chat.turn.as_ref().unwrap().changes, 0);
+    }
+}
+
+#[test]
 fn identical_gate_refusals_fold_within_one_turn() {
     let (mut app, tx) = app_in_a_turn();
     for _ in 0..8 {
