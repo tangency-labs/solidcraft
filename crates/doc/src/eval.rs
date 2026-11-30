@@ -14194,6 +14194,16 @@ fn feature_tools_with_constructor(
             // A vertex or an edge point where a plane the extrusion runs along meets another face:
             // its own level is the end (#12968), not the surface of one of the faces there.
             let to_end_face = to_face.filter(|face| !extent.to.is_some_and(|p| on_edge_without_cap(&tst, *face, p.0, n)));
+            // Extended, a pick on the edge between a wall the extrusion runs along and a face that can end
+            // it (the pick snaps onto the wall) takes that face, as the plain To does: its surface is the
+            // one carried on, not the wall's. A design saved before it keeps the face the pick snapped to.
+            let (to_face, to_end_face) = match (to_face, extent.to) {
+                (Some(face), Some(p)) if extent.extend_to_face && !extent.to_snapped_face => match edge_pick(&tst, face, p.0, n) {
+                    kernel::points::EdgeEnd::Face(end) => (Some((face.0, end)), Some((face.0, end))),
+                    kernel::points::EdgeEnd::NotEdge | kernel::points::EdgeEnd::Both => (to_face, to_end_face),
+                },
+                _ => (to_face, to_end_face),
+            };
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
@@ -20250,6 +20260,21 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
         })
         .collect();
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
+}
+
+/// What an extended To pick `p` on face `face` stands for when it is made on or near an edge
+/// between faces: the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the
+/// body's edges within the pick's own reach ([`crate::appearance::pick_tolerance`]), and from the
+/// faces' exact surfaces, which of them the extrusion along `n` runs along. A mesh body, or a
+/// record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
+/// did before edge picks took the face that ends the cut.
+fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel::points::EdgeEnd {
+    let Some(b) = st.bodies.get(face.0) else { return kernel::points::EdgeEnd::NotEdge };
+    if b.body.is_mesh() {
+        return kernel::points::EdgeEnd::NotEdge;
+    }
+    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], crate::appearance::pick_tolerance(b))
+        .unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To

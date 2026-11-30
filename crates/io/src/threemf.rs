@@ -1427,6 +1427,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn xml_attributes_skip_repeated_qualified_names() {
+        let mut tag = String::from(r#"<object id="1" xmlns:a="urn:a" xmlns:b="urn:b""#);
+        for i in 0..256 {
+            tag.push_str(&format!(r#" extra{i}="{i}""#));
+        }
+        tag.push_str(r#" id="ignored" a:label="first" b:label="second" a:label="ignored" />"#);
+        let mut rd = Reader::from_str(&tag);
+        let Event::Empty(e) = rd.read_event().unwrap() else { panic!("expected empty object") };
+        let a = attrs(&e);
+        assert_eq!(a.get("id").map(String::as_str), Some("1"));
+        // Distinct qualified names still use the existing last-local-name rule.
+        assert_eq!(a.get("label").map(String::as_str), Some("second"));
+        for i in 0..256 {
+            assert_eq!(a.get(&format!("extra{i}")), Some(&i.to_string()));
+        }
+    }
+
+    #[test]
+    fn malformed_attribute_does_not_make_later_duplicate_valid() {
+        let mut reader = Reader::from_str(r#"<vertex x=12 x="5" y="0" z="0"/>"#);
+        let Event::Empty(e) = reader.read_event().unwrap() else { panic!("expected empty vertex") };
+        let a = attrs(&e);
+        assert_eq!(a.get("x"), None);
+        assert_eq!(a.get("y").map(String::as_str), Some("0"));
+        assert_eq!(a.get("z").map(String::as_str), Some("0"));
+    }
+
+    #[test]
     fn model_records_share_one_budget_across_parts() {
         let root = br#"<model><resources><object id="1"><components><component objectid="2"/></components></object></resources><build><item objectid="1"/></build></model>"#;
         let part = br#"<model><resources><object id="2"/></resources><build><item objectid="2"/></build></model>"#;

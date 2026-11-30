@@ -2099,9 +2099,8 @@ fn measure_rows(
                 true,
             ));
         }
-        let delta = b - a;
-        for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
+        for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value, 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
@@ -2187,9 +2186,19 @@ fn measure_rows(
     });
 }
 
+/// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
+pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
+
+/// How far apart a measured distance's two ends `a` and `b` are along X, Y and Z, each without
+/// its sign: the Measure tool's ΔX, ΔY and ΔZ (quick measurement lists the same).
+pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
+    let delta = b - a;
+    [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+}
+
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
 fn offset_axis(key: &str) -> Option<usize> {
-    ["ΔX", "ΔY", "ΔZ"].iter().position(|axis| *axis == key)
+    AXIS_OFFSETS.iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top

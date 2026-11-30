@@ -2060,6 +2060,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to_ref,
         from_ref,
         extend_to_face: extend,
+        to_snapped_face: false,
     })
 }
 
@@ -5419,8 +5420,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         None => None,
     };
     // The tolerance class the thread service gives the thread's internal side (#16336): checked
-    // here, saved as written. The thread names its size alone ([`super::threads::tapped_thread`]).
-    let thread_class = str_(p, "thread_class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    // here, saved as written; a class that isn't text is refused. The thread names its size alone
+    // ([`super::threads::tapped_thread`]).
+    let thread_class = match p.get("thread_class") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.trim().to_string()).filter(|c| !c.is_empty()),
+        Some(_) => return Err(bad(cmd, "`thread_class` must be text, such as \"6H\"")),
+    };
     match (&thread_class, &tapped) {
         (None, _) => {}
         (Some(_), None) => return Err(bad(cmd, "`thread_class` needs `thread` (a tapped hole)")),

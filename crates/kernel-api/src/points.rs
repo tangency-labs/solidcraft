@@ -25,6 +25,19 @@ pub struct PointSetSummary {
     pub mean_distance: f64,
 }
 
+/// What a pick for the end of an extrusion stands for, made on or near an edge between faces
+/// ([`Points::edge_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// Not an edge pick: the face the pick lies on stands.
+    NotEdge,
+    /// The one face at the edge that can end the extrusion, by its index in the record.
+    Face(usize),
+    /// An edge between flat faces at an angle that both can end it (a ridge or a valley): no
+    /// face to choose, so the pick's own level stands.
+    Both,
+}
+
 /// A point query the kernel refuses, in its words: a coordinate not finite, an empty set, a
 /// distance that overflows, a record it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -151,6 +164,10 @@ pub trait Points: Backend {
     /// Whether `point` still lies on edge `edge` of `record`, its closest-point distance within a
     /// thousandth of the body's box diagonal.
     fn stored_edge(&self, record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused>;
+    /// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+    /// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+    /// extrusion, both of two flat faces at an angle, or no edge pick.
+    fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused>;
     /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
     /// where either record doesn't convert or the kernel fails.
     fn flush_contact_points(&self, target: &Brep, tool: &Brep) -> Option<Vec<[f64; 3]>>;

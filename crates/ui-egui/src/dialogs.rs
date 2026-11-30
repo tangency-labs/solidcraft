@@ -34,6 +34,7 @@ mod dense;
 pub(crate) use dense::angle_step;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
+pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 #[path = "dialogs_transform_face.rs"]
 pub(crate) mod transform_face;
 
