@@ -271,8 +271,6 @@ impl FilletSession<'_> {
             } else {
                 None
             };
-            // a closed form with no side leaves a straight lone round to its sections
-            let closed_decided = closed.is_some();
             let rollovers = if let Some(rollovers) = closed.filter(|r| !lone || r.iter().any(Option::is_some)) {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
@@ -288,7 +286,7 @@ impl FilletSession<'_> {
             } else if lone
                 && (self.executive.classify_only
                     || (!sharp_far_edge(k, &mut *self.objects.target, inputs)?
-                        && (closed_decided || !edge_is_curved(k, &*self.objects.target, inputs.edge)?)))
+                        && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
             {
                 [None, None]
             } else {
@@ -304,14 +302,7 @@ impl FilletSession<'_> {
                         SM_ERR,
                     ));
                 };
-                // a lone round the closed form decided, reaching here only by a sharp far edge,
-                // proposes onto-edge rolls alone (as main, with no closed side, does not roll)
-                let offer = if lone && closed_decided {
-                    Offer::OntoEdge
-                } else {
-                    Offer::All
-                };
-                rails_wholly_past(k, &mut *self.objects.target, solver, inputs, offer)?
+                rails_wholly_past(k, &mut *self.objects.target, solver, inputs)?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -774,10 +765,9 @@ fn rails_wholly_past(
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
-    offer: Offer,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
-    let Some(Some(sides)) = probe(sides_wholly_off(k, target, solver, inputs, offer))? else {
+    let Some(Some(sides)) = probe(sides_wholly_off(k, target, solver, inputs))? else {
         return Ok(none);
     };
     let mut out = none;
@@ -785,12 +775,7 @@ fn rails_wholly_past(
         if sides.wholly_off.get(rail) != Some(&true) {
             continue;
         }
-        // a sharp far edge is tried only after the tangent rollovers on this rail
-        let tangent_first = found
-            .iter()
-            .filter(|r| !r.onto_edge)
-            .chain(found.iter().filter(|r| r.onto_edge));
-        for &rollover in tangent_first {
+        for &rollover in found {
             let mut trial = none;
             if let Some(side) = trial.get_mut(rail) {
                 *side = Some(rollover);
@@ -819,13 +804,6 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
-}
-
-/// Which rolls a side's candidates may propose: tangent and onto-edge, or onto-edge alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Offer {
-    All,
-    OntoEdge,
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -888,7 +866,6 @@ fn sides_wholly_off(
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
-    offer: Offer,
 ) -> Result<Option<Sides>> {
     let Some(curve) = edge::evaluation_curve(target, inputs.edge)? else {
         return Ok(None);
@@ -927,9 +904,6 @@ fn sides_wholly_off(
                     prismatic_beyond: false,
                     onto_edge: true,
                 });
-                continue;
-            }
-            if offer == Offer::OntoEdge {
                 continue;
             }
             found.push(Rollover {
