@@ -3747,7 +3747,7 @@
   "nav.prefer_option_drag_rotation.help": "Ziehen mit der Options- oder Alt-Taste dreht die ausgewählten 3D-Pinselstriche, wenn einer davon unter dem Zeiger liegt. Andernfalls steuert die Mausbelegung die Ansicht.",
   "nav.prefer_option_drag_rotation.label": "3D-Pinselstriche mit Option oder Alt drehen",
   "nav.right-drag-orbit.help": "Ziehen mit der rechten Maustaste dreht die Ansicht; Ziehen mit der mittleren Maustaste oder Strg/Cmd und der rechten Maustaste verschiebt sie; das Mausrad zoomt",
-  "nav.right-drag-orbit.label": "Ansicht mit rechter Maustaste drehen",
+  "nav.right-drag-orbit.label": "Onshape (Ansicht mit rechter Maustaste drehen)",
   "nav.right_drag_orbits.help": "Aus: rechtes Ziehen lässt die Kamera unverändert, die rechte Maustaste öffnet nur das Kontextmenü. Die Mausbelegung SolidWorks schaltet es beim Auswählen aus.",
   "nav.right_drag_orbits.label": "Rechtes Ziehen dreht",
   "nav.roll_key.help": "Halten Sie diese Taste beim Beginn eines Drehens gedrückt, rollt dieses Ziehen die Ansicht stattdessen: Das Modell dreht sich um die Blicklinie durch den Drehpunkt und folgt dem Zeiger um diesen Punkt wie ein Drehknopf. Eine Bewegung direkt auf den Punkt zu oder von ihm weg bewirkt nichts. Eine Taste, die die Mausbelegung für das Drehen schon braucht, bewirkt hier nichts, und es kann nicht dieselbe Taste wie beim freien Drehen sein.",

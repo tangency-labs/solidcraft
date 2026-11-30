@@ -3461,8 +3461,14 @@ pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(soli
 
 /// Cache only warm display geometry. A save never waits for an unevaluated mesh.
 fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
-    // Nor while a joint drag shows a frame: the world placed for it is not the design's.
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || !s.drag_moves().is_empty() || s.model.results.iter().any(|r| r.error.is_some()) {
+    // Nor while a joint drag shows a frame, or a motion preview shows its poses: the world
+    // placed for them is not the design's.
+    if s.active_sketch.is_some()
+        || !s.pending_moves.is_empty()
+        || s.pending_poses.is_some()
+        || !s.drag_moves().is_empty()
+        || s.model.results.iter().any(|r| r.error.is_some())
+    {
         return None;
     }
     let world = s.cached_world_state()?;
@@ -7261,7 +7267,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-open-steps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("steps.sc").to_string_lossy().to_string();
-        let step = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         s.execute("file.insert_step", &json!({"path": step})).unwrap();
