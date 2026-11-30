@@ -64,6 +64,7 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod face;
+mod fastener_rationalize;
 mod features;
 mod features_more;
 mod hole_stacks;
@@ -345,6 +346,7 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 mod weld;
+mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -721,10 +723,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
