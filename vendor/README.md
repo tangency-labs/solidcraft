@@ -120,6 +120,14 @@ SolidCraft changes to egui and eframe:
   under the pointer by that handle, and a window's title bar is laid out by its viewport: with
   the handle each window, the main one and every pop-out, publishes its own bar for one window
   procedure to answer from (`crates/ui-kit/src/window_chrome/caption.rs`, #13996).
+- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`,
+  `crates/eframe/src/native/wgpu_integration.rs`: `ViewportBuilder::native_owner` /
+  `with_native_owner(ViewportId)` names the viewport whose native window owns this one, and
+  egui-winit's `create_window_with_owner` creates the window with that live owner (winit's
+  `WindowAttributes::with_owned_by`, below). eframe's wgpu runner keeps an owned viewport pending
+  until its owner's window exists, and a changed owner recreates the window. SolidCraft's pop-out
+  panels and views name the main window, so on Windows they stay above it and minimise with it
+  (#20963, `crates/ui-kit/src/window_chrome.rs`). egui has no way to name an owner window.
 
 - `crates/egui/src/widgets/text_edit/{builder.rs,mod.rs}`, `crates/egui/src/widgets/mod.rs`,
   `crates/egui/src/atomics/container_atom.rs`, `crates/egui/src/lib.rs`: a vertically centred
@@ -152,8 +160,10 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
   painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
   runs there by default.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`), so tests can count the
-  kinds of paint callbacks a frame emitted (`crates/ui-egui/src/gpu.rs`).
+- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
+  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
+  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
+  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
