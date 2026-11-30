@@ -2009,3 +2009,144 @@ fn cuts_on_a_tear_corner_sheet_far_from_origin_succeed_and_slant_across_bend_is_
     assert!(err.contains("not supported yet at a slant, on a roll or across a bend"), "{err}");
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "sheet changed after refused cut: {} vs {v}", exact_volume(&s));
 }
+
+/// Issue #23743's part: a 1.6 mm rule (R 1, K 0.48), a 100 x 80 plate, a 60 mm wall on its x = 100
+/// edge and an 8 mm lip on the wall's top; two 15 x 5 slots 10 mm up, cut symmetric 300 mm from a
+/// plane through the origin square to the X axis but for a tilt, through the wall. Tilted by
+/// 1e-7 to 2e-5 rad, the slots' walls move less across the thickness than the cut's outline is
+/// joined within: the wall takes the slots as cut-outs, as from the square plane, 2 x (15 x 5 +
+/// pi 2.5²) x 1.6 = 302.832 mm³ from 21229.423.
+#[test]
+fn slots_cut_from_a_plane_a_hair_off_square_go_through_the_wall_as_from_a_square_one() {
+    for tilt in [0.0, 1e-7, 1e-6, 1e-5, 2e-5] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 0]], "height": "60 mm", "angle": "90 deg", "position": "outside", "flip": true}));
+        run(&mut s, "sheet.flange", json!({"edges": [[101.8, 40, 60]], "height": "8 mm", "angle": "90 deg", "position": "inside"}));
+        assert!((volume(&mut s) - 21229.423).abs() < 1e-3, "{}", volume(&mut s));
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [-2.0 * tilt, 1.0, -tilt], "y_dir": [-tilt, -2.0 * tilt, 1.0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Slots"}));
+        for (a, b) in [(20.0, 35.0), (45.0, 60.0)] {
+            run(&mut s, "sketch.line", json!({"points": [[a, 10.0], [b, 10.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [b, 12.5], "start": [b, 10.0], "end": [b, 15.0]}));
+            run(&mut s, "sketch.line", json!({"points": [[b, 15.0], [a, 15.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [a, 12.5], "start": [a, 15.0], "end": [a, 10.0]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": "300 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - 20926.591).abs() < 1e-3, "tilt {tilt}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(2), "tilt {tilt}");
+    }
+}
+
+/// #23744: an R8 corner round whose arc runs tangent a hair inside the plate's edge leaves a step
+/// that short along the edge. Where the step was shorter than half the sewn body's tolerance
+/// (1.2e-4 mm here, so from about 2e-5 to 6e-5 mm), SMLib's check refused the cut; a plain solid
+/// plate took it. The corner is rounded at every offset, and the body takes a later hole.
+#[test]
+fn a_corner_round_tangent_a_hair_inside_the_edge_cuts_and_takes_a_later_hole() {
+    for d in [1e-5, 3e-5, 5e-5, 6e-5, 1e-4] {
+        let mut s = Session::default();
+        s.set_validation(solidcraft_kernel::Validation::EachFeature);
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        let c = 8.0 + d;
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Corner"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [c, 8.3], "start": [d, 8.3], "end": [c, 0.3]}));
+        run(&mut s, "sketch.line", json!({"points": [[c, 0.3], [c, -8.0], [-8.0, -8.0], [-8.0, 8.3], [d, 8.3]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Corner", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        let round = 9600.0 - (c * 8.3 - PI * 16.0) * 1.6;
+        assert!((volume(&mut s) - round).abs() < 1e-3, "d {d}: {} vs {round}", volume(&mut s));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - (round - PI * 9.0 * 1.6)).abs() < 1e-3, "d {d}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(1), "d {d}");
+    }
+}
+
+/// #22817: a small blind hole drilled into a flat 60 x 40 x 1.5 sheet is a pocket of its flat.
+/// The pocket's floor fills the hole in the face it is drilled from: the same circle, one of the
+/// two a rounding larger. Where the floor came out the smaller, the sheet took the two for faces
+/// apart and refused the cut ("the holes take all the material"). The first nine rows are the
+/// sizes and places the issue found refused, drilled from the top; two the issue found built,
+/// where the rounding goes the other way; two drilled from the bottom face.
+#[test]
+fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
+    let t = 1.5;
+    for (center, r, depth, top) in [
+        ([0.0, 0.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.3, true),
+        ([0.0, 0.0], 0.3, 0.2, true),
+        ([0.0, 0.0], 0.3, 0.15, true),
+        ([0.0, 0.0], 0.3, 0.1, true),
+        ([0.0, 0.0], 0.15, 0.6, true),
+        ([5.0, 3.0], 0.1, 0.6, true),
+        ([5.0, 3.0], 0.9, 0.6, true),
+        ([-18.0, -0.9], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.4, true),
+        ([5.0, 3.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.6, false),
+        ([-18.0, -0.9], 0.3, 0.6, false),
+    ] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.5 mm", "k_factor": 0.44, "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-30, -20], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+        let base = [center[0], center[1], if top { t - depth } else { 0.0 }];
+        let hole = json!({"radius": r, "height": depth, "base": base, "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+        let case = format!("centre {center:?}, radius {r}, depth {depth}, from the top {top}");
+        if let Err(e) = s.execute("solid.cylinder", &hole) {
+            panic!("{case}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{case}: {m}");
+        // The sheet less the hole. The bound is far above the rounding of the volume integral and
+        // far below the smallest hole here (0.0188 mm³).
+        let want = 60.0 * 40.0 * t - PI * r * r * depth;
+        assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{case}: {} vs {want}", volume(&mut s));
+        let p = pockets(&mut s);
+        assert!(
+            p.len() == 1
+                && p[0]["side"] == (if top { "top" } else { "bottom" })
+                && (p[0]["depth_mm"].as_f64().unwrap_or(f64::NAN) - depth).abs() < 1e-9
+                && p[0]["cutouts"].as_array().is_some_and(Vec::is_empty),
+            "{case}: {p:?}"
+        );
+        assert!(flat_circles(&mut s).is_empty(), "{case}");
+        // The pocket is the hole's circle where the hole is: its outline (a polyline whose
+        // corners lie on the circle, no more than 1e-3 from it between them) round its box's
+        // centre, which lies as far from the flat's centre along each side of the flat as the
+        // hole from the sheet's (the flat may lie turned or seen from its other face).
+        let (lo, hi) = pocket_box(&p[0]);
+        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        let outline: Vec<[f64; 2]> =
+            p[0]["outline"].as_array().into_iter().flatten().filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?])).collect();
+        assert!(!outline.is_empty() && outline.iter().all(|q| ((q[0] - c[0]).hypot(q[1] - c[1]) - r).abs() < 2e-3), "{case}: {outline:?}");
+        let corners: Vec<[f64; 2]> = flat(&mut s)["outline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?]))
+            .collect();
+        let mid = |i: usize| (corners.iter().map(|q| q[i]).fold(f64::MAX, f64::min) + corners.iter().map(|q| q[i]).fold(f64::MIN, f64::max)) / 2.0;
+        assert!(
+            ((c[0] - mid(0)).abs() - center[0].abs()).abs() < 2e-3 && ((c[1] - mid(1)).abs() - center[1].abs()).abs() < 2e-3,
+            "{case}: pocket at {c:?}, flat's centre at {:?}",
+            [mid(0), mid(1)]
+        );
+    }
+}

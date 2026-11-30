@@ -16,8 +16,8 @@ pub const INVALID_INPUT: i32 = solidcore::error::SM_ERR_INVALID_INPUT;
 pub enum Error {
     /// The kernel's own status (1001 `SM_ERR`, 1007 `SM_ERR_INVALID_INPUT`, …).
     Status(i32),
-    /// Input the kernel refuses, in its words (its `SolidError::InvalidInput`): the routine that
-    /// refused it and what was wrong, as the kernel states them. Displays as
+    /// Input the kernel refuses, in its words (`SolidError::InvalidInput` or a typed
+    /// refusal retained here): the routine and what was wrong, as the kernel states them. Displays as
     /// `"{operation}: {reason}"`.
     Refused {
         /// The kernel routine that refused the input.
@@ -95,6 +95,12 @@ pub enum Error {
         /// The vertex's point.
         at: Option<[f64; 3]>,
     },
+    /// A face beside a blended edge narrows to a point where the edge touches another
+    /// edge of that face tangentially, so no blend of any size fits there.
+    FaceClosesToPoint {
+        /// The vertex's point, where the kernel's session notes it.
+        at: Option<[f64; 3]>,
+    },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
@@ -148,6 +154,8 @@ pub enum Error {
     FacesCloseAtBothEnds,
     /// A variable round's radius is larger than its band's room at a station of the edge:
     /// the station (from the start the call named) and the largest radius proved to fit there.
+    /// The kernel's `law_fits_band` refusal; no call of this crate checks a law that way, since
+    /// a round wider than its face is built over the face's far edge.
     RoomRunsOut {
         /// The station, a fraction of the way along the edge.
         at: f64,
@@ -225,6 +233,19 @@ pub enum Error {
         /// The join's index: after piece `join`.
         join: usize,
     },
+    /// A sweep turning with its path of lines and arcs whose section, square to the path where
+    /// it starts, reaches further in than an arc of the path is round: past the arc's centre,
+    /// where that part of the section would turn back through the walls either side (no
+    /// solid). `piece` is the arc's index in the path, `reach` how
+    /// far in from the path the section reaches there, `radius` the arc's radius.
+    SectionPastCorner {
+        /// The arc's index in the path.
+        piece: usize,
+        /// How far in from the path the section reaches, toward the arc's centre.
+        reach: f64,
+        /// The arc's radius.
+        radius: f64,
+    },
     /// The curves bounding a patch (`crate::surface`) that do not meet end to end: the end of
     /// curve `join` is not proved within the model's zone tolerance of an end of the next one
     /// (for the last join, `join + 1` the number of curves, of the first), `gap` apart (the
@@ -255,6 +276,17 @@ pub enum Error {
         v: usize,
         /// The certified bound of their distance.
         gap: f64,
+    },
+    /// A boundary surface (`crate::network::boundary_surface`) the kernel refuses, naming its
+    /// curves.
+    Boundary(solidcore::nurbs::network::NetworkSurfaceRefusal),
+    /// A curve of a boundary surface (`crate::network::boundary_surface`) the kernel cannot
+    /// make: the curve as the caller gave it, and why.
+    BoundarySource {
+        /// The curve.
+        curve: solidcore::nurbs::network::CurveId,
+        /// Why it cannot be made.
+        problem: solidcore::nurbs::network::sources::SourceRefusal,
     },
     /// A change to a curve that would move it farther than the tolerance asked (a knot
     /// removed, its degree lowered): the kernel's certified bound of how far it would move.
@@ -353,6 +385,11 @@ pub enum Error {
         /// How many nearest points the wider solve found.
         found: usize,
     },
+    /// A Boolean whose intersection loop is left open across the cut: the curves where the
+    /// operands' boundaries meet do not close, and the faces flooded across the gap cannot take
+    /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
+    /// that keeps or drops a face set wholesale. Status `SM_ERR`.
+    LoopLeftOpen(OpenLoop),
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -466,6 +503,8 @@ pub enum Error {
         /// The kernel's statement of it.
         phrase: String,
     },
+    /// A datum construction refused, and why: its typed refusal ([`crate::datum::DatumRefusal`]).
+    Datum(crate::datum::DatumRefusal),
 }
 
 /// What failed, as stable data: the same failure always gives the same code, compared as plain
@@ -567,6 +606,7 @@ impl Error {
             Error::WallFolds { .. } => "WallFolds",
             Error::Unsupported(..) => "Unsupported",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
+            Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -580,15 +620,19 @@ impl Error {
             Error::BlendsNotFollowed { .. } => "BlendsNotFollowed",
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
+            Error::Datum(..) => "Datum",
             Error::FrameMember(..) => "FrameMember",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
             Error::PathUndecided { .. } => "PathUndecided",
             Error::PathGap { .. } => "PathGap",
+            Error::SectionPastCorner { .. } => "SectionPastCorner",
             Error::BoundaryGap { .. } => "BoundaryGap",
             Error::NoCrossing { .. } => "NoCrossing",
             Error::NetworkGap { .. } => "NetworkGap",
+            Error::Boundary(_) => "Boundary",
+            Error::BoundarySource { .. } => "BoundarySource",
             Error::PastTolerance { .. } => "PastTolerance",
             Error::TooFar { .. } => "TooFar",
             Error::OffsetPastTolerance { .. } => "OffsetPastTolerance",
@@ -601,6 +645,7 @@ impl Error {
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
             Error::NotOneFoot { .. } => "NotOneFoot",
+            Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -617,6 +662,33 @@ impl Error {
             Error::Dome(..) => "Dome",
         }
     }
+}
+
+/// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
+/// Both read the same message; which a cut reaches first can differ by platform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum OpenLoop {
+    /// A face took its class at one common edge, and a point of it stepped off another common
+    /// edge lies on the other side of the other operand's boundary (the kernel's
+    /// `BooleanFailure::LoopLeftOpenAcrossCut`). The indices are of the operand's own faces
+    /// and edges in the kernel's B-rep (not a record's order).
+    SectorsDisagree {
+        /// The face.
+        face: u32,
+        /// The common edge whose sector disagrees.
+        edge: u32,
+        /// Whether they are the second operand's.
+        in_other: bool,
+    },
+    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
+    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    EdgeOverreaches {
+        /// The tolerance covering the gap would need.
+        needed: f64,
+        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        limit: f64,
+    },
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
@@ -1048,6 +1120,7 @@ impl std::fmt::Display for Error {
             }
             Error::Status(s) => write!(f, "solidcore failed (status {s})"),
             Error::Dome(refusal) => write!(f, "{refusal}"),
+            Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
@@ -1093,6 +1166,13 @@ impl std::fmt::Display for Error {
                     write!(f, ": {why}")?;
                 }
                 Ok(())
+            }
+            Error::FaceClosesToPoint { at } => {
+                write!(f, "a face beside the blend's edge narrows to a point")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -1168,6 +1248,14 @@ impl std::fmt::Display for Error {
                 "the sweep path's pieces {join} and {} do not meet",
                 join.saturating_add(1)
             ),
+            Error::SectionPastCorner {
+                piece,
+                reach,
+                radius,
+            } => write!(
+                f,
+                "the sweep's section reaches {reach} in from the path, past the centre of its arc {piece} of radius {radius}"
+            ),
             Error::BoundaryGap { join, gap } => write!(
                 f,
                 "the boundary curves {join} and {} do not meet: {gap} apart",
@@ -1180,6 +1268,11 @@ impl std::fmt::Display for Error {
             Error::NetworkGap { u, v, gap } => write!(
                 f,
                 "the network's u-curve {u} and v-curve {v} are up to {gap} apart where they cross"
+            ),
+            Error::Boundary(r) => write!(f, "the boundary surface is refused: {r:?}"),
+            Error::BoundarySource { curve, problem } => write!(
+                f,
+                "a curve of the boundary surface cannot be made: {curve:?}: {problem:?}"
             ),
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")
@@ -1216,6 +1309,10 @@ impl std::fmt::Display for Error {
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
+            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(_) => f.write_str(
+                solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1302,8 +1399,13 @@ pub(crate) fn status(e: SolidError) -> Error {
 
 /// [`status`]'s typing of the kernel error `e`.
 fn typed(e: SolidError) -> Error {
+    use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
+    use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
+    if let Some(d) = e.datum_failure() {
+        return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
+    }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
@@ -1331,6 +1433,39 @@ fn typed(e: SolidError) -> Error {
             reason,
         },
         SolidError::PreparationRequired { .. } => Error::Exception,
+        // Duplicate cleanup's uncertified orientation must retain its actual reason.
+        // Other mass-property failures keep their existing mapping below.
+        e if matches!(e.mass_failure(), Some(MassFailure::MeshVolumeSignUncertain)) => {
+            Error::Refused {
+                operation: e.operation(),
+                reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+            }
+        }
+        // a Boolean whose intersection loop is left open across the cut, by its type
+        e if matches!(
+            e.boolean_failure(),
+            Some(
+                BooleanFailure::EdgeMergeOverreaches { .. }
+                    | BooleanFailure::LoopLeftOpenAcrossCut { .. }
+            )
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::EdgeMergeOverreaches { needed, limit }) => {
+                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { needed, limit })
+                }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    face,
+                    edge,
+                    in_other,
+                }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
+                    face: face.index(),
+                    edge: edge.index(),
+                    in_other,
+                }),
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
+            }
+        }
         // compute_point_parameters' ambiguous point solve, by its type: the status stays `SM_ERR`
         // (the table in `error/intersect.rs`), the count travels with it
         e if matches!(
@@ -1376,5 +1511,23 @@ mod not_one_foot_tests {
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
         );
+    }
+}
+
+#[cfg(test)]
+mod datum_tests {
+    use super::{status, Error};
+    use crate::datum::DatumRefusal;
+    use solidcore::error::datum::DatumFailure;
+    use solidcore::error::{Failure, Reason};
+
+    #[test]
+    fn a_datum_refusal_arrives_typed() {
+        let e = Failure::new(
+            "geom::datum::test",
+            Reason::Datum(DatumFailure::ParallelPlanes),
+        )
+        .into_error();
+        assert_eq!(status(e), Error::Datum(DatumRefusal::ParallelPlanes));
     }
 }

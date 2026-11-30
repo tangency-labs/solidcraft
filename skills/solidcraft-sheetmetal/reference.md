@@ -35,7 +35,10 @@ includes every profile and fills those holes; explicit profile picks select only
 Contour: `sketch`, `curves` (an open chain of lines and tangent arcs), `distance`, `rule?`, `flip?`, `reverse?`.
 Edge: `edges`, `height`, `angle?` (default 90°), `radius?` (default: the rule's), `height_from?`
 (`outer`|`inner`|`tangent`), `position?` (`inside`|`outside`|`middle`|`material_outside`|
-`tangent`), `flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`,
+`tangent`), `offset?` (a length: the bend moves that far out past its position, in where negative),
+`start_setback?`, `end_setback?` (lengths: the flange and its bend stop that far short of each end
+of the edge), `start_extension?`, `end_extension?` (lengths: the flange's flat runs that far past
+its bend's ends), `flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`,
 `body_name?`.
 
 An `edges` entry is `[x,y,z]` on a top or bottom edge, `{x,y,z}`, or
@@ -217,6 +220,7 @@ With bend angle θ (radians), inner radius R, thickness T and K-factor k:
 - setback from the edge for `position` `inside` (default): `(R + T) · tan(θ/2)`. `outside`: 0;
   `middle`: half of inside; `material_outside`: `R · tan(θ/2)`; `tangent`: `R + T` at 90° and
   above, `(R + T) · sin θ` below.
+  An `offset` d takes d off whichever setback the position gives (the base grows by d).
 - leg (the flat panel past the bend): the height less what sits before it, which is
   `(R + T) · tan(θ/2)` for `height_from` `outer`, `R · tan(θ/2)` for `inner`, and `R + T` for
   `tangent` past 90°.
@@ -256,6 +260,22 @@ unless the same call gives `unfold_method` or `unfold_value`.
 - Bends of separate features do not close toward each other.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
+- A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+  the edge by the rule's `relief_width` at each corner of the hole: its bend reliefs lie there,
+  inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
+  to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
+  no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
+  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  hole, or the build is refused, saying why:
+  - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
+    more than X, or make the hole longer);
+  - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
+  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
+    tongue keeps the edge's whole width and lies along the hole's sides);
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
+    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `two flanges at a corner of a hole run into each other when laid flat: …`;
+  - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 
 ## Flat pattern and exports
 
