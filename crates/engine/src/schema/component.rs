@@ -12,7 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
-use super::types::{AngleExpr, IdOrName, LengthExpr, Point3, PointExpr3, not_blank_pattern, present};
+use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, not_blank_pattern, present};
 use crate::params;
 
 /// Edit a linked component's design in place. In the app window: open the design it links in a
@@ -239,8 +239,8 @@ impl<'de> Deserialize<'de> for AlignPlaneParam {
                 if let Some(origin) = o.get("origin") {
                     PointExpr3::deserialize(origin).map_err(|_| D::Error::custom("plane `origin` must be [x, y, z]"))?;
                 }
-                let has_xy = o.get("x_dir").and_then(params::vec3).is_some() && o.get("y_dir").and_then(params::vec3).is_some();
-                let has_n = o.get("normal").and_then(params::vec3).is_some();
+                let has_xy = o.get("x_dir").and_then(params::direction3).is_some() && o.get("y_dir").and_then(params::direction3).is_some();
+                let has_n = o.get("normal").and_then(params::direction3).is_some();
                 if has_xy || has_n { Ok(AlignPlaneParam(v)) } else { Err(D::Error::custom("plane needs x_dir and y_dir, or normal")) }
             }
             _ => Err(D::Error::custom("must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),
@@ -749,7 +749,14 @@ impl JsonSchema for ActivateParams {
     }
 }
 
-/// What `component.activate` returns.
+/// Make the parent of the active component the active one, at the placement the active one sits
+/// in: one level up a call, the design at the top. Refused while the design itself is active. A
+/// change of what is active, not an undo step. Replies as `component.activate` does.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ActivateParentParams {}
+
+/// What `component.activate` and `component.activate.parent` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ActivateResult {
     /// The active component now, by id.
@@ -900,6 +907,10 @@ pub struct ComponentNode {
     pub occurrences: Vec<PlacementEntry>,
     /// The placements it holds.
     pub children: Vec<ChildEntry>,
+    /// The linked component that keeps this one for a component of its linked design (see
+    /// `component.links`): it is changed in that design, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u64>,
 }
 
 /// What `component.list` returns.
@@ -1298,14 +1309,14 @@ fn move_point_value<E: serde::de::Error>(value: Value, key: &str, coordinate: bo
 }
 
 macro_rules! move_point {
-    ($name:ident, $key:literal, $coordinate:literal) => {
-        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point3>, D::Error> {
-            move_point_key(d, $key, $coordinate)
+    ($name:ident, $key:literal, $coordinate:literal, $ty:ident) => {
+        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<$ty>, D::Error> {
+            move_point_key(d, $key, $coordinate).map(|p| p.map(|p| $ty(p.0)))
         }
     };
 }
 
-move_point!(translate_key, "translate", true);
+move_point!(translate_key, "translate", true, Move3);
 
 /// `occurrence.move`'s `translate`: three numbers, or three entries of which some are length
 /// expressions (#8192). Whether the expressions work out is the handler's to say.
@@ -1324,7 +1335,7 @@ fn move_translate_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTran
     }
     move_point_value::<D::Error>(v, "translate", true).map(|p| p.map(MoveTranslate::Point))
 }
-move_point!(axis_key, "axis", false);
+move_point!(axis_key, "axis", false, Direction3);
 
 /// `occurrence.move`'s `origin`, as `translate`: three numbers or length expressions (#8192).
 fn move_origin_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTranslate>, D::Error> {
@@ -1336,8 +1347,8 @@ fn move_origin_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTransla
     }
     move_point_value::<D::Error>(v, "origin", true).map(|p| p.map(MoveTranslate::Point))
 }
-move_point!(at_key, "at", true);
-move_point!(point_key, "point", true);
+move_point!(at_key, "at", true, Point3);
+move_point!(point_key, "point", true, Point3);
 
 /// A placement path as `placing::parent_path` and `component.move_bodies` read `parent_path`,
 /// `component_path` and `from_path`: up to 64 occurrence ids (none is the design itself).
@@ -1644,7 +1655,7 @@ pub struct CapturedMoveParam {
     pub origin: Option<[LengthExpr; 3]>,
     /// Optional rotation axis `[x, y, z]` (default `[0, 0, 1]`).
     #[serde(default)]
-    pub rotate_axis: Option<Point3>,
+    pub rotate_axis: Option<Direction3>,
     /// Optional rotation angle (degrees if numeric, or angle expression like `"30 deg"`).
     #[serde(default)]
     pub angle: Option<AngleExpr>,
@@ -1797,8 +1808,8 @@ pub struct CopyKeys {
     pub parent: Option<ComponentRef>,
     /// Move the copy by this much, in mm (up to 1e9). Default: no move.
     #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub translate: Option<Point3>,
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
     /// `false`: the copy has the selected transform within its parent. `true`: it sits where the
     /// selected placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.
@@ -1875,8 +1886,8 @@ pub struct PasteNewKeys {
     pub parent: Option<ComponentRef>,
     /// Move the copy by this much, in mm (up to 1e9). Default: no move.
     #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub translate: Option<Point3>,
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
     /// `false`: the copy has the source transform within its parent. `true`: it sits where the
     /// source placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.
@@ -1961,8 +1972,8 @@ pub struct MoveKeys {
     pub translate: Option<MoveTranslate>,
     /// The axis to turn about, not zero when `angle` is. Default: Z. Not with `matrix`.
     #[serde(default, deserialize_with = "axis_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The turn about `axis`: radians, or an angle expression. Default: 0. Not with `matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveAngle")]
@@ -2014,7 +2025,7 @@ pub struct MoveTo {
     pub position: Point3,
     /// The axis of its turn from the frame's axes. Default: Z.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub axis: Option<Point3>,
+    pub axis: Option<Direction3>,
     /// The turn about `axis`: radians, or an angle expression. Default: 0.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub angle: Option<MoveAngle>,
@@ -2346,6 +2357,34 @@ pub struct BodyCollisionParams {
     pub component: Option<IdOrName>,
     /// `auto` (the export decides), `mesh`, `box`, `cylinder`, `sphere` or `none`.
     pub shape: String,
+}
+
+/// Draw bodies with or without their edge lines, whatever the visual style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyEdgeLinesParams {
+    /// The body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `false` draws the bodies without their edge lines; `true` (the default) draws them as the
+    /// visual style says.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// What `body.edge_lines` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyEdgeLinesResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now draw their edge lines.
+    pub show: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `body.collision` returns.

@@ -223,6 +223,7 @@ pub(crate) trait RailOps {
                 skip_two_pnts_intersection: skip_two_points_intersection,
                 ref_point: reference_point,
                 closed_by_start_direction: false,
+                heading_side_only: false,
             },
         )
         .map(|curves| curves.curve_3d)
@@ -269,8 +270,10 @@ pub(crate) fn split_rail_with_ops(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for fewer than two pieces or a closed rail; those of
-/// `split_rail`, the evaluations and the trims.
+/// [`SolidError::InvalidInput`] for fewer than two pieces, or a piece's use of an
+/// orientation the rail has no use of; a blend defect for a closed rail whose vertex is not at
+/// its curve's start, or a rail with two uses of one orientation; those of `split_rail`, the
+/// evaluations and the trims.
 pub fn split_rail_along(
     k: &Kernel,
     fillets: &mut FilletBrep,
@@ -287,31 +290,62 @@ pub fn split_rail_along(
         edge::other_vertex(fillets.brep(), rail, Some(start))?,
         RAIL_END,
     )?;
-    if start == end {
-        return Err(invalid("a closed rail split along pieces"));
-    }
     let curve = required(edge::curve(fillets.brep(), rail)?, RAIL_CURVE)?.copy(k)?;
     let ivl = curve.natural_interval();
+    // a closed rail starts and ends at its one vertex, at its curve's start: split_rail
+    // moves the use that starts at its end, so the rail keeps the first piece
     let start_point = fillets.brep().vertex(start)?.point;
-    let forward = curve.evaluate_point(k, ivl.min())?.distance(start_point)
-        <= curve.evaluate_point(k, ivl.max())?.distance(start_point);
+    let tolerance = edge::tolerance(fillets.brep(), rail)?;
+    // the vertex's and the edge's tolerances, floored at the body's zone tolerance as every
+    // local tolerance is (a pseudo body's new vertices and rails carry 0)
+    let at_vertex =
+        (tolerance + fillets.brep().vertex(start)?.tolerance).max(fillets.brep().tolerance());
+    if start == end && curve.evaluate_point(k, ivl.min())?.distance(start_point) > at_vertex {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "a closed rail's vertex is not at its curve's start: a closed rail is \
+                      built from its vertex round its curve and back",
+            },
+        ));
+    }
+    let forward = start == end
+        || curve.evaluate_point(k, ivl.min())?.distance(start_point)
+            <= curve.evaluate_point(k, ivl.max())?.distance(start_point);
     let mut ordered = pieces.to_vec();
     if !forward {
         ordered.reverse();
     }
-    let tolerance = edge::tolerance(fillets.brep(), rail)?;
 
-    // the UV curves of the rail's uses: the one on this geometry's fillet surface, and
-    // the other (on the original face), which split_rail drops from the split end's use
-    let mut on_geom = None;
-    let mut other = None;
+    // each use of the rail by its orientation along the curve: its UV curve (which
+    // split_rail drops from the split end's use) and its geometry. Each piece's use of the
+    // same orientation continues it, whichever geometries the uses name (before the
+    // fillet faces are made both uses can name this geometry, the one on the original
+    // face holding no UV curve yet)
+    let mut by_orientation: Vec<(
+        crate::nurbs::b_spline_surface_n_lib::p2::OrientType,
+        Option<Curve>,
+        Option<FilletGeomId>,
+    )> = Vec::new();
     for e_use in edge::edgeuses(fillets.brep(), rail, None, None)? {
-        let uv = fillets.brep().edgeuse(e_use)?.uv_trim_curve.clone();
-        if fillets.fillet_edgeuse(e_use)?.fillet_geom() == Some(geom) {
-            on_geom = uv;
-        } else {
-            other = uv;
+        let record = fillets.brep().edgeuse(e_use)?;
+        if by_orientation
+            .iter()
+            .any(|(o, _, _)| *o == record.orientation)
+        {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::Defect {
+                    why: "a rail has two uses of one orientation: the kernel builds each rail \
+                          of the pseudo B-rep with one pair of mated uses",
+                },
+            ));
         }
+        by_orientation.push((
+            record.orientation,
+            record.uv_trim_curve.clone(),
+            fillets.fillet_edgeuse(e_use)?.fillet_geom(),
+        ));
     }
 
     let mut new_rails = Vec::new();
@@ -337,10 +371,13 @@ pub fn split_rail_along(
         }
         edge::set_interval(fillets.brep_mut(), e, &piece)?;
         for e_use in edge::edgeuses(fillets.brep(), e, None, None)? {
-            let source = if fillets.fillet_edgeuse(e_use)?.fillet_geom() == Some(geom) {
-                &on_geom
-            } else {
-                &other
+            let orientation = fillets.brep().edgeuse(e_use)?.orientation;
+            let Some((_, source, use_geom)) =
+                by_orientation.iter().find(|(o, _, _)| *o == orientation)
+            else {
+                return Err(invalid(
+                    "a rail piece's use of an orientation the rail had none of",
+                ));
             };
             let uv = match source {
                 Some(c) => {
@@ -351,6 +388,9 @@ pub fn split_rail_along(
                 None => None,
             };
             fillets.set_edgeuse_uv_curve(e_use, uv, true, true)?;
+            if fillets.fillet_edgeuse(e_use)?.fillet_geom() != *use_geom {
+                fillets.set_edgeuse_fillet_geom(e_use, *use_geom)?;
+            }
         }
     }
     Ok(new_rails)

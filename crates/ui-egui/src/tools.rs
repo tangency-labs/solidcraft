@@ -9,7 +9,6 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
-use solidcraft_ui_text::tr;
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -82,6 +81,8 @@ mod centre_align_ui_tests;
 pub enum Kind {
     /// Click points; `n` points complete the shape (0 = chain until finished).
     Draw(usize),
+    /// Draw a freehand stroke with a primary pointer drag.
+    Brush3d,
     /// Pick sketch entities; `n` picks run the command.
     Pick(usize),
     /// Pick one straight line, or two distinct points to align: Horizontal and Vertical (and the
@@ -101,6 +102,10 @@ pub struct Tool {
     pub hover: Option<(Vec2, Option<String>)>,
     /// Picked entity ids.
     pub picks: Vec<String>,
+    /// Whether dropping the picks whose curve is gone (the Undo button) emptied the pick list and
+    /// nothing was picked since: a right-click on the view then keeps the tool on. Set only for
+    /// the tools that apply on a right-click; the constraint tools end on one whatever they hold.
+    pub picks_dropped: bool,
     /// Horizontal/Vertical point references, or the Dimension tool's midpoint snaps.
     pub point_picks: Vec<Value>,
     /// Inline dimension boxes for the shape being drawn, the point count they were made for,
@@ -133,16 +138,25 @@ pub struct Tool {
     /// has Radius and Sweep boxes and a centre cross. Kept in step with the preference while the
     /// tool runs; off, the tool shows only the pointer's coordinates, as before.
     pub arc_modes: bool,
+    /// The 2-Point and Center Rectangle draw a rectangle that can be turned (#21467): its sides
+    /// held parallel and perpendicular with only the bottom one horizontal. Set with the tool's own
+    /// Fixed/Can turn switch; a rectangle tool starts at the choice last made.
+    pub rotatable: bool,
+    /// The degree Control Point Spline draws at (#12323): the Degree row of the sketch palette's
+    /// Feature Options, 3 (a cubic) unless changed there.
+    pub spline_degree: u8,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
     /// Signals `on_click` not to re-store the tool (used by `Kind::Ext` entity constraints).
     pub finished: bool,
+    pub(crate) brush: crate::brush_3d::Brush,
 }
 
 impl Tool {
     pub fn for_command(id: &str) -> Option<Tool> {
         let (cmd, kind): (&'static str, Kind) = match id {
+            crate::brush_3d::COMMAND => (crate::brush_3d::COMMAND, Kind::Brush3d),
             "sketch.line" => ("sketch.line", Kind::Draw(0)),
             "sketch.rectangle.two_point" => ("sketch.rectangle.two_point", Kind::Draw(2)),
             "sketch.rectangle.center" => ("sketch.rectangle.center", Kind::Draw(2)),
@@ -187,6 +201,7 @@ impl Tool {
             pts: Vec::new(),
             hover: None,
             picks: Vec::new(),
+            picks_dropped: false,
             point_picks: Vec::new(),
             dims: Vec::new(),
             dim_history: Vec::new(),
@@ -198,36 +213,41 @@ impl Tool {
             line_type: 3,
             classic: false,
             arc_modes: false,
+            rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+            spline_degree: 3,
             preselected: false,
             finished: false,
+            brush: Default::default(),
         })
     }
 }
 
 pub fn hint(id: &str) -> String {
     match id {
-        "sketch.line" => tr("sketch.hint.line").into(),
-        "sketch.rectangle.two_point" => tr("sketch.hint.rectangle.two_point").into(),
-        "sketch.rectangle.center" => tr("sketch.hint.rectangle.center").into(),
-        "sketch.rectangle.rounded" => tr("sketch.hint.rectangle.rounded").into(),
-        "sketch.rectangle.three_point" => tr("sketch.hint.rectangle.three_point").into(),
-        "sketch.rectangle.edge_center" => tr("sketch.hint.rectangle.edge_center").into(),
-        "sketch.circle.center" => tr("sketch.hint.circle.center").into(),
-        "sketch.arc.three_point" => tr("sketch.hint.arc.three_point").into(),
-        "sketch.arc3d" => tr("sketch.hint.arc3d").into(),
-        "sketch.line3d" => tr("sketch.hint.line3d").into(),
-        "sketch.spline3d" => tr("sketch.hint.spline3d").into(),
-        "sketch.spline3d.control_point" => tr("sketch.hint.spline3d.control_point").into(),
-        "sketch.point3d" => tr("sketch.hint.point3d").into(),
-        "sketch.arc.center_point" => tr("sketch.hint.arc.center_point").into(),
-        "sketch.dimension" => tr("sketch.hint.dimension").into(),
-        "sketch.constraint.horizontal_vertical" => tr("sketch.hint.constraint.horizontal_vertical").into(),
-        "sketch.constraint.horizontal" => tr("sketch.hint.constraint.horizontal").into(),
-        "sketch.constraint.vertical" => tr("sketch.hint.constraint.vertical").into(),
-        "sketch.slot.center_to_center" | "sketch.slot.overall" => tr("sketch.hint.slot").into(),
-        "sketch.constraint.midpoint" => tr("sketch.hint.constraint.midpoint").into(),
-        _ if id.starts_with("sketch.constraint.") => tr("sketch.hint.constraint.generic").into(),
-        _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr("sketch.hint.fallback").into()),
+        crate::brush_3d::COMMAND => tr!("sketch.hint.brush_3d").into(),
+        crate::brush_3d::ERASE => tr!("sketch.hint.erase_ink").into(),
+        "sketch.line" => tr!("sketch.hint.line").into(),
+        "sketch.rectangle.two_point" => tr!("sketch.hint.rectangle.two_point").into(),
+        "sketch.rectangle.center" => tr!("sketch.hint.rectangle.center").into(),
+        "sketch.rectangle.rounded" => tr!("sketch.hint.rectangle.rounded").into(),
+        "sketch.rectangle.three_point" => tr!("sketch.hint.rectangle.three_point").into(),
+        "sketch.rectangle.edge_center" => tr!("sketch.hint.rectangle.edge_center").into(),
+        "sketch.circle.center" => tr!("sketch.hint.circle.center").into(),
+        "sketch.arc.three_point" => tr!("sketch.hint.arc.three_point").into(),
+        "sketch.arc3d" => tr!("sketch.hint.arc3d").into(),
+        "sketch.line3d" => tr!("sketch.hint.line3d").into(),
+        "sketch.spline3d" => tr!("sketch.hint.spline3d").into(),
+        "sketch.spline3d.control_point" => tr!("sketch.hint.spline3d.control_point").into(),
+        "sketch.point3d" => tr!("sketch.hint.point3d").into(),
+        "sketch.arc.center_point" => tr!("sketch.hint.arc.center_point").into(),
+        "sketch.dimension" => tr!("sketch.hint.dimension").into(),
+        "sketch.constraint.horizontal_vertical" => tr!("sketch.hint.constraint.horizontal_vertical").into(),
+        "sketch.constraint.horizontal" => tr!("sketch.hint.constraint.horizontal").into(),
+        "sketch.constraint.vertical" => tr!("sketch.hint.constraint.vertical").into(),
+        "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
+        "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
+        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
 
@@ -266,11 +286,13 @@ fn snap_stands(app: &SolveApp, id: &str, at: Vec2) -> Option<bool> {
     Some(crate::sketch_line_arc::chain_point(&ss.sketch, id, at).is_some())
 }
 
-/// A stored click as a shape sends it: a snap whose point or curve the Undo button took away
+/// A stored click as a tool sends it: a snap whose point or curve the Undo button took away
 /// after the click (it leaves the tool on) goes as the place clicked, so the command does not
-/// refuse click after click (#21835), as the Line's chain re-checks its point (#10016). It is
-/// checked when the shape is sent, so a Redo that brings the curve back brings the snap back.
-fn standing(app: &SolveApp, p: &(Vec2, Option<String>)) -> (Vec2, Option<String>) {
+/// refuse click after click (#21835, #22766), as the Line's chain re-checks its point (#10016).
+/// The shapes and the point-by-point tools send their clicks through it; Tangent Arc and Blend
+/// Curve, which need the point itself, use it to see that a stored click went stale. It is
+/// checked when the clicks are sent, so a Redo that brings the curve back brings the snap back.
+pub(crate) fn standing(app: &SolveApp, p: &(Vec2, Option<String>)) -> (Vec2, Option<String>) {
     match &p.1 {
         Some(id) if snap_stands(app, id, p.0) == Some(false) => (p.0, None),
         _ => p.clone(),
@@ -497,6 +519,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         return;
     }
     match tool.kind {
+        Kind::Brush3d => {}
         Kind::Draw(n) => {
             if let Some(p) = sketch_point_at(app, proj, pos) {
                 // Typed values win over the cursor; lines snap to horizontal/vertical.
@@ -940,8 +963,12 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
     let params = match t.cmd {
         // A corner or centre clicked on a curve, a midpoint or a crossing stays there, as a
         // line's end does (#18756).
-        "sketch.rectangle.two_point" => json!({"p0": held(app, &p[0]), "p1": held(app, &p[1])}),
-        "sketch.rectangle.center" => json!({"center": held(app, &p[0]), "corner": held(app, &p[1])}),
+        "sketch.rectangle.two_point" => {
+            json!({"p0": held(app, &p[0]), "p1": held(app, &p[1]), "rotatable": t.rotatable})
+        }
+        "sketch.rectangle.center" => {
+            json!({"center": held(app, &p[0]), "corner": held(app, &p[1]), "rotatable": t.rotatable})
+        }
         "sketch.rectangle.rounded" => {
             json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "radius": crate::sketch_dims::rounded_radius_value(app, t, p[0].0, p[1].0)})
         }
@@ -1193,41 +1220,24 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
 /// `x` or `y` when the origin axis `name` is the active sketch's own x or y axis: along it, and
 /// through the sketch's origin.
 pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str> {
-    use solidcore_record::Vec3;
-    let dir = match name {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return None,
-    };
     let st = crate::open_meshing::session_world(&app.session);
-    let plane = st.sketch(app.session.active_sketch?)?.plane;
-    let o = plane.origin;
-    if (o - dir * o.dot(dir)).len() > 1e-6 {
-        return None;
-    }
-    if plane.x.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("x")
-    } else if plane.y.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("y")
-    } else {
-        None
-    }
+    solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Sketch>) -> Option<Value> {
     solidcraft_engine::sketch_selection::symmetry_args(picks, sketch)
 }
 
-/// An origin axis as a pick of `tool`, or None when the tool does not take it. Symmetry's third
-/// pick may be an axis along the sketch's own x or y (#1075), which the command names `x` / `y`;
-/// either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
+/// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
+/// Symmetry may be an axis along the sketch's own x or y (#1075), which the command names `x` /
+/// `y`: an axis can only be the line the other two mirror about, whenever it is picked (#24226).
+/// Either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
 /// own `x` / `y`, otherwise its reference, which the command projects.
 fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
     match tool.cmd {
         // Symmetry takes no axis reference, so the axis isn't taken when a curve or point of the
         // sketch has its `x` / `y` as id: the command would read that entity instead.
-        "sketch.constraint.symmetry" if tool.picks.len() == 2 => own_axis(app, name).map(str::to_string),
+        "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
         cmd if cmd == "sketch.constraint.coincident" || takes_axis_curve(cmd) => axis_operand(app, name).map(|v| match v {
             Value::String(id) => id,
             other => other.to_string(),
@@ -1251,13 +1261,8 @@ pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
 /// The sketch's own `x` / `y` that origin axis `name` lies along, unless a curve or point of the
 /// active sketch has that id.
 fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
-    sketch_axis_of(app, name).filter(|id| {
-        let Ok(st) = app.session.world_state() else { return true };
-        !app.session
-            .active_sketch
-            .and_then(|s| st.sketch(s))
-            .is_some_and(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.point_index(id).is_some())
-    })
+    let st = crate::open_meshing::session_world(&app.session);
+    solidcraft_engine::sketch_selection::own_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
@@ -1290,6 +1295,11 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         app.tool = Some(tool);
         return false;
     };
+    // The same axis twice is one pick, as a second click on it in the view is.
+    if tool.picks.contains(&id) {
+        app.tool = Some(tool);
+        return true;
+    }
     tool.picks.push(id);
     if tool.picks.len() >= n {
         let applied = run_pick(app, &tool);
@@ -1335,7 +1345,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     let curve = if what == "vertex" { None } else { first("curves") };
     let picked = curve.map(|c| (c, true)).or_else(|| first("points").map(|p| (p, false)));
     if picked.is_some() {
-        app.set_status(solidcraft_ui_text::tr(&format!("sketch.projected_{what}")), false);
+        app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
     }
     picked
 }
@@ -1405,6 +1415,12 @@ pub fn finish(app: &mut SolveApp) {
     if crate::sketch_line_arc::finish(app) {
         return;
     }
+    if app.tool.take_if(|t| t.kind == Kind::Brush3d).is_some() {
+        if app.status_is_tool_hint {
+            app.status = None;
+        }
+        return;
+    }
     if let Some(mut t) = app.tool.take_if(|t| t.kind == Kind::Ext) {
         if crate::sketch_tools::finish(app, &mut t) {
             app.tool = Some(t);
@@ -1444,7 +1460,9 @@ pub(crate) fn paint_preview_curve(
     crate::scenario::publish_count("tool_preview_curves", sketch.curves.len() as f64);
 }
 
-pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+/// `phase` is where a dashed path's pattern stands at its first point (see
+/// [`crate::viewport::sketch_segments`]).
+pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     if mode == 0 {
         let screen: Vec<_> = points.iter().filter_map(|point| proj.to_screen(*point)).collect();
         if screen.len() >= 2 {
@@ -1453,7 +1471,7 @@ pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, pai
         return;
     }
     let unit = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
-    for (a, b) in crate::viewport::sketch_segments(points, mode, unit) {
+    for (a, b) in crate::viewport::sketch_segments(points, mode, unit, phase) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             painter.line_segment([a, b], stroke);
         }
@@ -1487,7 +1505,7 @@ pub(crate) fn paint_curve_placed(
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
         let mode = sketch.curves.get(index).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-        paint_sketch_path(&part, mode, painter, proj, stroke);
+        paint_sketch_path(&part, mode, crate::sketch_display::dash_phase(sketch, index, plane, &part), painter, proj, stroke);
     }
 }
 
@@ -1643,7 +1661,11 @@ pub(crate) fn preview_curve(
                 CurveKind::Spline {
                     pts: indices,
                     control: t.cmd != "sketch.spline.fit_point",
-                    degree: if t.cmd == "sketch.spline.control_point_5" { 5 } else { 3 },
+                    degree: match t.cmd {
+                        "sketch.spline.control_point_5" => 5,
+                        "sketch.spline.control_point" => t.spline_degree,
+                        _ => 3,
+                    },
                     periodic,
                     nurbs: None,
                     handles: Vec::new(),
@@ -1658,7 +1680,7 @@ pub(crate) fn preview_curve(
 }
 
 pub(crate) fn preview_circumcentre(a: Vec2, b: Vec2, c: Vec2) -> Option<Vec2> {
-    solidcraft_kernel::services::sketch_arc::circumcentre(a.into(), b.into(), c.into()).map(Vec2::from)
+    solidcraft_kernel::planar::circumcentre(a.into(), b.into(), c.into()).map(Vec2::from)
 }
 
 /// The polygon's actual straight edges, in the same orientation as the eventual command.
@@ -1756,6 +1778,10 @@ fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &solidcore_record::Pl
 }
 
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
+    if t.kind == Kind::Brush3d {
+        t.brush.paint(painter);
+        return;
+    }
     if crate::sketch3d::preview(app, t, painter, proj) {
         return;
     }
@@ -1808,7 +1834,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                     };
                     if let Some(dir) = dir {
                         let span = app.cam.half_height() * 2.0;
-                        paint_sketch_path(&[-dir * span, dir * span], 0, painter, proj, curve_stroke);
+                        paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
                     }
                 } else if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array)
                     && let (Some(x), Some(y), Some(z)) =
@@ -1847,7 +1873,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let h = crate::sketch_dims::shown(app, t, hover);
     if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
-        paint_sketch_path(&outline, crate::sketch_palette::mode(app), painter, proj, stroke);
+        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);
         if t.cmd == "sketch.polygon.edge" {
             return;
@@ -1866,7 +1892,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     let pts: Vec<Vec2> = t.pts.iter().map(|p| p.0).collect();
     let line = |a: Vec2, b: Vec2| {
-        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), painter, proj, stroke);
+        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
     };
     match (t.cmd, pts.as_slice()) {
         ("sketch.line", [.., last]) => {
@@ -1882,7 +1908,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         ("sketch.rectangle.rounded", [a]) => {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), painter, proj, stroke);
+            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
         }
         ("sketch.rectangle.edge_center", [a]) => {
             let e = edge_end(*a, &(h, t.hover.as_ref().and_then(|x| x.1.clone())));

@@ -44,7 +44,7 @@ use solidcore_record::{Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, PointClass};
 
-use super::super::{ModelState, mirror_matrix, pattern_transforms, point, val};
+use super::super::{ModelState, mirror_matrix, own_copies, point, val};
 use super::{
     Axes, CutEnd, Layout, Reach, copes, frame_ends, frame_member_id, gap_value, layout, member_line_ids, member_lines_of, member_tool, members_at,
     overlap_overrides, overlap_parent, overrides, pieced, placer, plans, section_axes, section_reach, turned_at,
@@ -127,8 +127,8 @@ pub fn earlier_tools(
                 continue;
             }
             FeatureKind::Move { bodies, .. } => (bodies.as_slice(), &[], move_matrix(vals, &g.kind).into_iter().collect()),
-            FeatureKind::Pattern { features, pattern, bodies, .. } => {
-                (bodies.as_slice(), features.as_slice(), pattern_transforms(doc, vals, st, g.component, pattern).unwrap_or_default())
+            FeatureKind::Pattern { features, bodies, .. } => {
+                (bodies.as_slice(), features.as_slice(), own_copies(doc, vals, st, g).unwrap_or_default())
             }
             FeatureKind::Mirror { features, plane, bodies, combine: false, .. } => {
                 let mirror = doc.resolve_plane_in(vals, plane, 0, g.component, Some(st)).map(|pl| mirror_matrix(&pl));

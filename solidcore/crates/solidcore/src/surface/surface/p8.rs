@@ -21,6 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
+//! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
+//! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
 //!
 //! Deviations: out-parameters become return values. The caller's object handles
 //! (`O`, the objects named in solutions) replace the `this` and `&crCurve` pointers
@@ -97,6 +99,7 @@ use crate::error::surface::{SolverPart, SurfaceFailure};
 use crate::error::{
     ignore_status, ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -115,6 +118,7 @@ use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{
     max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_RAD, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
 };
@@ -627,6 +631,78 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
     at_corners + lip * e_a.min(e_b) + sin_theta * e
 }
 
+/// Not upstream: whether two cones (a cylinder is a cone of semi-angle 0), each as its axis
+/// placement, its radius at the placement's origin and its slope (the tangent of its
+/// semi-angle, the radius's change per unit of height along the Z axis), are one surface inside
+/// `region` by their definitions alone ([`Surface::same_analytic_surface`]). `None` when their
+/// axes are not one line within `tol` at the box's diagonal
+/// ([`Axis2Placement::are_coaxial`]); otherwise whether their radii differ by at most `tol` at
+/// both ends of the box along the first's axis (a radius is linear in the height), in either
+/// sense: both nappes are one surface, so the radius and slope may both flip sign.
+#[must_use]
+pub fn coaxial_cones_agree(
+    a: (&Axis2Placement, f64, f64),
+    b: (&Axis2Placement, f64, f64),
+    tol: f64,
+    region: &Extent3d,
+) -> Option<bool> {
+    let ((pa, r0, s0), (pb, rb, sb)) = (a, b);
+    if !pa.are_coaxial(pb, tol, region.size().length()) {
+        return None;
+    }
+    // The second cone on the first's axis: its radius at the first's origin and its slope
+    // per unit of the first's height.
+    let sense = pa.z_axis().dot(pb.z_axis()).signum();
+    let height = (pa.origin() - pb.origin()).dot(pb.z_axis());
+    let (radius, slope) = (rb + sb * height, sense * sb);
+    // The box's extent along the first's axis; the radii gap is linear in it.
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for corner in 0..8 {
+        let at = |i: usize| {
+            if (corner >> i) & 1 == 1 {
+                region.max_at(i)
+            } else {
+                region.min_at(i)
+            }
+        };
+        let p = Point3::new(at(0), at(1), at(2));
+        let h = (p - pa.origin()).dot(pa.z_axis());
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    let close = |r: f64, s: f64| {
+        [lo, hi]
+            .iter()
+            .all(|h| ((r0 + s0 * h) - (r + s * h)).abs() <= tol)
+    };
+    Some(close(radius, slope) || close(-radius, -slope))
+}
+
+/// Not upstream: whether two tori with holes, each as its placement (centre and axis) and its
+/// major and minor radii, are one surface by their definitions
+/// ([`Surface::same_analytic_surface`]): coaxial within `tol` at `reach`
+/// ([`Axis2Placement::are_coaxial`]), centres and both radii within `tol`.
+#[must_use]
+pub fn tori_agree(
+    a: (&Axis2Placement, f64, f64),
+    b: (&Axis2Placement, f64, f64),
+    tol: f64,
+    reach: f64,
+) -> bool {
+    let ((pa, major_a, minor_a), (pb, major_b, minor_b)) = (a, b);
+    pa.are_coaxial(pb, tol, reach)
+        && (pa.origin() - pb.origin()).length() <= tol
+        && (major_a - major_b).abs() <= tol
+        && (minor_a - minor_b).abs() <= tol
+}
+
+/// Not upstream: whether two spheres, as (centre, radius), are one surface by their
+/// definitions ([`Surface::same_analytic_surface`]): centres and radii within `tol`.
+#[must_use]
+pub fn balls_agree(a: (Point3, f64), b: (Point3, f64), tol: f64) -> bool {
+    (a.0 - b.0).length() <= tol && (a.1 - b.1).abs() <= tol
+}
+
 /// Not upstream: the most boxes [`revolved_within`] reads before it gives up.
 const REVOLVED_MAX_BOXES: usize = 256;
 
@@ -828,72 +904,38 @@ impl Surface {
             }
             _ => None,
         };
-        let same_ball = |a: (Point3, f64), b: (Point3, f64)| {
-            (a.0 - b.0).length() <= tol && (a.1 - b.1).abs() <= tol
-        };
         match (self.kind(), other.kind()) {
             (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
-                let (pa, pb) = (&a.rev.position, &b.rev.position);
-                if !pa.are_coaxial(pb, tol, reach) {
-                    return Some(revolved_within(
-                        Revolved::cone(a),
-                        Revolved::cone(b),
-                        tol,
-                        region,
-                    ));
-                }
-                // The second cone on the first's axis: its radius at the first's origin
-                // and its slope per unit of the first's height.
-                let sense = pa.z_axis().dot(pb.z_axis()).signum();
-                let height = (pa.origin() - pb.origin()).dot(pb.z_axis());
-                let (radius, slope) = (b.radius(height), sense * b.tan_semi_angle());
-                let (r0, s0) = (a.base_radius(), a.tan_semi_angle());
-                // The box's extent along the first's axis; the radii gap is linear in it.
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for corner in 0..8 {
-                    let at = |i: usize| {
-                        if (corner >> i) & 1 == 1 {
-                            region.max_at(i)
-                        } else {
-                            region.min_at(i)
-                        }
-                    };
-                    let p = Point3::new(at(0), at(1), at(2));
-                    let h = (p - pa.origin()).dot(pa.z_axis());
-                    lo = lo.min(h);
-                    hi = hi.max(h);
-                }
-                let close = |r: f64, s: f64| {
-                    [lo, hi]
-                        .iter()
-                        .all(|h| ((r0 + s0 * h) - (r + s * h)).abs() <= tol)
-                };
+                let agree = coaxial_cones_agree(
+                    (&a.rev.position, a.base_radius(), a.tan_semi_angle()),
+                    (&b.rev.position, b.base_radius(), b.tan_semi_angle()),
+                    tol,
+                    region,
+                );
                 Some(
-                    close(radius, slope)
-                        || close(-radius, -slope)
+                    agree == Some(true)
                         || revolved_within(Revolved::cone(a), Revolved::cone(b), tol, region),
                 )
             }
             (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) => {
-                let (pa, pb) = (&a.base.position, &b.base.position);
                 if a.major_radius.abs() <= tol || b.major_radius.abs() <= tol {
                     return Some(
                         ball(self)
                             .zip(ball(other))
-                            .is_some_and(|(x, y)| same_ball(x, y)),
+                            .is_some_and(|(x, y)| balls_agree(x, y, tol)),
                     );
                 }
-                Some(
-                    pa.are_coaxial(pb, tol, reach)
-                        && (pa.origin() - pb.origin()).length() <= tol
-                        && (a.major_radius - b.major_radius).abs() <= tol
-                        && (a.minor_radius - b.minor_radius).abs() <= tol,
-                )
+                Some(tori_agree(
+                    (&a.base.position, a.major_radius, a.minor_radius),
+                    (&b.base.position, b.major_radius, b.minor_radius),
+                    tol,
+                    reach,
+                ))
             }
             // A sphere against a sphere or a hole-less torus; any other pair is left to the
             // caller.
             _ => ball(self).zip(ball(other)).map(|(x, y)| {
-                same_ball(x, y)
+                balls_agree(x, y, tol)
                     || revolved_within(Revolved::ball(x), Revolved::ball(y), tol, region)
             }),
         }
@@ -1682,6 +1724,7 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
@@ -1717,13 +1760,15 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
     /// [`Surface::global_line_intersect_in`] (no `context`) or
     /// [`Surface::global_line_intersect_with_context`], the solve running in `modes`
     /// (`None`: the surface cache's own, [`SolveModes::of`]). The caller's cache keeps
-    /// its flags.
+    /// its flags. `operand_interval` carries the original segment ends through any
+    /// clipping of `line_interval` by the plane's dispatch.
     ///
     /// # Errors
     ///
@@ -1742,6 +1787,7 @@ impl Surface {
         line_interval: Option<&Extent1d>,
         fire_ray: bool,
         distance_tolerance: f64,
+        operand_interval: Option<Extent1d>,
     ) -> Result<SolutionArray<O>> {
         let source = match cache {
             Some(cache) => LineCacheSource::Caller(cache),
@@ -1770,6 +1816,7 @@ impl Surface {
                         Some(sub_interval),
                         fire_ray,
                         distance_tolerance,
+                        operand_interval,
                     )
                 },
             ),
@@ -1795,6 +1842,7 @@ impl Surface {
                         Some(sub_interval),
                         fire_ray,
                         distance_tolerance,
+                        operand_interval,
                     )
                 },
             ),
@@ -1810,6 +1858,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                operand_interval,
             ),
         }
     }
@@ -1888,6 +1937,7 @@ impl Surface {
             line_interval,
             fire_ray,
             distance_tolerance,
+            None,
         )
     }
 
@@ -2000,6 +2050,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                None,
             ),
         }
     }
@@ -2052,6 +2103,7 @@ impl Surface {
                 line_interval,
                 fire_ray,
                 distance_tolerance,
+                None,
             ),
         }
     }
@@ -2072,6 +2124,7 @@ impl Surface {
         line_interval: Option<&Extent1d>,
         fire_ray: bool,
         distance_tolerance: f64,
+        operand_interval: Option<Extent1d>,
     ) -> Result<SolutionArray<O>> {
         // check input - LineVector must be NonZero
         // (`SER(SM_ERR_INVALID_INPUT)`: the exact status, which callers may ignore)
@@ -2236,7 +2289,9 @@ impl Surface {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => None,
         };
-        let mut gs = super::p10::CertifiedLsi::new(gs, net, line_passes);
+        let scaled_operand =
+            operand_interval.map(|i| Extent1d::from_min_max(i.min() * scale, i.max() * scale));
+        let mut gs = super::p10::CertifiedLsi::new(gs, net, line_passes, scaled_operand);
 
         // traverse curve and surface sub-division trees
         // for each sub-division leaf pair that has intersecting boundaries
@@ -2850,6 +2905,10 @@ impl Surface {
                     ));
                 };
                 let line_point = p0 - interval.min() * d1;
+                let operand_interval = context
+                    .as_deref()
+                    .zip(curve_handle)
+                    .and_then(|(context, curve)| context.line_operand_interval(curve));
 
                 // pass call to global surface/line intersect
                 let mut sols = self.global_line_intersect_under(
@@ -2864,6 +2923,7 @@ impl Surface {
                     Some(interval),
                     false,
                     distance_tolerance,
+                    operand_interval,
                 )?;
 
                 // for every solution set the object values
@@ -3393,6 +3453,7 @@ fn remove_repeated_solutions<O: SolutionObject>(
                     }
                     (a, b) => a.merged(b),
                 };
+                kept.limit_root = si.limit_root || sj.limit_root;
                 kept.shared_contact = None;
                 // (a unique box is a crossing's, by the root it carries: a solution merged
                 // into anything else carries none)
@@ -3438,10 +3499,13 @@ fn join_across_coincidence<O: SolutionObject>(
     // Set last solution to range
     last_sol.solution_type = SolutionType::RangeOfValues;
     last_sol.contact = last_original_contact.absorbed(curr_sol.contact);
-    let last_original_unique = last_sol.unique;
+    // (a range carries no unique box, nor does a point merged with another: it is no
+    // crossing any more)
     last_sol.unique = None;
     // (no point merged or absorbed is shown the seam point it was identified as)
     last_sol.shared_contact = None;
+    // (a limit root joined in, by a range or a point, leaves its mark on what holds it)
+    last_sol.limit_root |= curr_sol.limit_root;
 
     // if CurrSol is a range
     if curr_sol.solution_type == SolutionType::RangeOfValues {
@@ -3469,8 +3533,8 @@ fn join_across_coincidence<O: SolutionObject>(
         if (last_sol.start.param(0)? - curr_sol.start.param(0)?).abs() < tol {
             // restore last interval
             last_sol.solution_type = last_original_type;
-            // (not upstream) a range takes the point in; a point stands for both
-            last_sol.unique = last_original_unique;
+            // (not upstream) a range takes the point in; a point stands for both (neither a
+            // crossing, so neither keeps a unique box)
             last_sol.contact = if last_original_type == SolutionType::RangeOfValues {
                 last_original_contact.absorbed(curr_sol.contact)
             } else {
@@ -3606,6 +3670,9 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
             if are_same(uv_domain.max().x, uv_domain.min().x)
                 || are_same(uv_domain.max().y, uv_domain.min().y)
             {
+                // not upstream (#23057): a sliver of the patch is skipped unsolved,
+                // not excluded by its enclosure
+                self.leaves_solved += 1;
                 return Ok(false);
             }
         }
@@ -3657,6 +3724,10 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
                 solve_for_surface = false;
             }
         }
+
+        // not upstream (#23057): no enclosure excluded this leaf, and its solve may find
+        // nothing, so an empty answer no longer proves that there is no point
+        self.leaves_solved += 1;
 
         // solve
         let solutions = sp_local_solve::<O>(
@@ -4310,7 +4381,7 @@ fn extrapolation(knots: &[f64], p: usize, t: f64) -> Option<f64> {
     }
     let ratio = (1.0 + 2.0 * d / span) * (1.0 + gamma(4));
     let exponent = i32::try_from(p).ok()?;
-    let grow = ratio.powi(exponent) * (1.0 + gamma(p.saturating_add(1)));
+    let grow = det::powi(ratio, exponent) * (1.0 + gamma(p.saturating_add(1)));
     grow.is_finite().then_some(grow)
 }
 
@@ -4786,6 +4857,153 @@ mod tests {
     use super::*;
     use crate::geom::vector3d::Vec3;
 
+    /// The fillet's rational patch of #17356 (its base surface, in world coordinates): a line from
+    /// M along +x crosses it twice, at t 43.03 and 54.118; both roots must come back.
+    #[test]
+    fn line_crossing_a_rational_patch_twice_gets_both_roots() {
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let pw: Vec<Vec<CPoint>> = vec![
+            vec![
+                CPoint {
+                    x: -11.24302824013088,
+                    y: -48.32938874083239,
+                    z: 99.99999999999999,
+                    w: 1.0,
+                },
+                CPoint {
+                    x: -7.038022322008203,
+                    y: -33.09317890610005,
+                    z: 70.71067811865476,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                },
+                CPoint {
+                    x: -9.953266620068586,
+                    y: -46.800822431045916,
+                    z: 98.0,
+                    w: 1.0,
+                },
+            ],
+            vec![
+                CPoint {
+                    x: -0.4328218299403017,
+                    y: -51.18014615854607,
+                    z: 89.1542142332857,
+                    w: 0.8915421423328571,
+                },
+                CPoint {
+                    x: 0.017472338200014002,
+                    y: -34.81311766152826,
+                    z: 63.04154945571454,
+                    w: 0.6304154945571454,
+                },
+                CPoint {
+                    x: 0.024709617648828525,
+                    y: -49.233183145423595,
+                    z: 87.37112994862,
+                    w: 0.8915421423328571,
+                },
+            ],
+            vec![
+                CPoint {
+                    x: 13.188958041108734,
+                    y: -54.07084452370621,
+                    z: 99.99999999999996,
+                    w: 1.0,
+                },
+                CPoint {
+                    x: 8.990872307607335,
+                    y: -36.85992912873532,
+                    z: 70.71067811865474,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                },
+                CPoint {
+                    x: 12.715013554982978,
+                    y: -52.12781168196859,
+                    z: 97.99999999999997,
+                    w: 1.0,
+                },
+            ],
+            vec![
+                CPoint {
+                    x: 23.94984564415679,
+                    y: -45.23272697027765,
+                    z: 89.15421423328566,
+                    w: 0.8915421423328571,
+                },
+                CPoint {
+                    x: 16.014010778930786,
+                    y: -30.911242701811666,
+                    z: 63.0415494557145,
+                    w: 0.6304154945571454,
+                },
+                CPoint {
+                    x: 22.64723123155285,
+                    y: -43.71509865870842,
+                    z: 87.37112994861995,
+                    w: 0.8915421423328571,
+                },
+            ],
+            vec![
+                CPoint {
+                    x: 32.23332295116151,
+                    y: -37.72463905191165,
+                    z: 99.99999999999991,
+                    w: 1.0,
+                },
+                CPoint {
+                    x: 21.485153980709832,
+                    y: -26.135806984698732,
+                    z: 70.71067811865471,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                },
+                CPoint {
+                    x: 30.38459614919413,
+                    y: -36.96161270132641,
+                    z: 97.99999999999993,
+                    w: 1.0,
+                },
+            ],
+        ];
+        let u = [
+            0.26715715734254886,
+            0.26715715734254886,
+            0.26715715734254886,
+            0.5,
+            0.5,
+            0.7328428426574513,
+            0.7328428426574513,
+            0.7328428426574513,
+        ];
+        let v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_data(4, 2, 2, 2, 7, 5, &pw, &u, &v).unwrap());
+        let uv = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let m = Point3::new(-41.95180172423388, -52.769215120747496, 99.32524009643143);
+        let roots = s
+            .base_global_line_intersect::<NoObject>(
+                &k,
+                NoObject,
+                &uv,
+                m,
+                Vec3::new(1.0, 0.0, 0.0),
+                None,
+                false,
+                1e-7,
+            )
+            .unwrap();
+        let mut ts: Vec<f64> = roots
+            .as_slice()
+            .iter()
+            .map(|sol| sol.start.param(0).unwrap())
+            .collect();
+        ts.sort_by(f64::total_cmp);
+        assert_eq!(ts.len(), 2, "both roots: {ts:?}");
+        assert!(
+            (ts[0] - 43.0325171).abs() < 1e-6 && (ts[1] - 54.118237439).abs() < 1e-6,
+            "{ts:?}"
+        );
+    }
+
     fn bilinear() -> Surface {
         Surface::from(
             BSplineSurface::create_bilinear_surface(
@@ -4948,7 +5166,46 @@ mod tests {
             let kept = join_across_coincidence(last, &near, Some(&unit)).unwrap();
             assert_eq!(kept.solution_type, SolutionType::SingleValue);
             assert_eq!(kept.contact, want, "{a:?} {b:?}");
+            // the same with a unique box on either point: the point kept is no crossing, so
+            // it keeps no box
+            for (boxed_last, boxed_near) in [(true, false), (false, true), (true, true)] {
+                let mut last = last;
+                let mut near = near;
+                if boxed_last {
+                    last.unique = Some([[0.15, 0.25], [0.05, 0.15]]);
+                }
+                if boxed_near {
+                    near.unique = Some([[0.15, 0.25], [0.05, 0.15]]);
+                }
+                let kept = join_across_coincidence(last, &near, Some(&unit)).unwrap();
+                assert_eq!((kept.contact, kept.unique), (want, None), "{a:?} {b:?}");
+            }
         }
+        // a limit root mark on either input is kept by the range two points make (the second
+        // past the shortest range), by a range extended by a range, and by a point that
+        // absorbs another; none on either leaves none
+        let range_from = |mut s: Solution<NoObject>, end: f64| {
+            s.solution_type = SolutionType::RangeOfValues;
+            s.end.parameters[0] = end;
+            s
+        };
+        for (on_last, on_curr) in [(false, true), (true, false), (true, true), (false, false)] {
+            let mut last = line_point(0.0, [0.2, 0.1, 0.1], Contact::Crossing);
+            last.limit_root = on_last;
+            let mut far = line_point(0.0, [0.6, 0.5, 0.1], Contact::Crossing);
+            far.limit_root = on_curr;
+            let mut near = line_point(0.0, [0.2 + EFF_ZERO, 0.1, 0.1], Contact::Crossing);
+            near.limit_root = on_curr;
+            let want = on_last || on_curr;
+            for curr in [far, range_from(far, 0.9), near] {
+                let joined = join_across_coincidence(last, &curr, Some(&unit)).unwrap();
+                assert_eq!(joined.limit_root, want, "{on_last} {on_curr} {curr:?}");
+            }
+            let joined = join_across_coincidence(range_from(last, 0.3), &far, Some(&unit)).unwrap();
+            assert_eq!(joined.solution_type, SolutionType::RangeOfValues);
+            assert_eq!(joined.limit_root, want);
+        }
+
         // a shared contact id is lost by a range and by a point that absorbs another
         let id = core::num::NonZeroU32::new(1).map(crate::geom::solution_array::ContactId);
         let mut last = line_point(0.0, [0.2, 0.1, 0.1], Contact::Crossing);
@@ -5171,6 +5428,68 @@ mod tests {
         let c = a.base_coincidence_check(&k, &b, 1e-6, true).unwrap();
         assert!(!c.are_coincident);
         assert_eq!(c.max_distance, BIG_DOUBLE);
+    }
+
+    /// #19957: the end faces of a thickened twisted strip and of its copy turned a quarter
+    /// turn about z. Bilinear patches are exact saddles: the strip along x is z = -xy/100
+    /// (|x| <= 50, |y| <= 1), the turned one along y is z = xy/100 (|x| <= 1, |y| <= 50).
+    /// They meet along the axes only, where they cross, and part by 2|xy|/100, 0.02 at the
+    /// corners of their common square. Their boundaries do not meet within the tolerance
+    /// (at (1, -1) they are 0.02 apart), so the overlap check drops the middle of each onto
+    /// the other: the middle of the second is the origin, on the first, with the same
+    /// normal z. Both have zero normal curvature along x and along y, the first surface's
+    /// parameter directions; along the diagonal theirs are -1/100 and 1/100 (z = c x y has
+    /// curvature c there), so their shapes differ and they are not coincident.
+    fn quarter_turned_saddles() -> (Surface, Surface) {
+        let saddle = |c: [[f64; 3]; 4]| {
+            let [p00, p10, p01, p11] = c.map(|[x, y, z]| Vec3::new(x, y, z));
+            Surface::from(BSplineSurface::create_bilinear_surface(p00, p10, p01, p11).unwrap())
+        };
+        let along_x = saddle([
+            [-50.0, -1.0, -0.5],
+            [50.0, -1.0, 0.5],
+            [-50.0, 1.0, 0.5],
+            [50.0, 1.0, -0.5],
+        ]);
+        let along_y = saddle([
+            [-1.0, -50.0, 0.5],
+            [1.0, -50.0, -0.5],
+            [-1.0, 50.0, -0.5],
+            [1.0, 50.0, 0.5],
+        ]);
+        (along_x, along_y)
+    }
+
+    #[test]
+    fn saddles_that_cross_at_a_point_are_not_coincident() {
+        let k = Kernel::default();
+        let (a, b) = quarter_turned_saddles();
+        for (s, o) in [(&a, &b), (&b, &a)] {
+            let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
+            assert!(!c.are_coincident);
+        }
+    }
+
+    /// The control of the case above: the same saddle with its parameters swapped (the
+    /// corners given in the other order) is one surface with the first, and the overlap
+    /// check, which compares the shapes in the first surface's directions, still finds it.
+    #[test]
+    fn a_saddle_is_coincident_with_itself_reparameterised() {
+        let k = Kernel::default();
+        let (a, _) = quarter_turned_saddles();
+        let swapped = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(-50.0, -1.0, -0.5),
+                Vec3::new(-50.0, 1.0, 0.5),
+                Vec3::new(50.0, -1.0, 0.5),
+                Vec3::new(50.0, 1.0, -0.5),
+            )
+            .unwrap(),
+        );
+        for (s, o) in [(&a, &swapped), (&swapped, &a)] {
+            let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
+            assert!(c.are_coincident);
+        }
     }
 
     #[test]

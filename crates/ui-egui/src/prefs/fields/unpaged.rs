@@ -48,6 +48,11 @@ macro_rules! unpaged_preferences {
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
+            /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
+            /// preferences saved before that, which all carry `themed` whether it was chosen or not:
+            /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
+            #[serde(default)]
+            navigator_texture_migrated: bool = true;
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.
@@ -74,8 +79,16 @@ macro_rules! unpaged_preferences {
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
+            /// `stl` or `step`). A slicer that is not in it starts from its own default, 3MF for most.
+            send_formats: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
             /// Send to Slicer: the last slicer used (an installed slicer's id or a program path).
             send_slicer: String = String::new();
+            /// A shape's shortcut (C, R, ...) starts the tool the menu lists it next to (#22247). A mode of
+            /// the shape tools, set in the Sketch Palette's Feature Options while one runs and kept; no
+            /// Preferences page shows or resets it. Off (the default): the key starts the family's tool
+            /// used last, as before (#4308).
+            shortcut_starts_listed_tool: bool = false;
             /// The 3-Point Arc's third point snaps to the arc tangent to the line or arc it starts or ends, or to the arc
             /// whose centre is on a sketch point, and the click adds the Tangent or Coincident constraint (#20719). A mode of the 3-Point Arc tool, set
             /// in the Sketch Palette while it runs and kept for the next time; no Preferences page shows or

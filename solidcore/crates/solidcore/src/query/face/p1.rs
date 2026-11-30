@@ -668,6 +668,20 @@ pub fn calculate_bounding_box_in(
     Ok(face_box)
 }
 
+/// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
+/// pair out): `Some` on success, `None` on any failure but a cancellation, which gives up the
+/// proof rather than the operation ([`proved_bounding_box`], `boolean::apart`).
+///
+/// # Errors
+/// A cancellation.
+pub(crate) fn probe<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Not upstream: a box that provably holds every point of the face within its zone
 /// tolerance, or `None` when none is known; for ruling out pairs of faces that cannot meet
 /// (the boolean's face pairs). [`calculate_bounding_box`]'s box of a curved face is its
@@ -700,13 +714,6 @@ pub fn proved_bounding_box(
     scratch: &mut Option<Brep>,
 ) -> Result<Option<Extent3d>> {
     // a box is only ever a saving: every failure but a cancellation gives none
-    fn probe<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.is_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        }
-    }
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
@@ -791,6 +798,69 @@ pub fn proved_bounding_box(
     // made on the copy by up to their own raise of that tolerance, are covered too
     bx.expand_absolute(zone_tol3d(k, 2.0 * tol));
     Ok(Some(bx))
+}
+
+/// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
+/// when none is proved; for bounds over the face read from its surface's parameters
+/// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
+/// curves ([`crate::topology::face::p1::certified_uv_trim_domain`]; those missing made on
+/// `scratch` as for [`proved_bounding_box`]), grown by a margin far below any face's size and
+/// cut to the surface's natural domain N, when D lies in N (to the margin) and every strip of N
+/// outside it classifies outside the face at its centre: every loop lies in D, so no loop
+/// crosses such a strip and its centre decides it. Neither the face's stored UV domain nor
+/// `CalculateUVDomainFromUVTrimCurves` is read: neither is certified. `None` for a face without
+/// a surface or a loop, a trim without a certified box, a trim that leaves N (a periodic trim
+/// past the seam), a strip that classifies any other way, or a step that fails. Nothing is
+/// written on `b`, but the surface's NURB is made where it is missing.
+///
+/// # Errors
+///
+/// Cancellation only.
+pub(crate) fn proved_uv_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<crate::geom::extent2d::Extent2d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    // the face's trims as they are, or those missing made on `scratch` (as above)
+    let complete = probe(crate::topology::trimming_tools::face_uv_curves_present(
+        b, f,
+    ))? == Some(true);
+    let trims_on: &Brep = if complete {
+        b
+    } else {
+        if scratch.is_none() {
+            *scratch = probe(b.clone_for_trial())?;
+        }
+        match scratch.as_mut() {
+            Some(copy) => {
+                make_missing_uv_trims(k, copy, f)?;
+                copy
+            }
+            None => return Ok(None),
+        }
+    };
+    let (Some(Some(trims)), Some(natural)) = (
+        probe(crate::topology::face::p1::certified_uv_trim_domain(
+            k, trims_on, f,
+        ))?,
+        probe(surface.natural_uv_domain_with_nurb(k))?,
+    ) else {
+        return Ok(None);
+    };
+    let margin = 1e-9 * natural.max_dimension().max(1.0);
+    if !trims.is_contained_by(&natural, margin) {
+        return Ok(None);
+    }
+    let mut grown = trims;
+    grown.expand_absolute(margin);
+    let Ok(inner) = grown.intersect(&natural) else {
+        return Ok(None);
+    };
+    Ok(trim_strips_outside(k, trims_on, f, &natural, &inner)?.then_some(inner))
 }
 
 /// The UV trim curve of every edge use of face `f` of `b` that has none (nor its mate), made
@@ -1550,6 +1620,7 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -1662,7 +1733,7 @@ mod tests {
         Plane::new(
             origin,
             chord,
-            side * theta.cos() + Vec3::Z * theta.sin(),
+            side * det::cos(theta) + Vec3::Z * det::sin(theta),
             Vec2::new(1.0, 1.0),
             &domain,
         )
@@ -1715,7 +1786,7 @@ mod tests {
         let c = bump(h);
         let ivl = Extent1d::from_min_max(0.0, 1.0);
         for (ratio, parts) in [(1.005, true), (0.99, false)] {
-            let theta = (ratio * band / h).asin();
+            let theta = det::asin(ratio * band / h);
             let plane = tilted_plane(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y, theta);
             let mid = c.evaluate_point(&k, 0.5).unwrap();
             let mid_gap = (mid - plane.position().origin())
@@ -1760,7 +1831,7 @@ mod tests {
         let side = Vec3::new(-w, -w, 0.0);
         let chord = Vec3::new(-w, w, 0.0);
         for (ratio, parts) in [(1.005, true), (0.99, false)] {
-            let theta = (ratio * band / across).asin();
+            let theta = det::asin(ratio * band / across);
             let plane = tilted_plane(Point3::new(r, 0.0, 0.0), chord, side, theta);
             let level = PlaneLevel::new(&flat(), &plane).unwrap();
             assert_eq!(
@@ -1773,10 +1844,10 @@ mod tests {
         let quarter = Extent1d::from_min_max(0.0, 0.25);
         let end = c.evaluate_point(&k, 0.25).unwrap();
         let end_across = (end - Point3::new(r, 0.0, 0.0)).dot(side).abs();
-        let theta = (1.005 * band / across).asin();
+        let theta = det::asin(1.005 * band / across);
         let plane = tilted_plane(Point3::new(r, 0.0, 0.0), chord, side, theta);
         let level = PlaneLevel::new(&flat(), &plane).unwrap();
-        assert!(end_across * theta.sin() < band);
+        assert!(end_across * det::sin(theta) < band);
         assert!(!edge_parts(&c, &quarter, &level, band).unwrap());
     }
 }
