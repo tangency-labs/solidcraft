@@ -233,8 +233,7 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
 
     // When target 3 is also locked (pair_dof == 0), suppressed dial 5 is no longer drivable.
     let all_locked = BTreeMap::from([(pair, 0), (other_pair, 0)]);
-    let got_locked: Vec<u64> =
-        crate::joint_symbols::drivable_joints(&joints[..5], &[link(5, 3)], &dof, &all_locked).into_iter().collect();
+    let got_locked: Vec<u64> = crate::joint_symbols::drivable_joints(&joints[..5], &[link(5, 3)], &dof, &all_locked).into_iter().collect();
     assert!(got_locked.is_empty(), "{got_locked:?}");
 }
 

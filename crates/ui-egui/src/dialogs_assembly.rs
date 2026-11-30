@@ -575,19 +575,13 @@ fn picked_drive_joint(app: &SolveApp) -> usize {
     let s = &app.session;
     let list = drivable(s);
     let picked: Vec<usize> = app.tree.picked_joints.iter().filter_map(|id| s.doc.assembly.joints.iter().position(|j| j.id == *id)).collect();
-    picked
-        .iter()
-        .copied()
-        .find(|i| list.contains(i))
-        .or_else(|| picked.first().copied())
-        .or_else(|| list.first().copied())
-        .unwrap_or_else(|| {
-            if s.doc.assembly.joints.len() <= 1 || s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
-                0
-            } else {
-                s.doc.assembly.joints.len()
-            }
-        })
+    picked.iter().copied().find(|i| list.contains(i)).or_else(|| picked.first().copied()).or_else(|| list.first().copied()).unwrap_or_else(|| {
+        if s.doc.assembly.joints.len() <= 1 || s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            0
+        } else {
+            s.doc.assembly.joints.len()
+        }
+    })
 }
 
 fn drive_empty_message(s: &Session) -> &'static str {
@@ -1961,11 +1955,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                 ui.vertical(|ui| {
                     crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
                     if !suppressed {
-                        let label = if *is_constraint {
-                            tr!("cmd.assembly_constraint_edit")
-                        } else {
-                            solidcraft_ui_text::tr_label("Edit Joint")
-                        };
+                        let label = if *is_constraint { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
                         let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
                         crate::scenario::publish_handle("drive:edit_joint", r.rect.center());
                         edit = r.clicked();

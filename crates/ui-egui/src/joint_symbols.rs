@@ -121,6 +121,13 @@ pub(crate) fn has_limit(j: &Joint) -> bool {
     limited_values(j) > 0
 }
 
+/// How free a pair `(a, b)` (ordered `a <= b`) is against each other, falling back to world
+/// `dof` when the pair is omitted from `pairs` (e.g. over solver caps or unplaced).
+fn pair_freedom(a: u64, b: u64, dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> usize {
+    let in_the_world = || [a, b].map(|o| dof.get(&o).copied().unwrap_or(6)).into_iter().max().unwrap_or(0);
+    pairs.get(&(a, b)).copied().unwrap_or_else(in_the_world)
+}
+
 /// The joints that draw bright: those that let their parts move against each other. A rigid or
 /// suppressed joint isn't one of them, and nor is a joint between parts the construction has
 /// locked together, however they move as one on the joints further along. That is how it shows
@@ -134,13 +141,6 @@ pub(crate) fn has_limit(j: &Joint) -> bool {
 /// as the pair has free: then the joints with the limits are what shapes the motion, and only they
 /// are bright. Parts are compared in pairs, since a limit says nothing about the joints to a third
 /// part.
-/// How free a pair `(a, b)` (ordered `a <= b`) is against each other, falling back to world
-/// `dof` when the pair is omitted from `pairs` (e.g. over solver caps or unplaced).
-fn pair_freedom(a: u64, b: u64, dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> usize {
-    let in_the_world = || [a, b].map(|o| dof.get(&o).copied().unwrap_or(6)).into_iter().max().unwrap_or(0);
-    pairs.get(&(a, b)).copied().unwrap_or_else(in_the_world)
-}
-
 pub(crate) fn bright_joints(joints: &[Joint], dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> BTreeSet<u64> {
     let mut stacks: BTreeMap<(u64, u64), Vec<&Joint>> = BTreeMap::new();
     for j in joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed) {
