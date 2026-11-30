@@ -1220,7 +1220,7 @@ fn polygon_on_side(s: &mut Session, out: &Value, sides: usize) -> (Value, String
 }
 
 /// Every corner of `polygon` is where `expected` has it, turned `angle` round the origin.
-fn turned_with(s: &Session, polygon: &str, expected: &[solidcore_record::Vec2], angle: f64) -> bool {
+fn turned_with(s: &Session, polygon: &str, expected: &[solidcraft_kernel::api::Vec2], angle: f64) -> bool {
     let now = polygon_corner_points(s, polygon);
     now.len() == expected.len() && now.iter().zip(expected).all(|(a, e)| a.dist(turned(*e, angle)) < 1e-6)
 }
@@ -1405,7 +1405,9 @@ fn polygon_edit_at_half_a_turn_saves_and_keeps_a_dimension_to_outside_geometry()
     let mut reopened =
         Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
     reopened.refresh();
-    let same = |x: &[solidcore_record::Vec2], y: &[solidcore_record::Vec2]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.dist(*q) < 1e-9);
+    let same = |x: &[solidcraft_kernel::api::Vec2], y: &[solidcraft_kernel::api::Vec2]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.dist(*q) < 1e-9)
+    };
     assert!(same(&polygon_corner_points(&reopened, &a), &mine), "{:?}", polygon_corner_points(&reopened, &a));
     assert!(same(&polygon_corner_points(&reopened, &b), &theirs), "{:?}", polygon_corner_points(&reopened, &b));
     let saved = reopened.doc.to_json();
@@ -1458,7 +1460,7 @@ fn polygon_edit_on_a_parameter_sized_polygon_keeps_undo_and_the_parameter() {
     let drawn = polygon_corner_points(&s, &b);
     // The edit sets the rotation; the polygon turns by the change from the one it was drawn with.
     let turn = 1.1 - sketch(&s).polygons.iter().find(|p| p.id == a).unwrap().rotation;
-    let mean = |c: &[solidcore_record::Vec2]| c.iter().fold(v(0.0, 0.0), |acc, &p| acc + p) * (1.0 / c.len() as f64);
+    let mean = |c: &[solidcraft_kernel::api::Vec2]| c.iter().fold(v(0.0, 0.0), |acc, &p| acc + p) * (1.0 / c.len() as f64);
     let before = s.doc.to_json();
     let reply = run(&mut s, "sketch.polygon.edit", json!({"polygon": a, "rotation": 1.1}));
     assert_eq!(reply["sketch"]["solved"], true, "{reply}");
@@ -1863,7 +1865,7 @@ fn arm_drags(links: Links) -> (usize, usize) {
         let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
         let to = o + v(tr * tt.cos(), tr * tt.sin());
-        let clear = |p: solidcore_record::Vec2| (lo..=hi).contains(&p.dist(o));
+        let clear = |p: solidcraft_kernel::api::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
         }
@@ -1950,7 +1952,7 @@ fn hanging_triangle_flips(n: usize) -> usize {
         let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
         let to = o + v(tr * tt.cos(), tr * tt.sin());
-        let clear = |p: solidcore_record::Vec2| (lo..=hi).contains(&p.dist(o));
+        let clear = |p: solidcraft_kernel::api::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
         }
@@ -2150,7 +2152,8 @@ fn a_dragged_fillet_stays_in_its_corner() {
         let arc_id = sk0.curves[arc].id.clone();
         let inside = |s: &Session| {
             let sk = sketch(s);
-            let side = |p: solidcore_record::Vec2, a: solidcore_record::Vec2, b: solidcore_record::Vec2| (b - a).cross(p - a).signum();
+            let side =
+                |p: solidcraft_kernel::api::Vec2, a: solidcraft_kernel::api::Vec2, b: solidcraft_kernel::api::Vec2| (b - a).cross(p - a).signum();
             let c = sk.center(arc).expect("centre");
             let (p0, k1, k2, p3) = (pt(s, "l1.start"), pt(s, "l1.end"), pt(s, "l2.start"), pt(s, "l2.end"));
             let r = sk.radius(arc).unwrap_or(0.0);
@@ -2926,7 +2929,7 @@ fn hung_elbow_side(s: &Session) -> f64 {
 }
 
 /// The hand of `hung_arm` swung by `angle` about the shoulder.
-fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> solidcore_record::Vec2 {
+fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> solidcraft_kernel::api::Vec2 {
     let (b, h) = (pt(s, "ab.end"), pt(s, "eh.end"));
     let r = h - b;
     let (c, si) = (angle.cos(), angle.sin());

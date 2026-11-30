@@ -15,8 +15,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec2;
 
 use crate::model::{CurveKind, Sketch};
 use crate::solver::{Analysis, Hold, SolveReport, held_points, solve_with};

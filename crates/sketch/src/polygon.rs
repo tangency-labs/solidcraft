@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec2;
 
 use crate::{Constraint, ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
