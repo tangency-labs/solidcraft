@@ -4230,7 +4230,10 @@ mod tests {
         );
         assert_eq!(ring.offset(1e-9, 1e-6).kind, QuadricKind::Circle);
         let foot = ring.foot(Point3::new(15.5, 0.0, 15.2678)).unwrap();
-        assert!(foot.distance(Point3::new(7.0, 0.0, 10.0)) < 1e-12, "{foot:?}");
+        assert!(
+            foot.distance(Point3::new(7.0, 0.0, 10.0)) < 1e-12,
+            "{foot:?}"
+        );
         assert!(ring.foot(Point3::new(0.0, 0.0, 30.0)).is_none());
     }
 
@@ -4242,8 +4245,16 @@ mod tests {
         let centre = Point3::new(15.5, 0.0, 10.0 + 27.75f64.sqrt());
         let e = classify_pair([step, ring], [10.0, 10.0], centre);
         assert_eq!(e.spine, BlendSpine::Circle);
-        assert!(e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12, "{:?}", e.dir);
-        assert!(Vec3::new(e.point.x, e.point.y, 0.0).length() < 1e-12, "{:?}", e.point);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
+        assert!(
+            Vec3::new(e.point.x, e.point.y, 0.0).length() < 1e-12,
+            "{:?}",
+            e.point
+        );
     }
 
     #[test]
@@ -4260,7 +4271,11 @@ mod tests {
         let centre = Point3::new(3.0, 6.75f64.sqrt(), 0.0);
         let e = classify_pair([wall, edge], [3.0, 3.0], centre);
         assert_eq!(e.spine, BlendSpine::Line);
-        assert!(e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12, "{:?}", e.dir);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
     }
 
     #[test]

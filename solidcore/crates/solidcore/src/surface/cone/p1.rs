@@ -2613,8 +2613,9 @@ mod tests {
     #[test]
     fn bounded_cylinder_shape_and_refusal() {
         let kern = k();
-        let c = Cone::create_canonical_bounded_cylinder(&kern, &std_placement(), 2.0, 0.0, 90.0, 5.0)
-            .unwrap();
+        let c =
+            Cone::create_canonical_bounded_cylinder(&kern, &std_placement(), 2.0, 0.0, 90.0, 5.0)
+                .unwrap();
         assert!(c.rev().base().gw_nurb().is_some());
         let d = c.rev().step_uv_domain();
         for i in 0..=4 {
@@ -2628,7 +2629,15 @@ mod tests {
                 assert!(p.z > -1e-9 && p.z < 5.0 + 1e-9);
             }
         }
-        assert!(Cone::create_canonical_bounded_cylinder(&kern, &std_placement(), 2.0, 0.0, 90.0, 0.0).is_err());
+        assert!(Cone::create_canonical_bounded_cylinder(
+            &kern,
+            &std_placement(),
+            2.0,
+            0.0,
+            90.0,
+            0.0
+        )
+        .is_err());
     }
 
     #[test]
