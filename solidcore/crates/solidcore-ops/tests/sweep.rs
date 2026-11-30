@@ -1215,10 +1215,12 @@ fn holes_touching_at_a_tangent_point_extrude_to_a_valid_solid() {
 
 /// #24569: the inside of a 58.3 x 67.3 frame less an L-shaped strip and a slot, with two r 5
 /// circles cut out that touch the frame's sides from inside, at x = 0 and x = 58.3. The outer
-/// loop runs up each side to the point a circle touches, round that circle clockwise, and on up
-/// the side; the strip ends 5e-12 short of the right side, as the sketch solver left it. Each
-/// profile (both circles, only the right one, only the left one) extruded 20 is one closed
-/// solid of 20 times the area it bounds (the circles cut out, not added).
+/// loop runs up each side to the point a circle touches, round that circle, and on up the side;
+/// the strip ends 5e-12 short of the right side, as the sketch solver left it. Each profile
+/// (both circles, only the right one, only the left one), with the circles given clockwise or
+/// counterclockwise and the list starting at the frame or at a circle (so the loop also arrives
+/// at the touch point along a circle), extruded 20 is one closed solid of 20 times the area the
+/// profile bounds with the circles cut out, not added. Every case is run before any fails.
 #[test]
 fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
     rig_fixes();
@@ -1229,7 +1231,9 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
         arc_about([29.15, 20.3], -1.0, 6.0, 0.0, PI),
         line([23.15, 20.3, 0.0], [23.15, 45.3, 0.0]),
     ];
-    for (left, right) in [(true, true), (false, true), (true, false)] {
+    // The profile, its circles turning `turn` (-1 clockwise, +1 counterclockwise) from the
+    // point they touch, and the index of its first circle.
+    let profile = |left: bool, right: bool, turn: f64| {
         let mut p = vec![
             line([0.0, 0.0, 0.0], [24.0, 0.0, 0.0]),
             line([24.0, 0.0, 0.0], [24.0, 8.0, 0.0]),
@@ -1239,7 +1243,7 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
         ];
         if right {
             p.push(line([58.29999999999493, 37.3, 0.0], [58.3, y, 0.0]));
-            p.push(arc_about([58.3 - r, y], -1.0, r, 0.0, TAU));
+            p.push(arc_about([58.3 - r, y], turn, r, 0.0, TAU));
             p.push(line([58.3, y, 0.0], [58.3, 67.3, 0.0]));
         } else {
             p.push(line([58.29999999999493, 37.3, 0.0], [58.3, 67.3, 0.0]));
@@ -1247,37 +1251,60 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
         p.push(line([58.3, 67.3, 0.0], [0.0, 67.3, 0.0]));
         if left {
             p.push(line([0.0, 67.3, 0.0], [0.0, y, 0.0]));
-            p.push(arc_about([r, y], -1.0, r, PI, 3.0 * PI));
+            p.push(arc_about([r, y], turn, r, PI, 3.0 * PI));
             p.push(line([0.0, y, 0.0], [0.0, 0.0, 0.0]));
         } else {
             p.push(line([0.0, 67.3, 0.0], [0.0, 0.0, 0.0]));
         }
         p.extend(slot.iter().cloned());
-        let b = extrude(&p, Z, 20.0, 0.0, DraftCorner::default(), true).unwrap();
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(
-            report.is_valid(),
-            "left {left}, right {right}: {}",
-            report.text
-        );
-        assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
-        // A wall per curve and two caps; round each cap an edge per curve, and up the walls an
-        // edge at each of the profile's points (the outer loop's 8, a point per circle, the
-        // slot's 4) and one more where each circle closes on itself; each point on both caps.
-        let circles = usize::from(left) + usize::from(right);
-        let (curves, points) = (p.len(), 12 + circles);
-        assert_eq!(
-            b.counts().unwrap(),
-            [curves + 2, 2 * curves + points + circles, 2 * points],
-            "left {left}, right {right}"
-        );
-        let want = 20.0 * area_bounded(&p);
-        let got = b.volume(1e-10).unwrap();
-        assert!(
-            rel(got, want) < 1e-9,
-            "left {left}, right {right}: volume {got}, want {want}"
-        );
+        let first = if right { 6 } else { 8 };
+        (p, first)
+    };
+    let mut failed = Vec::new();
+    for (left, right) in [(true, true), (false, true), (true, false)] {
+        // The area with the circles cut out: clockwise circles are holes in Green's theorem.
+        let want = 20.0 * area_bounded(&profile(left, right, -1.0).0);
+        for turn in [-1.0, 1.0] {
+            for from_circle in [false, true] {
+                let (mut p, first) = profile(left, right, turn);
+                if from_circle {
+                    p.rotate_left(first);
+                }
+                let case =
+                    format!("left {left}, right {right}, turn {turn}, from circle {from_circle}");
+                let b = match extrude(&p, Z, 20.0, 0.0, DraftCorner::default(), true) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed.push(format!("{case}: {e:?}"));
+                        continue;
+                    }
+                };
+                let report = b.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failed.push(format!("{case}: {}", report.text));
+                    continue;
+                }
+                // A wall per curve and two caps; round each cap an edge per curve, and up the
+                // walls an edge at each of the profile's points (the outer loop's 8, a point per
+                // circle, the slot's 4) and one more where each circle closes on itself; each
+                // point on both caps.
+                let circles = usize::from(left) + usize::from(right);
+                let (curves, points) = (p.len(), 12 + circles);
+                let counts = b.counts().unwrap();
+                let shells = b.to_record().unwrap().0.shells.len();
+                let want_counts = [curves + 2, 2 * curves + points + circles, 2 * points];
+                if counts != want_counts || shells != 1 {
+                    failed.push(format!("{case}: counts {counts:?}, shells {shells}"));
+                    continue;
+                }
+                let got = b.volume(1e-10).unwrap();
+                if rel(got, want) >= 1e-9 {
+                    failed.push(format!("{case}: volume {got}, want {want}"));
+                }
+            }
+        }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 #[test]
