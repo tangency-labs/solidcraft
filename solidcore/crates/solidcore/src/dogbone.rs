@@ -208,6 +208,30 @@ fn wedge_relief(
     Ok(Ok(Wedge { centre }))
 }
 
+/// The centre of the relief circle of the inside corner whose walls leave it in unit directions
+/// `a` and `b` (the void the wedge between them), walls `la` and `lb` long, along an edge in unit
+/// direction `axis`, as an offset from the corner point: what [`edge_relief`] places its cylinder
+/// on, for a caller that builds its own corners (only a T-bone reads the lengths and the axis, to
+/// choose its side; of two equally long walls `Longer` takes the one from which the void turns
+/// counter-clockwise about `axis` turned to point up, see [`Side::Longer`]).
+///
+/// At a square corner: [`Style::Normal`] gives `r (a + b) / √2`, a T-bone `r` along the wall it
+/// bites.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for options out of range, a direction or length that is not
+/// finite, or walls in line.
+pub fn corner_centre(
+    a: Vec3,
+    b: Vec3,
+    axis: Vec3,
+    la: f64,
+    lb: f64,
+    options: &Options,
+) -> Result<std::result::Result<Vec3, Skip>> {
+    Ok(wedge_relief(a, b, axis, la, lb, options)?.map(|w| w.centre))
+}
+
 /// `axis` turned so that its component of largest size (the first of equal ones) is positive.
 fn up(axis: Vec3) -> Vec3 {
     let c = [axis.x, axis.y, axis.z];

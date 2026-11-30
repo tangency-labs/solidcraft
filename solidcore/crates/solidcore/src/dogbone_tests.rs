@@ -383,6 +383,53 @@ fn wall_chords_of_square_corner_reliefs() {
     assert_eq!(wall_chord(Vec3::X * f64::NAN, Vec3::X, R), None);
 }
 
+#[test]
+fn corner_centres_of_a_square_slot_corner() {
+    // The slot corner of the Tab and Slot fixture: walls 10.2 mm along +x and 6.2 mm along +y.
+    let centre = |a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, style: Style| {
+        let o = Options {
+            max_angle: FRAC_PI_2,
+            ..opts(style)
+        };
+        corner_centre(a, b, axis, la, lb, &o).unwrap().unwrap()
+    };
+    let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+    let t = |side| Style::TBone { side };
+    let half = R * FRAC_1_SQRT_2;
+    assert!(close3(
+        centre(x, y, z, 10.2, 6.2, Style::Normal),
+        Vec3::new(half, half, 0.0)
+    ));
+    assert!(close3(centre(x, y, z, 10.2, 6.2, t(Side::Longer)), x * R));
+    assert!(close3(centre(x, y, z, 10.2, 6.2, t(Side::Shorter)), y * R));
+    // Given the other way round, the same walls bite the same.
+    assert!(close3(centre(y, x, z, 6.2, 10.2, t(Side::Longer)), x * R));
+    // Equal walls: Longer takes the wall from which the void turns counter-clockwise about up,
+    // whatever the order of the walls or the way the axis points; Shorter the other.
+    for axis in [z, -z] {
+        assert!(close3(centre(x, y, axis, 6.2, 6.2, t(Side::Longer)), x * R));
+        assert!(close3(centre(y, x, axis, 6.2, 6.2, t(Side::Longer)), x * R));
+        assert!(close3(
+            centre(x, y, axis, 6.2, 6.2, t(Side::Shorter)),
+            y * R
+        ));
+    }
+    // The next corner of a counter-clockwise square (walls +y and −x) bites a quarter turn on.
+    assert!(close3(centre(y, -x, z, 6.2, 6.2, t(Side::Longer)), y * R));
+    // Skips and refusals pass through.
+    let o = Options {
+        max_angle: FRAC_PI_2,
+        ..opts(Style::Normal)
+    };
+    let (a, b) = walls(FRAC_PI_2 + 0.01);
+    assert_eq!(
+        corner_centre(a, b, z, 1.0, 1.0, &o).unwrap(),
+        Err(Skip::TooOpen)
+    );
+    let bad = Options { radius: 0.0, ..o };
+    assert!(corner_centre(x, y, z, 1.0, 1.0, &bad).is_err());
+}
+
 /// A face along an edge for [`edge_corner`] and [`edge_relief`], with no sides.
 fn face(outward: Vec3, left: bool) -> Wall<'static> {
     Wall {
