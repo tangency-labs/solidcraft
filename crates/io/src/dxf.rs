@@ -2596,6 +2596,35 @@ mod tests {
         }
     }
 
+    /// A sketch takes MTEXT's text, not its formatting codes; TEXT keeps its backslashes.
+    #[test]
+    fn sketch_import_reads_formatted_mtext_as_its_text() {
+        let mtext = |value: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\n{value}\n0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{value}\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        let texts = |value: &str| -> Vec<String> {
+            read_dxf(&mtext(value)).unwrap().into_iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None }).collect()
+        };
+        assert_eq!(
+            texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
+            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
+        );
+        // A code the decoder does not take is left as it was read before.
+        assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
+        // The layered reader reads the same text.
+        let file = read_dxf_file(
+            &mtext("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d").replace("0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{\\fArial|b1;Hello} \\Sx^y;\\P50%%d\n", ""),
+        )
+        .unwrap();
+        assert!(
+            matches!(file.entities()[0].geometry(), DxfShape::Text { text, .. } | DxfShape::AlignedText { text, .. } if text == "Hello x/y\n50\u{b0}"),
+            "{:?}",
+            file.entities()[0].geometry()
+        );
+    }
+
     #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
