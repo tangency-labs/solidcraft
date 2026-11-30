@@ -7080,7 +7080,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             continue;
                         };
                         for s in 1..16_u32 {
-                            let p = curve_a.evaluate_point(k, kept_a.evaluate(f64::from(s) / 16.0))?;
+                            let p =
+                                curve_a.evaluate_point(k, kept_a.evaluate(f64::from(s) / 16.0))?;
                             let on = drop_onto_edge(k, curve_b, ivl_b, p)?;
                             if !on.success
                                 || on.parameter <= ivl_b.min()
