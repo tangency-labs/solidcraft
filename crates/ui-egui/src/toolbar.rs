@@ -733,9 +733,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .iter()
         .enumerate()
         .map(|(i, path)| {
-            let missing = !crate::home::available(app, path);
-            let shown = crate::display_user_path(path);
-            button(&format!("recent:{i}"), &format!("{shown}{}", if missing { " (missing)" } else { "" }), "open", None)
+            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
+            let (label, full) = recent_row_text(path, missing);
+            button(&format!("recent:{i}"), &label, "open", Some(&full))
         })
         .collect();
     recent.push(Item::sep());
@@ -852,6 +852,20 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(row("quit", tr!(app, "ui.quit"), "", "close", true));
     rows
+}
+
+/// An Open Recent row's label and hover text: the file name first, so a long folder can't cut it
+/// off, then its folder; the hover says the whole path.
+fn recent_row_text(path: &str, note: &str) -> (String, String) {
+    let full = crate::display_user_path(path);
+    let file = std::path::Path::new(full);
+    let label = match (file.file_name(), file.parent().filter(|folder| !folder.as_os_str().is_empty())) {
+        (Some(name), Some(folder)) => {
+            format!("{}{note} — {}", name.to_string_lossy(), crate::home::friendly_path(&folder.to_string_lossy()))
+        }
+        _ => format!("{full}{note}"),
+    };
+    (label, full.to_string())
 }
 
 /// The File menu row that starts command `id` the way the menu does (a picker for the file), for
@@ -3963,6 +3977,23 @@ mod header_report_tests {
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
         }
+    }
+
+    /// A long folder must not push a recent design's file name out of its row; the hover keeps
+    /// the whole path.
+    #[test]
+    fn open_recent_rows_lead_with_the_file_name_and_hover_the_whole_path() {
+        let mut h = crate::scenario::Harness::new();
+        let path = "/work/a very long folder name/and another one/Long filename of a design.sc";
+        h.app.home.recent = vec![path.into(), "/opfs/plate.sc".into()];
+        let rows = file_rows(&h.app);
+        let recent = &rows.iter().find(|row| row.id == "file.open_recent").unwrap().children;
+        assert!(recent[0].label.starts_with("Long filename of a design.sc"), "{}", recent[0].label);
+        // The folder reads as Home shows it, with the home folder as `~`, wherever that is.
+        let folder = crate::home::friendly_path("/work/a very long folder name/and another one");
+        assert!(recent[0].label.ends_with(&format!("— {folder}")), "{}", recent[0].label);
+        assert_eq!(recent[0].tip.as_deref(), Some(path));
+        assert!(recent[1].label.starts_with("plate.sc") && !recent[1].label.contains('—'), "{}", recent[1].label);
     }
 
     #[test]
