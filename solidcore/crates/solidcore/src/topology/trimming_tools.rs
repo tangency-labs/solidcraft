@@ -1542,8 +1542,8 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// `loops_turn_normal`; zero where the curves lie on one line; tangency-labs/smlib
 /// b0ee3f9), ends leaving tangent to each other in the order they bend, and an end leaving
 /// along the arriving curve right after it or a full turn on, as it bends off it (a circle
-/// the loop runs round from the point it touches a side at, run forwards), so the loop
-/// never crosses itself there. Returns the end to go on from.
+/// the loop runs round from the point it touches a side at, run the way that keeps it a
+/// hole), so the loop never crosses itself there. Returns the end to go on from.
 ///
 /// # Errors
 ///
@@ -1635,7 +1635,7 @@ fn next_round_the_vertex(
     };
     let back_bend = bending(back_ray, back_acc);
 
-    // each ray's angle round the vertex from the arriving one, (0, 2 pi], and for rays
+    // each ray's angle round the vertex from the arriving one, [0, 2 pi], and for rays
     // leaving along one line, its bending towards larger angles (curvature about the
     // normal)
     let two_pi = 2.0 * PI;
