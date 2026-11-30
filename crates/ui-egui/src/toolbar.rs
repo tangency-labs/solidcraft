@@ -3976,7 +3976,9 @@ mod header_report_tests {
         let rows = file_rows(&h.app);
         let recent = &rows.iter().find(|row| row.id == "file.open_recent").unwrap().children;
         assert!(recent[0].label.starts_with("Long filename of a design.sc"), "{}", recent[0].label);
-        assert!(recent[0].label.ends_with("— /work/a very long folder name/and another one"), "{}", recent[0].label);
+        // The folder reads as Home shows it, with the home folder as `~`, wherever that is.
+        let folder = crate::home::friendly_path("/work/a very long folder name/and another one");
+        assert!(recent[0].label.ends_with(&format!("— {folder}")), "{}", recent[0].label);
         assert_eq!(recent[0].tip.as_deref(), Some(path));
         assert!(recent[1].label.starts_with("plate.sc") && !recent[1].label.contains('—'), "{}", recent[1].label);
     }
