@@ -2,19 +2,30 @@
 //! edge over the fan between its two faces' normals, moved in by that radius.
 
 use crate::curve::curve::Curve;
-use crate::error::Result;
+use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::det::{atan2, cos};
+use crate::math::det::atan2;
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::Surface;
 use crate::surface::torus::{Torus, TorusOptions};
+
+const OP: &str = "blend::edge_support";
+
+/// The samples that check a curve is a line.
+pub(crate) const LINE_SAMPLES: u64 = 3;
+
+/// The samples that check a curve is a circle.
+const ARC_SAMPLES: u64 = 5;
+
+/// The distance within which a curve is taken as a line or a circle.
+pub(crate) const CURVE_TOL: f64 = 1.0e-8;
 
 /// A sharp convex edge as a rolling ball's support: its curve, held as the pipe of the ball's
 /// radius about it, over the fan between its two faces' normals, moved in by that radius.
@@ -45,22 +56,27 @@ enum Spine {
 
 impl Spine {
     /// The spine's point nearest to `q`.
-    fn nearest(&self, q: Point3) -> Point3 {
-        match self {
+    ///
+    /// # Errors
+    /// `q` on a circle's axis, which has no nearest point.
+    fn nearest(&self, q: Point3) -> Result<Point3> {
+        Ok(match self {
             Self::Circle { frame, radius } => {
                 let c = frame.origin();
                 let z = frame.z_axis();
                 let d = q - c;
                 let planar = d - z * d.dot(z);
                 let n = planar.length();
-                if n > 0.0 {
-                    c + planar * (radius / n)
-                } else {
-                    c + frame.x_axis() * *radius
+                if n <= 0.0 {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a point on the circle's axis has no nearest point on it",
+                    ));
                 }
+                c + planar * (radius / n)
             }
             Self::Line { point, dir } => *point + *dir * (q - *point).dot(*dir),
-        }
+        })
     }
 }
 
@@ -109,7 +125,7 @@ pub fn edge_support(
         return Ok(None);
     }
     let p = curve.evaluate_point(k, at)?;
-    if let Some((frame, major, _, _)) = curve.is_arc(k, 5, 1.0e-8)? {
+    if let Some((frame, major, _, _)) = curve.is_arc(k, ARC_SAMPLES, CURVE_TOL)? {
         let (r0, z0) = tube_components(&frame, p, normals[0])?;
         let (r1, z1) = tube_components(&frame, p, normals[1])?;
         // the signed angle from the first normal to the second in the tube's plane: it does not
@@ -120,7 +136,11 @@ pub fn edge_support(
         }
         let first = atan2(z0, r0).to_degrees();
         let start = if sweep > 0.0 { first } else { first + sweep };
-        let lo = if start <= -180.0 { start + 360.0 } else { start };
+        let lo = if start <= -180.0 {
+            start + 360.0
+        } else {
+            start
+        };
         let Some((lo, hi)) = clip_at_fold(major, radius, lo, lo + sweep.abs()) else {
             return Ok(None);
         };
@@ -137,13 +157,16 @@ pub fn edge_support(
         return finish(
             k,
             pipe,
-            &Spine::Circle { frame, radius: major },
+            &Spine::Circle {
+                frame,
+                radius: major,
+            },
             radius,
             FanParameter::V,
         )
         .map(Some);
     }
-    if curve.is_line(k, 3, 1.0e-8)?.is_some() {
+    if curve.is_line(k, LINE_SAMPLES, CURVE_TOL)?.is_some() {
         // the pipe runs along the edge from its start to its end, its axis the edge's direction
         let p0 = curve.evaluate_point(k, ivl.min())?;
         let p1 = curve.evaluate_point(k, ivl.max())?;
@@ -172,7 +195,14 @@ pub fn edge_support(
             height,
         )?;
         let pipe: Surface = cylinder.into();
-        return finish(k, pipe, &Spine::Line { point: p0, dir }, radius, FanParameter::U).map(Some);
+        return finish(
+            k,
+            pipe,
+            &Spine::Line { point: p0, dir },
+            radius,
+            FanParameter::U,
+        )
+        .map(Some);
     }
     Ok(None)
 }
@@ -192,7 +222,7 @@ fn finish(
     );
     let q = pipe.evaluate_point(k, mid)?;
     let n = pipe.evaluate_normal(k, mid, Side::Left, Side::Left)?;
-    let outward = q - spine.nearest(q);
+    let outward = q - spine.nearest(q)?;
     let sigma = if n.dot(outward) >= 0.0 { 1.0 } else { -1.0 };
     let moved = OffsetSurface::new(k, -sigma * radius, pipe, true, SS_UNKNOWN)?;
     Ok(EdgeSupport {
@@ -223,8 +253,14 @@ mod tests {
     ) {
         let surf = &e.surface;
         let d = surf.natural_uv_domain_with_nurb(k).unwrap();
-        let pipe = OffsetSurface::new(k, e.offset, surf.clone_for_evaluation().unwrap(), false, SS_UNKNOWN)
-            .unwrap();
+        let pipe = OffsetSurface::new(
+            k,
+            e.offset,
+            surf.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap();
         for i in 0..3 {
             for j in 0..3 {
                 let f = |lo: f64, hi: f64, s: usize| lo + (hi - lo) * (s as f64) / 2.0;
@@ -312,8 +348,15 @@ mod tests {
         )
         .unwrap()
         .into();
-        let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 90.0), [Vec3::Z, Vec3::X], 45.0, 1.0)
-            .unwrap();
+        let r = edge_support(
+            &k,
+            &curve,
+            Extent1d::from_min_max(0.0, 90.0),
+            [Vec3::Z, Vec3::X],
+            45.0,
+            1.0,
+        )
+        .unwrap();
         assert!(r.is_none());
     }
 
@@ -326,9 +369,16 @@ mod tests {
             .unwrap()
             .into();
         let normals = [Vec3::Z, Vec3::new(-1.0, 0.0, 0.0)];
-        let e = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 10.0)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            Extent1d::from_min_max(0.0, 360.0),
+            normals,
+            0.0,
+            10.0,
+        )
+        .unwrap()
+        .unwrap();
         let dist = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
             ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
@@ -349,8 +399,15 @@ mod tests {
             .unwrap()
             .into();
         let normals = [Vec3::new(-0.8, 0.0, 0.6), Vec3::new(-1.0, 0.0, 0.0)];
-        let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 10.0)
-            .unwrap();
+        let r = edge_support(
+            &k,
+            &curve,
+            Extent1d::from_min_max(0.0, 360.0),
+            normals,
+            0.0,
+            10.0,
+        )
+        .unwrap();
         assert!(r.is_none());
     }
 
@@ -364,9 +421,16 @@ mod tests {
             .into();
         let (c, s) = (10.0_f64.to_radians().cos(), 10.0_f64.to_radians().sin());
         let normals = [Vec3::new(-c, 0.0, s), Vec3::new(-c, 0.0, -s)];
-        let e = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 3.0)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            Extent1d::from_min_max(0.0, 360.0),
+            normals,
+            0.0,
+            3.0,
+        )
+        .unwrap()
+        .unwrap();
         let dist = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
             ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()

@@ -380,14 +380,20 @@ fn face_jet_at(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Resul
 }
 
 /// The jet of `surface` at `uv` for the ball `centre`: [`face_jet_at`], or for an edge support
-/// (an offset over a base singular across the fan, so no jet at its pole) the pipe's jet moved
-/// in onto the edge. The pipe's point at `uv` is the centre, so its normal points from the edge
-/// to the centre whatever the offset's sign.
-fn support_jet(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Result<Option<FaceJet>> {
+/// (`onto_edge`: an offset over a base singular across the fan, so no jet at its pole) the pipe's
+/// jet moved in onto the edge. The pipe's point at `uv` is the centre, so its normal points from
+/// the edge to the centre whatever the offset's sign.
+fn support_jet(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    centre: Vec3,
+    onto_edge: bool,
+) -> Result<Option<FaceJet>> {
     let crate::surface::surface::SurfaceKind::OffsetSurface(off) = surface.kind() else {
         return face_jet_at(k, surface, uv, centre);
     };
-    if !partial_vanishes(k, surface, uv)? {
+    if !onto_edge {
         return face_jet_at(k, surface, uv, centre);
     }
     let foot = surface.evaluate_point(k, uv)?;
@@ -422,25 +428,6 @@ fn support_jet(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Resul
         nn: svv.dot(n),
         edge: true,
     }))
-}
-
-/// The ratio at which the solver takes a base with one first partial vanishing as singular
-/// (`fillet_standard_solver/p2.rs`, the foot's test); the same test gates the edge jet.
-const SINGULAR_PARTIAL_RATIO: f64 = 10000.0;
-
-/// Whether one of the offset's own first partials at `uv` vanishes against the other: an edge
-/// support's base is singular across its fan, its `sv` rounding noise.
-fn partial_vanishes(k: &Kernel, surface: &Surface, uv: Point2) -> Result<bool> {
-    let flags = EvaluateFlags {
-        u_side: Side::Left,
-        v_side: Side::Left,
-        only_upper_half: true,
-        non_zero_tangents: false,
-    };
-    let d = surface.evaluate(k, uv, 1, 1, flags)?;
-    let su = d_at(&d, 1, 0).max_dimension();
-    let sv = d_at(&d, 0, 1).max_dimension();
-    Ok(su > SINGULAR_PARTIAL_RATIO * sv || sv > SINGULAR_PARTIAL_RATIO * su)
 }
 
 /// The curvature toward the centre of an edge jet along its curve: `sv` vanishes there, so
@@ -602,7 +589,14 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         } else {
             on.get(rail).copied().unwrap_or(Point3::UNDEF)
         };
-        let Some(jet) = support_jet(k, acting, uv, own)? else {
+        let onto_edge = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .is_some();
+        let Some(jet) = support_jet(k, acting, uv, own, onto_edge)? else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
@@ -843,17 +837,25 @@ pub(crate) fn ball_section_at(
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
     let mut guesses = [Point2::UNDEF; 2];
     let mut dropped = true;
-    for (((base, domain), g), seed) in bases
+    for (rail, (((base, domain), g), seed)) in bases
         .iter()
         .zip(&domains)
         .zip(guesses.iter_mut())
         .zip(seeds)
+        .enumerate()
     {
         if !dropped {
             break;
         }
+        let fan = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .map(|rolled| rolled.fan);
         if let Some(guess) =
-            crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, seed.point)?
+            crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, fan, seed.point)?
         {
             *g = guess;
             continue;
@@ -1463,10 +1465,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let base = e.surface.clone();
-        let pipe: Surface =
-            OffsetSurface::new(k, e.offset, base.clone_for_evaluation().unwrap(), false, SS_UNKNOWN)
-                .unwrap()
-                .into();
+        let pipe: Surface = OffsetSurface::new(
+            k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
         (base, pipe)
     }
 
@@ -1489,7 +1496,7 @@ mod tests {
             let v = domain.min().y + fraction * (domain.max().y - domain.min().y);
             let uv = Point2::new(u, v);
             let centre = pipe.evaluate_point(&k, uv).unwrap();
-            let jet = support_jet(&k, &base, uv, centre).unwrap().unwrap();
+            let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
             assert!(jet.edge);
             assert!(((jet.s.x * jet.s.x + jet.s.y * jet.s.y).sqrt() - 7.0).abs() < 1e-9);
             assert!((jet.s.z - 10.0).abs() < 1e-9);
@@ -1513,7 +1520,7 @@ mod tests {
             0.5 * (domain.min().y + domain.max().y),
         );
         let centre = pipe.evaluate_point(&k, uv).unwrap();
-        let jet = support_jet(&k, &base, uv, centre).unwrap().unwrap();
+        let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
         let a = tube_angle(&jet);
         assert!((a - 105.0_f64.to_radians()).abs() < 1e-9);
         let kk = edge_curvature_toward_ball(&jet);
