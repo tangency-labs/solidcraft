@@ -306,6 +306,8 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
+        // OK in its options panel inserts it.
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
@@ -315,12 +317,12 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     assert!(h.app.file_load.busy(), "Insert Design reads the design off the window thread");
     until(&mut h, &|app| app.file_load.features().is_some_and(|(done, total)| done >= 2 && total == 3));
     assert!(h.app.file_load.busy(), "Insert Design is still reading the plate");
-    assert!(h.widget(solidcraft_ui_text::tr("file_load.inserting")).is_some(), "the overlay says a file is going in");
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("file_load.inserting")).is_some(), "the overlay says a file is going in");
     assert!(h.widget("plate.solidcraft…").is_some(), "and names the design being read");
     assert_eq!(h.app.file_load.features(), Some((2, 3)), "and the plate's rebuild progress, held before its third feature");
     assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &design), "the design waits");
     // Cancel on the overlay keeps the design as it was.
-    let [x, y] = h.widget(solidcraft_ui_text::tr("ui.cancel")).expect("the overlay's Cancel");
+    let [x, y] = h.widget(solidcraft_ui_text::tr_by_id("ui.cancel")).expect("the overlay's Cancel");
     let at = pos2(x as f32, y as f32);
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
     for event in [Event::PointerMoved(at), button(true), button(false)] {
@@ -335,7 +337,7 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     // Run through, it brings the plate in as a linked component and says so.
     insert(&mut h);
     until(&mut h, &|app| app.file_load.idle());
-    assert!(h.widget(solidcraft_ui_text::tr("file_load.inserting")).is_none(), "the overlay goes once it is done");
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("file_load.inserting")).is_none(), "the overlay goes once it is done");
     assert_eq!(links(&mut h.app), 1, "the plate is a linked component");
     near(&mut h.app, 1000.0 + plate);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Inserted plate"));
@@ -380,7 +382,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     let design = h.app.session.doc.clone();
     let (started, release) = hold(&mut h);
     // Frame by frame: a scenario step would wait for the file operation it starts.
-    let [x, y] = h.widget(solidcraft_ui_text::tr("ui.point_cloud_reload")).expect("the card offers a reload");
+    let [x, y] = h.widget(solidcraft_ui_text::tr_by_id("ui.point_cloud_reload")).expect("the card offers a reload");
     let at = pos2(x as f32, y as f32);
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
     for event in [Event::PointerMoved(at), button(true), button(false)] {
@@ -2058,4 +2060,35 @@ fn removing_an_importer_forgets_every_entry_and_preferences_cancel_cannot_restor
     restored.load_prefs(&h.app.prefs());
     assert!(!restored.preferences.plugin_importer_options.contains_key("sample"));
     assert_eq!(restored.preferences.plugin_importer_options["other"]["convert"].values["size"], 4);
+}
+
+#[test]
+fn importer_folder_prompt_is_reserved_for_interactive_opens() {
+    use crate::file_load::{Kind, Request};
+    let interactive = Request::new("assembly.smp", Kind::Open);
+    assert!(crate::file_load::interactive_import_prompt(&interactive));
+    let mut programmatic = Request::new("assembly.smp", Kind::Open);
+    programmatic.reply = Some(std::sync::mpsc::channel().0);
+    assert!(!crate::file_load::interactive_import_prompt(&programmatic));
+}
+
+/// The statuses of Open Linked Design that name the linked file show the file name as it is in
+/// German: a file named like an engine sentence is not translated, while the reason is.
+#[test]
+fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    app.preferences.language = "de".into();
+    let file = format!("{sentence}sc");
+    let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
+    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
+    assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
 }

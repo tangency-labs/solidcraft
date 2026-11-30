@@ -251,7 +251,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
-        (doc.visibility.is_empty(), "hidden items"),
+        (doc.visibility.is_empty(), "hidden items and display opacity"),
     ] {
         if !empty {
             omitted.push(what.to_string());
@@ -813,6 +813,15 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 // `config.column` finds the feature by name, so the name has to pick out this one.
                 let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
+            }
+            Column::SuppressJoint(id) => {
+                let name = doc.joint(*id).map(|j| j.name.as_str()).filter(|n| {
+                    !n.is_empty() && n.parse::<u64>().is_err() && {
+                        let mut matches = doc.assembly.joints.iter().filter(|j| j.id.to_string() == *n || j.name == *n);
+                        matches.next().is_some_and(|j| j.id == *id) && matches.next().is_none()
+                    }
+                });
+                json!({"joint": name.ok_or("a joint suppression column whose joint a name does not pick out")?})
             }
             // `config.column` finds the body in the design as the replay has built it by then. A
             // body that is not there now (its feature is suppressed) is not there then either.

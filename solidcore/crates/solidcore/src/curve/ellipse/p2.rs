@@ -98,6 +98,14 @@
 //!   a tangent line's touch as two points on its flanks. It certifies the one touch they
 //!   stand for by the circle's contact rule read on the ellipse's support function
 //!   ([`line_coplanar_ellipse_touch`]), for `curve.curve_p8` to replace them with.
+//! - **A point's angle is its foot** (not upstream). `STEPInversion` and the open arc's own
+//!   end angles take the angle of the point's nearest point on the ellipse ([`foot_angle`]) in
+//!   place of upstream's affine angle `atan2(rx / ry * y, x)`, which is off the foot along the
+//!   curve by about `e (rx / ry) |sin t cos t|` for a point `e` off it: millimetres on the very
+//!   eccentric section of a plane a hair off a cylinder's axis. A circle keeps upstream's angle
+//!   bit for bit. For an off-curve point this redefines the inversion as the nearest point,
+//!   which the classification's distance test reads (upstream's own test of the inversion,
+//!   `my_test_analytic_curve`, inverts only points of the curve).
 //! - **Co-port.** The geometric constructor belongs to unit `curve.ellipse_p1`; it is
 //!   ported here because every method of this unit needs an ellipse with its NURB
 //!   (made by `MakeNurb`, `p1`).
@@ -156,6 +164,33 @@ use crate::math::{
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::math::NOW;
+
+/// Only a private query Kernel has an owner; source-frame observers do not.
+pub(super) fn charge_query(k: &Kernel, amount: Option<u64>, operation: &'static str) -> Result<()> {
+    crate::nurbs::crv_basic::charge_conic_work(k.context.proof_work(), amount, operation)
+}
+
+fn charge_compact_source(
+    k: &Kernel,
+    source: Option<&crate::nurbs::crv_basic::Curve>,
+    operation: &'static str,
+) -> Result<()> {
+    if let Some(work) = k.context.proof_work() {
+        // EXACT native-copy half: compact32N+8K, wrapper120 and N+K events.
+        let cost = match source {
+            Some(source) => u64::try_from(source.cpts().len())
+                .ok()
+                .and_then(|n| n.checked_mul(33))
+                .and_then(|n| {
+                    n.checked_add(u64::try_from(source.knots().len()).ok()?.checked_mul(9)?)
+                })
+                .and_then(|n| n.checked_add(120)),
+            None => Some(0),
+        };
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, operation)?;
+    }
+    Ok(())
+}
 
 const OP_SET_UP: &str = "curve::ellipse::p2::Ellipse::set_up_polar_conversion";
 
@@ -692,13 +727,10 @@ impl PolarConversion {
         zone_tol: f64,
     ) -> Result<Option<f64>> {
         let mut written = None;
-        match self.convert_to_nurbs_parameter_into(
-            k,
-            curve,
-            polar_param_deg,
-            zone_tol,
-            &mut written,
-        ) {
+        let result =
+            self.convert_to_nurbs_parameter_into(k, curve, polar_param_deg, zone_tol, &mut written);
+        charge_query(k, Some(0), OP_TO_NURBS)?;
+        match result {
             Ok((t, _)) => Ok(Some(t)),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(written),
@@ -715,6 +747,7 @@ impl PolarConversion {
         _zone_tol: f64,
         written: &mut Option<f64>,
     ) -> Result<(f64, bool)> {
+        charge_query(k, Some(64), OP_TO_NURBS)?;
         if !self.has_curve {
             return Err(SolidError::InvalidInput {
                 operation: OP_TO_NURBS,
@@ -772,6 +805,7 @@ impl PolarConversion {
             } else {
                 // for every arc interval
                 for ii in 1..self.angles.len() {
+                    charge_query(k, Some(1), OP_TO_NURBS)?;
                     let angle = table(&self.angles, ii, OP_TO_NURBS)?;
 
                     // check interval other bound
@@ -785,6 +819,7 @@ impl PolarConversion {
                     if (!inside_out && polar_deg <= angle) || (inside_out && polar_deg >= angle) {
                         // Try cheap exact conversion when possible (the span's control
                         // points are 2 ii - 2 to 2 ii, the knots inside being double)
+                        charge_query(k, Some(32), OP_TO_NURBS)?;
                         nurbs_guess = Self::angle_param_to_nurb_param(
                             table(&self.natural_knots, ii - 1, OP_TO_NURBS)?,
                             table(&self.natural_knots, ii, OP_TO_NURBS)?,
@@ -802,7 +837,9 @@ impl PolarConversion {
 
         // for tolerance purposes - always refine the current guess with a NewtonRaphson
         // solution: get Target 3DPoint and see if current guess is good enough
+        charge_query(k, Some(48 + 16), OP_TO_NURBS)?;
         let step_pnt = curve.step_point(polar_deg);
+        curve.base.charge_query_point(k, OP_TO_NURBS)?;
         let nurb_pnt = curve.base.evaluate_point(nurbs_guess)?;
         let dist = (nurb_pnt - step_pnt).length();
 
@@ -842,6 +879,7 @@ impl PolarConversion {
             }
             param
         };
+        charge_query(k, Some(0), OP_TO_NURBS)?;
         *written = Some(nurbs_param);
         Ok((nurbs_param, true))
     }
@@ -1030,6 +1068,7 @@ impl Ellipse {
         if let Some(nurb) = opts.nurb {
             // copy and save the gw_CURVE
             let stat = e.set_from_gw_nurb(k, nurb.gw_nurb());
+            charge_query(k, Some(0), OP_SET_UP)?;
 
             // If problems there, call MakeNurb().
             if stat.is_ok() && e.polar.is_polar_conversion_possible() {
@@ -1039,9 +1078,11 @@ impl Ellipse {
 
         if call_make_nurb {
             ignore_status(e.make_nurb(k))?;
+            charge_query(k, Some(0), OP_SET_UP)?;
         }
 
         // set form factor
+        charge_query(k, Some(0), OP_SET_UP)?;
         e.base.form = BSplineCurveForm::EllipticArc;
         Ok(e)
     }
@@ -1053,13 +1094,16 @@ impl Ellipse {
         k: &Kernel,
         gw_nurb: Option<&crate::nurbs::crv_basic::Curve>,
     ) -> Result<()> {
+        charge_compact_source(k, gw_nurb, OP_SET_UP)?;
         self.base.set_from_gw_nurb(gw_nurb)?;
         self.notify_post_edit(k)
     }
 
     /// `Notify(SM_NO_POST_EDIT, ..)`: recompute the polar converter (status ignored).
     pub(crate) fn notify_post_edit(&mut self, k: &Kernel) -> Result<()> {
-        ignore_status(self.set_up_polar_conversion(k))
+        let result = ignore_status(self.set_up_polar_conversion(k));
+        charge_query(k, Some(0), OP_SET_UP)?;
+        result
     }
 
     // ---- access -----------------------------------------------------------------------
@@ -1401,9 +1445,11 @@ impl Ellipse {
     }
 
     /// The ellipse angle in degrees of `point` (in the ellipse plane) and, when
-    /// `classify`, its location (`STEPInversion`). The angle is
-    /// `atan2(rx / ry * y, x)` of the point's local coordinates, in `[0, 360)`, mapped
-    /// periodically into the domain; on a closed ellipse a point within the
+    /// `classify`, its location (`STEPInversion`). The angle is that of the point's foot on
+    /// the ellipse ([`foot_angle`], from upstream's `atan2(rx / ry * y, x)` of the point's
+    /// local coordinates; not upstream, which returns that affine angle itself, off the foot
+    /// along the curve by about `e (rx / ry) |sin t cos t|` for a point `e` off it), in
+    /// `[0, 360)`, mapped periodically into the domain; on a closed ellipse a point within the
     /// approximation tolerance (`zone_tol / 100`; `zone_tol == 0` uses the context
     /// zone tolerance) of the end point at the domain end returns the domain start.
     /// The location is exterior outside the arc or farther than the scaled zero from
@@ -1428,7 +1474,13 @@ impl Ellipse {
         // get dAngleParam in radians [-Pi, +Pi]
         let mut angle_param = 0.0;
         if self.radius_y != 0.0 {
-            angle_param = det::atan2(self.radius_x / self.radius_y * dy, dx);
+            angle_param = foot_angle(
+                dx,
+                dy,
+                self.radius_x,
+                self.radius_y,
+                det::atan2(self.radius_x / self.radius_y * dy, dx),
+            );
         }
 
         // convert to degrees, in [ 0, 360 ) strictly positive result [B630]
@@ -1569,6 +1621,7 @@ impl Ellipse {
     ) -> Result<Vec<Solution<O>>> {
         // init outputs
         let mut solutions = Vec::new();
+        let mut solution_capacity = 0;
 
         // no work - no polar conversion
         if !self.polar.is_polar_conversion_possible() {
@@ -1602,6 +1655,7 @@ impl Ellipse {
 
         // get angle of TestPoint in ellipse coordinate system as a side effect of
         // rotating TestPoint about ellipse's Z-Axis to the X/Z Plane
+        charge_query(k, Some(40 + 16), OP_DROP)?;
         let sp = self.transform_point_to_start_plane(test_point, tol, false)?;
         let mut num_angles = sp.num_angles;
         let mut angles_deg = [
@@ -1633,6 +1687,7 @@ impl Ellipse {
         }
 
         // initialize solution object
+        charge_query(k, Some(512 + 64), OP_DROP)?;
         let mut sol = Solution::new();
         sol.solution_type = SolutionType::SingleValue;
         sol.num_objects = 1;
@@ -1648,6 +1703,7 @@ impl Ellipse {
 
         // For every angle, convert the angle to curve parameter and set up the Solutions.
         for (angle, dist) in angles_deg.iter().zip(dists.iter_mut()).take(num_angles) {
+            charge_query(k, Some(16), OP_DROP)?;
             // clamp angle to full curve analytic extent - so convert angle will work
             let clamped_angle = if num_angles == 1 {
                 self.anal_domain
@@ -1666,6 +1722,7 @@ impl Ellipse {
 
             // when the conversion is not exact
             if !exact {
+                charge_query(k, Some(48 + 16), OP_DROP)?;
                 let pnt = self.step_point(clamped_angle);
 
                 // refine parameter value with NewtonRaphson iteration
@@ -1677,6 +1734,7 @@ impl Ellipse {
 
             // reclamp point and get 3DPoint
             t = interval.clamp_value(t);
+            self.base.charge_query_point(k, OP_DROP)?;
             let pnt = self.base.evaluate_point(t)?;
 
             // get testPoint/ProjectedPoint gap
@@ -1693,11 +1751,20 @@ impl Ellipse {
             // save the solution
             sol.start.solution_value = *dist;
             sol.start.parameters[0] = t;
+            curve_base::proof_vec_capacity(
+                k.context.proof_work(),
+                &mut solutions,
+                &mut solution_capacity,
+                1,
+                512,
+                OP_DROP,
+            )?;
             solutions.push(sol);
         }
 
         // Chose the value to use when only one solution is requested
         if requested == SolutionRequested::Single && solutions.len() > 1 {
+            charge_query(k, Some(512 + 8), OP_DROP)?;
             // Note: if the two values are equal, use the first.
             if dists[1] < dists[0] {
                 solutions.remove(0);
@@ -1705,6 +1772,7 @@ impl Ellipse {
                 solutions.truncate(1);
             }
         }
+        charge_query(k, Some(0), OP_DROP)?;
         Ok(solutions)
     }
 
@@ -2498,6 +2566,7 @@ pub(crate) fn set_up_polar_conversion(
     e: &mut Ellipse,
     k: &Kernel,
 ) -> Result<()> {
+    charge_query(k, Some(64), OP_SET_UP)?;
     // init state
     pc.possible = false;
 
@@ -2512,6 +2581,15 @@ pub(crate) fn set_up_polar_conversion(
             OP_SET_UP,
             CurveFailure::EllipseWithoutNurb,
         ));
+    }
+    if let Some(work) = k.context.proof_work() {
+        let count = e.base.nurb.as_ref().map_or(0, |n| n.knots().len());
+        // Two output Vec growth/copy envelopes and actual knot scans.
+        let cost = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(98))
+            .and_then(|n| n.checked_add(432));
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, OP_SET_UP)?;
     }
     let (knots, multiplicities) = e.base.knots(None)?;
     pc.natural_knots = knots;
@@ -2528,6 +2606,7 @@ pub(crate) fn set_up_polar_conversion(
 
     // no work - internal knots not double - no conversion possible
     for m in multiplicities.iter().take(cnt.saturating_sub(1)).skip(1) {
+        charge_query(k, Some(1), OP_SET_UP)?;
         if *m != 2 {
             return Ok(());
         }
@@ -2543,6 +2622,7 @@ pub(crate) fn set_up_polar_conversion(
     let mut anal_ivl = e.step_interval();
 
     if anal_ivl.length() < 360.0 - EFF_ZERO {
+        charge_query(k, Some(64), OP_SET_UP)?;
         let idx = if inside_out { cnt.saturating_sub(1) } else { 0 };
         let lowest_angle_param = table(&pc.natural_knots, idx, OP_SET_UP)?;
         let idx = if inside_out { 0 } else { cnt.saturating_sub(1) };
@@ -2552,100 +2632,130 @@ pub(crate) fn set_up_polar_conversion(
         // won't bump into the limits.
         e.set_step_interval(Extent1d::from_min_max(0.0, 360.0));
 
-        // Get Polar angle about ZAxis from XAxis in degrees.
-        let pnt1 = e.base.evaluate_point(lowest_angle_param)?;
-        let pnt2 = e.base.evaluate_point(highest_angle_param)?;
+        let adjusted = (|| -> Result<Extent1d> {
+            // Get Polar angle about ZAxis from XAxis in degrees.
+            e.base.charge_query_point(k, OP_SET_UP)?;
+            let pnt1 = e.base.evaluate_point(lowest_angle_param)?;
+            e.base.charge_query_point(k, OP_SET_UP)?;
+            let pnt2 = e.base.evaluate_point(highest_angle_param)?;
 
-        // WR-719 (the fork's cbeb14b): STEPInversion() on the full
-        // circle set above takes a point at its seam's end (360, to its zone tolerance /
-        // 100 and 1e-4 deg) as the seam's start (0): right for a closed curve, whose end
-        // is its start, but an open arc ending that near the seam (an ellipse trimmed
-        // 1.2e-6 deg short of 360) had its end angle made 360, its analytic domain then
-        // disagreeing with its NURB by the gap. An open arc's ends are their own polar
-        // angles, as STEPInversion() computes them before that rule.
-        let (mut lowest_deg, mut highest_deg);
-        if is_closed_base(k, &e.base, &e.base.natural_interval(), 0.0)? {
-            lowest_deg = e.step_inversion(k, pnt1, false, 0.0).0;
-            highest_deg = e.step_inversion(k, pnt2, false, 0.0).0;
-        } else {
-            let own_angle = |pnt: Point3| {
-                let vec = pnt - e.position.origin();
-                let mut angle = det::atan2(
-                    e.radius_x / e.radius_y * vec.dot(e.position.y_axis()),
-                    vec.dot(e.position.x_axis()),
-                );
-                if angle < 0.0 {
-                    angle += TWO_PI;
-                }
-                rad_to_deg(angle)
+            // WR-719 (the fork's cbeb14b): STEPInversion() on the full
+            // circle set above takes a point at its seam's end (360, to its zone tolerance /
+            // 100 and 1e-4 deg) as the seam's start (0): right for a closed curve, whose end
+            // is its start, but an open arc ending that near the seam (an ellipse trimmed
+            // 1.2e-6 deg short of 360) had its end angle made 360, its analytic domain then
+            // disagreeing with its NURB by the gap. An open arc's ends are their own polar
+            // angles, as STEPInversion() computes them before that rule.
+            let (mut lowest_deg, mut highest_deg);
+            if is_closed_base(k, &e.base, &e.base.natural_interval(), 0.0)? {
+                charge_query(k, Some(32), OP_SET_UP)?;
+                lowest_deg = e.step_inversion(k, pnt1, false, 0.0).0;
+                charge_query(k, Some(32), OP_SET_UP)?;
+                highest_deg = e.step_inversion(k, pnt2, false, 0.0).0;
+            } else {
+                let own_angle = |pnt: Point3| {
+                    let vec = pnt - e.position.origin();
+                    let (dx, dy) = (vec.dot(e.position.x_axis()), vec.dot(e.position.y_axis()));
+                    let mut angle = foot_angle(
+                        dx,
+                        dy,
+                        e.radius_x,
+                        e.radius_y,
+                        det::atan2(e.radius_x / e.radius_y * dy, dx),
+                    );
+                    if angle < 0.0 {
+                        angle += TWO_PI;
+                    }
+                    rad_to_deg(angle)
+                };
+                lowest_deg = own_angle(pnt1);
+                highest_deg = own_angle(pnt2);
+            }
+
+            // STEPInversion will snap dHighestDeg to Min param according to tolerance.
+            // Only account for noise here. [B630]
+            if highest_deg <= lowest_deg + EFF_ZERO {
+                highest_deg += 360.0; // closed curve.
+            }
+
+            // Move to period of greatest overlap with input sAnalIvl.
+            let input_mid = anal_ivl.mid();
+            let mut this_mid = (lowest_deg + highest_deg) / 2.0;
+
+            // Upstream loops without a bound; a shift that no longer changes the midpoint
+            // (beyond about 2^61 degrees) would never end.
+            let stuck = || SolidError::NotConverged {
+                operation: OP_SET_UP,
+                iterations: u32::try_from(MAX_PERIOD_SHIFTS).unwrap_or(u32::MAX),
             };
-            lowest_deg = own_angle(pnt1);
-            highest_deg = own_angle(pnt2);
-        }
-
-        // STEPInversion will snap dHighestDeg to Min param according to tolerance.
-        // Only account for noise here. [B630]
-        if highest_deg <= lowest_deg + EFF_ZERO {
-            highest_deg += 360.0; // closed curve.
-        }
-
-        // Move to period of greatest overlap with input sAnalIvl.
-        let input_mid = anal_ivl.mid();
-        let mut this_mid = (lowest_deg + highest_deg) / 2.0;
-
-        // Upstream loops without a bound; a shift that no longer changes the midpoint
-        // (beyond about 2^61 degrees) would never end.
-        let stuck = || SolidError::NotConverged {
-            operation: OP_SET_UP,
-            iterations: u32::try_from(MAX_PERIOD_SHIFTS).unwrap_or(u32::MAX),
-        };
-        let mut shifts = 0usize;
-        while this_mid > input_mid + 180.0 + EFF_ZERO {
-            let next_mid = this_mid - 360.0;
-            shifts += 1;
-            if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
-                e.set_step_interval(anal_ivl);
-                return Err(stuck());
+            let mut shifts = 0usize;
+            while this_mid > input_mid + 180.0 + EFF_ZERO {
+                charge_query(k, Some(8), OP_SET_UP)?;
+                let next_mid = this_mid - 360.0;
+                shifts += 1;
+                if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
+                    return Err(stuck());
+                }
+                lowest_deg -= 360.0;
+                highest_deg -= 360.0;
+                this_mid = next_mid;
             }
-            lowest_deg -= 360.0;
-            highest_deg -= 360.0;
-            this_mid = next_mid;
-        }
-        while this_mid < input_mid - 180.0 - EFF_ZERO {
-            let next_mid = this_mid + 360.0;
-            shifts += 1;
-            if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
-                e.set_step_interval(anal_ivl);
-                return Err(stuck());
+            while this_mid < input_mid - 180.0 - EFF_ZERO {
+                charge_query(k, Some(8), OP_SET_UP)?;
+                let next_mid = this_mid + 360.0;
+                shifts += 1;
+                if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
+                    return Err(stuck());
+                }
+                lowest_deg += 360.0;
+                highest_deg += 360.0;
+                this_mid = next_mid;
             }
-            lowest_deg += 360.0;
-            highest_deg += 360.0;
-            this_mid = next_mid;
-        }
 
-        // watch out for tolerance creep
-        let low_change_deg = lowest_deg - anal_ivl.min();
-        if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
-            lowest_deg = anal_ivl.min();
-        }
+            // watch out for tolerance creep
+            let low_change_deg = lowest_deg - anal_ivl.min();
+            if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
+                lowest_deg = anal_ivl.min();
+            }
 
-        let high_change_deg = highest_deg - anal_ivl.max();
-        if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
-            highest_deg = anal_ivl.max();
-        }
+            let high_change_deg = highest_deg - anal_ivl.max();
+            if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
+                highest_deg = anal_ivl.max();
+            }
 
-        // (SetMinMax's status is ignored upstream)
-        let _ = anal_ivl.set_min_max(lowest_deg, highest_deg);
+            // (SetMinMax's status is ignored upstream)
+            let _ = anal_ivl.set_min_max(lowest_deg, highest_deg);
+            Ok(anal_ivl)
+        })();
+        match adjusted {
+            Ok(interval) => anal_ivl = interval,
+            Err(error) => {
+                e.set_step_interval(anal_ivl);
+                return Err(error);
+            }
+        }
         e.set_step_interval(anal_ivl);
     }
 
     // Tolerance is around 6 decimal places of accuracy (unused for an ellipse: the
     // placement and radius come from the curve).
     let nurb_ivl = e.base.natural_interval();
+    e.base.charge_query_point(k, OP_SET_UP)?;
     let _pnt1 = e.base.evaluate_point(nurb_ivl.min())?;
+    e.base.charge_query_point(k, OP_SET_UP)?;
     let _pnt2 = e.base.evaluate_point(nurb_ivl.evaluate(0.4567))?;
 
     // get curve control points and weights
+    if let Some(work) = k.context.proof_work() {
+        let count = e.base.nurb.as_ref().map_or(0, |n| n.cpts().len());
+        // Points24N +retained weights8N +nonrational shadow8N, headers72,
+        // and three actual map/initialization events per point.
+        let cost = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(43))
+            .and_then(|n| n.checked_add(72));
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, OP_SET_UP)?;
+    }
     let (control_polygon, weights) = e.base.control_polygon()?;
 
     // UPSTREAM QUIRK: for a non-rational NURB, SmBSplineCurve::GetControlPolygon sizes the
@@ -2661,15 +2771,36 @@ pub(crate) fn set_up_polar_conversion(
     // Clear cached array values
     pc.angles.clear();
     pc.exact_conversion.clear();
+    let mut angle_capacity = 0;
+    let mut exact_capacity = 0;
+    curve_base::proof_vec_capacity(
+        k.context.proof_work(),
+        &mut pc.angles,
+        &mut angle_capacity,
+        cnt,
+        8,
+        OP_SET_UP,
+    )?;
+    curve_base::proof_vec_capacity(
+        k.context.proof_work(),
+        &mut pc.exact_conversion,
+        &mut exact_capacity,
+        cnt.saturating_sub(1),
+        8,
+        OP_SET_UP,
+    )?;
 
     let angle_tol = EFF_ZERO_DEG;
 
     // for every span boundary
     for ii in 0..cnt {
+        charge_query(k, Some(16), OP_SET_UP)?;
+        e.base.charge_query_point(k, OP_SET_UP)?;
         // get Polar angle about ZAxis from XAxis in degrees watching out for periodicity
         let pnt2 = e
             .base
             .evaluate_point(table(&pc.natural_knots, ii, OP_SET_UP)?)?;
+        charge_query(k, Some(32), OP_SET_UP)?;
         let (mut angle_deg, _) = e.step_inversion(k, pnt2, false, 0.0);
 
         // when knots match up with Interval endPoints - use the sAnalIvl end value when appropriate
@@ -2740,6 +2871,7 @@ pub(crate) fn set_up_polar_conversion(
     e.set_step_interval(anal_ivl);
 
     // all done - conversion tables are set up
+    charge_query(k, Some(16), OP_SET_UP)?;
     pc.possible = true;
     Ok(())
 }
@@ -2800,6 +2932,195 @@ impl crate::geom::content::Content for PolarConversion {
         d.bool(*has_curve);
         Some(())
     }
+}
+
+/// The most halvings [`foot_in_first_quadrant`]'s bracket can take before its ends are adjacent
+/// doubles: each halves its width, which starts below `2^1025` and is under the smallest double
+/// spacing, `2^-1074`, after 2100 (the ends are positive doubles, so then the midpoint is one). The bracket stops earlier when it no longer changes the
+/// foot, so the bound is never what ends the search.
+const FOOT_HALVINGS: usize = 2100;
+
+/// The angle (radians, in atan2's range `[-π, π]`) of the point of the ellipse
+/// `(rx cos t, ry sin t)` nearest the point of local coordinates `(dx, dy)` in the ellipse's
+/// frame: the orthogonal foot point. `start` is the caller's affine angle,
+/// `atan2(dy / ry, dx / rx)`, and is returned for a circle (`rx == ry`, bit for bit: there the
+/// affine angle is the foot exactly) and for radii or a point that are not finite and positive.
+///
+/// The affine angle is the foot point only for a point exactly on the curve. For a point a
+/// distance `e` off it, it lies along the curve by about `e (rx / ry) |sin t cos t|` from the
+/// foot: on the very eccentric section of a plane nearly parallel to a cylinder's axis (radii
+/// `R / sin φ` and `R`) a rounding-level `e` puts it millimetres away.
+///
+/// The foot is found as in Eberly's "Distance from a Point to an Ellipse, an Ellipsoid, or a
+/// Hyperellipsoid" (Geometric Tools): by symmetry it lies in the point's quadrant, so the point is
+/// folded into the first and the axes are swapped to make the first radius the larger; there the
+/// foot is the one root of a strictly decreasing function, found by halving a bracket
+/// ([`foot_in_first_quadrant`]), and the point's signs are put back. So the search ends by
+/// construction, its result is the global nearest point to rounding (also inside the evolute,
+/// where Newton's method from the affine angle can stop at another foot), and the angle stays in
+/// the point's quadrant: its sine takes the sign of `dy`, so the vertex on the negative x axis is
+/// `-π` for a `dy` below zero or `-0`, as atan2 gives it.
+#[must_use]
+pub(crate) fn foot_angle(dx: f64, dy: f64, rx: f64, ry: f64, start: f64) -> f64 {
+    #[allow(clippy::float_cmp)] // an identity, not a tolerance: a circle's affine angle is its foot
+    if rx == ry {
+        return start;
+    }
+    if !(rx > 0.0
+        && ry > 0.0
+        && rx.is_finite()
+        && ry.is_finite()
+        && dx.is_finite()
+        && dy.is_finite())
+    {
+        return start;
+    }
+    let (c, s) = if rx > ry {
+        foot_in_first_quadrant(dx.abs(), dy.abs(), rx, ry)
+    } else {
+        let (s, c) = foot_in_first_quadrant(dy.abs(), dx.abs(), ry, rx);
+        (c, s)
+    };
+    let t = det::atan2(s.copysign(dy), c.copysign(dx));
+    if t.is_finite() {
+        t
+    } else {
+        start
+    }
+}
+
+/// The foot of the point `(y0, y1)`, `y0, y1 ≥ 0`, on the ellipse of radii `e0 > e1 > 0`, as
+/// `(x0 / e0, x1 / e1)` (its cosine and sine): Eberly's construction (see [`foot_angle`]).
+///
+/// Off the axes the foot is `x_i = e_i² y_i / (λ + e_i²)` for the Lagrange multiplier `λ` with
+/// `Σ (x_i / e_i)² = 1`. In `u = λ / e1² + 1`, with `z_i = y_i / e_i`, `r0 = (e0 / e1)²` and
+/// `q = r0 − 1` (computed as `((e0 − e1) / e1) ((e0 + e1) / e1)`), that is
+/// `G(u) = (r0 z0 / (u + q))² + (z1 / u)² − 1 = 0`, and `G` falls strictly for `u > 0`, where
+/// the foot's coordinates keep the point's signs. `G(z1) ≥ 0`; `G(1)` has the sign of
+/// `z0² + z1² − 1` (outside or inside); and `G(|(r0 z0, z1)|) ≤ 0` because `q ≥ 0`. So the root
+/// lies in `[z1, 1]` for a point inside and in `[1, |(r0 z0, z1)|]` outside, and halving keeps it
+/// bracketed by the sign of `G` at the midpoint. (In `u` rather than Eberly's `u − 1` the root
+/// keeps its relative precision near 0, for a point just off the major axis inside the evolute's
+/// cusps.) The halving stops when the midpoint is an end (the ends are adjacent doubles), or when
+/// the ends give the same `u + q` and `z1 / u`: correctly rounded `+` and `/` are monotone, so
+/// every `u` between them then gives the same foot.
+///
+/// On an axis the foot is closed form: on the minor axis (`y0 = 0`) the minor vertex; on the
+/// major axis (`y1 = 0`) the major vertex, unless the point is inside the evolute's cusps
+/// (`e0 y0 < e0² − e1²`), where the two nearest points are off the axis at
+/// `x0 = e0² y0 / (e0² − e1²)`; this returns the one with `x1 > 0`, and [`foot_angle`] gives it
+/// the sign of `dy` (so of `-0`). Radii whose squared ratio overflows make an ellipse flat to
+/// doubles, solved in units of `e0` ([`flat_foot`]); a point so far out that
+/// `|(r0 z0, z1)|` overflows takes the foot whose normal is along it; and a point whose `z0` or
+/// `z1` overflows returns NaN, for [`foot_angle`] to keep its start.
+fn foot_in_first_quadrant(y0: f64, y1: f64, e0: f64, e1: f64) -> (f64, f64) {
+    if y1 > 0.0 {
+        if y0 <= 0.0 {
+            return (0.0, 1.0);
+        }
+        let (z0, z1) = (y0 / e0, y1 / e1);
+        let g = z0 * z0 + z1 * z1 - 1.0;
+        if g == 0.0 {
+            return (z0, z1);
+        }
+        let r0 = (e0 / e1) * (e0 / e1);
+        let q = ((e0 - e1) / e1) * ((e0 + e1) / e1);
+        if !(r0.is_finite() && q.is_finite()) {
+            return flat_foot(z0, y1 / e0 * (e1 / e0));
+        }
+        let n0 = r0 * z0;
+        let top = det::hypot(n0, z1);
+        if !top.is_finite() {
+            // so far out that the bracket's top overflows: the foot's normal is along the
+            // point (the limit of the root as the point recedes); NaN if `z0` or `z1` itself
+            // overflowed, for `foot_angle` to keep its start
+            let (fc, fs) = (z0, z1 / r0);
+            let h = det::hypot(fc, fs);
+            return (fc / h, fs / h);
+        }
+        let (mut lo, mut hi) = if g < 0.0 { (z1, 1.0) } else { (1.0, top) };
+        for _ in 0..FOOT_HALVINGS {
+            #[allow(clippy::float_cmp)] // exact: every u in the bracket rounds to the same foot
+            if lo + q == hi + q && z1 / lo == z1 / hi {
+                break;
+            }
+            let mid = 0.5 * lo + 0.5 * hi;
+            #[allow(clippy::float_cmp)] // exact: the bracket's ends are adjacent doubles
+            if mid == lo || mid == hi {
+                break;
+            }
+            let (a, b) = (n0 / (mid + q), z1 / mid);
+            let gm = a * a + b * b - 1.0;
+            if gm > 0.0 {
+                lo = mid;
+            } else if gm < 0.0 {
+                hi = mid;
+            } else {
+                return (a, b);
+            }
+        }
+        let u = 0.5 * lo + 0.5 * hi;
+        return (n0 / (u + q), z1 / u);
+    }
+    // on the major axis, in units of `e0` so that no product leaves the doubles: inside the
+    // cusp, `y0 / e0 < 1 - (e1 / e0)²`, the foot is off the axis at `c = (y0 / e0) / (1 - k²)`
+    let (z0, k) = (y0 / e0, e1 / e0);
+    let den = (1.0 - k) * (1.0 + k);
+    if z0 < den {
+        let c = z0 / den;
+        return (c, (1.0 - c * c).max(0.0).sqrt());
+    }
+    (1.0, 0.0)
+}
+
+/// [`foot_in_first_quadrant`] for an ellipse flat to doubles (`(e0 / e1)²` overflows), in units of
+/// `e0`: the curve is `(cos t, k sin t)` with `k = e1 / e0` below about 1e-154, and the point is
+/// `(z0, v)`, `z0 = y0 / e0 > 0`, `v = y1 / e0 > 0`, given as `z0` and `w = k v`. Its squared
+/// distance is `cos² t - 2 z0 cos t - 2 w sin t + k² sin² t` plus a constant, and `k² sin² t`
+/// (below 1e-308) is dropped. On the unit circle the minimum of what is left is at
+/// `(c, s) = (z0 / (λ + 1), w / λ)` for the one `λ > 0` with `c² + s² = 1` (Lagrange), and
+/// `G(λ) = (z0 / (λ + 1))² + (w / λ)² - 1` falls strictly there: `G(w) ≥ 0` and
+/// `G(|(z0, w)|) ≤ 0`, so it is bracketed and halved as the main case is. The minor-axis term
+/// `w` matters only for a point about `e0² / e1` from the curve; where it underflows to 0 the
+/// foot is the point's projection onto the major axis, `c = min(z0, 1)`. A `w` or bracket that
+/// overflows takes the limit of the point receding along its own direction.
+fn flat_foot(z0: f64, w: f64) -> (f64, f64) {
+    if w <= 0.0 {
+        let c = z0.min(1.0);
+        return (c, (1.0 - c * c).max(0.0).sqrt());
+    }
+    let m = z0.max(w);
+    let top = det::hypot(z0, w);
+    if !top.is_finite() {
+        if !m.is_finite() {
+            return (0.0, 1.0);
+        }
+        let h = det::hypot(z0 / m, w / m);
+        return (z0 / m / h, w / m / h);
+    }
+    let (mut lo, mut hi) = (w, top);
+    for _ in 0..FOOT_HALVINGS {
+        #[allow(clippy::float_cmp)] // exact: every λ in the bracket rounds to the same foot
+        if lo + 1.0 == hi + 1.0 && w / lo == w / hi {
+            break;
+        }
+        let mid = 0.5 * lo + 0.5 * hi;
+        #[allow(clippy::float_cmp)] // exact: the bracket's ends are adjacent doubles
+        if mid == lo || mid == hi {
+            break;
+        }
+        let (a, b) = (z0 / (mid + 1.0), w / mid);
+        let gm = a * a + b * b - 1.0;
+        if gm > 0.0 {
+            lo = mid;
+        } else if gm < 0.0 {
+            hi = mid;
+        } else {
+            return (a, b);
+        }
+    }
+    let l = 0.5 * lo + 0.5 * hi;
+    (z0 / (l + 1.0), w / l)
 }
 
 #[cfg(test)]
@@ -2971,6 +3292,234 @@ mod tests {
                 assert_eq!(e.step_interval().max(), original.max());
             }
         }
+    }
+
+    /// The section of a plane 7.1e-8 rad from a radius-7 cylinder's axis: radii 9.84e7 and 7.
+    /// A point 1e-9 off the curve, across it, has its affine angle about 5.4e-3 along the curve
+    /// from its foot (the lateral error times `(rx / ry) sin t cos t`); its foot angle puts the
+    /// curve's point within that 1e-9 (and rounding) of it.
+    #[test]
+    fn foot_angle_of_a_point_beside_a_very_long_ellipse_is_its_foot() {
+        let (rx, ry) = (9.839_544_383_656_32e7, 7.0);
+        let t = 244.985_259_f64.to_radians();
+        let (c, s) = (det::cos(t), det::sin(t));
+        // the outward normal of (rx cos t, ry sin t) is along (ry cos t, rx sin t)
+        let n = {
+            let (nx, ny) = (ry * c, rx * s);
+            let l = (nx * nx + ny * ny).sqrt();
+            (nx / l, ny / l)
+        };
+        let (dx, dy) = (rx * c + 1e-9 * n.0, ry * s + 1e-9 * n.1);
+        let affine = det::atan2(rx / ry * dy, dx);
+        let foot = foot_angle(dx, dy, rx, ry, affine);
+        let gap = |a: f64| {
+            ((rx * det::cos(a) - dx) * (rx * det::cos(a) - dx)
+                + (ry * det::sin(a) - dy) * (ry * det::sin(a) - dy))
+                .sqrt()
+        };
+        assert!(
+            gap(affine) > 1e-4,
+            "the affine angle is {} off",
+            gap(affine)
+        );
+        // rounding of points 4e7 from the centre: a few ulps of 4e7
+        assert!(gap(foot) < 1e-7, "the foot angle is {} off", gap(foot));
+        assert!(gap(foot) <= gap(affine));
+    }
+
+    /// On a circle the affine angle is the foot point: returned bit for bit.
+    #[test]
+    fn foot_angle_on_a_circle_is_the_affine_angle() {
+        for (dx, dy) in [(3.0, 4.0), (-1e-9, 2.0), (0.0, 0.0), (7.0, -1e-300)] {
+            let a = det::atan2(dy, dx);
+            assert_eq!(foot_angle(dx, dy, 5.0, 5.0, a).to_bits(), a.to_bits());
+        }
+    }
+
+    /// The distance from `(dx, dy)` to the ellipse point at angle `a`.
+    fn foot_gap(a: f64, dx: f64, dy: f64, rx: f64, ry: f64) -> f64 {
+        let (ex, ey) = (rx * det::cos(a) - dx, ry * det::sin(a) - dy);
+        (ex * ex + ey * ey).sqrt()
+    }
+
+    /// Points inside the ellipse, also inside the evolute and at the centre: the angle is in
+    /// atan2's range and its point is the nearest, to rounding, of 200,000 even samples refined
+    /// by golden-section search. The first two are the review's points where Newton's method
+    /// from the affine angle left the range (7.81 rad, and 64.8 rad on a point 1.7 times as far
+    /// as the foot); the points a hair off the major axis inside the evolute's cusps are where
+    /// a bracket on `λ / e1²` rather than `λ / e1² + 1` loses the root.
+    #[test]
+    fn foot_angle_inside_is_in_range_and_the_nearest_point() {
+        for (dx, dy, rx, ry) in [
+            (0.12, 0.04, 3.0, 1.0),
+            (-6.9, -1.7, 20.0, 7.0),
+            (0.0, 0.0, 3.0, 1.0),
+            (0.5, 0.1, 3.0, 1.0),
+            (-1.0, -0.2, 3.0, 1.0),
+            (2.0, 0.0, 3.0, 1.0),
+            (1e-300, 0.0, 3.0, 1.0),
+            (0.0, -0.3, 1.0, 3.0),
+            (2.9, -0.01, 3.0, 1.0),
+            (1.0, 3e-16, 3.0, 1.0),
+            (1.0, 1e-20, 3.0, 1.0),
+            (2.5, 1e-18, 3.0, 1.0),
+            (1e-20, 1e-20, 3.0, 1.0),
+            (-5.0, -0.0, 3.0, 1.0),
+        ] {
+            let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+            assert!((-PI..=PI).contains(&t), "({dx}, {dy}): {t}");
+            let n = 200_000;
+            let mut best = (f64::MAX, 0.0);
+            for i in 0..n {
+                let a = -PI + TWO_PI * f64::from(i) / f64::from(n);
+                let g = foot_gap(a, dx, dy, rx, ry);
+                if g < best.0 {
+                    best = (g, a);
+                }
+            }
+            let (mut lo, mut hi) = (
+                best.1 - TWO_PI / f64::from(n),
+                best.1 + TWO_PI / f64::from(n),
+            );
+            for _ in 0..200 {
+                let (m1, m2) = (lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618);
+                if foot_gap(m1, dx, dy, rx, ry) < foot_gap(m2, dx, dy, rx, ry) {
+                    hi = m2;
+                } else {
+                    lo = m1;
+                }
+            }
+            let nearest = foot_gap(0.5 * (lo + hi), dx, dy, rx, ry);
+            let got = foot_gap(t, dx, dy, rx, ry);
+            assert!(
+                got <= nearest + 1e-12 * rx.max(ry),
+                "({dx}, {dy}): {got} > {nearest}"
+            );
+        }
+    }
+
+    /// An ellipse flat to doubles (radii 1 and 5e-324, so `(rx / ry)²` overflows and the affine
+    /// angle is `atan2(inf * 0, x)`, NaN): a point near it (its `dy ry` underflows) takes the
+    /// angle of its projection onto the major axis. And a point 1e300 out on a 3 x 1 ellipse: the foot whose normal is along it.
+    #[test]
+    fn foot_angle_on_a_flat_ellipse_and_from_far_away() {
+        let (rx, ry) = (1.0, 5e-324);
+        for (dx, dy, want) in [
+            (1.0, 0.0, 0.0),
+            (-1.0, 0.0, PI),
+            (
+                0.955_863_246_106_974_3,
+                0.0,
+                det::acos(0.955_863_246_106_974_3),
+            ),
+            (0.5, 0.3, det::acos(0.5)),
+            (0.5, -1e-300, -det::acos(0.5)),
+            (2.0, 0.1, 0.0),
+        ] {
+            let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+            assert!((t - want).abs() < 1e-15, "({dx}, {dy}): {t} against {want}");
+        }
+        let t = foot_angle(1e300, 1e300, 3.0, 1.0, 0.0);
+        // the normal (cos t / 3, sin t) is along (1, 1): tan t = 1 / 3
+        assert!((t - det::atan(1.0 / 3.0)).abs() < 1e-15, "{t}");
+    }
+
+    /// On a flat ellipse a point about `rx² / ry` from the curve feels the minor axis: radii 1 and
+    /// 1e-160, point (0.5, 1e160), so `dy ry = 1`. The nearest point is at t = 1.3221463754715161
+    /// (cos t = 0.2461), found at 50 digits by minimising the full squared distance, not at the
+    /// projection's pi / 3 (objective -2.1240 against -1.9821, with `dx² + dy²` taken off).
+    #[test]
+    fn foot_angle_on_a_flat_ellipse_keeps_the_minor_axis_term() {
+        let t = foot_angle(0.5, 1e160, 1.0, 1e-160, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        // and the same ellipse and point scaled by 1e100 and 1e-100: rx 1e100, ry 1e-60
+        let t = foot_angle(0.5e100, 1e260, 1e100, 1e-60, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        let t = foot_angle(0.5e-100, 1e60, 1e-100, 1e-260, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+    }
+
+    /// A point on the major axis inside the evolute's cusp, at three scales: radii 3 and 1 and
+    /// point (1, 0) times 1, 1e200 and 1e-200, and the same with the axes swapped. The two nearest points are off the axis at
+    /// `cos t = (x / rx) / (1 - (ry / rx)²) = 3 / 8`, whatever the scale (the products of the
+    /// closed form would overflow at 1e200 and underflow at 1e-200).
+    #[test]
+    fn foot_angle_on_the_major_axis_is_scale_free() {
+        for scale in [1.0, 1e200, 1e-200] {
+            let t = foot_angle(scale, 0.0, 3.0 * scale, scale, 0.0);
+            assert!((t - det::acos(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+            // the same with the axes swapped and the point below: sin t = -3 / 8, cos t > 0
+            let t = foot_angle(0.0, -scale, scale, 3.0 * scale, 0.0);
+            assert!((t + det::asin(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+        }
+    }
+
+    /// The review's point 4.61e-12 outside the 3 x 1 ellipse at t = 0.313738, where Newton's
+    /// method cycled between adjacent doubles until its step cap: the foot is found, at the
+    /// point's distance to rounding, and the start is not read.
+    #[test]
+    fn foot_angle_near_the_curve_is_the_foot_whatever_the_start() {
+        let (rx, ry, t0) = (3.0_f64, 1.0_f64, 0.313_738_f64);
+        let (c, s) = (det::cos(t0), det::sin(t0));
+        let l = det::hypot(ry * c, rx * s);
+        let (dx, dy) = (
+            rx * c + 4.61e-12 * ry * c / l,
+            ry * s + 4.61e-12 * rx * s / l,
+        );
+        let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+        assert!((t - t0).abs() < 1e-14, "{t} against {t0}");
+        assert!((foot_gap(t, dx, dy, rx, ry) - 4.61e-12).abs() < 2e-15);
+        for start in [0.0, 1.0, -2.0, 3.0] {
+            assert_eq!(foot_angle(dx, dy, rx, ry, start).to_bits(), t.to_bits());
+        }
+    }
+
+    /// The review's point 9.1e-6 inside a 1e7 x 1 ellipse near its vertex (t = -3.46e-5, outside
+    /// the evolute): Newton's first step overshot and the affine angle came back 2.7e-3 from the
+    /// point. The foot is at the point's distance.
+    #[test]
+    fn foot_angle_beside_a_needle_vertex_is_the_foot() {
+        let (rx, ry, t0) = (1e7_f64, 1.0_f64, -3.46e-5_f64);
+        let (c, s) = (det::cos(t0), det::sin(t0));
+        let l = det::hypot(ry * c, rx * s);
+        let (dx, dy) = (rx * c - 9.1e-6 * ry * c / l, ry * s - 9.1e-6 * rx * s / l);
+        let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+        let got = foot_gap(t, dx, dy, rx, ry);
+        // rounding of points 1e7 from the centre: a few ulps of 1e7
+        assert!((got - 9.1e-6).abs() < 1e-8, "{got}");
+    }
+
+    /// An arc of the very long section ellipse trimmed inside its interval: its STEP domain,
+    /// set from its NURB ends' own angles, puts its STEP points on its NURB points. With the
+    /// affine angle those ends were taken micrometres along the curve from where they are.
+    #[test]
+    fn a_trimmed_arc_of_a_very_long_ellipse_keeps_its_step_and_nurb_ends_together() {
+        let k = kernel();
+        let (rx, ry) = (9.839_544_383_656_32e7, 7.0);
+        let o = Vec3::new(6_776_715.169_531_312, 980.5, -41_051_470.944_352_06);
+        let x = Vec3::new(-0.162_814_632_920_642_13, 0.0, -0.986_656_675_499_09).unitize_or_z();
+        let y = Vec3::Y;
+        let arc = Extent1d::from_min_max(244.985_167, 244.985_351);
+        let mut e =
+            Ellipse::new(&k, o, x, y, arc, rx, ry, &EllipseOptions::default()).expect("ellipse");
+        let nat = e.base.natural_interval();
+        let mut piece = Extent1d::from_min_max(nat.evaluate(0.25), nat.evaluate(0.75));
+        e.trim(
+            &k,
+            &mut piece,
+            crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+        )
+        .expect("trim");
+        let step = e.step_interval();
+        let mut off = 0.0_f64;
+        for i in 0..=16 {
+            let deg = step.evaluate(f64::from(i) / 16.0);
+            let t = e.convert_t_from_step_to_nurbs(&k, deg).expect("t");
+            let a = e.base.evaluate_point(t).expect("a");
+            let b = e.evaluate_step_point(deg).expect("b");
+            off = off.max((a - b).length());
+        }
+        assert!(off < 1e-6, "STEP and NURB points {off} apart");
     }
 
     #[test]
@@ -3434,5 +3983,162 @@ mod tests {
         };
         let p = a.base().evaluate_point(sol.start.parameters[0]).unwrap();
         assert!(p.distance(x) < 1e-6, "{p:?} vs {x:?}");
+    }
+
+    #[test]
+    fn optional_proof_circle_preserves_tables_and_fast_drop_below_a_period_bound() {
+        use crate::geom::context::ProofWork;
+        let ordinary_kernel = kernel();
+        let ordinary = circle(&ordinary_kernel, 0.0, 360.0, 2.0, false);
+        let mut query = kernel();
+        // Less than MAX_PERIOD_SHIFTS: a normal circle must not prepay that cap.
+        let work = ProofWork::new(250_000);
+        query.context.set_proof_work(Some(work.clone()));
+        let observed = circle(&query, 0.0, 360.0, 2.0, false);
+        assert!(ordinary
+            .base()
+            .gw_nurb()
+            .unwrap()
+            .same_definition(observed.base().gw_nurb().unwrap()));
+        assert_eq!(
+            ordinary.polar_converter().angles(),
+            observed.polar_converter().angles()
+        );
+        assert_eq!(
+            ordinary.polar_converter().natural_knots(),
+            observed.polar_converter().natural_knots()
+        );
+        assert_eq!(
+            ordinary.polar_converter().exact_conversion(),
+            observed.polar_converter().exact_conversion()
+        );
+        let interval = ordinary.base().natural_interval();
+        let point = Point3::new(5.0, 2.0, 3.0);
+        let plain = ordinary
+            .drop_point_fast(
+                &ordinary_kernel,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                None,
+                1.0e-9,
+                None,
+                SolutionRequested::Single,
+                None::<u64>,
+            )
+            .unwrap();
+        let metered = observed
+            .drop_point_fast(
+                &query,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                None,
+                1.0e-9,
+                None,
+                SolutionRequested::Single,
+                None::<u64>,
+            )
+            .unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{metered:?}"));
+        assert!(!work.is_disabled());
+    }
+
+    #[test]
+    fn optional_proof_written_guess_is_not_returned_after_native_budget_declines() {
+        use crate::geom::context::ProofWork;
+        let ordinary = circle(&kernel(), 0.0, 360.0, 2.0, false);
+        let query = || {
+            let mut k = kernel();
+            let work = ProofWork::new(192);
+            k.context.set_proof_work(Some(work.clone()));
+            (k, work)
+        };
+        let (first, work) = query();
+        let mut written = None;
+        let result = ordinary.polar.convert_to_nurbs_parameter_into(
+            &first,
+            &ordinary,
+            0.0,
+            0.0,
+            &mut written,
+        );
+        assert!(matches!(result, Err(SolidError::OutOfFuel { .. })));
+        assert!(
+            written.is_some(),
+            "the table wrote its seam guess before native evaluation declined"
+        );
+        assert!(work.is_disabled());
+        let (second, work) = query();
+        assert!(matches!(
+            ordinary
+                .polar
+                .convert_to_nurbs_parameter_or_written(&second, &ordinary, 0.0, 0.0),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+    }
+
+    #[test]
+    fn optional_proof_soft_setup_errors_do_not_continue_to_success_or_fallback() {
+        use crate::geom::context::ProofWork;
+        let source = circle(&kernel(), 0.0, 360.0, 2.0, false);
+        let mut observed = source.clone_exact_bounded();
+        let mut query = kernel();
+        let work = ProofWork::new(100);
+        query.context.set_proof_work(Some(work.clone()));
+        assert!(matches!(
+            observed.notify_post_edit(&query),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+        let mut other = kernel();
+        let work = ProofWork::new(100);
+        other.context.set_proof_work(Some(work.clone()));
+        let result = Ellipse::new(
+            &other,
+            source.position.origin(),
+            source.position.x_axis(),
+            source.position.y_axis(),
+            source.step_interval(),
+            source.radius_x,
+            source.radius_y,
+            &EllipseOptions {
+                nurb: Some(source.base()),
+                ..EllipseOptions::default()
+            },
+        );
+        assert!(matches!(result, Err(SolidError::OutOfFuel { .. })));
+        assert!(work.is_disabled());
+        assert!(source.polar_converter().is_polar_conversion_possible());
+    }
+
+    #[test]
+    fn a_declined_endpoint_restores_the_short_arc_step_domain_before_retry() {
+        use crate::geom::context::ProofWork;
+        let ordinary = kernel();
+        let source = circle(&ordinary, -360.0, -270.0, 2.0, false);
+        assert_eq!(source.base().gw_nurb().unwrap().knots().len(), 6);
+        let original_domain = source.step_interval();
+        let mut observed = source.clone_exact_bounded();
+        let mut limited = kernel();
+        // Owner64, quarter-circle setup64, six-knot scan/storage98*6+432, no
+        // internal knot, then64 for the temporary-domain records. The first
+        // Point header needs32 more, so it declines after full-turn installation.
+        let work = ProofWork::new(64 + 64 + 98 * 6 + 432 + 64);
+        limited.context.set_proof_work(Some(work.clone()));
+        let mut actual = PolarConversion::default();
+        let error = set_up_polar_conversion(&mut actual, &mut observed, &limited).unwrap_err();
+        assert!(matches!(error, SolidError::OutOfFuel { .. }));
+        assert!(work.is_disabled());
+        assert_eq!(observed.step_interval(), original_domain);
+        set_up_polar_conversion(&mut actual, &mut observed, &ordinary).unwrap();
+        let mut reference = source.clone_exact_bounded();
+        let mut expected = PolarConversion::default();
+        set_up_polar_conversion(&mut expected, &mut reference, &ordinary).unwrap();
+        assert_eq!(observed.step_interval(), original_domain);
+        assert_eq!(actual.natural_knots, expected.natural_knots);
+        assert_eq!(actual.angles, expected.angles);
+        assert_eq!(actual.exact_conversion, expected.exact_conversion);
     }
 }

@@ -623,8 +623,9 @@ impl BlendQuadric {
             return Ok(Self::default());
         }
 
-        // the offset there, along the base's normal
-        let (p, n) = point_and_normal(k, base, uv)?;
+        // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
+        // periodic seam, `uv` wrapped as the offset wraps it)
+        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
         let q = surface.evaluate_point(k, uv)?;
         Ok(base_q.offset((q - p).dot(n), tol))
     }
@@ -668,6 +669,23 @@ impl BlendQuadric {
                     o.tube = -o.tube;
                     o.side = -self.side;
                 }
+            }
+            // a collapsed line, point or circle moved off it is the cylinder, sphere or torus of
+            // that radius about it, on the side the offset goes
+            QuadricKind::Line if dist.abs() > tol => {
+                o.kind = QuadricKind::Cylinder;
+                o.radius = dist.abs();
+                o.side = dist.signum();
+            }
+            QuadricKind::Point if dist.abs() > tol => {
+                o.kind = QuadricKind::Sphere;
+                o.radius = dist.abs();
+                o.side = dist.signum();
+            }
+            QuadricKind::Circle if dist.abs() > tol => {
+                o.kind = QuadricKind::Torus;
+                o.tube = dist.abs();
+                o.side = dist.signum();
             }
             QuadricKind::None | QuadricKind::Line | QuadricKind::Point | QuadricKind::Circle => {}
         }
@@ -722,7 +740,14 @@ impl BlendQuadric {
                 let nappe = radial * det::sin(self.angle) + self.dir * det::cos(self.angle);
                 Some(self.point + nappe * w.dot(nappe))
             }
-            _ => None,
+            QuadricKind::Line => Some(self.point + self.dir * (m - self.point).dot(self.dir)),
+            QuadricKind::Point => Some(self.point),
+            // the circle the tube is centred on, as a torus of tube radius 0
+            QuadricKind::Circle => {
+                let radial = across(m - self.point, self.dir).unitize().ok()?;
+                Some(self.point + radial * self.radius)
+            }
+            QuadricKind::None => None,
         }
     }
 
@@ -1678,12 +1703,18 @@ pub fn classify_exact_blend(
         let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
         // A station past the face's edge is read where its offset was: on the extension
         // just made, which a base surface does not reach (its point there clamps to the
-        // edge, and `q - p` is no offset).
+        // edge, and `q - p` is no offset). Not the fork (SolidCraft #19679): and at the
+        // point the offset read, which past a periodic seam (a sphere's or cone's section
+        // beside its seam) is `uv` wrapped across it; read at `uv` itself the base clamps
+        // to the seam, and `q - p` was the offset only to 1.7e-8 (a 0.22 round 0.0036 of a
+        // turn past it): the class built from it put its spine that far off the face's
+        // offset, and the section's arc failed.
+        let at = slot.surface.surface.evaluated_uv(k, uv)?;
         let base = slot.surface.base_surface();
         let (p, n) = slot
             .surface
             .surface
-            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), uv))?;
+            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), at))?;
         if let (Some(f), Some(u), Some(o)) = (faces.get_mut(i), uvs.get_mut(i), offs.get_mut(i)) {
             *f = face;
             *u = uv;
@@ -2072,6 +2103,19 @@ pub struct CollapsedOffset {
     pub partial: bool,
 }
 
+/// Classification of a constant ball's collapsed offset zone along an open edge
+/// ([`ball_zone_state`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CollapsedBallZone {
+    /// No offset collapses in a form this check classifies (or the edge is closed).
+    Unclassified,
+    /// The collapsed offset's zone is open at an end of the edge, or partial along it.
+    Open(CollapsedOffset),
+    /// An open edge whose collapsed offset crosses the other surface quadric in one fixed
+    /// point and whose zone closes at both ends (`#2403` corner ball).
+    ClosedPointBall,
+}
+
 /// Not the fork's (#2401): for a constant ball of
 /// `radius` (`None`: the solver's own) whose offset of one of its faces collapses (the face
 /// a cylinder or sphere as wide as the ball, the ball inside it: its offset is the axis or
@@ -2128,6 +2172,25 @@ pub fn ball_zone_open_at_an_end(
     radius: Option<f64>,
     joined: &[EdgeId],
 ) -> Result<Option<CollapsedOffset>> {
+    Ok(match ball_zone_state(ops, k, b, radius, joined)? {
+        CollapsedBallZone::Open(open) => Some(open),
+        CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
+    })
+}
+
+/// Classifies a collapsed-offset edge into open zone, closed point-ball (`#2403`), or
+/// unclassified. See [`ball_zone_open_at_an_end`].
+///
+/// # Errors
+///
+/// Same as [`ball_zone_open_at_an_end`].
+pub fn ball_zone_state(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    b: &Brep,
+    radius: Option<f64>,
+    joined: &[EdgeId],
+) -> Result<CollapsedBallZone> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
     use crate::topology::edge;
@@ -2144,7 +2207,7 @@ pub fn ball_zone_open_at_an_end(
         )
     })?;
     if edge::is_closed(b, e)? {
-        return Ok(None);
+        return Ok(CollapsedBallZone::Unclassified);
     }
     let curve = edge::evaluation_curve(b, e)?
         .ok_or_else(|| {
@@ -2178,7 +2241,7 @@ pub fn ball_zone_open_at_an_end(
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
             if !dropped.success {
-                return Ok(None);
+                return Ok(CollapsedBallZone::Unclassified);
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
@@ -2196,7 +2259,7 @@ pub fn ball_zone_open_at_an_end(
                 // as wide as the ball along part of the edge only: refused, naming the face's
                 // least radius there (hub #2243)
                 EdgeMatch::Partial(least) => {
-                    return Ok(Some(CollapsedOffset {
+                    return Ok(CollapsedBallZone::Open(CollapsedOffset {
                         radius: least,
                         partial: true,
                     }))
@@ -2207,7 +2270,7 @@ pub fn ball_zone_open_at_an_end(
                         focal_offset(k, base, uv, off, tol)?,
                         bending_toward_ball(k, base, uv, off)?,
                     ) else {
-                        return Ok(None);
+                        return Ok(CollapsedBallZone::Unclassified);
                     };
                     // the face's radius there, the one named
                     if let Some(slot) = focal.get_mut(i) {
@@ -2226,7 +2289,7 @@ pub fn ball_zone_open_at_an_end(
     }
     let collapsed = |q: &BlendQuadric| matches!(q.kind, QuadricKind::Line | QuadricKind::Point);
     let Some(c) = offsets.iter().position(collapsed) else {
-        return Ok(None);
+        return Ok(CollapsedBallZone::Unclassified);
     };
     let (Some(&axis), Some(&other), Some(face), Some(focal)) = (
         offsets.get(c),
@@ -2234,11 +2297,11 @@ pub fn ball_zone_open_at_an_end(
         faces.get(c),
         focal.get(c),
     ) else {
-        return Ok(None);
+        return Ok(CollapsedBallZone::Unclassified);
     };
     // the other face's offset must be read to judge the ends
     if other.kind == QuadricKind::None {
-        return Ok(None);
+        return Ok(CollapsedBallZone::Unclassified);
     }
     let face_radius = focal.as_ref().map_or(face.radius, |(_, rho, _)| *rho);
 
@@ -2246,10 +2309,10 @@ pub fn ball_zone_open_at_an_end(
     for t in [ivl.min(), ivl.max()] {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
-            return Ok(None);
+            return Ok(CollapsedBallZone::Unclassified);
         };
         let Ok(along) = d.unitize() else {
-            return Ok(None);
+            return Ok(CollapsedBallZone::Unclassified);
         };
         if end_runs_on(b, e, v, tol, joined)? {
             continue;
@@ -2261,10 +2324,10 @@ pub fn ball_zone_open_at_an_end(
             let dropped =
                 base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
             if !dropped.success {
-                return Ok(None);
+                return Ok(CollapsedBallZone::Unclassified);
             }
             let Some(at_end) = focal_offset(k, base, dropped.result_uv, *off, tol)? else {
-                return Ok(None);
+                return Ok(CollapsedBallZone::Unclassified);
             };
             at_end
         } else {
@@ -2309,13 +2372,17 @@ pub fn ball_zone_open_at_an_end(
             }
         };
         if !closes {
-            return Ok(Some(CollapsedOffset {
+            return Ok(CollapsedBallZone::Open(CollapsedOffset {
                 radius: face_radius,
                 partial: false,
             }));
         }
     }
-    Ok(None)
+    if focal.is_none() && touches_at_one_point(&other) && fixed_centre(&axis, &other, mid).is_some()
+    {
+        return Ok(CollapsedBallZone::ClosedPointBall);
+    }
+    Ok(CollapsedBallZone::Unclassified)
 }
 
 /// Not the fork's (#18190): whether a ball touching a face whose offset is `other` (not
@@ -3546,11 +3613,11 @@ fn exact_fillet_geom_of_class(
     };
     match blend.spine {
         BlendSpine::Line => {
-            // a chamfer on a straight spine is traced (its line from rail to rail is the
-            // face's plane)
-            if generator_type(ops).ok_or_else(|| {
+            let generator = generator_type(ops).ok_or_else(|| {
                 SolidError::blend(OP, BlendFailure::InputMissing(BlendInput::SurfaceGenerator))
-            })? != FilletSurfaceGeneratorType::Circular
+            })?;
+            if generator != FilletSurfaceGeneratorType::Circular
+                && generator != FilletSurfaceGeneratorType::Linear
             {
                 return Ok(false);
             }
@@ -3563,6 +3630,21 @@ fn exact_fillet_geom_of_class(
             }
             if c[0].distance(c[1]) <= EFF_ZERO_SQRT * 1.0_f64.max(blend.radius) {
                 return Ok(false);
+            }
+            if generator == FilletSurfaceGeneratorType::Linear {
+                // a chamfer on a straight spine: its rails are lines along the spine, so
+                // the section from rail to rail sweeps a plane, built exactly from the
+                // stations at the trace's ends and run on as far as the round's cylinder
+                // (#22797: no trace, whose domains end short of a mitre past a short edge)
+                return FilletSolver::calc_line_spine_chamfer_geom(
+                    ops,
+                    k,
+                    b,
+                    pseudo,
+                    blend,
+                    tsects,
+                    fillet_geom,
+                );
             }
             FilletSolver::calc_line_spine_fillet_geom(
                 ops,
@@ -4097,6 +4179,103 @@ mod tests {
         // centre runs on a circle about it, so the spine is that circle (exact), not traced
         let e = classify(t, plane(Point3::ZERO, z), 1.0, p);
         assert_eq!(e.spine, BlendSpine::Circle);
+    }
+
+    fn circle(point: Point3, axis: Vec3, radius: f64) -> BlendQuadric {
+        BlendQuadric {
+            kind: QuadricKind::Circle,
+            point,
+            dir: axis,
+            radius,
+            ..BlendQuadric::default()
+        }
+    }
+
+    fn classify_pair(faces: [BlendQuadric; 2], offsets: [f64; 2], centre: Point3) -> ExactBlend {
+        let inputs = ClassInputs {
+            uv: [Point2::new(0.0, 0.0); 2],
+            offsets,
+            centre,
+            tol: 1e-7,
+            ball_on_collapsed: false,
+            radii_can_change: false,
+        };
+        classify_faces(faces, &inputs)
+    }
+
+    #[test]
+    fn a_circle_and_a_line_offset_to_a_torus_and_a_cylinder() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ring = circle(Point3::new(0.0, 0.0, 10.0), z, 7.0);
+        let up = ring.offset(10.0, 1e-6);
+        assert_eq!(
+            (up.kind, up.radius, up.tube, up.side),
+            (QuadricKind::Torus, 7.0, 10.0, 1.0)
+        );
+        let down = ring.offset(-10.0, 1e-6);
+        assert_eq!(
+            (down.kind, down.radius, down.tube, down.side),
+            (QuadricKind::Torus, 7.0, 10.0, -1.0)
+        );
+        let axis = BlendQuadric {
+            kind: QuadricKind::Line,
+            point: Point3::new(1.5, 0.0, 0.0),
+            dir: z,
+            ..BlendQuadric::default()
+        };
+        let tube = axis.offset(10.0, 1e-6);
+        assert_eq!(
+            (tube.kind, tube.radius, tube.side),
+            (QuadricKind::Cylinder, 10.0, 1.0)
+        );
+        assert_eq!(ring.offset(1e-9, 1e-6).kind, QuadricKind::Circle);
+        let foot = ring.foot(Point3::new(15.5, 0.0, 15.2678)).unwrap();
+        assert!(
+            foot.distance(Point3::new(7.0, 0.0, 10.0)) < 1e-12,
+            "{foot:?}"
+        );
+        assert!(ring.foot(Point3::new(0.0, 0.0, 30.0)).is_none());
+    }
+
+    #[test]
+    fn a_round_on_a_step_s_outer_circle_is_the_circle_spine() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let step = cylinder(Point3::ZERO, z, 5.5, 1.0);
+        let ring = circle(Point3::new(0.0, 0.0, 10.0), z, 7.0);
+        let centre = Point3::new(15.5, 0.0, 10.0 + 27.75f64.sqrt());
+        let e = classify_pair([step, ring], [10.0, 10.0], centre);
+        assert_eq!(e.spine, BlendSpine::Circle);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
+        assert!(
+            Vec3::new(e.point.x, e.point.y, 0.0).length() < 1e-12,
+            "{:?}",
+            e.point
+        );
+    }
+
+    #[test]
+    fn a_wall_and_an_edge_line_offset_to_a_line_spine() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let wall = plane(Point3::ZERO, x);
+        let edge = BlendQuadric {
+            kind: QuadricKind::Line,
+            point: Point3::new(1.5, 0.0, 0.0),
+            dir: z,
+            ..BlendQuadric::default()
+        };
+        let centre = Point3::new(3.0, 6.75f64.sqrt(), 0.0);
+        let e = classify_pair([wall, edge], [3.0, 3.0], centre);
+        assert_eq!(e.spine, BlendSpine::Line);
+        assert!(
+            e.dir.distance(z) < 1e-12 || e.dir.distance(-z) < 1e-12,
+            "{:?}",
+            e.dir
+        );
     }
 
     #[test]
