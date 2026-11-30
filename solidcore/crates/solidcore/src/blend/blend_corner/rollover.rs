@@ -892,7 +892,7 @@ fn section_is_whole(
 
 /// `arc`'s curve and its STEP interval on it, as [`BoundaryEdge`] takes them: an edge runs
 /// along its curve's parameter from its start vertex to its end vertex.
-fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
+pub(crate) fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
     let nul = || SolidError::invalid_input(OP_OFF_SEAMS, "a chain edge without curve or ends");
     let curve = edge::curve(b, arc)?.ok_or_else(nul)?.clone();
     let (Some(s), Some(z)) = edge::start_end_vertices(b, arc)? else {
