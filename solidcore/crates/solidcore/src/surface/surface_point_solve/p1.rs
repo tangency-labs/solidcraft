@@ -502,16 +502,23 @@ fn cells_within(
     };
     let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
     let mut alive = vec![false; cells_u.saturating_mul(cells_v)];
-    let u_spans = spans(nurb.u_knots(), p, net.u);
-    let v_spans = spans(nurb.v_knots(), q, net.v);
-    for ub in u_spans.chunks(SPAN_BLOCK) {
-        let (Some(&u0), Some(&u1)) = (ub.first(), ub.last()) else {
-            continue;
-        };
-        for vb in v_spans.chunks(SPAN_BLOCK) {
-            let (Some(&v0), Some(&v1)) = (vb.first(), vb.last()) else {
-                continue;
-            };
+    let blocks = |spans: Vec<usize>| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while let Some(&first) = spans.get(at) {
+            let last = spans
+                .get(at.saturating_add(SPAN_BLOCK - 1))
+                .or_else(|| spans.last())
+                .copied()
+                .unwrap_or(first);
+            out.push((first, last));
+            at = at.saturating_add(SPAN_BLOCK);
+        }
+        out
+    };
+    let v_blocks = blocks(spans(nurb.v_knots(), q, net.v));
+    for (u0, u1) in blocks(spans(nurb.u_knots(), p, net.u)) {
+        for &(v0, v1) in &v_blocks {
             let mut lo = Point3::new(f64::MAX, f64::MAX, f64::MAX);
             let mut hi = Point3::new(f64::MIN, f64::MIN, f64::MIN);
             for i in u0.saturating_sub(p)..=u1 {
