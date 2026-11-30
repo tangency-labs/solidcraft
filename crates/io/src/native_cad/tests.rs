@@ -101,9 +101,10 @@ fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
     }
     let sf = read(SWEPT_FCSTD, "dir/swept.FCStd", crate::StepReader::SolidCraft);
     assert!(sf.warnings.iter().all(|w| !w.contains("left out") && !w.contains("open")), "{:?}", sf.warnings);
-    let mut volumes: Vec<f64> = sf.import.bodies.iter().filter_map(|b| solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)).collect();
+    assert_eq!(sf.import.bodies.len(), 4, "{:?}", sf.warnings);
+    let mut volumes: Vec<f64> =
+        sf.import.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or_else(|e| panic!("{e}"))).collect();
     volumes.sort_by(f64::total_cmp);
-    assert_eq!(volumes.len(), 4, "{volumes:?}");
     for (v, want) in volumes.iter().zip([3945.430093, 3945.430093, 10461.076454, 10461.076454]) {
         assert!((v - want).abs() < 1e-3, "volumes {volumes:?}");
     }
