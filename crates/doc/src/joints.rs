@@ -3188,7 +3188,7 @@ fn free_motion(
 
 /// How many ways each pair of occurrences can still move against each other, with every loop kept
 /// closed: 0 when the joints have locked them together, however they move as one against the
-/// fixed parts. A pair over the solver's caps is left out.
+/// fixed parts. A pair with an unplaced side or over the solver's caps is left out.
 fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: &BTreeSet<(u64, u64)>) -> BTreeMap<(u64, u64), usize> {
     let mut out = BTreeMap::new();
     if closing.len() > MAX_CLOSING {
@@ -3203,8 +3203,13 @@ fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: 
         if spent > MAX_LOOP_WORK {
             break;
         }
-        let mut path: Vec<u64> = tree.path(a).1.iter().map(|(k, _)| *k).collect();
-        for (k, _) in tree.path(b).1 {
+        let (root_a, path_a) = tree.path(a);
+        let (root_b, path_b) = tree.path(b);
+        if !tree.fixed.contains_key(&root_a) || !tree.fixed.contains_key(&root_b) {
+            continue;
+        }
+        let mut path: Vec<u64> = path_a.into_iter().map(|(k, _)| k).collect();
+        for (k, _) in path_b {
             if !path.contains(&k) {
                 path.push(k);
             }

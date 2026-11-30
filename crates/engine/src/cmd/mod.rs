@@ -349,8 +349,26 @@ mod weld;
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
+use crate::schema::edit::FailingFeature;
 use crate::{Result, Session};
+
+/// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
+pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect()
+}
+
+pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    s.model
+        .results
+        .iter()
+        .filter_map(|r| {
+            let error = r.error.as_ref()?;
+            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+        })
+        .collect()
+}
 
 pub type Run = fn(&mut Session, &Value) -> Result<Value>;
 /// A command's form for one frame of an interactive gesture: its result and the sketch it
