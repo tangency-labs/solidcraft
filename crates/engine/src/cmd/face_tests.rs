@@ -1155,8 +1155,20 @@ fn an_older_face_extrude_saved_by_its_outline_curves_opens_as_the_whole_face() {
     let curves: Vec<String> = sk.curves.iter().map(|curve| curve.id.clone()).collect();
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     file["features"][index]["profiles"] = json!({"type": "curves", "loops": [curves]});
-    let pending: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|name| name != "face-extrude-whole-face").collect();
-    file["format_pending"] = json!(pending);
+    // A file of the format this change is in, with every other change of that format and without
+    // this one: while it is pending that is the format dev builds write, after a release folds it
+    // the folded number (running the format's other steps too would rewrite this build's output).
+    let formats = &solidcraft_doc::format::DESIGN.formats;
+    let change = "face-extrude-whole-face";
+    let (version, parts) = formats
+        .folded
+        .iter()
+        .copied()
+        .find(|(_, parts)| parts.iter().any(|part| part.name == change))
+        .unwrap_or((formats.current(), formats.pending));
+    let others: Vec<&str> = parts.iter().map(|part| part.name).filter(|name| *name != change).collect();
+    file["format"] = json!(solidcraft_doc::format::format_string(version));
+    file["format_pending"] = json!(others);
     let mut reopened = Session::new(Document::from_json(&file.to_string()).unwrap());
     let FeatureKind::Extrude { profiles, .. } = &reopened.doc.features[index].kind else { panic!("extrude") };
     assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");

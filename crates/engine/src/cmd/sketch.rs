@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
 
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
@@ -1347,7 +1347,7 @@ pub(crate) fn custom_plane_form(v: &Value) -> std::result::Result<Plane, &'stati
 fn plane_direction(v: &Value, key: &str, missing: &'static str, not_numbers: &'static str) -> std::result::Result<Vec3, &'static str> {
     match v.get(key) {
         None | Some(Value::Null) => Err(missing),
-        Some(d) => vec3(d).ok_or(not_numbers),
+        Some(d) => direction3(d).ok_or(not_numbers),
     }
 }
 
@@ -2462,7 +2462,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
 /// Never a default axis: a rectangle with no orientation is an error.
 fn edge_direction(sk: &Sketch, p: &Value, cmd: &str) -> Result<Vec2> {
     if let Some(v) = p.get("direction") {
-        let d = vec2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
+        let d = direction2(v).ok_or_else(|| bad(cmd, "`direction` must be [dx, dy]"))?;
         return d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero vector"));
     }
     let line = match (str_(p, "line"), p.get("mid_line").and_then(Value::as_str)) {
@@ -5788,7 +5788,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
     let point_ref_str = str_(p, "point").ok_or_else(|| bad(cmd, "missing `point`"))?.to_owned();
     let explicit_offset = match p.get("offset") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(vec2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
+        Some(v) => Some(move2(v).ok_or_else(|| bad(cmd, "`offset` must be [dx, dy]"))?),
     };
     let distance = match p.get("distance") {
         None | Some(Value::Null) => None,
