@@ -679,14 +679,8 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
 }
 
-/// #23600: in the Measure panel the second unit is set apart from the first: the same line,
-/// painted in the weaker hint ink.
-#[test]
-fn dual_measure_panel_paints_the_second_unit_weaker() {
-    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
-    h.app.preferences.length_decimals = 2;
-    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
-    h.frames(3);
+/// The painted lines holding `needle` in more than one colour section, each with where it is painted.
+fn two_part_lines(h: &mut Harness, needle: &str) -> Vec<(egui::Pos2, egui::text::LayoutJob)> {
     let time = h.ctx.input(|i| i.time) + 1e-4;
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -695,26 +689,60 @@ fn dual_measure_panel_paints_the_second_unit_weaker() {
     };
     let mut output = h.ctx.run_ui(raw, |ui| h.app.ui(ui));
     output.textures_delta.clear();
-    let t = solidcraft_theme::Tokens::get();
-    let colour_of = |job: &egui::text::LayoutJob, part: &str| {
-        let at = egui::epaint::text::ByteIndex(job.text.find(part).unwrap());
-        job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
-    };
-    let lines: Vec<_> = output
+    output
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Text(text) if text.galley.text().contains("13.00 mm [0.5118 in]") && text.galley.job.sections.len() > 1 => {
-                Some(text.galley.job.clone())
+            egui::Shape::Text(text) if text.galley.text().contains(needle) && text.galley.job.sections.len() > 1 => {
+                Some((text.pos, (*text.galley.job).clone()))
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The colour `part` of a painted line is drawn in.
+fn colour_of(job: &egui::text::LayoutJob, part: &str) -> egui::Color32 {
+    let at = egui::epaint::text::ByteIndex(job.text.find(part).unwrap());
+    job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
+}
+
+/// #23600: in the Measure panel the second unit is set apart from the first: the same line,
+/// painted in the weaker hint ink.
+#[test]
+fn dual_measure_panel_paints_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let t = solidcraft_theme::Tokens::get();
+    let canvas = crate::scenario::rect_of("measure:label").unwrap();
+    let lines: Vec<_> = two_part_lines(&mut h, "13.00 mm [0.5118 in]").into_iter().filter(|(at, _)| !canvas.contains(*at)).collect();
     assert!(!lines.is_empty(), "the panel's distance line is painted in two parts");
-    for job in lines {
+    for (_, job) in lines {
         let (primary, secondary) = (colour_of(&job, "13.00 mm"), colour_of(&job, "[0.5118 in]"));
         assert_ne!(primary, secondary, "{:?}", job.text);
         assert_eq!((primary, secondary), (t.form_ink, t.form_dim), "{:?}", job.text);
+    }
+}
+
+/// #23600: the canvas labels set the second unit apart too: the distance and each axis
+/// offset in the label ink, their second unit in the weaker ink.
+#[test]
+fn dual_measure_canvas_labels_paint_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.app.preferences.measure_axis_distances = true;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let t = solidcraft_theme::Tokens::get();
+    for (key, primary, secondary) in [("measure:label", "13.00 mm", "[0.5118 in]"), ("measure:label:z", "Z: 12.00 mm", "[0.4724 in]")] {
+        let label = crate::scenario::rect_of(key).unwrap();
+        let lines: Vec<_> = two_part_lines(&mut h, &format!("{primary} {secondary}")).into_iter().filter(|(at, _)| label.contains(*at)).collect();
+        assert_eq!(lines.len(), 1, "{key} is painted in two parts");
+        let job = &lines[0].1;
+        assert_eq!((colour_of(job, primary), colour_of(job, secondary)), (t.text, t.text_dim), "{key}: {:?}", job.text);
+        assert_ne!(t.text, t.text_dim);
     }
 }
 

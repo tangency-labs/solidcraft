@@ -2639,11 +2639,7 @@ fn measure_line(
         measure_end(painter, s);
     }
     let mid = sa + (sb - sa) * 0.5;
-    let galley = painter.layout_no_wrap(
-        crate::prefs::show_measure(app, d, 1, dual),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
-        t.text,
-    );
+    let galley = painter.layout_job(measure_label_job(app, "", d, dual));
     let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), galley.size() + vec2(10.0, 6.0));
     let rect = moved_label(proj, own, labels.offset(0));
     pick_numbers(painter, sa, sb, rect);
@@ -2657,6 +2653,20 @@ fn measure_line(
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
     drag_label(ui, labels, 0, rect);
+}
+
+/// A measured length's label on the canvas, after `prefix`: the design's unit in the label ink
+/// and, with `dual`, the second unit after it in the weaker ink (#23600), as the panel sets it.
+fn measure_label_job(app: &SolveApp, prefix: &str, v: f64, dual: bool) -> egui::text::LayoutJob {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let (primary, secondary) = crate::prefs::show_measure_parts(app, v, 1, dual);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&format!("{prefix}{primary}"), 0.0, egui::TextFormat::simple(font.clone(), t.text));
+    if let Some(secondary) = secondary {
+        job.append(&format!(" {secondary}"), 0.0, egui::TextFormat::simple(font, t.text_dim));
+    }
+    job
 }
 
 /// The dot at an end of a measured line.
@@ -2708,7 +2718,7 @@ fn measure_spacing(
             number(g + 1, sb);
         }
         let mid = sa + (sb - sa) * 0.5;
-        let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, d, 1, dual), font.clone(), t.text);
+        let galley = painter.layout_job(measure_label_job(app, "", d, dual));
         let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
         let rect = moved_label(proj, own, labels.offset(PAIR_LABELS + g));
         crate::scenario::publish_target(&format!("measure:gap:{}", g + 1), rect);
@@ -2814,8 +2824,7 @@ fn measure_components(
         } else {
             (total.center(), vec2(20.0, 20.0))
         };
-        let text = format!("{}: {}", axis.to_uppercase(), crate::prefs::show_measure(app, distance, 1, dual));
-        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), t.text);
+        let galley = painter.layout_job(measure_label_job(app, &format!("{}: ", axis.to_uppercase()), distance, dual));
         let size = galley.size() + vec2(10.0, 6.0);
         let bounds = proj.rect.shrink(4.0);
         let clamp = |rect: egui::Rect| {
