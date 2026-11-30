@@ -78,6 +78,7 @@ use crate::nurbs::math::gamma;
 use crate::nurbs::srf_adv::p6::SweepTrace;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 
+pub(crate) mod cylinder_section;
 pub mod path;
 pub mod record;
 
@@ -625,6 +626,11 @@ impl ProceduralSweep {
     #[must_use]
     pub const fn is_label(&self) -> bool {
         self.label
+    }
+
+    /// Makes this definition the wall's label only ([`ProceduralSweep::is_label`]).
+    pub(crate) fn make_label(&mut self) {
+        self.label = true;
     }
 
     /// Whether the net answers an evaluation on `k`: the innermost [`NetScope`] asks for
@@ -1260,6 +1266,8 @@ pub enum DefinitionRef<'a> {
     Blend(BlendRef<'a>),
     /// A sweep's.
     Sweep(SweepRef<'a>),
+    /// A certified offset sheet's.
+    Offset(&'a crate::surface::offset_definition::OffsetDefinition),
 }
 
 impl<'a> DefinitionRef<'a> {
@@ -1269,6 +1277,7 @@ impl<'a> DefinitionRef<'a> {
         match self {
             Self::Blend(b) => b.bound(),
             Self::Sweep(s) => s.bound(),
+            Self::Offset(o) => o.bound(),
         }
     }
 
@@ -1277,7 +1286,7 @@ impl<'a> DefinitionRef<'a> {
     pub const fn sweep(&self) -> Option<SweepRef<'a>> {
         match *self {
             Self::Sweep(s) => Some(s),
-            Self::Blend(_) => None,
+            Self::Blend(_) | Self::Offset(_) => None,
         }
     }
 }

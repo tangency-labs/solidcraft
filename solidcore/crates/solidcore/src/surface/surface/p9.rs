@@ -636,6 +636,7 @@ fn nearby_intersection(
     uv: Point2,
     t: f64,
     edge_tolerance: Option<f64>,
+    tolerance: f64,
 ) -> Result<Option<(Point2, f64)>> {
     let c = super::p4::classify_curve_surface_xsect_point_with(
         k,
@@ -646,6 +647,7 @@ fn nearby_intersection(
         uv,
         t,
         edge_tolerance,
+        Some(tolerance),
     )?;
     Ok(c.found_guess.then_some((c.new_uv_guess, c.new_t_guess)))
 }
@@ -1084,6 +1086,7 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
                         hit.uv,
                         hit.parameter,
                         self.curve_edge_tolerance(curve)?,
+                        self.base.tolerance_3d,
                     ))?
                     .flatten()
                     {
