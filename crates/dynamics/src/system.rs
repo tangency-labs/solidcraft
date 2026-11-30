@@ -212,6 +212,11 @@ fn value_dof(kind: JointKind, c: CoordKind) -> Option<usize> {
     }
 }
 
+/// The band a stop's two bounds are matched within, each scaled by its own bound.
+fn stop_band(lo: f64, hi: f64) -> (f64, f64) {
+    (1e-9 * (1.0 + lo.abs()), 1e-9 * (1.0 + hi.abs()))
+}
+
 /// Accelerations and multipliers at one state.
 pub(crate) struct Accel {
     /// The flat state's derivative.
@@ -317,18 +322,10 @@ impl System {
         // Stops go last, so they reuse the values above and add any a slider or a planar joint
         // only stops.
         let mut stops = Vec::new();
-        let mut stops_by_value = BTreeMap::new();
         for s in &model.stops {
             let i = index(s.at, &mut sys)?;
             stops.push((i, s.lower, s.upper));
-            if let Some(c) = sys.coords.get(i)
-                && let Some(dof) = sys.joints.get(c.joint).map(|j| j.kind).and_then(|kind| value_dof(kind, c.kind))
-            {
-                stops_by_value.insert((c.joint, dof), (s.lower, s.upper));
-            }
         }
-        sys.stops = stops;
-        sys.stops_by_value = stops_by_value;
         // A link without an offset keeps the one that holds at the start.
         let y = sys.initial_state(model)?;
         let kin = sys.kinematics(&y);
@@ -337,7 +334,27 @@ impl System {
             .into_iter()
             .map(|(d, f, ratio, offset)| LinkConst { driver: d, follower: f, ratio, offset: offset.unwrap_or_else(|| value(f) - ratio * value(d)) })
             .collect();
+        // An angle's stop bounds come on the document's branch; the solver tracks the value on
+        // its own. Shift each angle stop's bounds to the branch nearest the value it stops.
+        for (i, lo, hi) in &mut stops {
+            if sys.coords.get(*i).is_some_and(|c| c.kind == CoordKind::Angle) {
+                let mid = 0.5 * (*lo + *hi);
+                let shift = TAU * ((value(*i) - mid) / TAU).round();
+                *lo += shift;
+                *hi += shift;
+            }
+        }
         sys.links = links;
+        sys.stops = stops;
+        let mut stops_by_value = BTreeMap::new();
+        for &(i, lo, hi) in &sys.stops {
+            if let Some(c) = sys.coords.get(i)
+                && let Some(dof) = sys.joints.get(c.joint).map(|j| j.kind).and_then(|kind| value_dof(kind, c.kind))
+            {
+                stops_by_value.insert((c.joint, dof), (lo, hi));
+            }
+        }
+        sys.stops_by_value = stops_by_value;
         Ok(sys)
     }
 
@@ -460,6 +477,16 @@ impl System {
         }
         for l in &self.links {
             let (f, d) = (self.coord_row(kin, y, l.follower), self.coord_row(kin, y, l.driver));
+            // A stop wins: while the link would drag its follower past a stop, the link gives
+            // way, and it takes hold again when it would not.
+            if let Some((lo, hi)) = self.stop_of(l.follower) {
+                let (eps_lo, eps_hi) = stop_band(lo, hi);
+                let target = l.ratio * d.phi + l.offset;
+                let drags_out = (f.phi >= hi - eps_hi && target >= hi) || (f.phi <= lo + eps_lo && target <= lo);
+                if drags_out {
+                    continue;
+                }
+            }
             rows.push(Row {
                 a: f.a,
                 b: f.b,
@@ -470,12 +497,14 @@ impl System {
                 rate_target: 0.0,
             });
         }
-        // A stop holds its value at the limit it went beyond.
+        // A stop holds its value at the limit it went beyond, outside the band its flag and its
+        // one-sided velocity row match within.
         for &(i, lo, hi) in &self.stops {
+            let (eps_lo, eps_hi) = stop_band(lo, hi);
             let mut r = self.coord_row(kin, y, i);
-            let limit = if r.phi > hi {
+            let limit = if r.phi > hi + eps_hi {
                 Some(hi)
-            } else if r.phi < lo {
+            } else if r.phi < lo - eps_lo {
                 Some(lo)
             } else {
                 None
@@ -733,12 +762,12 @@ impl System {
         // beyond its limit already has its row above.
         for &(i, lo, hi) in &self.stops {
             let r = self.coord_row(&kin, y, i);
-            if r.phi > hi || r.phi < lo {
+            let (eps_lo, eps_hi) = stop_band(lo, hi);
+            if r.phi > hi + eps_hi || r.phi < lo - eps_lo {
                 continue;
             }
-            let eps = 1e-9 * (1.0 + hi.abs().max(lo.abs()));
             let rate = r.rate(&kin);
-            if (r.phi >= hi - eps && rate > 0.0) || (r.phi <= lo + eps && rate < 0.0) {
+            if (r.phi >= hi - eps_hi && rate > 0.0) || (r.phi <= lo + eps_lo && rate < 0.0) {
                 let mut r = r;
                 r.phi = 0.0;
                 r.rate_target = 0.0;
@@ -846,9 +875,9 @@ impl System {
         }
         // Say which values sit at a stop.
         for (&(joint, dof), &(lo, hi)) in &self.stops_by_value {
-            let eps = 1e-9 * (1.0 + lo.abs().max(hi.abs()));
+            let (eps_lo, eps_hi) = stop_band(lo, hi);
             let Some(value) = out.get(joint).and_then(|j| j.values.get(dof)) else { continue };
-            let at_limit = *value >= hi - eps || *value <= lo + eps;
+            let at_limit = *value >= hi - eps_hi || *value <= lo + eps_lo;
             if let Some(flag) = out.get_mut(joint).and_then(|j| j.at_stop.get_mut(dof)) {
                 *flag = at_limit;
             }
