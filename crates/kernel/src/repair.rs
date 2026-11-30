@@ -8,6 +8,8 @@
 //!    length cut out. Each edit is certified and grows no tolerance. The healed part is kept
 //!    when its check fails fewer tests and no kind of test more often (not only when it
 //!    passes); a heal that cannot run is skipped and the steps below go on.
+//!    A closed one-shell solid whose faces all face inward (its volume proved negative) is
+//!    then turned outward, its geometry unchanged (`reoriented` in the report).
 //! 1. A face SMLib refuses on its own is rebuilt from its own surface, its geometry unchanged: a
 //!    cylinder, cone, sphere or torus face on a NURBS form SMLib rejects goes as the analytic
 //!    surface it is, which SMLib parameterises on its own form (the form's control net is the
@@ -134,15 +136,26 @@ pub struct RepairReport {
     /// The tolerance-scale defects SMLib's check fails that were healed first
     /// ([`crate::heal_tolerance_defects`]); face indices after it are the healed part's.
     pub healed: Option<crate::ToleranceHeal>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`.
+    pub gap_repaired: Option<crate::GapRepair>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (its volume proved negative): its faces were
+    /// turned over, so that it faces outward (#21738).
+    pub reoriented: bool,
 }
 
 impl RepairReport {
     /// Whether the repair changed anything.
     pub fn changed(&self) -> bool {
-        self.healed.is_some() || !self.rebuilt.is_empty() || !self.sewn.is_empty() || self.holes.iter().any(|h| h.patched)
+        self.reoriented
+            || self.healed.is_some()
+            || self.gap_repaired.is_some()
+            || !self.rebuilt.is_empty()
+            || !self.sewn.is_empty()
+            || self.holes.iter().any(|h| h.patched)
     }
 }
 
@@ -201,7 +214,45 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         }
         None => std::borrow::Cow::Borrowed(body),
     };
+    let body_step0: &Body = &body;
+
+    // 0b. A part SMLib takes whose check still fails: certify and repair `SmBrep::Test #0–#4 Bad Gap`
+    // defects within `opts.gap`, keeping the result only when SMLib takes it and its check strictly
+    // improves with zero regressed test classes.
+    let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
+        let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
+        match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
+            Ok(repaired) => repaired,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the bad-gap repair failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the bad-gap repair could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match gap_repaired {
+        Some((repaired, gap_report)) => {
+            report.gap_repaired = Some(gap_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0),
+    };
     let body: &Body = &body;
+
+    // 0a. A closed solid proved inside out (a negative volume, #21738), healed as step 0 says,
+    // is turned outward: SMLib takes it and its AssertValid passes, so nothing below would find it.
+    let turned = turned_outward(body);
+    report.reoriented = turned.is_some();
+    let body: &Body = turned.as_ref().unwrap_or(body);
     let before = body.record();
 
     // 1. Faces SMLib refuses on their own, rebuilt from their surfaces.
@@ -281,6 +332,39 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     Ok((current, report))
 }
 
+/// `body` with its one shell's faces turned over, when it is a closed solid inside out; `None` for
+/// anything else (an open part, a mesh, several shells, a solid facing out, one failing another
+/// test) and for any failure to turn it: that never stops the repair. A record whose closed shell
+/// faces inward converts with the material on the outer side of every face, so `check_solid` stops
+/// at `SolidTest::Invalid` (`SmBrep::AssertValid` #8: the region a ray from outside finds is the
+/// bounded one) before its volume's sign. The turned body is the same geometry with every side
+/// reversed, its volume the body's negated: it is kept only when it passes `check_solid` (valid,
+/// its volume proved positive), which proves the body's volume negative. Known limit: a solid with
+/// voids (several shells) is left as it is.
+fn turned_outward(body: &Body) -> Option<Body> {
+    let r = body.record();
+    if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
+        return None;
+    }
+    let failed = body.ops_body()?.0.check_solid().err()?.not_solid_test()?;
+    if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
+        return None;
+    }
+    let mut record = r.clone();
+    for shell in &mut record.shells {
+        if let b::Shell::Faces { faces, .. } = shell {
+            for side in faces {
+                side.forward = !side.forward;
+            }
+        }
+    }
+    // The edges' uses follow the faces' sides: canonical order walks them again.
+    let record = record.canonical().ok()?.brep;
+    let turned = Body::from_record(record).ok()?.with_color(body.color());
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
+}
+
 fn largest_tolerance(r: &Brep) -> f64 {
     r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max)
 }
@@ -329,9 +413,9 @@ fn rebuild_refused(record: &mut Brep, report: &mut RepairReport) -> Result<()> {
 /// Face `f` of `r` rebuilt on its own surface: a cylinder, cone, sphere or torus face on a
 /// NURBS form of the surface laid on arcs from where the face starts
 /// ([`solidcraft_geom::brep::form::surface_on_own_arcs`]) instead of its frame's quarter grid, the same surface
-/// exactly, with SMLib's own trims of the face's edges on it (`SmlibTrims`, as the import makes the
-/// trims it has no closed form for). The face's edges and loops stay as they were. `None` for a
-/// face on another surface.
+/// exactly, with SMLib's own trims of the face's edges on it (`SmlibTrims`, with #18166's proved
+/// raise: a repair keeps it, unlike a file's translation, which samples it). The face's edges and
+/// loops stay as they were. `None` for a face on another surface.
 fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
     use solidcore_ops::pcurve::{TrimEdge, TrimFace, TrimUse, Trims};
     let face = r.faces.get(f).ok_or_else(|| invalid(format!("no face {f}")))?;
@@ -704,5 +788,63 @@ mod tests {
                 "the operation failed: SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {failure}"
             )
         );
+    }
+    /// #21738: a closed solid inside out (every face turned over, its volume negative) was
+    /// "nothing to repair". The repair turns it outward and says so; a solid facing out is not
+    /// touched.
+    #[test]
+    fn an_inside_out_solid_is_turned_outward_not_called_nothing_to_repair() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let r = good.record();
+        let all_turned: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, true)).collect();
+        let inside_out = crate::surfaces::taken(&good, r, &all_turned).unwrap();
+        let form = inside_out.ops_body().unwrap();
+        // Built from a record, an inward shell fails SmBrep::AssertValid #8 (the region a ray from
+        // outside finds is the bounded one) before its volume's sign is reached.
+        assert_eq!(form.0.check_solid().err().and_then(|e| e.not_solid_test()), Some(solidcore_ops::SolidTest::Invalid));
+        let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        let (fixed, report) = repair(&inside_out, &opts).unwrap();
+        assert!(report.reoriented && report.changed(), "{report:?}");
+        assert!(report.closed && report.modelling && report.sewn.is_empty() && report.holes.is_empty(), "{report:?}");
+        assert_eq!(report.faces, [6, 6]);
+        assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+        assert_eq!(fixed.classify_point(Vec3::new(5.0, 10.0, 15.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(fixed.classify_point(Vec3::new(50.0, 10.0, 15.0)).unwrap(), crate::PointClass::Outside);
+        // Repaired, it faces out: there is nothing left to repair.
+        assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+    }
+
+    #[test]
+    fn repairs_bad_edge_and_vertex_gaps_to_zero_check_failures() {
+        // 1. Edge curve lifted 3e-4 mm off its faces (fails SmBrep::Test #4 and #0/#2).
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        if let solidcore_record::brep::Curve::Line { start, end } = &mut record.edges[0].curve {
+            start[2] += 3.0e-4;
+            end[2] += 3.0e-4;
+        } else {
+            panic!("expected box line edge");
+        }
+        let bad = Body::from_record(record).unwrap();
+        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "check fails before repair");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep.grown_edges >= 1, "{gap_rep:?}");
+        assert_eq!(gap_rep.failed[1], 0, "{gap_rep:?}");
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after repair");
+        assert!((measure(&repaired).unwrap().volume - 1000.0).abs() < 1e-3);
+
+        // 2. Displaced vertex (0.015 mm, fails check on main and after #19593, within gap = 0.2 mm)
+        // is re-centered cleanly.
+        let mut record2 = good.record().clone();
+        record2.vertices[0].point[2] += 1.5e-2;
+        let bad2 = Body::from_record(record2).unwrap();
+        assert!(crate::validation::failing_check(&bad2).unwrap().is_some(), "check fails before vertex repair");
+        let (repaired2, report2) = repair(&bad2, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep2.moved_vertices >= 1, "{gap_rep2:?}");
+        assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "check passes after vertex repair");
     }
 }

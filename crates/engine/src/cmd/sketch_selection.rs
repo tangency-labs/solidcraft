@@ -8,6 +8,8 @@
 
 use serde_json::{Value, json};
 
+use solidcraft_doc::SolvedSketch;
+
 use crate::Sel;
 use crate::Session;
 use crate::sketch::{Shape, Sketch};
@@ -16,9 +18,25 @@ use crate::sketch::{Shape, Sketch};
 const MOST: usize = 200;
 
 /// The parameters `command` takes from `selection` in `sketch` (the sketch being edited), or
-/// `None` when the selection is not exactly what it takes.
+/// `None` when the selection is not exactly what it takes. An origin axis is taken only where
+/// [`params_for`] knows the sketch's plane.
 pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketch>) -> Option<Value> {
+    params_with_axes(command, selection, sketch, &|_| None)
+}
+
+/// [`constraint_params`], where `axis_of` names the sketch's own `x` / `y` that a selected origin
+/// axis stands for ([`own_axis`]).
+fn params_with_axes(command: &str, selection: &[Sel], sketch: Option<&Sketch>, axis_of: &dyn Fn(&str) -> Option<&'static str>) -> Option<Value> {
     use Sel::{SketchCurve, SketchPoint};
+    // Horizontal and Vertical on their own take what Horizontal/Vertical takes; the command, not
+    // a `mode`, says which way.
+    if matches!(command, "sketch.constraint.horizontal" | "sketch.constraint.vertical") {
+        let mut params = params_with_axes("sketch.constraint.horizontal_vertical", selection, sketch, axis_of)?;
+        if let Some(keys) = params.as_object_mut() {
+            keys.remove("mode");
+        }
+        return Some(params);
+    }
     let selected_ids = |curves_only: bool, minimum: usize| -> Option<Vec<&str>> {
         if !(minimum..=MOST).contains(&selection.len()) {
             return None;
@@ -64,6 +82,8 @@ pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketc
                 .into_iter()
                 .map(|entity| match entity {
                     SketchPoint { id } | SketchCurve { id, .. } => Some(json!(id)),
+                    // An origin axis along the sketch's own x or y: the symmetry line (#24334).
+                    Sel::Axis { name } => axis_of(name).map(|axis| json!(axis)),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -122,7 +142,9 @@ enum Kind {
     Line,
     /// A circle or an arc.
     Round,
-    /// Any other curve (spline, ellipse, conic).
+    /// An ellipse: Equal takes two (#24228).
+    Ellipse,
+    /// Any other curve (spline, conic).
     Curve,
 }
 
@@ -131,11 +153,13 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
-        // with a point. The other constraints' own rules take no axis from a selection yet.
+        // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
+        // other constraints' own rules take no axis from a selection yet.
         Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         Sel::SketchCurve { id, .. } => Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
+            CurveKind::Ellipse { .. } => Kind::Ellipse,
             _ => Kind::Curve,
         }),
         _ => None,
@@ -143,7 +167,7 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 }
 
 /// Whether the kinds of the selected entities suit `command`: Parallel, Perpendicular and
-/// Collinear take two lines; Equal lines or circles and arcs; Tangent two curves that are not
+/// Collinear take two lines; Equal lines, circles and arcs, or ellipses; Tangent two curves that are not
 /// both lines; Concentric circles or arcs (or one and a point); Curvature a pair with a free-form
 /// curve; MidPoint and Polygon lines where they take curves; Coincident two points, lines or
 /// round curves, or a point with any curve; Horizontal/Vertical a
@@ -151,15 +175,24 @@ fn kind(sketch: &Sketch, sel: &Sel) -> Option<Kind> {
 pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
     let Some(kinds) = selection.iter().map(|s| kind(sketch, s)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
-    let (n, p, l, r, c) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Curve));
+    let (n, p, l, r, e) = (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse));
+    // Free-form curves, the ellipses among them.
+    let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l == 2,
-        "equal" => n >= 2 && (l == n || r == n),
+        "equal" => n >= 2 && (l == n || r == n || e == n),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r == 2 || (r == 1 && p == 1)),
         "curvature" => n == 2 && p == 0 && c >= 1,
-        "horizontal_vertical" => n != 1 || l == 1,
-        "midpoint" => p == n || l == n - p,
+        "horizontal_vertical" | "horizontal" | "vertical" => n != 1 || l == 1,
+        // A point with a line, or with an arc (#16860: it sits halfway along it; a circle has no ends).
+        "midpoint" => {
+            let arc = selection.iter().any(|s| {
+                matches!(s, Sel::SketchCurve { id, .. }
+                    if sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. })))
+            });
+            p == n || l == n - p || (n == 2 && p == 1 && r == 1 && arc)
+        }
         // As the command takes them: two points, two lines, two circles or arcs, or a point with
         // any curve (a spline or ellipse too).
         "coincident" => n == 2 && (p == 2 || l == 2 || r == 2 || (p == 1 && (l == 1 || r == 1 || c == 1))),
@@ -179,7 +212,8 @@ fn from_session(command: &str, s: &Session) -> Option<Value> {
 /// constraints its lines and points take.
 pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value> {
     let state = s.world_state().ok()?;
-    let sketch = super::sketch_store::active(s).and_then(|id| state.sketch(id)).map(|ss| &ss.sketch)?;
+    let solved = super::sketch_store::active(s).and_then(|id| state.sketch(id))?;
+    let sketch = &solved.sketch;
     // A selected curve the sketch no longer has says nothing of its kind: the command names it
     // in its error, where a pick tool would start over a selection that cannot be completed.
     let stale = selection.iter().any(|sel| matches!(sel, Sel::SketchCurve { id, .. } if sketch.curve_index(id).is_none()));
@@ -187,7 +221,39 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     if command != "sketch.constraint.fix" && !stale && !kinds_fit(command, selection, sketch) {
         return None;
     }
-    constraint_params(command, selection, Some(sketch))
+    params_with_axes(command, selection, Some(sketch), &|name| own_axis(solved, name))
+}
+
+/// `x` or `y` when origin axis `name` (`X`, `Y` or `Z`) is the sketch's own x or y axis: along it,
+/// and through the sketch's origin. None for any other axis.
+pub fn sketch_axis(solved: &SolvedSketch, name: &str) -> Option<&'static str> {
+    let along = match name {
+        "X" => 0,
+        "Y" => 1,
+        "Z" => 2,
+        _ => return None,
+    };
+    let plane = &solved.plane;
+    let [origin, x, y] = [plane.origin, plane.x, plane.y].map(|v| [v.x, v.y, v.z]);
+    // The origin's distance from the axis, from its other two coordinates.
+    let off: f64 = origin.iter().enumerate().filter(|(i, _)| *i != along).map(|(_, c)| c * c).sum();
+    if off.sqrt() > 1e-6 {
+        return None;
+    }
+    let runs_along = |dir: [f64; 3]| dir.get(along).is_some_and(|c| c.abs() > 1.0 - 1e-9);
+    if runs_along(x) {
+        Some("x")
+    } else if runs_along(y) {
+        Some("y")
+    } else {
+        None
+    }
+}
+
+/// [`sketch_axis`], unless a curve or point of the sketch has that `x` / `y` as its id: a command
+/// reads that entity then, not the axis.
+pub fn own_axis(solved: &SolvedSketch, name: &str) -> Option<&'static str> {
+    sketch_axis(solved, name).filter(|id| solved.sketch.curve_index(id).is_none() && solved.sketch.point_index(id).is_none())
 }
 
 macro_rules! takes {
@@ -205,6 +271,7 @@ takes! {
     curvature => "sketch.constraint.curvature",
     equal => "sketch.constraint.equal",
     fix => "sketch.constraint.fix",
+    horizontal => "sketch.constraint.horizontal",
     horizontal_vertical => "sketch.constraint.horizontal_vertical",
     midpoint => "sketch.constraint.midpoint",
     parallel => "sketch.constraint.parallel",
@@ -212,6 +279,7 @@ takes! {
     polygon => "sketch.constraint.polygon",
     symmetry => "sketch.constraint.symmetry",
     tangent => "sketch.constraint.tangent",
+    vertical => "sketch.constraint.vertical",
 }
 
 /// Two distinct point intents for the alignment command, without creating sketch points.
@@ -262,25 +330,95 @@ fn line_axis_mode(sk: &Sketch, line: &str) -> Option<&'static str> {
     Some(if d.x.abs() >= d.y.abs() { "horizontal" } else { "vertical" })
 }
 
-/// Symmetry's arguments from three picked sketch ids in any order (#1796): with two points and
-/// a line, the line; with three lines, the only construction line or centerline among them (the
-/// line drawn between the two it mirrors); otherwise the last pick, as before.
-pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
-    let curve = |v: &Value| match v.as_str() {
-        Some(id) => sketch.and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i))),
-        None => None,
+/// What one Symmetry pick can be, which decides the roles it can take (#24226).
+#[derive(Clone, Copy, PartialEq)]
+enum SymmetryPick {
+    /// Mirrored, or the centre.
+    Point,
+    /// Mirrored, or the symmetry line.
+    Line,
+    /// A circle or an arc: mirrored only.
+    Round,
+    /// The sketch's own `x` / `y` axis: the symmetry line only.
+    Axis,
+    /// A curve Symmetry doesn't mirror (a spline, an ellipse, a conic): no role.
+    Other,
+    /// Not known here (a model edge or vertex the command projects first, an id that names both a
+    /// point and a curve, no sketch): any role.
+    Unknown,
+}
+
+fn symmetry_pick(pick: &Value, sketch: Option<&Sketch>) -> SymmetryPick {
+    use crate::sketch::CurveKind;
+    let (Some(id), Some(sk)) = (pick.as_str(), sketch) else { return SymmetryPick::Unknown };
+    let curve = sk.curve_index(id).and_then(|i| sk.curves.get(i));
+    match (curve, sk.resolve_point(id)) {
+        (Some(curve), None) => match curve.kind {
+            CurveKind::Line { .. } => SymmetryPick::Line,
+            CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
+            _ => SymmetryPick::Other,
+        },
+        (None, Some(_)) => SymmetryPick::Point,
+        // The command reads `x` / `y` as the sketch's own axes only when nothing has that id.
+        (None, None) if matches!(id, "x" | "y") => SymmetryPick::Axis,
+        _ => SymmetryPick::Unknown,
+    }
+}
+
+/// Whether the command can mirror `a` and `b` about `about`: two points, two lines or two
+/// circles/arcs, about a line, a sketch axis or a point. An unknown pick fits any role, so this
+/// never rules out a call the command takes.
+fn symmetry_roles_fit(about: SymmetryPick, a: SymmetryPick, b: SymmetryPick) -> bool {
+    use SymmetryPick::{Axis, Line, Other, Point, Round, Unknown};
+    let mirrored = |k: SymmetryPick| matches!(k, Point | Line | Round | Unknown);
+    let pair = match (a, b) {
+        (Unknown, k) | (k, Unknown) => mirrored(k) || k == Other,
+        (a, b) => a == b && mirrored(a),
     };
+    pair && matches!(about, Line | Axis | Point | Unknown)
+}
+
+/// Symmetry's arguments from three picks in any order: which pick the other two mirror about
+/// (#1796, #24226). Each pick's kind decides when only one way of giving the roles suits the
+/// command: two points and a line take the line; two lines and a point, or two circles and a
+/// point, take the point as the centre; two circles and a line take the line. Otherwise (three
+/// lines, three points), as before: the only construction line, centerline or sketch axis among
+/// them (the line drawn between the two it mirrors), else the last pick. The two mirrored picks
+/// keep their order, because the command keeps the first in place and moves the second.
+pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
+    let [p0, p1, p2] = picks else { return None };
+    let picks = [p0, p1, p2];
+    let kinds = picks.map(|pick| symmetry_pick(pick, sketch));
+    let others = |about: usize| {
+        let mut rest = (0..3).filter(move |i| *i != about);
+        (rest.next().unwrap_or(0), rest.next().unwrap_or(0))
+    };
+    let fits = |about: usize| {
+        let (a, b) = others(about);
+        match (kinds.get(about), kinds.get(a), kinds.get(b)) {
+            (Some(about), Some(a), Some(b)) => symmetry_roles_fit(*about, *a, *b),
+            _ => false,
+        }
+    };
+    let fitting: Vec<usize> = (0..3).filter(|i| fits(*i)).collect();
+    let curve = |v: &Value| v.as_str().and_then(|id| sketch.and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i))));
     let is_line = |v: &Value| matches!(v.as_str(), Some("x" | "y")) || curve(v).is_some();
     let is_axis = |v: &Value| matches!(v.as_str(), Some("x" | "y")) || curve(v).is_some_and(|c| c.construction || c.centerline);
-    let only = |f: &dyn Fn(&Value) -> bool| {
-        let hits: Vec<usize> = (0..picks.len()).filter(|i| picks.get(*i).is_some_and(f)).collect();
+    // The one pick among `among` that `f` holds for.
+    let only = |among: &[usize], f: &dyn Fn(&Value) -> bool| {
+        let hits: Vec<usize> = among.iter().copied().filter(|i| picks.get(*i).is_some_and(|v| f(v))).collect();
         hits.first().copied().filter(|_| hits.len() == 1)
     };
-    if picks.len() != 3 {
-        return None;
-    }
-    let line = only(&is_line).or_else(|| only(&is_axis)).unwrap_or(2);
-    let mut rest = (0..3).filter(|i| *i != line).filter_map(|i| picks.get(i));
-    let (a, b, line) = (rest.next()?, rest.next()?, picks.get(line)?);
+    // The rule before kinds decided: what a call that works today keeps.
+    let all = [0, 1, 2];
+    let before = only(&all, &is_line).or_else(|| only(&all, &is_axis)).unwrap_or(2);
+    let about = match fitting.as_slice() {
+        [one] => *one,
+        [] => before,
+        _ if fitting.contains(&before) => before,
+        _ => only(&fitting, &is_axis).or_else(|| fitting.last().copied()).unwrap_or(before),
+    };
+    let (a, b) = others(about);
+    let (a, b, line) = (picks.get(a)?, picks.get(b)?, picks.get(about)?);
     (a != b).then(|| json!({"a": a, "b": b, "line": line}))
 }

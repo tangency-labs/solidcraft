@@ -90,9 +90,11 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use std::cell::Cell;
 
-use crate::error::{Result, SolidError};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::scaled_zero2;
 use crate::geom::vector2d::Point2;
@@ -318,9 +320,12 @@ impl Surface {
                 reason: "the surface has no exact B-spline form",
             },
         )?;
-        let net = form
-            .gw_nurb()
-            .ok_or_else(|| SolidError::surface_failed(OP, "the B-spline surface has no NURB"))?;
+        // the caller's surface's own NURB (a B-spline whose data was never read or set has none)
+        let net = form.gw_nurb().ok_or_else(|| {
+            Failure::new(OP, SurfaceFailure::NoNurb)
+                .with_status(SM_ERR)
+                .into_error()
+        })?;
         let degree = if side.is_u() { net.p() } else { net.q() };
         let local = Local::of(net, side);
         let fixed = side.at(dom);
@@ -432,9 +437,14 @@ impl Surface {
                 "the extension is not a B-spline",
             ));
         };
-        let out = b
-            .gw_nurb()
-            .ok_or_else(|| SolidError::surface_failed(OP, "the B-spline surface has no NURB"))?;
+        let out = b.gw_nurb().ok_or_else(|| {
+            SolidError::surface(
+                OP,
+                SurfaceFailure::Defect {
+                    why: "the extension has no NURB, though the continuation built it from a NURB",
+                },
+            )
+        })?;
         let regraded = if side.is_u() {
             out.q() != net.q()
         } else {
@@ -992,6 +1002,29 @@ fn lin(a: f64, x: H, b: f64, y: H) -> H {
 
 fn sub(x: H, y: H) -> H {
     lin(1.0, x, -1.0, y)
+}
+
+/// The smallest product magnitude whose fused remainder ([`exact_leg`]) is a normal number:
+/// below it the remainder may underflow to 0 and read as exact when it is not.
+const EXACT_PRODUCT_FLOOR: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
+
+/// Whether [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)` is `a x - y` exactly: the
+/// product exact (its fused remainder 0, the product past [`EXACT_PRODUCT_FLOOR`] or `a` or `x`
+/// zero) and the difference exact, by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one sign) or
+/// a zero operand. Equal end weights give `a` 1 and a difference of exactly 0.
+fn exact_leg(a: f64, x: f64, y: f64) -> bool {
+    let ax = a * x;
+    let product_exact = if ax == 0.0 {
+        a == 0.0 || x == 0.0
+    } else {
+        ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR && a.mul_add(x, -ax) == 0.0
+    };
+    product_exact
+        && (ax == 0.0
+            || y == 0.0
+            || (ax.is_sign_negative() == y.is_sign_negative()
+                && ax.abs() <= 2.0 * y.abs()
+                && y.abs() <= 2.0 * ax.abs()))
 }
 
 fn dot4(x: H, y: H) -> f64 {
@@ -1640,7 +1673,7 @@ impl Local {
         // rounding of t itself only reparametrises the continuation, its points stay on it)
         let a = (1.0 - t).abs() + t.abs();
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let amp = a.powi(p as i32);
+        let amp = det::powi(a, p as i32);
         let err_local = amp * (span.err + gamma(3 * p + 3) * span.size());
         // the weights' own: not translated, combined of weights alone (none on a polynomial
         // net, its weights stored as exactly 1)
@@ -1696,7 +1729,11 @@ impl Local {
     /// Ruled: each row continued by the homogeneous line `H_n + s D`, `D = (p / h) (rho
     /// H_n - H_(n-1))` with one `rho`, the rows' largest `w_(n-1) / w_n` (module docs),
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
-    /// H_(n-1))`, all four coordinates. Its bound: the points' rounding.
+    /// H_(n-1))`, all four coordinates. Its bound: the points' rounding, each coordinate's from
+    /// that coordinate's terms (the weight's too, alone), and where a leg coordinate `rho
+    /// H_n - H_(n-1)` is computed exactly ([`exact_leg`]: rows straight in it, or equal end
+    /// weights, make it exactly 0), from that leg as computed: only `t`'s and the point's
+    /// roundings are left (#13714).
     fn ruled(&self, e: f64) -> Result<Self> {
         let b = self.end()?;
         let h = b - self.before_end(0)?;
@@ -1730,13 +1767,28 @@ impl Local {
                     lin(1.0, pn, t, leg)
                 })
                 .collect();
-            // rounding: the leg (a product and a difference), t (two products) and the point
-            // (a product and a sum), gamma_6 of the terms' magnitudes
-            let m = |x: H| x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-            err = err.max(gamma(6) * (m(pn) + c * pf * (rho.abs() * m(pn) + m(pn1))));
+            // rounding, coordinate by coordinate: the leg (a product and a difference), t (two
+            // products) and the point (a product and a sum), gamma_6 of that coordinate's
+            // terms. A leg coordinate computed exactly carries no rounding of its own, so its
+            // size is the computed one (never more than the sum of its terms'): a coordinate
+            // the rows run straight in, or equal end weights, give exactly 0. Taking every
+            // coordinate's terms at the largest coordinate's size instead made the bound of a
+            // side extended after another the grown net's size times `p e / h`, growing as
+            // the distance squared (#13714)
+            let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
+                let leg_size = if exact_leg(rho, *pj, *p1j) {
+                    lj.abs()
+                } else {
+                    rho.abs() * pj.abs() + p1j.abs()
+                };
+                gamma(6) * (pj.abs() + c * pf * leg_size)
+            };
+            let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
+            err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
             // the weight coordinate the same way, of the weights alone
-            err_w = err_w
-                .max(gamma(6) * (pn[3].abs() + c * pf * (rho.abs() * pn[3].abs() + pn1[3].abs())));
+            err_w = coordinates()
+                .next_back()
+                .map_or(err_w, |x| err_w.max(coordinate(x)));
             ext.push(q);
         }
         let knots = vec![b + e; p + 1];

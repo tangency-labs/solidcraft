@@ -1,4 +1,5 @@
 use super::*;
+use crate::math::det;
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 fn k() -> Kernel {
@@ -107,8 +108,9 @@ fn the_record_parameter_inverts_the_kernel_parameter() {
     let k = k();
     let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-15 * 8.0, "{a} != {b}");
     // the record's ellipse at its own parameter
-    let on =
-        |o: [f64; 3], [rx, ry]: [f64; 2], r: f64| [o[0] + rx * r.cos(), o[1] + ry * r.sin(), o[2]];
+    let on = |o: [f64; 3], [rx, ry]: [f64; 2], r: f64| {
+        [o[0] + rx * det::cos(r), o[1] + ry * det::sin(r), o[2]]
+    };
     for (record, o, radii) in [
         (
             Record::Circle {
@@ -262,11 +264,17 @@ fn a_polyline_has_a_segment_per_unit() {
 }
 
 fn quarter_form(o: [f64; 3], r: f64) -> Record {
+    quarter_ellipse_form(o, r, r)
+}
+
+/// The quarter of the ellipse of radii `rx` and `ry` along x and y about `o` from its x end to its
+/// y end, as the exact rational quadratic.
+fn quarter_ellipse_form(o: [f64; 3], rx: f64, ry: f64) -> Record {
     let w = core::f64::consts::FRAC_1_SQRT_2;
     let h = vec![
-        [o[0] + r, o[1], o[2], 1.0],
-        [(o[0] + r) * w, (o[1] + r) * w, o[2] * w, w],
-        [o[0], o[1] + r, o[2], 1.0],
+        [o[0] + rx, o[1], o[2], 1.0],
+        [(o[0] + rx) * w, (o[1] + ry) * w, o[2] * w, w],
+        [o[0], o[1] + ry, o[2], 1.0],
     ];
     Record::RationalSpline {
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -292,6 +300,47 @@ fn a_circle_on_its_form_keeps_it_and_a_moved_form_is_refused() {
     near(at(&k, &c, ivl.max()), [1.0, 4.0, 0.0], 1e-15 * 8.0);
     assert!(conic_on_form(&k, &circle, &quarter_form([1.0, 2.0, 1e-9], 2.0)).is_err());
     assert!(conic_on_form(&k, &circle, &quarter_form([1.0, 2.0, 0.0], 2.0 + 1e-9)).is_err());
+    // #23062: a reader that drops a label its form is not proved on is told so, not refused
+    let moved = quarter_form([1.0, 2.0, 0.0], 2.0 + 1e-9);
+    assert!(conic_on_form_if_proved(&k, &circle, &moved)
+        .unwrap()
+        .is_none());
+    let on = quarter_form([1.0, 2.0, 0.0], 2.0);
+    assert!(conic_on_form_if_proved(&k, &circle, &on).unwrap().is_some());
+    // what is not about the form being off the conic is still refused
+    let line = Record::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
+    assert!(conic_on_form_if_proved(&k, &line, &on).is_err());
+}
+
+/// An ellipse on its NURBS form keeps it, over the angles of its ends, as a circle does. A form
+/// of the radii the other way round, or of one radius 1e-9 smaller, is not proved on the record's
+/// ellipse, and a reader drops the label (#23062).
+#[test]
+fn an_ellipse_on_its_form_keeps_it_and_a_form_off_it_is_not_proved() {
+    let k = k();
+    let ellipse = |radii: [f64; 2]| Record::Ellipse {
+        frame: frame([1.0, 2.0, 0.0]),
+        radii,
+    };
+    let on = quarter_ellipse_form([1.0, 2.0, 0.0], 3.0, 1.25);
+    let c = conic_on_form(&k, &ellipse([3.0, 1.25]), &on).unwrap();
+    let crate::curve::curve::CurveKind::Ellipse(e) = c.kind() else {
+        panic!("not a conic")
+    };
+    let ivl = e.base().natural_interval();
+    near(at(&k, &c, ivl.min()), [4.0, 2.0, 0.0], 1e-14);
+    near(at(&k, &c, ivl.max()), [1.0, 3.25, 0.0], 1e-14);
+    for radii in [[1.25, 3.0], [3.0 + 1e-9, 1.25], [3.0, 1.25 + 1e-9]] {
+        assert!(
+            conic_on_form_if_proved(&k, &ellipse(radii), &on)
+                .unwrap()
+                .is_none(),
+            "{radii:?}"
+        );
+    }
 }
 
 /// A pcurve's knots go affinely onto its edge's kernel interval; its points are the record's.
@@ -423,7 +472,7 @@ fn a_circle_goes_back_as_its_label_on_its_form() {
     let Record::RationalSpline { knots, homogeneous } = quarter_form([1.0, 2.0, 1e-9], 2.0) else {
         unreachable!()
     };
-    let moved = spline(&knots, &homogeneous, 3, OP).unwrap();
+    let moved = spline(&knots, &homogeneous, 3, true, OP).unwrap();
     let opts = EllipseOptions {
         dim: 3,
         nurb: Some(&moved),
@@ -522,16 +571,16 @@ fn backtracking_form(a: f64) -> Record {
 fn arcs_form(deg: f64, breaks: &[f64]) -> Record {
     let arcs = breaks.len() - 1;
     let half = (deg / 2.0).to_radians();
-    let w = half.cos();
+    let w = det::cos(half);
     let mut h = Vec::new();
     for i in 0..arcs {
         let t0 = (deg * i as f64).to_radians();
         if i == 0 {
-            h.push([t0.cos(), t0.sin(), 0.0, 1.0]);
+            h.push([det::cos(t0), det::sin(t0), 0.0, 1.0]);
         }
-        h.push([(t0 + half).cos(), (t0 + half).sin(), 0.0, w]);
+        h.push([det::cos(t0 + half), det::sin(t0 + half), 0.0, w]);
         let t1 = t0 + 2.0 * half;
-        h.push([t1.cos(), t1.sin(), 0.0, 1.0]);
+        h.push([det::cos(t1), det::sin(t1), 0.0, 1.0]);
     }
     let mut knots = vec![breaks[0]; 3];
     for b in &breaks[1..arcs] {
@@ -562,7 +611,7 @@ fn a_form_that_turns_back_between_samples_is_refused() {
     let Record::RationalSpline { knots, homogeneous } = &form else {
         unreachable!()
     };
-    let nurbs = spline(knots, homogeneous, 3, OP).unwrap();
+    let nurbs = spline(knots, homogeneous, 3, true, OP).unwrap();
     let (o, x, y) = axes(&frame([0.0, 0.0, 0.0])).unwrap();
     assert!(curve_on_quadrics(&nurbs, &quadrics(o, x, y, 1.0, 1.0, true)).unwrap());
     let err = conic_on_form(&k, &unit_circle(), &form).unwrap_err();
@@ -599,7 +648,7 @@ fn an_arc_that_needs_five_quarters_of_its_grid_is_taken_on_its_form() {
         frame: frame(o),
         radius: r,
     };
-    let point = |t: f64| [o[0] + r * t.cos(), o[1] + r * t.sin(), o[2]];
+    let point = |t: f64| [o[0] + r * det::cos(t), o[1] + r * det::sin(t), o[2]];
     for [t0, t1] in [
         [30.02_f64.to_radians(), 360.02_f64.to_radians()],
         [89.98_f64.to_radians(), 419.98_f64.to_radians()],
@@ -640,4 +689,198 @@ fn an_unevenly_parameterised_closed_form_is_the_whole_turn() {
     };
     let d = e.step_interval();
     assert_eq!(d.max() - d.min(), 360.0, "{d:?}");
+}
+
+/// Polynomial splines, polylines and UV trims build non-rational curves (`w = NOW`, matching
+/// `BSplineCurve::create_canonical`) whether clamped or unclamped, so `certified_hausdorff`
+/// accepts them; rational splines keep their weights (#20422).
+#[test]
+fn a_polynomial_spline_and_polyline_are_non_rational() {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::crv_deviation::certified_hausdorff;
+
+    let k = k();
+    let assert_poly_3d = |record: Record, interval: [f64; 2]| {
+        let e = from_parameters(&k, &record, interval).unwrap();
+        let CurveKind::BSpline(b) = e.curve.kind() else {
+            panic!("not a B-spline")
+        };
+        let nurb = b.gw_nurb().unwrap();
+        assert!(nurb.cpts().iter().all(|p| p.w == NOW), "{:?}", nurb.cpts());
+        let bound = certified_hausdorff(nurb, interval, nurb, interval).unwrap();
+        assert!(bound <= 1e-12, "self-deviation {bound}");
+    };
+    assert_poly_3d(
+        Record::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]],
+        },
+        [0.0, 1.0],
+    );
+    assert_poly_3d(
+        Record::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, 0.0, 1.0]],
+        },
+        [0.0, 1.0],
+    );
+    assert_poly_3d(
+        Record::Spline {
+            knots: vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+            points: vec![[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, 0.0, 1.0]],
+        },
+        [1.0, 2.0],
+    );
+    assert_poly_3d(
+        Record::Polyline {
+            points: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 2.0, 0.0]],
+        },
+        [0.0, 2.0],
+    );
+
+    let poly_trim = uv_trim(
+        &Record2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [2.0, 4.0]],
+        },
+        &Extent1d::from_raw(0.0, 1.0),
+        [1.0, 1.0],
+    )
+    .unwrap();
+    let CurveKind::BSpline(b) = poly_trim.kind() else {
+        panic!("not a B-spline")
+    };
+    assert!(b
+        .gw_nurb()
+        .unwrap()
+        .cpts()
+        .iter()
+        .all(|p| p.w == NOW && p.z == NOZ));
+
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let rat_trim = uv_trim(
+        &Record2::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![[1.0, 0.0, 1.0], [w, w, w], [0.0, 1.0, 1.0]],
+        },
+        &Extent1d::from_raw(0.0, 1.0),
+        [1.0, 1.0],
+    )
+    .unwrap();
+    let CurveKind::BSpline(b) = rat_trim.kind() else {
+        panic!("not a B-spline")
+    };
+    assert!(b
+        .gw_nurb()
+        .unwrap()
+        .cpts()
+        .iter()
+        .all(|p| p.w != NOW && p.z == NOZ));
+}
+
+/// #3384: a flat arc about a far centre (chord 40 on radius 4e5, the world origin at the
+/// chord's middle, one rational quadratic piece) is proved on its circle by [`on_conic`]: the
+/// sphere's constant `|o|^2 - r^2` cancels there and counts at the size of `|o|^2` and `r^2`.
+/// The same arc with its middle pole moved out by 1e-11 of the radius (its middle about
+/// 5e-12 of the radius off the circle) is still refused: the bound is rounding, not a tolerance.
+#[test]
+fn a_flat_arc_about_a_far_centre_is_proved_on_its_circle_and_no_further() {
+    let (h, r) = (20.0_f64, 4e5_f64);
+    let cy = -(r * r - h * h).sqrt();
+    let w = det::cos(det::asin(h / r));
+    let arc = |lift: f64| {
+        // the middle pole, where the end tangents meet, r / w above the centre (homogeneous)
+        let top = cy + r / w + lift;
+        spline(
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[
+                [h, 0.0, 0.0, 1.0],
+                [0.0, w * top, 0.0, w],
+                [-h, 0.0, 0.0, 1.0],
+            ],
+            3,
+            true,
+            OP,
+        )
+        .unwrap()
+    };
+    let (o, x, y) = axes(&frame([0.0, cy, 0.0])).unwrap();
+    assert!(on_conic(&arc(0.0), o, x, y, r, r, true).unwrap());
+    assert!(!on_conic(&arc(1e-11 * r), o, x, y, r, r, true).unwrap());
+}
+
+/// A spline whose last span is shorter than the scaled zero of its end knots: the kernel's
+/// knot fix-up makes its knots one (knot 1 three times at degree 1, `u_2 = u_4`), and the
+/// record of it, as an edge curve and as a trim, leaves out the control point that bears on
+/// no parameter, so no knot repeats more than degree + 1 times (WR-23969).
+#[test]
+fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
+    let k = k();
+    let d = 1.278_532_835_158_330_3e-12;
+    let pw = vec![
+        CPoint::new(0.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0 + d, 0.0, 0.0, NOW),
+    ];
+    let nurb = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d]).unwrap();
+    let c = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+    assert_eq!(
+        b_spline_part(&k, &c)
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap()
+            .knots(),
+        [0.0, 0.0, 1.0, 1.0, 1.0]
+    );
+    let made = record_of(&k, &c, &Extent1d::from_raw(0.0, 1.0)).unwrap();
+    assert_eq!(
+        made.curve,
+        Record::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }
+    );
+    let trim = Record2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+        points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+    };
+    let edge = Extent1d::from_raw(0.0, 1.0 + d);
+    let kernel_trim = Curve::from(BSplineCurve::from_gw_nurb(
+        2,
+        b_spline_part(&k, &uv_trim(&trim, &edge, [1.0, 1.0]).unwrap())
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap(),
+    ));
+    assert_eq!(
+        record_trim(&k, &kernel_trim, &edge, [0.0, 1.0 + d], [1.0, 1.0]).unwrap(),
+        Record2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+    // a rational trim, its knots mapped from the kernel's interval onto one twice as long and
+    // its points scaled as a plane's: the same point is left out, and the knot 1 it ends on,
+    // no longer the interval's end, maps to 2
+    let rational = Record2::RationalSpline {
+        knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+        homogeneous: vec![[0.0, 0.0, 1.0], [2.0, 0.0, 2.0], [2.0 + 2.0 * d, 0.0, 2.0]],
+    };
+    let kernel_trim = Curve::from(BSplineCurve::from_gw_nurb(
+        2,
+        b_spline_part(&k, &uv_trim(&rational, &edge, [1.0, 1.0]).unwrap())
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap(),
+    ));
+    assert_eq!(
+        record_trim(&k, &kernel_trim, &edge, [0.0, 2.0 + 2.0 * d], [2.0, 0.5]).unwrap(),
+        Record2::RationalSpline {
+            knots: vec![0.0, 0.0, 2.0, 2.0],
+            homogeneous: vec![[0.0, 0.0, 1.0], [4.0, 0.0, 2.0]],
+        }
+    );
 }

@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 use solidcraft_doc::DesignLink;
 
 use super::{
-    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, ExtractParams, ExtractResult, InsertDesignParams, InsertDesignResult, LinksParams,
-    LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams, UpdateLinksResult,
+    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, ExtractParams, ExtractResult, InsertDesignParams, InsertDesignResult,
+    LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams,
+    UpdateLinksResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -15,10 +16,29 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertDesignParams>(),
-        &["angle", "axis", "configuration", "matrix", "name", "origin", "parent", "path", "reuse", "to_matrix", "tolerance", "translate"],
+        &[
+            "angle",
+            "axis",
+            "configuration",
+            "document",
+            "flexible",
+            "format",
+            "matrix",
+            "name",
+            "options",
+            "origin",
+            "parent",
+            "path",
+            "reuse",
+            "structure",
+            "to_matrix",
+            "tolerance",
+            "translate",
+        ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components"]);
-    assert_keys(input_schema_for::<RelinkParams>(), &["component", "configuration", "occurrence", "path"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<RelinkParams>(), &["component", "configuration", "flexible", "names", "occurrence", "path", "structure"]);
+    assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     assert_keys(input_schema_for::<ExtractParams>(), &["component", "path"]);
@@ -35,6 +55,8 @@ fn strict_keeps_todays_errors() {
         ("component.insert_design", json!({"path": 5})),
         ("component.insert_design", json!({"path": null})),
         ("component.insert_design", json!({"path": "x".repeat(4096)})),
+        ("component.insert_design", json!({"document": 5})),
+        ("component.insert_design", json!({"document": ""})),
         ("component.insert_design", json!({"path": "plate.solidcraft", "translate": [1, 2]})),
         ("component.insert_design", json!({"path": "plate.solidcraft", "translate": null})),
         ("component.insert_design", json!({"path": "plate.solidcraft", "translate": [1e9, 0, 0]})),
@@ -50,6 +72,9 @@ fn strict_keeps_todays_errors() {
         ("component.relink", json!({"component": [1], "path": "plate.solidcraft"})),
         ("component.break_link", json!({})),
         ("component.break_link", json!({"component": [1]})),
+        ("component.link_mode", json!({})),
+        ("component.link_mode", json!({"component": [1]})),
+        ("component.link_mode", json!({"component": "Nope", "flexible": true})),
         ("component.extract", json!({})),
         ("component.extract", json!({"component": 0})),
         ("component.extract", json!({"component": true, "path": "plate.solidcraft"})),
@@ -88,6 +113,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<InsertDesignParams>(),
         &[
             (json!({"path": "plate.solidcraft"}), true),
+            (json!({"document": "{\"format\":65}"}), true),
+            (json!({"document": ""}), false),
             (json!({"path": "plate.solidcraft", "name": "P", "parent": "Arm", "translate": [1, 2, 3], "reuse": true}), true),
             (json!({"path": "plate.solidcraft", "parent": 4, "translate": {"x": 1, "y": 2, "z": 3}}), true),
             (json!({"path": "plate.solidcraft", "axis": [0, 0, 1], "angle": "90 deg"}), true),
@@ -114,6 +141,9 @@ fn the_schemas_take_what_the_handlers_read() {
         &[
             (json!({"component": "Plate", "path": "b.solidcraft"}), true),
             (json!({"component": "Plate", "path": "b.solidcraft", "occurrence": 4}), true),
+            (json!({"component": "Plate", "path": "b.solidcraft", "names": "sync"}), true),
+            (json!({"component": "Plate", "path": "b.solidcraft", "names": "keep"}), true),
+            (json!({"component": "Plate", "path": "b.solidcraft", "names": "both"}), false),
             (json!({"component": "Plate", "path": "b.solidcraft", "occurrence": "Plate:2"}), false),
             (json!({"component": "Plate"}), false),
             (json!({"path": "b.solidcraft"}), false),
@@ -218,6 +248,35 @@ fn matches(schema: schemars::Schema, id: &str, reply: &Value) {
     let schema = schema.as_value();
     assert!(conforms(schema, schema, reply), "{id}: {reply} doesn't match {schema}");
     assert!(reply.get("param_warnings").is_none(), "{id}: {reply}");
+}
+
+#[test]
+fn insert_design_refuses_unknown_keys_in_every_check_mode() {
+    use crate::schema::{Contract, TypedContract};
+    let dir = folder("insert-unknown-keys");
+    let path = dir.join("plate.solidcraft");
+    save_box(&path, 10);
+    let allowed = TypedContract::<InsertDesignParams>::new().allowed_keys();
+    for mode in ParamCheck::ALL {
+        let mut s = Session { param_check: mode, ..Session::default() };
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        for (key, value) in [("bogus_key", json!(1)), ("parameters", json!({"L": "40 mm"})), ("parametres", json!({}))] {
+            // A later contract may implement parameters; only unsupported keys must be refused.
+            if allowed.contains(key) {
+                continue;
+            }
+            let mut p = json!({"path": path, "name": "Plate"});
+            p[key] = value;
+            let error = s.execute("component.insert_design", &p).unwrap_err().to_string();
+            assert!(error.contains(key), "{mode:?}: {error}");
+            assert_eq!(s.doc.to_json(), before);
+            assert_eq!(s.undo.len(), undo);
+        }
+        let inserted = s.execute("component.insert_design", &json!({"path": path, "name": "Plate"})).unwrap();
+        assert!(inserted["component"].is_number());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Insert (new, reused, in a parent, placed), list, update (with a design that can't be read

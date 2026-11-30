@@ -42,13 +42,15 @@
 //! Not upstream (WR-304, #1120): after each edge removal `boolean_post_process` also
 //! checks the merged face's edges that have it on both sides (slits), skipping any a
 //! later removal deleted.
-//! Opt-in `Kernel::fixes.fillet_cleanup_keeps_target_faces` (WR-459, #423): the edges in
+//! WR-459 (#423; the default since its flag was retired, #17169): the edges in
 //! `CleanupRelations::kept_edges`, and those whose faces are all in `kept_faces`, stay.
 //! With that keep (WR-602, the fork's tangency-labs/smlib@cac11ea, the default since its
 //! flag was retired): of those, an edge with one face on both sides (a slit) is checked
 //! all the same, and the kept-faces test needs two faces. Not the fork's (#15768): a face a
 //! merge makes of a kept face is kept, whichever of the two ids it keeps, and the fillet
-//! passes as kept edges only the input edges it left whole (`kept_edges`).
+//! passes as kept edges only the input edges it left whole (`kept_edges`), and as kept
+//! faces each face carrying its mark of a target face (#17169), whichever piece of a split
+//! face kept the id.
 //! Not upstream (#15418): `boolean_post_process` merges two faces on different surfaces only
 //! where no tolerance has to grow (`edge::is_topological_without_growth`: a plane covers
 //! within upstream's plane tolerance, anything else within a tenth of the smaller face
@@ -70,9 +72,10 @@
 //! vertices, each surviving edge on a line covers the certified gaps the join left
 //! (`topology::brep::p5::cover_joined_line_gaps`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::boolean::topology_intersector::p1::Relations;
+use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::a_object::{self, BooleanOperation};
 #[cfg(test)]
@@ -289,7 +292,7 @@ pub fn faces_coincide(
         brep.face(face)?.surface.as_ref(),
         other.face(other_face)?.surface.as_ref(),
     ) else {
-        return Err(SolidError::entity_missing(OP, "a face has no surface"));
+        return Err(SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface));
     };
     // The larger face tolerance, and the two faces together: where the surfaces must agree.
     let (tol, region) =
@@ -314,6 +317,123 @@ pub fn find_brep_region_of_other_face(
     other_faceuse: FaceuseId,
     brep_mates: &BTreeMap<EdgeId, EdgeId>,
 ) -> Result<Option<RegionId>> {
+    find_brep_region_of_other_face_inner(k, brep, other, other_faceuse, brep_mates, false, None)
+}
+
+/// Primary regions bordered by every already-mated edge of `edges`, filtered by
+/// `required_void` when at least one common region matches. `None` when `edges` has no
+/// mated edges or the mated edges share no primary region.
+fn eligible_mated_regions(
+    brep: &Brep,
+    other: &Brep,
+    edges: &[crate::topology::EdgeuseId],
+    brep_mates: &BTreeMap<EdgeId, EdgeId>,
+    required_void: Option<bool>,
+) -> Result<Option<BTreeSet<RegionId>>> {
+    let mut common_regions: Option<BTreeSet<RegionId>> = None;
+    let mut seen_mates = BTreeSet::new();
+    for &other_eu in edges {
+        let e = eu::edge(other, other_eu)?.ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Classify,
+                "an edge use of the other face's loops has no edge, though the kernel links \
+                 every edge use to its edge",
+            )
+        })?;
+        let Some(&mate) = brep_mates.get(&e) else {
+            continue;
+        };
+        if !seen_mates.insert(mate) {
+            continue;
+        }
+        let mut edge_regions = BTreeSet::new();
+        for eu_id in edge::edgeuses(brep, mate, None, None)? {
+            if let Some(shell) = eu::shell(brep, eu_id)? {
+                if let Some(r) = eu::shell_region(brep, shell)? {
+                    edge_regions.insert(r);
+                }
+            }
+        }
+        match &mut common_regions {
+            None => common_regions = Some(edge_regions),
+            Some(acc) => acc.retain(|r| edge_regions.contains(r)),
+        }
+    }
+    let Some(common) = common_regions.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut filtered = BTreeSet::new();
+    for &r in &common {
+        let matches = match required_void {
+            Some(want) => region_is_void(brep, r)? == want,
+            None => true,
+        };
+        if matches {
+            filtered.insert(r);
+        }
+    }
+    Ok(Some(if filtered.is_empty() {
+        common
+    } else {
+        filtered
+    }))
+}
+
+/// Whether `make_faceuse` cannot make the face of `other_faceuse` in `region`: the face has no
+/// mate yet, its already-mated edges share primary regions, and `region` is none of them.
+pub(crate) fn region_cannot_take_face(
+    brep: &Brep,
+    other: &Brep,
+    other_faceuse: FaceuseId,
+    relations: &Relations,
+    region: RegionId,
+) -> Result<bool> {
+    if eu::faceuse_face(other, other_faceuse)?.is_some_and(|f| relations.faces.primary(f).is_some())
+    {
+        return Ok(false);
+    }
+    let edges = eu::faceuse_edgeuses(other, other_faceuse, false, None)?;
+    let mates = relations.edges.other_to_primary();
+    Ok(eligible_mated_regions(brep, other, &edges, mates, None)?
+        .is_some_and(|shared| !shared.contains(&region)))
+}
+
+/// [`find_brep_region_of_other_face`] constrained to regions bordered by every already-mated
+/// edge of `other_faceuse` and, when `required_void` is given, matching the operation's kept
+/// void/solid side of `brep`. A face can only be built in a region bordered by all of its
+/// mated edges (`make_faceuse` culls candidate edge uses to that region, failing with
+/// `NoRadialCandidate` otherwise), so preferring regions in that intersection prevents a
+/// grazing or coplanar radial-sector misclassification on one edge from placing a face into
+/// a region another mated edge does not touch.
+pub(crate) fn find_brep_region_of_other_face_with_void(
+    k: &Kernel,
+    brep: &mut Brep,
+    other: &mut Brep,
+    other_faceuse: FaceuseId,
+    brep_mates: &BTreeMap<EdgeId, EdgeId>,
+    required_void: Option<bool>,
+) -> Result<Option<RegionId>> {
+    find_brep_region_of_other_face_inner(
+        k,
+        brep,
+        other,
+        other_faceuse,
+        brep_mates,
+        true,
+        required_void,
+    )
+}
+
+fn find_brep_region_of_other_face_inner(
+    k: &Kernel,
+    brep: &mut Brep,
+    other: &mut Brep,
+    other_faceuse: FaceuseId,
+    brep_mates: &BTreeMap<EdgeId, EdgeId>,
+    constrain_mated: bool,
+    required_void: Option<bool>,
+) -> Result<Option<RegionId>> {
     // `GetSize() == 1` and `GetList()`: the B-rep's region list, not its region records
     // (a region `DeleteFace` merged away keeps its record off the list)
     let listed = crate::topology::brep::p1::regions(brep, None)?;
@@ -323,9 +443,38 @@ pub fn find_brep_region_of_other_face(
         }
     }
     let edges = eu::faceuse_edgeuses(other, other_faceuse, false, None)?;
+    let eligible = if constrain_mated {
+        eligible_mated_regions(brep, other, &edges, brep_mates, required_void)?
+    } else {
+        None
+    };
+    if let Some(ref set) = eligible {
+        if set.len() == 1 {
+            return Ok(set.iter().next().copied());
+        }
+    }
+    let is_eligible = |brep: &Brep, r: RegionId| -> Result<bool> {
+        if !constrain_mated {
+            return Ok(true);
+        }
+        if let Some(ref set) = eligible {
+            return Ok(set.contains(&r));
+        }
+        Ok(match required_void {
+            Some(want) => region_is_void(brep, r)? == want,
+            None => true,
+        })
+    };
+    let mut fallback: Option<RegionId> = None;
     for &other_eu in &edges {
-        let e = eu::edge(other, other_eu)?
-            .ok_or_else(|| SolidError::entity_missing(OP, "an edge use has no edge"))?;
+        let e = eu::edge(other, other_eu)?.ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Classify,
+                "an edge use of the other face's loops has no edge, though the kernel links \
+                 every edge use to its edge",
+            )
+        })?;
         let Some(&mate) = brep_mates.get(&e) else {
             continue;
         };
@@ -344,31 +493,60 @@ pub fn find_brep_region_of_other_face(
         };
         // a face found coincident here is coincident only when its surface is (WR-755)
         if let (Some(fu), false) = (sector.coincident_faceuse, sector.zero_sector) {
-            let face = eu::faceuse_face(brep, fu)?
-                .ok_or_else(|| SolidError::entity_missing(OP, "the face use has no face"))?;
-            let other_face = eu::face(other, other_eu)?
-                .ok_or_else(|| SolidError::entity_missing(OP, "the edge use has no face"))?;
+            let face = eu::faceuse_face(brep, fu)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "the coincident face use the radial sector found has no face, though the \
+                     kernel links every face use to its face",
+                )
+            })?;
+            let other_face = eu::face(other, other_eu)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "an edge use of the other face's loops has no face, though it was reached \
+                     through that face's own loops",
+                )
+            })?;
             if !faces_coincide(k, brep, face, other, other_face)? {
                 continue;
             }
         }
         let region = if let Some(eu_id) = sector.radial_edgeuse {
-            let shell = eu::shell(brep, eu_id)?
-                .ok_or_else(|| SolidError::entity_missing(OP, "the edge use has no shell"))?;
+            let shell = eu::shell(brep, eu_id)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "the radial edge use the sector found has no shell, though the sector \
+                     walks only the edge uses of faces, each of which lies in a shell",
+                )
+            })?;
             eu::shell_region(brep, shell)?
         } else if let Some(fu) = sector.coincident_faceuse {
             eu::faceuse_region(brep, fu)?
         } else {
             return Ok(None);
         };
-        if region.is_some() {
-            return Ok(region);
+        if let Some(r) = region {
+            if is_eligible(brep, r)? {
+                return Ok(Some(r));
+            }
+            fallback.get_or_insert(r);
+            continue;
         }
         break;
     }
+    let mut query: Option<BrepQuery<'static>> = None;
     for other_eu in edges {
-        let e = eu::edge(other, other_eu)?
-            .ok_or_else(|| SolidError::entity_missing(OP, "an edge use has no edge"))?;
+        let e = eu::edge(other, other_eu)?.ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Classify,
+                "an edge use of the other face's loops has no edge, though the kernel links \
+                 every edge use to its edge",
+            )
+        })?;
         if brep_mates.contains_key(&e) {
             continue;
         }
@@ -376,20 +554,16 @@ pub fn find_brep_region_of_other_face(
         let curve = edge
             .curve
             .as_ref()
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge has no curve"))?;
+            .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
         let Some(point) =
             ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
+        let query = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
         // (the classification's construction tolerance, the edge's, is not read)
         let Some(pc) = ignore_failure(classify_point_editing_disabled(
-            k,
-            &BrepQuery::of_brep(brep),
-            brep,
-            point,
-            0.0,
-            false,
+            k, query, brep, point, 0.0, false,
         ))?
         else {
             continue;
@@ -399,11 +573,82 @@ pub fn find_brep_region_of_other_face(
             continue;
         }
         // use the point's classified region as the input face's Brep region
-        return match pc.object() {
-            Some(EntityRef::Region(r)) => Ok(Some(r)),
-            _ => Err(SolidError::entity_missing(
+        match pc.object() {
+            Some(EntityRef::Region(r)) => {
+                if is_eligible(brep, r)? {
+                    return Ok(Some(r));
+                }
+                fallback.get_or_insert(r);
+            }
+            _ => {
+                return Err(SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "the point classified to a region records no region, though a region class \
+                     always records the region it found",
+                ))
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+/// Classify an unmated other-operand face use into a primary region using a caller-owned
+/// [`BrepQuery`], returning both the region and the classified sample point on the edge
+/// that settled it (not upstream). Used by `make_other_faces` to share one `BrepQuery`
+/// across all disjoint seed faces before mutating `brep`.
+pub(crate) fn classify_unmated_other_face_with_query(
+    k: &Kernel,
+    brep: &mut Brep,
+    other: &Brep,
+    other_faceuse: FaceuseId,
+    query: &BrepQuery<'_>,
+) -> Result<Option<(RegionId, Point3)>> {
+    let listed = crate::topology::brep::p1::regions(brep, None)?;
+    let single_region = if listed.len() == 1 {
+        listed.first().copied()
+    } else {
+        None
+    };
+    let edges = eu::faceuse_edgeuses(other, other_faceuse, false, None)?;
+    for other_eu in edges {
+        let e = eu::edge(other, other_eu)?.ok_or_else(|| {
+            SolidError::boolean_null_defect(
                 OP,
-                "the classified point lies in no region",
+                BooleanStage::Classify,
+                "an edge use of the other face's loops has no edge, though the kernel links \
+                 every edge use to its edge",
+            )
+        })?;
+        let edge = other.edge(e)?;
+        let curve = edge
+            .curve
+            .as_ref()
+            .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
+        let Some(point) =
+            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        else {
+            continue;
+        };
+        if let Some(region) = single_region {
+            return Ok(Some((region, point)));
+        }
+        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+            k, query, brep, point, 0.0, false,
+        ))?
+        else {
+            continue;
+        };
+        if pc.point_class() != PointClassType::Region {
+            continue;
+        }
+        return match pc.object() {
+            Some(EntityRef::Region(r)) => Ok(Some((r, point))),
+            _ => Err(SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Classify,
+                "the point classified to a region records no region, though a region class \
+                 always records the region it found",
             )),
         };
     }
@@ -446,8 +691,14 @@ pub fn edge_borders_solid(b: &Brep, e: EdgeId) -> Result<Option<ShellId>> {
         let Some(shell) = eu::shell(b, edgeuse)? else {
             continue;
         };
-        let region = eu::shell_region(b, shell)?
-            .ok_or_else(|| SolidError::entity_missing(OP, "the shell lies in no region"))?;
+        let region = eu::shell_region(b, shell)?.ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Classify,
+                "a shell of the edge's edge uses lies in no region, though the kernel keeps \
+                 every shell in a region",
+            )
+        })?;
         if !region_is_void(b, region)? {
             return Ok(Some(shell));
         }
@@ -536,10 +787,10 @@ pub struct CleanupRelations {
     pub vertices: Vec<VertexId>,
     /// Shared live mates; deleted entities must be removed by the intersector.
     pub mates: Relations,
-    /// WR-459 (`Kernel::fixes.fillet_cleanup_keeps_target_faces`): the edges and faces
-    /// the clean-up leaves alone (the fork's `m_sPostProcessKeptEdges`/`Faces`: a
-    /// fillet's target, the input edges it left whole), and any edge between two kept
-    /// faces, or faces merged from them. Empty otherwise.
+    /// WR-459: the edges and faces the clean-up leaves alone (the fork's
+    /// `m_sPostProcessKeptEdges`/`Faces`: a fillet's target, the input edges it left whole
+    /// and the faces that are its faces or pieces of them), and any edge between two kept
+    /// faces, or faces merged from them. Empty for the boolean's own clean-up.
     pub kept_edges: BTreeSet<EdgeId>,
     /// See [`CleanupRelations::kept_edges`].
     pub kept_faces: BTreeSet<FaceId>,
@@ -595,6 +846,7 @@ pub(crate) fn boolean_post_process_with_notifications(
         relations.edges.clone()
     };
     let mut endpoints = Vec::new();
+    let mut endpoint_seen = HashSet::new();
     // WR-304: the edges checked so far, and those the merging below left with one face
     // on both sides (checked too, though they are no intersection edges).
     let mut queued: BTreeSet<EdgeId> = edges.iter().copied().collect();
@@ -607,7 +859,7 @@ pub(crate) fn boolean_post_process_with_notifications(
         next += 1;
         if left_inside_face.contains(&e) {
             // A later removal may have deleted it
-            if !brep.edge_list().contains(&e) {
+            if brep.edge(e).is_err() {
                 continue;
             }
         } else if !check_all_edges && relations.mates.edges.other(e).is_none() {
@@ -637,22 +889,43 @@ pub(crate) fn boolean_post_process_with_notifications(
         if !topological.is_topological {
             continue;
         }
-        let keep = topological
-            .surf_to_keep
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge has no surface to keep"))?;
+        let keep = topological.surf_to_keep.ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Merge,
+                "a topological edge has no surface to keep, though the test reports an edge \
+                 topological only with the face whose surface it keeps",
+            )
+        })?;
         let edgeuses = edge::edgeuses(brep, e, None, None)?;
-        let first = edgeuses
-            .first()
-            .copied()
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge has no first edge use"))?;
-        let third = edgeuses
-            .get(2)
-            .copied()
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge has no third edge use"))?;
-        let f0 = eu::face(brep, first)?
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge use has no face"))?;
-        let f1 = eu::face(brep, third)?
-            .ok_or_else(|| SolidError::entity_missing(OP, "the edge use has no face"))?;
+        let first = edgeuses.first().copied().ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Merge,
+                "a topological edge has no first edge use, though the test reports an edge \
+                 topological only when it has four edge uses",
+            )
+        })?;
+        let third = edgeuses.get(2).copied().ok_or_else(|| {
+            SolidError::boolean_null_defect(
+                OP,
+                BooleanStage::Merge,
+                "a topological edge has no third edge use, though the test reports an edge \
+                 topological only when it has four edge uses",
+            )
+        })?;
+        let face_of = |edgeuse| -> Result<FaceId> {
+            eu::face(brep, edgeuse)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Merge,
+                    "an edge use of a topological edge has no face, though the test reports an \
+                     edge topological only between faces",
+                )
+            })
+        };
+        let f0 = face_of(first)?;
+        let f1 = face_of(third)?;
         // Surface identity is represented by its owning face in this arena model.
         if f0 != f1 {
             // (upstream raises the kept face's tolerance by the distance past a tenth of it:
@@ -661,14 +934,14 @@ pub(crate) fn boolean_post_process_with_notifications(
                 .face(keep)?
                 .surface
                 .as_ref()
-                .ok_or_else(|| SolidError::entity_missing(OP, "the face to keep has no surface"))?
+                .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))?
                 .natural_uv_domain_with_nurb(k)?;
             crate::topology::face::p2::set_uv_domain(brep, keep, &domain)?;
         }
         let a = edge::vertex(brep, e)?;
         let b = edge::other_vertex(brep, e, a)?;
         for v in [a, b].into_iter().flatten() {
-            if !endpoints.contains(&v) {
+            if endpoint_seen.insert(v) {
                 endpoints.push(v);
             }
         }
@@ -716,8 +989,9 @@ pub(crate) fn boolean_post_process_with_notifications(
         }
     }
     let mut vertices = relations.vertices.clone();
+    let mut vertex_seen: HashSet<VertexId> = vertices.iter().copied().collect();
     for v in endpoints {
-        if !vertices.contains(&v) {
+        if vertex_seen.insert(v) {
             vertices.push(v);
         }
     }
@@ -770,7 +1044,7 @@ pub(crate) fn boolean_post_process_with_notifications(
                 joined.push(survivor);
             }
             for (e, owner, proven) in owners {
-                if !brep.edge_list().contains(&e) {
+                if brep.edge(e).is_err() {
                     continue;
                 }
                 let restored = brep.edge_mut(e)?.curve.as_mut().is_some_and(|curve| {
@@ -820,7 +1094,12 @@ pub(crate) fn boolean_post_process_with_notifications(
             if common {
                 // Transfer the wire shell to the face shell
                 let wire_region = brep.shell(wire_shell)?.region.ok_or_else(|| {
-                    SolidError::entity_missing(OP, "the wire shell lies in no region")
+                    SolidError::boolean_null_defect(
+                        OP,
+                        BooleanStage::Merge,
+                        "the wire shell lies in no region, though the kernel keeps every \
+                         shell in a region",
+                    )
                 })?;
                 // `pWShell->TransferChildrenTo(pFShell, NULL)` and
                 // `pWR->Remove(pWShell)`: both statuses are ignored upstream (fork e7ebc8d
@@ -851,9 +1130,16 @@ pub(crate) fn boolean_post_process_with_notifications(
 /// - leaves a gap of `xsect_tol` or more to any of its faces, or of more than half the vertex's
 ///   tolerance to the end of any incident edge curve (both measured with the vertex put
 ///   at the point for the measurement only): a partial move would stay invalid.
+/// - (#22814) leaves a seam of one of its faces that the vertex is on ([`seams_at`]). A seam
+///   bounds no material (docs/booleans.md, "Seams and poles"), and the boolean put the vertex
+///   there on purpose (`resolve_vertex_definition`, #18274): it ends an edge that runs along
+///   the seam. Off the seam by more than `1000 * EFF_ZERO`, it is a near miss of the seam,
+///   and the face's seam test refuses the body (test 36, "Face Near missing Seam"). A notch
+///   whose wall leaves a round's seam 3.5e-5 from it had its vertex moved there, onto the
+///   wall's corner with the round.
 ///
 /// # Errors
-/// Those of the vertex/face gap and corner calculations.
+/// Those of the vertex/face gap and corner calculations, and of the seam queries.
 fn face_corner_to_move_to(
     k: &Kernel,
     brep: &mut Brep,
@@ -879,12 +1165,60 @@ fn face_corner_to_move_to(
     if target.distance(old) > tolerance / 2.0 {
         return Ok(None);
     }
+    let on = seams_at(k, brep, v, old)?;
+    if !on.is_empty() {
+        let after = seams_at(k, brep, v, target)?;
+        if on.iter().any(|seam| !after.contains(seam)) {
+            return Ok(None);
+        }
+    }
     brep.vertex_mut(v)?.point = target;
     let cured = corner_cures_gaps(k, brep, v, tolerance / 2.0);
     brep.vertex_mut(v)?.point = old;
     let cured = cured?;
     reset_vertex_face_gaps(brep, v)?;
     Ok(cured.then_some(target))
+}
+
+/// Not upstream (#22814): the seams of the faces of `v` that `point` lies on, as (face, the
+/// parameter direction the seam is constant in): `point` dropped onto the face's surface
+/// within `1000 * EFF_ZERO` of it and on the surface's seam within that distance
+/// (`IsOnSeam`), the near miss the seam test reads (`has_near_misses`). A face whose surface
+/// `point` does not drop onto that closely gives none.
+///
+/// # Errors
+/// Those of the vertex's face walk and of the surfaces' `DropPoint` and `IsOnSeam`.
+fn seams_at(
+    k: &Kernel,
+    brep: &Brep,
+    v: VertexId,
+    point: Point3,
+) -> Result<Vec<(FaceId, crate::nurbs::b_spline_surface::p1::SurfParamType)>> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let near_miss = 1000.0 * crate::math::EFF_ZERO;
+    let mut seams = Vec::new();
+    for f in vertex::faces(brep, v)? {
+        let Some(surface) = brep.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+        // Written to accept: a NaN gap is not within the near miss.
+        if !(dropped.success && dropped.gap < near_miss) {
+            continue;
+        }
+        let seam = surface.is_on_seam(k, dropped.result_uv, Some(near_miss))?;
+        if seam.on_seam
+            && matches!(seam.seam_dir, SurfParamType::U | SurfParamType::V)
+            && !seams.contains(&(f, seam.seam_dir))
+        {
+            seams.push((f, seam.seam_dir));
+        }
+    }
+    Ok(seams)
 }
 
 /// Not upstream (#16532): the point that minimises the largest gap to the faces of `v`, from
@@ -1172,9 +1506,11 @@ pub fn propagate_other_src_region_attribs(
         if is_void {
             for h in attrs {
                 let attribute = attributes.get(h).ok_or_else(|| {
-                    SolidError::entity_missing(
+                    SolidError::boolean_null_defect(
                         OP,
-                        "an attribute handle is not in the attribute table",
+                        BooleanStage::Merge,
+                        "a handle the region's attribute list gave is not in the attribute \
+                         table, though the list holds only the table's handles",
                     )
                 })?;
                 if attribute.is_propagated_through_booleans() {
@@ -1364,6 +1700,7 @@ impl TemporaryBrepShift {
 mod tests {
 
     use super::*;
+    use crate::math::det;
 
     /// A 1 x 2 x 3 box's origin corner (three faces, none parallel), moved `d` along x,
     /// with vertex tolerance `tolerance`.
@@ -1444,7 +1781,7 @@ mod tests {
         let mut points: Vec<Point3> = (0..20)
             .map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / 20.0;
-                centre + Vec3::new(2.0 * a.cos(), 2.0 * a.sin(), 0.0)
+                centre + Vec3::new(2.0 * det::cos(a), 2.0 * det::sin(a), 0.0)
             })
             .collect();
         points.push(centre + Vec3::new(0.3, -0.2, 0.0));
@@ -1981,6 +2318,155 @@ mod tests {
             )
             .unwrap(),
             Some(r)
+        );
+    }
+
+    #[test]
+    fn region_lookup_intersects_mated_edge_regions_and_respects_void_side() {
+        use crate::topology::{Edgeuse, EdgeuseOwner, Faceuse, Loopuse, LoopuseStart, Region};
+
+        let mut b = Brep::new();
+        let r_solid = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap();
+        b.region_mut(r_solid).unwrap().set_is_void(0);
+        let r_void = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap();
+        b.region_mut(r_void).unwrap().set_is_void(1);
+        let s_solid = b.add_shell().unwrap();
+        b.shell_mut(s_solid).unwrap().region = Some(r_solid);
+        let s_void = b.add_shell().unwrap();
+        b.shell_mut(s_void).unwrap().region = Some(r_void);
+
+        let v0 = b.add_vertex(Vec3::ZERO).unwrap();
+        let v1 = b.add_vertex(Vec3::X).unwrap();
+        // e1 borders both r_solid and r_void; e2 borders only r_void.
+        let e1 = b.add_edge(v0, v1).unwrap();
+        for s in [s_solid, s_void] {
+            let eu_id = b
+                .add_edgeuse_record(Edgeuse {
+                    edge: Some(e1),
+                    owner: EdgeuseOwner::Shell(Some(s)),
+                    ..Edgeuse::default()
+                })
+                .unwrap();
+            b.edge_mut(e1).unwrap().edgeuses.push(eu_id);
+        }
+        let e2 = b.add_edge(v1, v0).unwrap();
+        let eu_void = b
+            .add_edgeuse_record(Edgeuse {
+                edge: Some(e2),
+                owner: EdgeuseOwner::Shell(Some(s_void)),
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        b.edge_mut(e2).unwrap().edgeuses.push(eu_void);
+
+        let make_other_face = |two_edges: bool| {
+            let mut other = Brep::new();
+            let os = other.add_shell().unwrap();
+            let of = other.add_face(os).unwrap();
+            let ofu = other
+                .add_faceuse_record(Faceuse {
+                    face: Some(of),
+                    shell: Some(os),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            let olu = other
+                .add_loopuse_record(Loopuse {
+                    faceuse: Some(ofu),
+                    ..Loopuse::default()
+                })
+                .unwrap();
+            other.faceuse_mut(ofu).unwrap().loopuses.push(olu);
+            let ov0 = other.add_vertex(Vec3::ZERO).unwrap();
+            let ov1 = other.add_vertex(Vec3::X).unwrap();
+            let oe1 = other.add_edge(ov0, ov1).unwrap();
+            let oeu1 = other
+                .add_edgeuse_record(Edgeuse {
+                    edge: Some(oe1),
+                    owner: EdgeuseOwner::Loopuse(Some(olu)),
+                    ..Edgeuse::default()
+                })
+                .unwrap();
+            other.edge_mut(oe1).unwrap().edgeuses.push(oeu1);
+            let oe2 = if two_edges {
+                let oe2 = other.add_edge(ov1, ov0).unwrap();
+                let oeu2 = other
+                    .add_edgeuse_record(Edgeuse {
+                        edge: Some(oe2),
+                        owner: EdgeuseOwner::Loopuse(Some(olu)),
+                        ccw: Some(oeu1),
+                        cw: Some(oeu1),
+                        ..Edgeuse::default()
+                    })
+                    .unwrap();
+                other.edge_mut(oe2).unwrap().edgeuses.push(oeu2);
+                other.edgeuse_mut(oeu1).unwrap().ccw = Some(oeu2);
+                other.edgeuse_mut(oeu1).unwrap().cw = Some(oeu2);
+                Some(oe2)
+            } else {
+                other.edgeuse_mut(oeu1).unwrap().ccw = Some(oeu1);
+                other.edgeuse_mut(oeu1).unwrap().cw = Some(oeu1);
+                None
+            };
+            other.loopuse_mut(olu).unwrap().start = LoopuseStart::Edgeuse(Some(oeu1));
+            (other, ofu, oe1, oe2)
+        };
+
+        // 1. Two mated edges: intersection of bordered regions uniquely selects r_void.
+        let (mut other_two, ofu_two, oe1, oe2) = make_other_face(true);
+        let mut mates = BTreeMap::new();
+        mates.insert(oe1, e1);
+        mates.insert(oe2.unwrap(), e2);
+        assert_eq!(
+            find_brep_region_of_other_face_with_void(
+                &Kernel::default(),
+                &mut b,
+                &mut other_two,
+                ofu_two,
+                &mates,
+                None,
+            )
+            .unwrap(),
+            Some(r_void)
+        );
+
+        // 2. Single mated edge bordering both r_solid and r_void: required_void selects side.
+        let (mut other_one, ofu_one, oe_single, _) = make_other_face(false);
+        let mut mates_one = BTreeMap::new();
+        mates_one.insert(oe_single, e1);
+        assert_eq!(
+            find_brep_region_of_other_face_with_void(
+                &Kernel::default(),
+                &mut b,
+                &mut other_one,
+                ofu_one,
+                &mates_one,
+                Some(true),
+            )
+            .unwrap(),
+            Some(r_void)
+        );
+        assert_eq!(
+            find_brep_region_of_other_face_with_void(
+                &Kernel::default(),
+                &mut b,
+                &mut other_one,
+                ofu_one,
+                &mates_one,
+                Some(false),
+            )
+            .unwrap(),
+            Some(r_solid)
         );
     }
 

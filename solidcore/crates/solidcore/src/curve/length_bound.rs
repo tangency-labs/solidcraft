@@ -5,9 +5,17 @@
 //! quadrature whose steps are accepted on an estimate, so it has no error bound; a caller
 //! that refuses on a length compares against this bracket instead.
 //!
-//! | Rust                    | Kind                                                     |
-//! |-------------------------|----------------------------------------------------------|
-//! | [`Curve::length_bound`] | a line, a circular arc, a B-spline (rational or not)     |
+//! | Rust                             | Kind                                              |
+//! |----------------------------------|---------------------------------------------------|
+//! | [`Curve::length_bound`]          | a line, a circular arc, a B-spline (rational or not) |
+//! | [`Curve::proved_length_at_most`] | the enclosure above, settled rather than narrowed |
+//!
+//! **Settling a limit.** [`Curve::proved_length_at_most`] asks the same enclosure whether the
+//! length is at most a limit, and it stops as soon as the pieces settle that: an enclosure whose
+//! lower end is past the limit proves the length is more than it, and one whose upper end is
+//! within it proves the length is at most. Asking [`Curve::length_bound`] for a bracket no wider
+//! than the limit instead answers the same, but a curve far longer than the limit never gets
+//! there: it halves to [`MAX_PIECES`] (a piece may carry no upper end at all) and is refused.
 //!
 //! **A line**: the distance between its ends, each known to `gamma_3` of its size (`P0 + t D`).
 //!
@@ -74,6 +82,7 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::PI;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
@@ -102,6 +111,24 @@ impl Curve {
     /// enclose (module docs); `InvalidInput` for an interval or width that is not finite,
     /// or a malformed curve; those of the evaluations and the parameter conversions.
     pub fn length_bound(&self, k: &Kernel, interval: &Extent1d, width: f64) -> Result<Bracket> {
+        self.length_reached(k, interval, width)?.accepted()
+    }
+
+    /// The narrowest length bracket reached for `width`, whether or not it is that narrow: the
+    /// bracket [`Curve::length_bound`] would return, or the one it refuses with its reason. A
+    /// caller whose own result is judged against its accuracy, not each bracket's width (the
+    /// arc-length enclosure, [`Curve::enclose_parameter_at_length`]), takes the bracket as it
+    /// stands: it is certified either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Curve::length_bound`], except the refusals for a width not reached.
+    pub(crate) fn length_reached(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        width: f64,
+    ) -> Result<Reached> {
         let (a, b) = (interval.min(), interval.max());
         if !(a.is_finite() && b.is_finite() && width.is_finite() && width >= 0.0) {
             return Err(SolidError::invalid_input(
@@ -110,9 +137,12 @@ impl Curve {
             ));
         }
         if b - a <= 0.0 {
-            return Ok(Bracket {
-                lower: 0.0,
-                upper: 0.0,
+            return Ok(Reached {
+                bracket: Bracket {
+                    lower: 0.0,
+                    upper: 0.0,
+                },
+                refusal: None,
             });
         }
         match self.kind() {
@@ -123,19 +153,19 @@ impl Curve {
                 let e = gamma(3) * (1.0 + p.max_dimension().max(q.max_dimension()));
                 let chord = (q - p).length();
                 let slack = 2.0 * 3.0_f64.sqrt() * e + gamma(4) * chord;
-                at_floor(
+                Ok(at_floor(
                     Bracket {
                         lower: (chord - slack).max(0.0),
                         upper: chord + slack,
                     },
                     width,
                     1,
-                )
+                ))
             }
             CurveKind::Ellipse(el) if el.is_circle() => {
                 let (bracket, pieces) =
                     arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?;
-                at_floor(bracket, width, pieces)
+                Ok(at_floor(bracket, width, pieces))
             }
             CurveKind::Ellipse(el) => spline_bound(el.base(), a, b, width),
             CurveKind::BSpline(c) => spline_bound(c, a, b, width),
@@ -146,6 +176,61 @@ impl Curve {
                 reason: "no certified length for this curve kind",
             }),
         }
+    }
+
+    /// Not upstream: whether the arc length over `interval` is at most `limit`, certified,
+    /// stopping as soon as the enclosure settles it (module docs): `Some(true)`
+    /// where the length is proved at most `limit`, `Some(false)` where it is proved more.
+    ///
+    /// `most` bounds the work: a B-spline's pieces are halved at most that many times (and never
+    /// past [`MAX_PIECES`]). `None` where neither end settles it within that: a kind it does not
+    /// enclose (module docs), or a B-spline whose pieces reach `most` or whose widest piece is
+    /// mostly its own rounding. Never a guess: `None` is "no bound settles it here", so a caller
+    /// asks within the work it can spend and reads `None` as "not proved", never as "no".
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an interval or limit that is not finite, or a malformed curve; those
+    /// of the evaluations and the parameter conversions.
+    pub fn proved_length_at_most(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        limit: f64,
+        most: usize,
+    ) -> Result<Option<bool>> {
+        let (a, b) = (interval.min(), interval.max());
+        if !(a.is_finite() && b.is_finite() && limit.is_finite() && limit >= 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "an interval or limit not finite",
+            ));
+        }
+        if b - a <= 0.0 {
+            return Ok(Some(true));
+        }
+        let bracket = match self.kind() {
+            CurveKind::Line(_) => {
+                let (p, q) = (self.evaluate_point(k, a)?, self.evaluate_point(k, b)?);
+                // as `length_bound`'s line: one product and one sum per end
+                let e = gamma(3) * (1.0 + p.max_dimension().max(q.max_dimension()));
+                let chord = (q - p).length();
+                let slack = 2.0 * 3.0_f64.sqrt() * e + gamma(4) * chord;
+                Bracket {
+                    lower: (chord - slack).max(0.0),
+                    upper: chord + slack,
+                }
+            }
+            CurveKind::Ellipse(el) if el.is_circle() => {
+                arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?.0
+            }
+            CurveKind::Ellipse(el) => return spline_at_most(el.base(), a, b, limit, most),
+            CurveKind::BSpline(c) => return spline_at_most(c, a, b, limit, most),
+            CurveKind::Parabola(c) => return spline_at_most(c.base(), a, b, limit, most),
+            CurveKind::Hyperbola(c) => return spline_at_most(c.base(), a, b, limit, most),
+            _ => return Ok(None),
+        };
+        Ok(settles(bracket, limit))
     }
 }
 
@@ -236,7 +321,7 @@ impl Curve {
     /// line's [`Line::segment_over`](crate::curve::line::Line::segment_over), the
     /// B-spline-based kinds' evaluated ends within their degree's rounding; `None` for
     /// another kind or a line end without a bound.
-    fn ends_with_rounding(
+    pub(super) fn ends_with_rounding(
         &self,
         k: &Kernel,
         interval: &Extent1d,
@@ -313,7 +398,7 @@ fn arc_bound(
         let c = (*y - *x).length();
         // the chord to its points' rounding and its own
         let slack = 2.0 * 3.0_f64.sqrt() * e + gamma(4) * c;
-        let angle = |c: f64| 2.0 * (c / (2.0 * r)).clamp(0.0, 1.0).asin();
+        let angle = |c: f64| 2.0 * det::asin((c / (2.0 * r)).clamp(0.0, 1.0));
         let (lo, hi) = (angle((c - slack).max(0.0)), angle(c + slack));
         if hi >= 0.5 * PI {
             // a piece of a quarter turn or more: the halving did not reach the knots'
@@ -576,7 +661,7 @@ impl Span {
         }
         let unit = chord * (1.0 / c);
         // the chord's own direction to its rounding
-        let du = (slack / c).min(1.0).asin();
+        let du = det::asin((slack / c).min(1.0));
         // the hodograph's numerator N = A' W - A W', degree 2p - 1, in Bernstein form with
         // the binomials normalised (Vandermonde: each coefficient a combination of weight 1)
         let p = self.p;
@@ -650,11 +735,12 @@ impl Span {
             // the angle to the chord as atan2 of its sine and cosine parts (an acos near 1
             // knows a small angle only to sqrt(eps)), widened by the coefficient's and the
             // chord's rounding
-            let phi = unit.cross(v).length().atan2(along) + (err / len).min(1.0).asin() + du;
+            let phi =
+                det::atan2(unit.cross(v).length(), along) + det::asin((err / len).min(1.0)) + du;
             if phi >= 0.5 * PI {
                 return Ok(open(lower));
             }
-            cos_phi = cos_phi.min(phi.cos());
+            cos_phi = cos_phi.min(det::cos(phi));
         }
         if !(cos_phi.is_finite() && cos_phi > 0.0) {
             return Ok(open(lower));
@@ -704,7 +790,7 @@ impl Ord for Queued {
 /// where that part is no more than the piece's rounding, which halving does not narrow
 /// (each piece carries its own): past that the bracket would widen. The result depends on
 /// the widths alone.
-fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Bracket> {
+fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
     if c.degree()? == 0 {
         return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
     }
@@ -766,21 +852,113 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Bracket>
     // halving narrows it, so a narrower width is refused
     let reached = bracket.upper - bracket.lower;
     if floored || (reached > width && done.len() < MAX_PIECES) {
-        return at_floor(bracket, width, done.len());
+        return Ok(at_floor(bracket, width, done.len()));
     }
-    // stopped at the cap still wider than asked: refused, naming the width reached
-    if reached > width {
-        return Err(Failure::new(
-            OP,
-            CurveFailure::LengthPastPieceCap {
-                asked: width,
-                reached,
-                pieces: done.len(),
-            },
-        )
-        .into_error());
+    // stopped at the cap still wider than asked: naming the width reached
+    let refusal = (reached > width).then_some(CurveFailure::LengthPastPieceCap {
+        asked: width,
+        reached,
+        pieces: done.len(),
+    });
+    Ok(Reached { bracket, refusal })
+}
+
+/// A length bracket and, when it is wider than asked, why it could not be narrower.
+pub(crate) struct Reached {
+    /// The certified bracket.
+    pub(crate) bracket: Bracket,
+    /// Why the width asked was not reached, `None` when it was.
+    pub(crate) refusal: Option<CurveFailure>,
+}
+
+impl Reached {
+    /// The bracket, or the refusal when the width asked was not reached.
+    fn accepted(self) -> Result<Bracket> {
+        match self.refusal {
+            None => Ok(self.bracket),
+            Some(why) => Err(Failure::new(OP, why).into_error()),
+        }
     }
-    Ok(bracket)
+}
+
+/// Whether a B-spline's length over `[a, b]` is at most `limit`, settling as [`spline_bound`]
+/// halves but before it would narrow to the limit itself: every 64 halvings the pieces' bracket
+/// is asked whether it settles it ([`settles`]). A sliver's edge is a few µm long and its limit
+/// a tolerance above that, so an enclosure already settles it; an edge far longer than the limit
+/// is settled the other way by its lower end long before the halving cap, where narrowing to the
+/// limit would never arrive (module docs).
+fn spline_at_most(
+    c: &BSplineCurve,
+    a: f64,
+    b: f64,
+    limit: f64,
+    most: usize,
+) -> Result<Option<bool>> {
+    if c.degree()? == 0 {
+        return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut queue = std::collections::BinaryHeap::new();
+    for w in breaks(c, a, b)?.windows(2) {
+        let [lo, hi] = w else { continue };
+        if hi <= lo {
+            continue;
+        }
+        let span = Span::of(c, 0.5 * (lo + hi))?;
+        queue.push(Queued(spans.len(), span.piece(*lo, *hi)?));
+        spans.push(span);
+    }
+    let mut done: Vec<Piece> = Vec::new();
+    let mut pieces = queue.len();
+    let mut halvings = 0usize;
+    let most = most.min(MAX_PIECES);
+    loop {
+        // the total is summed afresh every 64 halvings, as `spline_bound` keeps it
+        if halvings % 64 == 0 {
+            let all = queue.iter().map(|q| &q.1).chain(done.iter());
+            if let Some(bracket) = summed(all, queue.len() + done.len()) {
+                if let Some(settled) = settles(bracket, limit) {
+                    return Ok(Some(settled));
+                }
+            }
+        }
+        if pieces >= most {
+            return Ok(None);
+        }
+        let Some(Queued(s, piece)) = queue.pop() else {
+            return Ok(None);
+        };
+        // the widest piece is mostly rounding: halving it (or any other) widens the bracket
+        if piece.geometric <= (piece.upper - piece.lower) - piece.geometric {
+            return Ok(None);
+        }
+        let Some(span) = spans.get(s) else {
+            return Err(SolidError::invalid_input(OP, "a piece without its span"));
+        };
+        let m = 0.5 * (piece.a + piece.b);
+        if !(m > piece.a && m < piece.b) {
+            // halved to the parameter's resolution: kept as it is
+            done.push(piece);
+            continue;
+        }
+        queue.push(Queued(s, span.piece(piece.a, m)?));
+        queue.push(Queued(s, span.piece(m, piece.b)?));
+        pieces += 1;
+        halvings += 1;
+    }
+}
+
+/// What `bracket` settles about the length being at most `limit`, where it settles it: an upper
+/// end within the limit proves the length is at most it, a lower end past the limit that it is
+/// more. `None` where the limit lies strictly between them.
+fn settles(bracket: Bracket, limit: f64) -> Option<bool> {
+    if bracket.upper <= limit {
+        Some(true)
+    } else if bracket.lower > limit {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The bracket the `n` pieces give: their sides summed, each sum to `gamma_(n+1)` of itself.
@@ -798,19 +976,13 @@ fn summed<'p>(pieces: impl Iterator<Item = &'p Piece>, n: usize) -> Option<Brack
 }
 
 /// `bracket`, the narrowest the `pieces` it is summed over prove (each piece's derived
-/// rounding bound and the sums'), or the refusal naming it when `asked` is narrower.
-fn at_floor(bracket: Bracket, asked: f64, pieces: usize) -> Result<Bracket> {
+/// rounding bound and the sums'), with the refusal naming it when `asked` is narrower.
+fn at_floor(bracket: Bracket, asked: f64, pieces: usize) -> Reached {
     let floor = bracket.upper - bracket.lower;
-    if floor <= asked {
-        return Ok(bracket);
-    }
-    Err(Failure::new(
-        OP,
-        CurveFailure::LengthBelowFloor {
-            asked,
-            floor,
-            pieces,
-        },
-    )
-    .into_error())
+    let refusal = (floor > asked).then_some(CurveFailure::LengthBelowFloor {
+        asked,
+        floor,
+        pieces,
+    });
+    Reached { bracket, refusal }
 }

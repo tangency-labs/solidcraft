@@ -37,9 +37,11 @@
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
-use crate::error::{Result, SolidError};
+use crate::error::blend::BlendFailure;
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
@@ -48,6 +50,15 @@ use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::fillet_tangent_rollover";
+
+/// A face of the caller's body the roll-over reads without a surface
+/// ([`BlendFailure::FaceHasNoSurface`] at the face, with the fork's status `SM_ERR`).
+fn face_without_surface(face: FaceId) -> SolidError {
+    Failure::new(OP, BlendFailure::FaceHasNoSurface)
+        .with_status(SM_ERR)
+        .at(EntityRef::Face(face))
+        .into_error()
+}
 
 /// The tolerance the edges' curves are recognised as lines within.
 const CURVE_TOL: f64 = 1.0e-8;
@@ -258,7 +269,7 @@ pub(crate) fn planar_section(
     let mut normals = [Vec3::UNDEF; 2];
     for (normal, &face) in normals.iter_mut().zip(&faces) {
         let surface = crate::topology::face::p2::surface(target, face)?
-            .ok_or_else(|| SolidError::blend_failed(OP, "a face of the edge has no surface"))?
+            .ok_or_else(|| face_without_surface(face))?
             .clone_for_evaluation()?;
         if !surface.is_planar(k, tol)?.is_planar {
             return Ok(None);
@@ -363,9 +374,9 @@ impl Profile {
                 (s.abs() > tol).then(|| s.signum() * (q.0 * u.0 + q.1 * u.1))
             }
             Self::Circle { c, radius, .. } => {
-                let angle = |p: (f64, f64)| (p.1 - c.1).atan2(p.0 - c.0);
+                let angle = |p: (f64, f64)| det::atan2(p.1 - c.1, p.0 - c.0);
                 let origin = angle((0.0, 0.0));
-                let s = (angle(towards) - origin).sin();
+                let s = det::sin(angle(towards) - origin);
                 (s.abs() * radius > tol).then(|| {
                     radius
                         * (s.signum() * (angle(q) - origin)).rem_euclid(2.0 * std::f64::consts::PI)
@@ -389,9 +400,9 @@ impl Profile {
                 (u.0 * s.signum(), u.1 * s.signum())
             }
             Self::Circle { c, radius, .. } => {
-                let angle = |p: (f64, f64)| (p.1 - c.1).atan2(p.0 - c.0);
+                let angle = |p: (f64, f64)| det::atan2(p.1 - c.1, p.0 - c.0);
                 let origin = angle((0.0, 0.0));
-                let s = (angle(towards) - origin).sin();
+                let s = det::sin(angle(towards) - origin);
                 if s.is_nan() || s.abs() * radius <= tol {
                     return false;
                 }
@@ -1082,7 +1093,7 @@ fn offset_folds(
     offset: f64,
 ) -> Result<bool> {
     let surface = crate::topology::face::p2::surface(target, face)?
-        .ok_or_else(|| SolidError::blend_failed(OP, "the face has no surface"))?
+        .ok_or_else(|| face_without_surface(face))?
         .clone_for_evaluation()?;
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let dropped = surface.drop_point::<NoObject>(k, at, &domain, &DropPointOptions::default())?;
@@ -1119,6 +1130,7 @@ mod tests {
     use crate::blend::fillet_solver::p1::FilletSolver;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
+    use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves::{create_arc, create_ellipse, create_line_segment};
     use crate::sweep::api_brep::create_linear_sweep;
@@ -1356,7 +1368,7 @@ mod tests {
         };
         let at = |deg: f64| {
             let a = deg.to_radians();
-            (10.0 * a.cos(), -10.0 + 10.0 * a.sin())
+            (10.0 * det::cos(a), -10.0 + 10.0 * det::sin(a))
         };
         let tol = 1e-9;
         assert!(circle.leads_into(at(60.0), (1.0, 0.0), tol));

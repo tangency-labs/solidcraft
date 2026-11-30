@@ -18,7 +18,7 @@ const LOCALES: &str = "assets/locales";
 /// The catalogs the shared crates ship (the kit's Preferences words), merged into the app's
 /// catalogs for each language by the app's build (`crates/ui-egui/build.rs`).
 pub const SHARED_LOCALES: &str = "crates/ui-text/locales";
-const LOCALES_PENDING: &str = "assets/locales/pending";
+pub const LOCALES_PENDING: &str = "assets/locales/pending";
 const ATTRIBUTION_PENDING: &str = "attribution/pending";
 
 /// One pending locale file: its path and, per locale, the messages it adds.
@@ -238,7 +238,7 @@ pub fn check_attribution(root: &Path) -> Result<(), String> {
 pub fn fold_attribution(root: &Path) -> Result<usize, String> {
     let Some(text) = merged_attribution(root)? else { return Ok(0) };
     let count = attribution_rows(root)?.len();
-    std::fs::write(root.join("ATTRIBUTION.md"), text).map_err(|e| format!("ATTRIBUTION.md: {e}"))?;
+    std::fs::write(root.join("ATTRIBUTION.md"), &text).map_err(|e| format!("ATTRIBUTION.md: {e}"))?;
     for file in files_with(&root.join(ATTRIBUTION_PENDING), "md")? {
         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", show(root, &file)))?;
     }
