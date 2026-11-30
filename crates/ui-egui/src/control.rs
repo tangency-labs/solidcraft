@@ -447,6 +447,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         }
         // Explicit sequential mode has per-command atomicity and no document
         // checkpoint; previous application changes are truthfully retained.
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)));
@@ -455,7 +456,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
             }
         }
-        return ok(json!({"completed":results.len(),"results":results,"undone":0}));
+        return ok(failing_before.add_to(&app.session, json!({"completed":results.len(),"results":results,"undone":0})));
     }
     // (With the agent cursor shown, the pointer has already acted out a short summary of the
     // batch: `agent_cursor::intercept`.)
@@ -472,7 +473,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    let failing_before = solidcraft_engine::batch_failing::errors(&app.session);
+    let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
@@ -518,7 +519,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(batch_done(&app.session, &failing_before, results), timed, rows, clock.ms()))
+    ok(with_timings(failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -2454,7 +2455,7 @@ fn batch_background(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    let failing_before = solidcraft_engine::batch_failing::errors(session);
+    let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
     for run in batch_params::plan(steps, coalesce) {
@@ -2507,22 +2508,9 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(batch_done(session, &failing_before, results), timed, rows, clock.ms()))
+    ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
 }
 
-/// The reply of a batch whose steps all went through, with the features it left failing that did
-/// not fail before it (`failing`, #24349) when there are any: a step such as `parameters.change`
-/// goes through when it makes an earlier feature fail.
-fn batch_done(session: &solidcraft_engine::Session, before: &std::collections::BTreeMap<u64, Option<String>>, results: Vec<Value>) -> Value {
-    let mut reply = json!({"completed": results.len(), "results": results, "undone": 0});
-    let failing = solidcraft_engine::batch_failing::newly_failing(before, session);
-    if !failing.is_empty()
-        && let Some(o) = reply.as_object_mut()
-    {
-        o.insert("failing".into(), Value::Array(failing));
-    }
-    reply
-}
 
 fn script_background(
     session: &mut solidcraft_engine::Session,

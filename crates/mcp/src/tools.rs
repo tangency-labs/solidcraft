@@ -198,7 +198,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
              design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
              that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
-             the design stays as built. The usual way to build a part: sketch, draw, dimension, \
+             the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, \
              finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
              file and passed as `path` instead of `commands`. Give `expect` {volume_mm3, tol, bodies, bbox} with the numbers \
              you computed beforehand: after the last step the design is measured and compared, so no separate measure call is \
@@ -2266,6 +2266,26 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     flag_failing(result, failing.as_ref(), dry_run)
 }
 
+/// Whether `step` opens, starts or switches to another design, so the design after the batch may
+/// not be the one it started on.
+fn changes_design(step: &Value) -> bool {
+    let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+    solidcraft_engine::find_command(id).is_some_and(|spec| {
+        matches!(
+            spec.id,
+            "doc.open"
+                | "doc.recover"
+                | "file.new"
+                | "document.activate"
+                | "document.close"
+                | "view.next_tab"
+                | "view.previous_tab"
+                | "component.edit_in_place"
+                | "component.finish_edit"
+        )
+    })
+}
+
 /// Add `failing` to the reply of a batch whose steps all went through: the features that fail now
 /// and did not fail before the batch (`before`), when there are any (#24349).
 fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, reply: &mut Value) {
@@ -2286,8 +2306,13 @@ fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, rep
 /// earlier feature fail. The design stays as built, as it does for `expect`.
 fn flag_failing(mut result: Value, failing: Option<&Value>, dry_run: bool) -> Value {
     let Some(list) = failing.and_then(Value::as_array).filter(|list| !list.is_empty()) else { return result };
-    let named: Vec<String> =
-        list.iter().map(|f| format!("{} ({})", f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default())).collect();
+    let named: Vec<String> = list
+        .iter()
+        .map(|f| {
+            let name = f["name"].as_str().filter(|n| !n.is_empty()).map_or_else(|| format!("feature {}", f["id"]), str::to_string);
+            format!("{name} ({})", f["error"].as_str().unwrap_or_default())
+        })
+        .collect();
     let tail = if dry_run {
         "The dry run was rolled back, so the design is unchanged."
     } else {
@@ -2588,8 +2613,9 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     }
     let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
     // Every feature's error before the first step, to name the features the batch leaves failing.
-    // (An app that runs the whole batch names them itself.)
-    let failures = crate::batch_report::Failures::read(b);
+    // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
+    // switches to another design: feature ids say nothing across designs.
+    let failures = (!steps.iter().any(changes_design)).then(|| crate::batch_report::Failures::read(b));
     let mut results = Vec::with_capacity(steps.len());
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
@@ -2694,9 +2720,11 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), Some(&failures));
+        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), failures.as_ref());
     }
-    note_failing(b, &failures, &mut reply);
+    if let Some(failures) = &failures {
+        note_failing(b, failures, &mut reply);
+    }
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b);
     BatchOutcome::ok(reply)

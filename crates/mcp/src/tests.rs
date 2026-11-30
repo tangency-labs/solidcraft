@@ -1707,6 +1707,38 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
     );
     let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["failing"], json!([hollow]), "{body}");
+    // A failed step is the error: nothing is added for features the steps before it broke.
+    let failed = json!({"index": 1, "command": "a.two", "error": "boom"});
+    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]})) };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}, {"command": "a.two"}]}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(r["isError"] == true && body["failed"]["index"] == 1 && body.get("failing").is_none(), "{r}");
+}
+
+/// #24349: a batch that opens another design names nothing that fails there. The saved design's
+/// shell already fails, and the feature ids of the design the batch started on say nothing about it.
+#[test]
+fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-failing-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("thick-wall.sc");
+    let mut saved = solidcraft_engine::Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "wall", "expression": "1 mm"})),
+        ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]})),
+        ("solid.shell", json!({"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"})),
+        ("parameters.change", json!({"name": "wall", "expression": "30 mm"})),
+        ("file.save_as", json!({"path": path, "overwrite": true})),
+    ] {
+        saved.execute(command, &params).unwrap();
+    }
+    let mut s = server();
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "open", "params": {"path": path}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "the opened shell fails: {d}");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
@@ -6907,7 +6939,11 @@ fn batch_report_gives_the_volume_a_parameter_moved_and_the_feature_it_broke() {
     assert_eq!(wider["report"]["features"]["newly_in_error"], json!([]), "{wider}");
     assert!(rel(volume(&mut s), box_with_cylinder_volume(40.0)) < 5e-4, "the dry run was rolled back");
 
-    let broken = tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    // The batch that breaks a feature is an error that names it first (#24349); the reply follows.
+    let r = raw_tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken["failing"], broken["report"]["features"]["newly_in_error"], "{broken}");
     let failing = broken["report"]["features"]["newly_in_error"].as_array().unwrap();
     assert!(!failing.is_empty(), "{broken}");
     assert!(failing.iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty()) && f["id"].is_u64() && f["type"].is_string()), "{broken}");
