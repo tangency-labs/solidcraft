@@ -15,8 +15,10 @@ use solidcraft_window_gpu::recovery::{AfterLoss, DeviceReset, after_loss};
 /// What a new device's setup needs, as the start had it (`gpu_setup`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs {
-    pub saved_samples: Option<u16>,
     pub safe: bool,
+    /// Safe mode was asked for (or follows failed starts): the saved anti-aliasing choice is not
+    /// read. Automatic safe graphics (`safe` alone) keeps it.
+    pub safe_mode: bool,
     pub cpu_renderer: bool,
 }
 
@@ -66,10 +68,10 @@ impl Recovery {
 
     /// What the user is told once a new device draws.
     pub fn message(&self, software: bool) -> String {
-        let mut text = solidcraft_ui_text::tr("graphics.device_replaced").to_string();
+        let mut text = solidcraft_ui_egui::tr!("graphics.device_replaced").to_string();
         if software {
             text.push(' ');
-            text.push_str(solidcraft_ui_text::tr("graphics.device_replaced_software"));
+            text.push_str(solidcraft_ui_egui::tr!("graphics.device_replaced_software"));
         }
         text
     }

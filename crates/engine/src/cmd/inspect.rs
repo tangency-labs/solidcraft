@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
+use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
 use solidcraft_sketch::CurveKind;
 
 use super::CommandSpec;
@@ -16,11 +17,12 @@ use crate::schema::inspect::{
 use crate::schema::inspect::{
     BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
-    DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch,
-    FaceCylinder, KernelCounts, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
-    MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges, ModelFace, ModelFaces,
-    ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected,
-    SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
+    FaceCylinder, FaceSphere, FaceTorus, KernelCounts, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
+    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
+    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, TimelineEntry, TimelineSummary,
+    WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -130,7 +132,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ModelFaces>)
         .params(
         "body: name → per face: index, name (what face.delete, sheet.convert `face`, solid.shell … take in place of a point), exact, area, centroid (not always on the face), \
-         plane_normal, point (a point on the face that picks it), cylinder? ({origin, axis, radius} of a cylindrical face)",
+         plane_normal, point (a point on the face that picks it), cylinder? ({origin, axis, radius} of a cylindrical face), \
+         surface_type (plane|cylinder|cone|sphere|torus|spline|other), cone? ({apex, axis, half_angle_deg}), sphere? ({center, radius}), \
+         torus? ({center, axis, major, minor})",
     ),
     CommandSpec::new("model.threads", "List Threads", crate::checked!("model.threads", model_threads))
         .icon("inspect")
@@ -945,12 +949,13 @@ fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|f| {
             let spot = spots.get(f.index).copied().flatten();
-            let cylinder = match spot.and_then(|x| x.surface) {
-                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
-                    Some(FaceCylinder { origin: origin.into(), axis: solidcore_record::Vec3::from(axis).into(), radius })
-                }
-                _ => None,
+            // The spot already asked the kernel for the face's analytic surface; a face with no
+            // spot (no triangles) asks it here.
+            let found = match spot {
+                Some(x) => x.surface,
+                None => solidcraft_kernel::face_surface(&b.body, f.index),
             };
+            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } = surface_fields(FaceSurfaceKind::of_found(&b.body, f.index, found));
             ModelFace {
                 index: f.index,
                 name: names.get(f.index).cloned(),
@@ -960,10 +965,49 @@ fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
                 plane_normal: f.plane_normal.map(Into::into),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
+                surface_type,
+                cone,
+                sphere,
+                torus,
             }
         })
         .collect();
     reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
+}
+
+/// A face's surface type in `model.faces` and the data of its kind (a plane's is in
+/// `plane_normal`). All come from one [`FaceSurfaceKind`], so a type and its data agree.
+struct SurfaceFields {
+    surface_type: SurfaceType,
+    cylinder: Option<FaceCylinder>,
+    cone: Option<FaceCone>,
+    sphere: Option<FaceSphere>,
+    torus: Option<FaceTorus>,
+}
+
+/// `model.faces`' surface type of a face of this kind, and the data it carries.
+fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
+    let only = |surface_type| SurfaceFields { surface_type, cylinder: None, cone: None, sphere: None, torus: None };
+    match kind {
+        FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }) => only(SurfaceType::Plane),
+        FaceSurfaceKind::Analytic(FaceSurface::Cylinder { origin, axis, radius }) => SurfaceFields {
+            cylinder: Some(FaceCylinder { origin: origin.into(), axis: Vec3::from(axis).into(), radius }),
+            ..only(SurfaceType::Cylinder)
+        },
+        FaceSurfaceKind::Analytic(FaceSurface::Cone { apex, axis, half_angle }) => SurfaceFields {
+            cone: Some(FaceCone { apex: apex.into(), axis: Vec3::from(axis).into(), half_angle_deg: half_angle.to_degrees() }),
+            ..only(SurfaceType::Cone)
+        },
+        FaceSurfaceKind::Analytic(FaceSurface::Sphere { center, radius }) => {
+            SurfaceFields { sphere: Some(FaceSphere { center: center.into(), radius }), ..only(SurfaceType::Sphere) }
+        }
+        FaceSurfaceKind::Analytic(FaceSurface::Torus { center, axis, major, minor }) => SurfaceFields {
+            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major, minor }),
+            ..only(SurfaceType::Torus)
+        },
+        FaceSurfaceKind::Spline => only(SurfaceType::Spline),
+        FaceSurfaceKind::Other => only(SurfaceType::Other),
+    }
 }
 
 const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::DescribeParams> = crate::schema::TypedContract::new();

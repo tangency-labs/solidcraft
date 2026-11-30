@@ -258,6 +258,8 @@ pub struct MenuState {
     pub props: Option<(String, Value)>,
     /// Its measurement while it runs beside the window (#5203).
     pub props_measuring: Option<crate::design_properties::Measuring>,
+    /// The selection the Properties window last looked at: it follows a new one.
+    pub props_follows: Option<Vec<solidcraft_engine::Sel>>,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
@@ -474,7 +476,39 @@ fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     if let Some(isolate) = viewport_isolate_item(app, &bodies) {
         out.push(isolate);
     }
+    out.extend(enable_item(app, &viewport_selected_paths(app)));
     out
+}
+
+/// The placements the viewport's selection stands for: the placements selected, and the placement
+/// a click on each selected body, face, edge or vertex picks ([`crate::dialogs::occurrence_path_of_body`]).
+/// Bodies of the design itself have none.
+fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
+    let mut paths = sel_occurrence_paths(app);
+    for s in &app.session.selection {
+        let body = match s {
+            Sel::Body { name } => name,
+            Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+            _ => continue,
+        };
+        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body)
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Enable or Disable for the placements at `paths`: Enable when every one of them is turned off,
+/// else Disable. None without a placement (a body of the design itself can't be turned off).
+pub(crate) fn enable_item(app: &SolveApp, paths: &[Vec<u64>]) -> Option<Item> {
+    if paths.is_empty() {
+        return None;
+    }
+    let all_off = paths.iter().all(|p| app.session.occurrence_disabled(p));
+    let label = if all_off { "Enable" } else { "Disable" };
+    Some(cmd(app, "occurrence.enable", label).with(json!({ "paths": paths, "enabled": all_off })))
 }
 
 fn body_feature(app: &SolveApp, body: &str) -> Option<u64> {
@@ -757,7 +791,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
                 .map(|f| act("ui.editSketch", &f.name, "sketch").with(json!({"sketch": f.id})))
                 .collect();
-            if items.is_empty() { vec![act("ui.editSketch", app.tr("ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
+            if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
@@ -771,7 +805,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .collect(),
         Target::SelectionMode => crate::navigation_slots::selection_mode_icons()
             .map(|(mode, icon)| {
-                let label = app.tr(crate::selection_mode::label_id(mode));
+                let label = app.tr_by_id(crate::selection_mode::label_id(mode));
                 let mut item = cmd(app, "select.mode", label).with(json!({"mode": mode})).key(if app.ui.pick_mode == mode { "current" } else { "" });
                 item.icon = icon.into();
                 item
@@ -985,8 +1019,8 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     items.extend([
         suppress.on(exists),
         one(act("timeline.roll_to", "Roll Back Here", "rollback").with(json!({"feature":id})).on(exists)),
-        act("ui.cut", "Cut", "cut").key("Ctrl+X").on(exists && crate::edit_clipboard::can_cut(app)),
-        act("ui.copy", "Copy", "copy").key("Ctrl+C").on(exists && crate::edit_clipboard::something_to_copy(app)),
+        act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(exists && crate::edit_clipboard::can_cut(app)),
+        act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(exists && crate::edit_clipboard::something_to_copy(app)),
         // The selected features when the row is among them, as Copy and Cut and both History
         // layouts' Delete act on (#5005).
         act("ui.delete", &crate::timeline::delete_label(targets.len()), "delete")
@@ -1112,7 +1146,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
         let direct = sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
         if direct {
-            v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
+            v.push(act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")));
         }
         v.extend(stroke_edit_items(app));
         if let Some(sketch) = sketch {
@@ -1255,11 +1289,17 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 _ => {}
             }
         }
+        // Enable/Disable beside Isolate, as on a face or an edge.
+        if let Some(enable) = enable_item(app, &viewport_selected_paths(app)) {
+            let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+            items.insert(at, enable);
+        }
         v.extend(items);
     } else if !occ_paths.is_empty() {
         let all_hidden = occ_paths.iter().all(|path| app.session.occurrence_hidden(path));
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
+        v.extend(enable_item(app, &occ_paths));
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if has(|s| matches!(s, Sel::Profile { .. })) {
         v.push(cmd(app, "solid.extrude", "Extrude"));
@@ -1291,7 +1331,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "construction": id })));
         }
         if !app.copied_ink.is_empty() {
-            v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V"));
+            v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
         v.push(Item::sep());
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
@@ -1371,9 +1411,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         act("ui.export", "Export…", "export").with(json!({ "bodies": names })),
         Item::sep(),
         // The clipboard beside Delete, Remove and Rename, as in every menu.
-        act("ui.cut", "Cut", "cut").key("Ctrl+X").on(crate::edit_clipboard::can_cut(app)),
-        act("ui.copy", "Copy", "copy").key("Ctrl+C").on(crate::edit_clipboard::something_to_copy(app)),
-        act("ui.paste", "Paste", "paste").key("Ctrl+V").on(crate::edit_clipboard::can_paste(app)),
+        act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
+        act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
+        act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste(app)),
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!locked),
         cmd(app, "solid.remove", "Remove").with(json!({ "bodies": names })).on(!locked),
         // F2 renames the selection: with several bodies selected, it is Rename Selected Bodies.
@@ -1408,6 +1448,11 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     }
     if one {
         let b = bodies.first().cloned().unwrap_or_default();
+        if crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| m.body.is_mesh()) {
+            v.push(Item::sep());
+            v.push(cmd(app, "mesh.convert", "Convert Mesh").with(json!({ "body": b })).on(!locked));
+            v.push(cmd(app, "mesh.reduce", "Reduce Mesh").with(json!({ "body": b })).on(!locked));
+        }
         v.push(collision_menu(app, json!({ "body": b })));
         if let Some(component) = crate::dialogs_part_size::component_for_bodies(app, bodies) {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));
@@ -1422,8 +1467,8 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         if solid {
             v.push(cmd(app, "body.remove_history", "Remove History").with(json!({ "body": b })).on(!locked));
         }
-        // A part the modelling kernel refuses can be repaired.
-        if crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| m.body.smlib_refused().is_some()) {
+        // A part the modelling kernel refuses or flags as needing repair can be repaired.
+        if crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| crate::refused_part::needs_repair(&app.session.model, m)) {
             v.push(Item::sep());
             v.push(cmd(app, crate::refused_part::REPAIR, "Repair Part").with(json!({ "body": b })));
         }
@@ -1432,7 +1477,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
 }
 
 fn ink_item(app: &SolveApp, sketch: u64) -> Item {
-    act("ui.enterBrush3d", app.tr("cmd.sketch.brush_3d"), "spline").with(json!({"sketch": sketch}))
+    act("ui.enterBrush3d", tr!(app, "cmd.sketch.brush_3d"), "spline").with(json!({"sketch": sketch}))
 }
 
 fn stroke_edit_items(app: &SolveApp) -> [Item; 2] {
@@ -1490,9 +1535,9 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
         act("ui.exportSvg", "Export SVG…", "export").with(json!({ "sketch": id })),
         Item::sep(),
-        act("ui.cut", "Cut", "cut").key("Ctrl+X").on(crate::edit_clipboard::can_cut(app)),
-        act("ui.copy", "Copy", "copy").key("Ctrl+C").on(crate::edit_clipboard::something_to_copy(app)),
-        act("ui.paste", "Paste", "paste").key("Ctrl+V").on(crate::edit_clipboard::can_paste(app)),
+        act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
+        act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
+        act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste(app)),
         delete,
         rule.one(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "feature": id }))),
         crate::browser::sketches_to_parts_item(sketches).on(parts && !editing),
@@ -1524,7 +1569,7 @@ fn replace_sketch_item(app: &SolveApp, id: u64) -> Item {
     if !item.children.is_empty() {
         item.children.push(Item::sep());
     }
-    item.children.push(act("ui.replaceSketchFromFile", app.tr("ui.replace_sketch.from_file"), "open").with(json!({ "sketch": id })));
+    item.children.push(act("ui.replaceSketchFromFile", tr!(app, "ui.replace_sketch.from_file"), "open").with(json!({ "sketch": id })));
     item
 }
 
@@ -1536,12 +1581,12 @@ fn replace_sketch_from_file(app: &mut SolveApp, sketch: u64, at: Pos2) {
         let sketches: Vec<(u64, String)> = match solidcraft_engine::io::read_design_file(&path, None::<fn(solidcraft_engine::io::DesignPreview)>) {
             Ok((doc, _)) => doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| (f.id, f.name.clone())).collect(),
             Err(e) => {
-                app.set_status(format!("{}: {e}", crate::display_user_path(&path)), true);
+                app.set_localized_status(format!("{}: {}", crate::display_user_path(&path), crate::i18n::tr_diagnostic(&e.to_string())), true);
                 return;
             }
         };
         match sketches.as_slice() {
-            [] => app.set_status(app.tr("ui.replace_sketch.no_sketches").to_string(), true),
+            [] => app.set_status(tr!(app, "ui.replace_sketch.no_sketches").to_string(), true),
             [(from, _)] => drop(app.run("sketch.replace", json!({ "sketch": sketch, "from": from, "file": path }))),
             _ => open_for(app, at, Target::ReplaceSketchFile { sketch, path, sketches }),
         }
@@ -1673,6 +1718,12 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.label = if placement.grounded { "Unground" } else { "Ground" }.into();
             item.params = Some(json!({"occurrence": placement.occurrence, "grounded": !placement.grounded}));
         }
+        "component.link_mode" => {
+            if let Some((label, params)) = crate::linked_source::link_mode_item(&app.session.doc, placement.component, placement.occurrence) {
+                item.label = label.into();
+                item.params = Some(params);
+            }
+        }
         "ui.moveOccurrence" => {
             item.params = Some(json!({"occurrence": placement.occurrence, "path": path}));
             item.enabled = movable;
@@ -1731,6 +1782,14 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
         entries.insert(at, isolate);
     }
+    // Enable/Disable this placement (or every selected one) right after its Isolate.
+    if let Some(enable) = enable_item(app, &selected_paths) {
+        let at = entries
+            .iter()
+            .position(isolates)
+            .map_or_else(|| entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len()), |i| i + 1);
+        entries.insert(at, enable);
+    }
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
         && app.session.doc.occurrences.iter().filter(|o| o.component == placement.component).count() > 1
@@ -1756,7 +1815,7 @@ fn view_gizmo_items(app: &SolveApp) -> Vec<Item> {
         let ok = solidcraft_viewport::ViewFrame::set_from_view(&app.cam, which).is_some();
         act("view.frame", label, "camera").with(json!({"set": face, "camera": app.cam})).on(ok)
     };
-    let mut set_as = act("ui.setAs", app.tr("ui.set_as"), "camera");
+    let mut set_as = act("ui.setAs", tr!(app, "ui.set_as"), "camera");
     set_as.children = vec![set("front", "Front"), set("top", "Top")];
     let mut items = vec![set_as, Item::sep()];
     items.extend(crate::view_gizmo::menu_items(app));
@@ -1831,6 +1890,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
         v.push(act("ui.editInPlace", "Edit in Place", "edit").with(json!({ "component": id })));
         v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": id })));
+    } else if let Some(keeper) = doc.link_keeping_component(id) {
+        // A component a linked design gave is changed in that design: this opens it.
+        v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": keeper })));
     }
     if edits {
         v.push(activate);
@@ -1867,6 +1929,13 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
         own.push(act("ui.relinkSource", "Relink Source (All Instances)…", "update").with(json!({"component": id})));
         own.push(cmd(app, "component.break_link", "Break Link").with(json!({ "component": id })));
         own.push(act("ui.relinkSourceNames", "Relink Source and Use Its Names…", "update").with(json!({"component": id})));
+        // How the link keeps a design that has components: all in one, or as a subassembly
+        // whose occurrences are each rigid or flexible. As Ground does, the component's menu
+        // asks its first occurrence.
+        let first = doc.occurrence_of(id).map_or(0, |o| o.id);
+        if let Some((label, params)) = crate::linked_source::link_mode_item(doc, id, first) {
+            own.push(cmd(app, "component.link_mode", label).with(params));
+        }
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
         own.push(
@@ -1906,15 +1975,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // The clipboard, then Delete, in the same place for the design and its components (the design
     // is copied as a saved design to link, and is neither cut nor deleted).
     if id == 0 {
-        v.push(act("ui.copyDesign", "Copy", "copy").key("Ctrl+C"));
+        v.push(act("ui.copyDesign", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")));
     } else {
-        v.push(act("ui.cut", "Cut", "cut").key("Ctrl+X").on(crate::edit_clipboard::can_cut(app)));
-        v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C").on(crate::edit_clipboard::something_to_copy(app)));
+        v.push(act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)));
+        v.push(act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)));
     }
-    v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V").with(into.clone()).on(pastes_here));
+    v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).with(into.clone()).on(pastes_here));
     v.push(
         act("ui.pasteNew", "Paste New", "paste")
-            .key("Ctrl+Shift+V")
+            .key(&crate::ui_kit::chord_label("Ctrl+Shift+V"))
             .with(into.clone())
             .on(pastes_here && crate::edit_clipboard::pasting_components(app)),
     );
@@ -2145,8 +2214,12 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.circle.center", "Circle"));
         v.push(cmd(app, "sketch.dimension", "Sketch Dimension"));
         v.push(Item::sep());
-        v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V").on(crate::edit_clipboard::can_paste_sketch(app)));
-        v.push(act("ui.pasteInPlace", "Paste in Place", "paste").key("Ctrl+Shift+V").on(crate::edit_clipboard::can_paste_sketch(app)));
+        v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste_sketch(app)));
+        v.push(
+            act("ui.pasteInPlace", "Paste in Place", "paste")
+                .key(&crate::ui_kit::chord_label("Ctrl+Shift+V"))
+                .on(crate::edit_clipboard::can_paste_sketch(app)),
+        );
         return v;
     }
     let ents: Vec<String> = curves.iter().chain(points.iter()).cloned().collect();
@@ -2260,9 +2333,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .is_some_and(|c| c.link.is_none() && matches!(c.kind, CurveKind::Spline { control: true, .. }))
         && !ss.sketch.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(curve.as_str()))
     {
-        v.push(
-            cmd(app, "sketch.spline.control_polygon", solidcraft_ui_text::tr("cmd.sketch_spline_control_polygon")).with(json!({ "curve": curve })),
-        );
+        v.push(cmd(app, "sketch.spline.control_polygon", tr!("cmd.sketch_spline_control_polygon")).with(json!({ "curve": curve })));
     }
     // #6502: a selected fit point spline shows its tangent handles and a drag stores them; the
     // spline, or one of its tangent guides, puts edited handles back where they started.
@@ -2297,10 +2368,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     });
     v.push(act("ui.fix", "Fix/Unfix", "c_fix").with(json!({ "entities": ents })).on(!app.ui.project_link_tools || !projected));
     // The clipboard beside Delete, as in every menu.
-    v.push(act("ui.cut", "Cut", "cut").key("Ctrl+X"));
-    v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
-    v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V").on(crate::edit_clipboard::can_paste_sketch(app)));
-    v.push(act("ui.pasteInPlace", "Paste in Place", "paste").key("Ctrl+Shift+V").on(crate::edit_clipboard::can_paste_sketch(app)));
+    v.push(act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")));
+    v.push(act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")));
+    v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste_sketch(app)));
+    v.push(
+        act("ui.pasteInPlace", "Paste in Place", "paste")
+            .key(&crate::ui_kit::chord_label("Ctrl+Shift+V"))
+            .on(crate::edit_clipboard::can_paste_sketch(app)),
+    );
     v.push(act("ui.delete", "Delete", "delete").key("Del"));
     let mut dimension = json!({ "entities": ents });
     crate::dim_view::ellipse_as_before(app.preferences.ellipse_axes, &mut dimension);
@@ -2657,9 +2732,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             };
             // The design is open here, so its file's place is already the user's choice. Its saved
             // file is read beside the window, as a picked one is (#11593).
-            let note = (p.get("unsaved").and_then(Value::as_bool) == Some(true))
-                .then(|| solidcraft_ui_text::format("ui.insert_design.saved_file", &[("name", name)]));
-            app.insert_design_async(path, note);
+            let note = (p.get("unsaved").and_then(Value::as_bool) == Some(true)).then(|| tr!("ui.insert_design.saved_file", name = name));
+            crate::dialogs_insert_design::open(app, path, note);
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
         "ui.export" => {
@@ -3092,24 +3166,31 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 let calibrate = item.id == "ui.calibrateCanvas";
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, c, calibrate));
                 if calibrate {
-                    app.set_status(solidcraft_ui_text::tr("browser.calibrate_click_a"), false);
+                    app.set_status(tr!("browser.calibrate_click_a"), false);
                 }
             }
         }
         "ui.traceCanvasRegion" => {
             if let Some(c) = id_of(&p, "canvas") {
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(app, c));
-                app.set_status(solidcraft_ui_text::tr("browser.trace_click"), false);
+                app.set_status(tr!("browser.trace_click"), false);
             }
         }
         "ui.straightenCanvas" => {
             if let Some(c) = id_of(&p, "canvas") {
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(app, c));
-                app.set_status(solidcraft_ui_text::tr("browser.straighten_click_a"), false);
+                app.set_status(tr!("browser.straighten_click_a"), false);
             }
         }
         "ui.customOpacity" => crate::opacity_menu::ask(app, &p),
         "ui.newGroup" | "ui.ungroup" | "ui.groupSelected" => crate::browser::group_action(app, &item.id, &p),
+        "mesh.convert" | "mesh.reduce" if item.params.is_some() => {
+            if let Some(body) = p.get("body").and_then(Value::as_str)
+                && app.run("select.set", json!({ "items": [{"type": "body", "name": body}] })).is_ok()
+            {
+                app.start(&item.id);
+            }
+        }
         // A plane's Create Sketch is the toolbar's with that plane picked first: it replaces a
         // dialog in progress, and the dialog starts the sketch at once, facing the plane.
         "sketch.create" if item.params.is_some() => {
@@ -3120,6 +3201,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // They recompute the history from the changed feature on: off the frame, as the timeline does.
         "timeline.suppress" | "timeline.roll_to" | "form.refined_weld.remove" if item.params.is_some() => drop(app.run_heavy(&item.id, p)),
         "component.move_sketches.to_parts" => sketches_to_parts(app, p),
+        // What the command says of the linked design (no components to keep, no joints to
+        // carry) goes to the status line: nothing else would show why the menu changed nothing.
+        "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p),
         "body.remove_history" => remove_history(app, p),
         id if item.params.is_some() => {
             let _ = app.run(id, p);
@@ -3139,18 +3223,15 @@ fn sketches_to_parts(app: &mut SolveApp, p: Value) {
     let mut why: Vec<String> = Vec::new();
     for kept in out.get("kept").and_then(Value::as_array).into_iter().flatten() {
         let code = kept.get("code").and_then(Value::as_str).unwrap_or_default();
-        let reason = solidcraft_ui_text::tr(&format!("browser.sketches_to_parts_{code}")).to_string();
+        let reason = solidcraft_ui_text::tr_by_id(&format!("browser.sketches_to_parts_{code}")).to_string();
         if !why.contains(&reason) {
             why.push(reason);
         }
     }
     let message = if why.is_empty() {
-        solidcraft_ui_text::format("browser.sketches_to_parts_moved", &[("moved", &count("moved"))])
+        tr!("browser.sketches_to_parts_moved", moved = &count("moved"))
     } else {
-        solidcraft_ui_text::format(
-            "browser.sketches_to_parts_result",
-            &[("moved", &count("moved")), ("stayed", &count("stayed")), ("why", &why.join("; "))],
-        )
+        tr!("browser.sketches_to_parts_result", moved = &count("moved"), stayed = &count("stayed"), why = &why.join("; "))
     };
     app.set_status(message, false);
 }
@@ -3182,13 +3263,13 @@ pub(crate) fn remove_history_report(app: &mut SolveApp, out: &Value) {
     let count = removed.len().to_string();
     let notes: Vec<String> = out.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let message = if !broken.is_empty() {
-        solidcraft_ui_text::format("browser.remove_history_broken", &[("removed", &count), ("features", &broken.join(", "))])
+        tr!("browser.remove_history_broken", removed = &count, features = &broken.join(", "))
     } else if !notes.is_empty() {
-        solidcraft_ui_text::format("browser.remove_history_unmoved", &[("removed", &count), ("notes", &notes.join("; "))])
+        tr!("browser.remove_history_unmoved", removed = &count, notes = &notes.join("; "))
     } else if !kept.is_empty() {
-        solidcraft_ui_text::format("browser.remove_history_kept", &[("removed", &count), ("features", &kept.join(", "))])
+        tr!("browser.remove_history_kept", removed = &count, features = &kept.join(", "))
     } else {
-        solidcraft_ui_text::format("browser.remove_history_done", &[("removed", &count)])
+        tr!("browser.remove_history_done", removed = &count)
     };
     app.set_status(message, !broken.is_empty() || !notes.is_empty());
 }
@@ -3481,7 +3562,7 @@ fn browser_took_the_click(app: &mut SolveApp) -> bool {
     if app.menu.browser_menu != BrowserMenu::Taken {
         return false;
     }
-    app.set_status(app.tr("ui.context_menu_browser_took").to_owned(), false);
+    app.set_status(tr!(app, "ui.context_menu_browser_took").to_owned(), false);
     true
 }
 
@@ -3616,7 +3697,7 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
     }
     restore_picked(app, at);
     close(app);
-    app.set_status(app.tr("ui.context_menu_browser_took").to_owned(), false);
+    app.set_status(tr!(app, "ui.context_menu_browser_took").to_owned(), false);
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
@@ -4035,15 +4116,22 @@ fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
 /// The workspace menu's rows: its heading, then each workspace as a large row with its
 /// description, its ribbon tabs and a Current badge on the one you are in.
 fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
-    let tr = solidcraft_ui_text::tr;
-    let mut rows = vec![Item::heading(tr("ui.ribbon_workspace"))];
+    let mut rows = vec![Item::heading(tr!("ui.ribbon_workspace"))];
     rows.extend(list.into_iter().map(|mut item| {
         let Some(style) = workspace_style(&item) else { return item };
         item.aliases.push(format!("workspace:menu:{}", style.slug));
         // Translate each tab even when this composed message falls back to English.
-        let tabs = tr(style.tabs).split('·').map(|label| solidcraft_ui_text::tr_label(label.trim())).collect::<Vec<_>>().join(" · ");
-        let badge = (item.shortcut == "current").then(|| tr("ui.workspace_current").to_string());
-        item.detail(crate::ui_kit::ItemDetail { lines: vec![tr(style.description).to_string(), tabs], badge, ramp: style.ramp })
+        let tabs = solidcraft_ui_text::tr_by_id(style.tabs)
+            .split('·')
+            .map(|label| solidcraft_ui_text::tr_label(label.trim()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let badge = (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string());
+        item.detail(crate::ui_kit::ItemDetail {
+            lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), tabs],
+            badge,
+            ramp: style.ramp,
+        })
     }));
     rows
 }
@@ -5593,5 +5681,40 @@ mod workspace_menu_tests {
         let rows = items(&h.app, &Target::ViewGizmo);
         let set_as = rows.iter().find(|i| i.label == "Set as").expect("a Set as row");
         assert!(set_as.children.iter().all(|c| !c.enabled), "off midway between faces");
+    }
+
+    #[test]
+    fn body_menu_shows_repair_part_when_import_warns_needs_repair() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-repair-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let imported = h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let id = imported["feature"].as_u64().unwrap();
+        h.app.session.model.result(id).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check finishes");
+        h.app.session.model.settle_import_checks();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Clean", "operation": "new"})).unwrap();
+        h.frames(2);
+
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("imported body");
+        assert!(bloco.body.smlib_refused().is_none());
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
+        assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Bloco"]), Some("Bloco".to_string()));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Clean"]), None);
+
+        for in_browser in [true, false] {
+            let bloco_menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            let repair = bloco_menu.iter().find(|i| i.id == crate::refused_part::REPAIR).expect("Repair Part in menu");
+            assert_eq!(repair.label, "Repair Part");
+            let clean_menu = body_items(&h.app, &["Clean".to_string()], in_browser);
+            assert!(clean_menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "clean box should not offer Repair Part");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

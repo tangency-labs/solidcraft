@@ -36,8 +36,10 @@ const LIFT: f64 = 0.1;
 const KINK_SLACK: f64 = 1e-9;
 /// A safety factor on the bound for the rounding of its last, plain floating-point steps.
 const BOUND_ROUNDING: f64 = 1.000_001;
-/// Pieces one pcurve may have.
-const MAX_PIECES: usize = 4000;
+/// Pieces one pcurve may have, counted over a whole edge before `split_long_wound_edges` cuts it
+/// into edges whose pcurves each fit in a spline: a helix takes about 64 a quarter at a file's
+/// 1e-5 mm, so one that winds round all of a form of [`form::MAX_WOUND_QUARTERS`] fits.
+const MAX_PIECES: usize = 1 << 17;
 // The piece count's least bound (`hermite_pieces`) is at most its greatest.
 const _: () = assert!(16 <= MAX_PIECES / 4);
 /// Times a piece may be halved.
