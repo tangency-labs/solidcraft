@@ -2681,8 +2681,10 @@ fn align_takes_sketch_frames_and_joint_origins() {
     let bottom = face(&app, Vec3::new(20.0, 15.0, 0.0));
     d.inputs[1].items = vec![bottom.clone()];
     d.active = 2;
-    let ring = d
-        .candidate(&app.session, &crate::viewport::Hit::SketchCurve { sketch, id: "ring".into(), straight: false, point: Vec3::new(63.0, 5.0, 0.0) });
+    let ring = d.candidate(
+        &app.session,
+        &crate::viewport::Hit::SketchCurve { sketch, id: "ring".into(), straight: false, point: Vec3::new(63.0, 5.0, 0.0), ink_frame: None },
+    );
     assert!(ring.is_some(), "the To input takes a sketch circle");
     d.pick(&app.session, ring.unwrap());
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
@@ -4455,6 +4457,43 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6 && (pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
 }
 
+/// Ctrl+Z after a pick in Plane takes the pick back, and the window is the method the picks
+/// before it called for again; Ctrl+Y picks it again. The design's history is left alone
+/// (#24385).
+#[test]
+fn plane_tool_undo_takes_back_the_last_pick_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.app.start("construct.plane");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.frames(2);
+    let first = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(first.0.len(), 1, "the top face: {first:?}");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.frames(2);
+    let both = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(both.0.len(), 2, "and the front face: {both:?}");
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    key(&mut h, "Z");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), first, "the front face goes, and the method the top face called for is back");
+    assert!(d.auto.is_some(), "the window still stands in for Plane");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    key(&mut h, "Y");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), both, "Redo picks the front face again");
+}
+
 /// Plane at Angle draws the tilted plane while its dialog is open, when created and when edited,
 /// and redraws it when the angle changes (it used to show only the picked plane and the label).
 #[test]
@@ -5031,6 +5070,32 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.session = Session::new(doc);
     h
+}
+
+#[test]
+fn mesh_context_menu_opens_tools_on_the_named_mesh() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = mesh_conversion_harness();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
+    let mesh = Target::Body { name: "Mesh".into() };
+    let solid = Target::Body { name: "Solid".into() };
+    assert!(!items(&h.app, &solid).iter().any(|i| matches!(i.id.as_str(), "mesh.convert" | "mesh.reduce")));
+    for id in ["mesh.convert", "mesh.reduce"] {
+        // A menu opened on a browser row uses that row, not an unrelated selection.
+        h.app.session.selection = vec![Sel::Body { name: "Solid".into() }];
+        let menu = items(&h.app, &mesh);
+        let item = menu.iter().find(|i| i.id == id).unwrap();
+        assert!(item.enabled);
+        run_item(&mut h.app, item, egui::Pos2::ZERO);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, [Sel::Body { name: "Mesh".into() }]);
+        crate::dialogs::cancel(&mut h.app);
+    }
+    h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
+    let viewport = items(&h.app, &Target::Viewport);
+    for id in ["mesh.convert", "mesh.reduce"] {
+        assert!(viewport.iter().any(|i| i.id == id && i.enabled), "{id}");
+    }
 }
 
 /// #3001: Convert Mesh opens a dialog instead of failing with "select a mesh body". With the
@@ -6279,4 +6344,56 @@ fn move_features_to_component_takes_the_selected_features() {
     app.start("component.move_features");
     assert_eq!(component_of(&app, boxed), part, "the selected feature moves");
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
+}
+
+/// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not
+/// picked there: the face in front is. Drawn through the bodies (Preferences) or while the sketch
+/// is edited (drawn over everything), it is picked as it shows.
+#[test]
+fn a_sketch_hidden_behind_a_face_is_not_picked_but_the_face_is() {
+    use crate::viewport::Hit;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [-20, -20, 0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Under"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [15, 15]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(3);
+    // The corner lies under the box's top face, which is the face there.
+    let at = {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        proj.to_screen(Vec3::new(15.0, 15.0, 0.0)).unwrap()
+    };
+    let hidden =
+        |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchPoint { sketch: s, .. } | Hit::SketchCurve { sketch: s, .. } if *s == sketch));
+    let point = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchPoint { sketch: s, .. } if *s == sketch));
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let hits = crate::viewport::pick(&h.app, &proj, at);
+    assert!(hits.iter().any(|hit| matches!(hit, Hit::Face { .. })), "the box is under the pointer: {hits:?}");
+    assert!(!hidden(&hits), "a sketch point behind the top face must not be picked: {hits:?}");
+    assert!(matches!(hits.first(), Some(Hit::Face { .. })), "the face in front is the pick: {hits:?}");
+    h.call("ui.move", json!({"x": at.x, "y": at.y}));
+    h.frames(2);
+    assert!(matches!(h.app.viewport.hover, Some(Hit::Face { .. })), "preselection takes the face: {:?}", h.app.viewport.hover);
+
+    // Drawn through the bodies, the finished sketch is picked where it shows.
+    h.app.preferences.reference_geometry_through_bodies = true;
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = proj.to_screen(Vec3::new(15.0, 15.0, 0.0)).unwrap();
+    let through = crate::viewport::pick(&h.app, &proj, at);
+    assert!(point(&through), "drawn through the body, the sketch point is picked: {through:?}");
+    h.app.preferences.reference_geometry_through_bodies = false;
+
+    // While the sketch is edited it is drawn over everything, so its own point is picked there.
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    h.settle();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = proj.to_screen(Vec3::new(15.0, 15.0, 0.0)).unwrap();
+    let editing = crate::viewport::pick(&h.app, &proj, at);
+    assert!(point(&editing), "the edited sketch's own point stays pickable: {editing:?}");
 }

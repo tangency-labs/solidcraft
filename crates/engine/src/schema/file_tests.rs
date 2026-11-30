@@ -57,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OpenParams>(),
         &[
+            "body_index",
             "color",
             "components",
             "copper",
@@ -71,12 +72,15 @@ fn schemas_and_the_key_check_agree() {
             "new_tab",
             "options",
             "origin",
+            "overwrite",
             "path",
             "read_only",
             "reader",
             "representation",
             "reuse_import",
             "silkscreen",
+            "split_folder",
+            "split_to_files",
             "tab",
             "thickness",
             "units",

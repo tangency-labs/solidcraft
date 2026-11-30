@@ -2,7 +2,10 @@
 //! is with its faces, run and gap checked by hand; a gap, an overlap and the reach; the order of
 //! the bodies changing nothing but the order of the fields; a narrow face and a narrow hole on a
 //! long edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
-//! the reach found in neither order.
+//! the reach found in neither order; faces meeting at an angle on one edge not flush; each
+//! contact's air direction, and a third part standing on a corner or lying over a butt joint
+//! cutting its run; a run passing a body closer than the tolerance asked but clear of it kept
+//! whole; an air direction of any finite size.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,7 +15,7 @@
 )]
 
 use super::*;
-use crate::body::make_box;
+use crate::body::{make_box, make_sphere};
 use crate::boolean::{boolean, BooleanOp};
 use solidcore::query::edge_contacts::FacePlane;
 use solidcore::Point3;
@@ -224,8 +227,8 @@ fn faces_at_two_heights_are_not_flush() {
 }
 
 /// A side edge from `ends[0]` to `ends[1]`, its facing face's normal `facing`, its other face's
-/// `+z` in the plane z = 0 (only `flush_edges` reads these).
-fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
+/// `flush` (only `flush_edges` reads these).
+fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3], flush: [f64; 3]) -> SideEdge {
     let p = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
     let plane = |normal: [f64; 3]| FacePlane {
         point: p(ends[0]),
@@ -236,7 +239,7 @@ fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
         ends: ends.map(p),
         faces: [
             (FaceId::from_index(2 * id), plane(facing)),
-            (FaceId::from_index(2 * id + 1), plane([0.0, 0.0, 1.0])),
+            (FaceId::from_index(2 * id + 1), plane(flush)),
         ],
         inward: [Vec3::new(0.0, 0.0, 0.0); 2],
     }
@@ -256,11 +259,13 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
         1,
         [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
         [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
     ));
     let b = one(side(
         2,
         [[0.0, 1.0, 0.0], [10.0, 2.0, 0.0]],
         [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
     ));
     for (reach, want) in [(1.995, 0), (2.5, 1)] {
         let (ab, ba) = (
@@ -272,5 +277,132 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
             (want, want),
             "reach {reach}: {ab:?} {ba:?}"
         );
+    }
+}
+
+#[test]
+fn faces_meeting_at_an_angle_on_one_edge_are_not_flush() {
+    // Two edges on one line, the faces beside them both through it: flush when both face +z,
+    // not when one is turned 10 degrees about the edge.
+    let edge = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let a = one(side(1, edge, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+    let level = one(side(2, edge, [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]));
+    let turned = one(side(
+        2,
+        edge,
+        [0.0, -1.0, 0.0],
+        [0.0, 0.173_648_177_666_930_3, 0.984_807_753_012_208],
+    ));
+    assert_eq!(flush_edges(&a, &level, REACH, TOL).len(), 1);
+    assert!(flush_edges(&a, &turned, REACH, TOL).is_empty());
+    assert!(flush_edges(&turned, &a, REACH, TOL).is_empty());
+}
+
+/// A wall 120 x 10 x 80 standing on a base, and a plate 10 x 40 x 80 standing on the base
+/// against the wall's front face, its foot across the wall's front corner at x -5..5.
+fn wall_and_plate() -> (Body, Body, Body) {
+    let base = make_box([-60.0, -60.0, -10.0], [120.0, 120.0, 10.0]).unwrap();
+    let wall = make_box([-60.0, 0.0, 0.0], [120.0, 10.0, 80.0]).unwrap();
+    let plate = make_box([-5.0, 10.0, 0.0], [10.0, 40.0, 80.0]).unwrap();
+    (base, wall, plate)
+}
+
+#[test]
+fn a_corner_s_air_points_halfway_between_the_face_and_the_rising_face() {
+    let (base, wall, _) = wall_and_plate();
+    let found = on_faces(&wall, &base, REACH);
+    let front = found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[1] - 10.0).abs() < 1e-6))
+        .unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (got, want) in front.air.iter().zip([0.0, h, h]) {
+        close(*got, want);
+    }
+}
+
+#[test]
+fn a_third_part_standing_on_a_corner_cuts_its_run_and_one_clear_of_it_does_not() {
+    let (base, wall, plate) = wall_and_plate();
+    let found = on_faces(&wall, &base, REACH);
+    let at_y = |y: f64| {
+        *found
+            .iter()
+            .find(|j| j.run.iter().all(|p| (p[1] - y).abs() < 1e-6))
+            .unwrap()
+    };
+    let front = at_y(10.0);
+    let open = plate.open_stretches(front.run, front.air, TOL).unwrap();
+    assert_eq!(open.len(), 2, "{open:?}");
+    for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
+        .into_iter()
+        .zip([55.0, 55.0])
+    {
+        close(got, want);
+    }
+    for o in &open {
+        close((o.t[1] - o.t[0]) * 120.0, 55.0);
+        assert!(o
+            .run
+            .iter()
+            .all(|p| p[0] <= -5.0 + 1e-6 || p[0] >= 5.0 - 1e-6));
+    }
+    let back = at_y(0.0);
+    let open = plate.open_stretches(back.run, back.air, TOL).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    close(open[0].t[0], 0.0);
+    close(open[0].t[1], 1.0);
+}
+
+#[test]
+fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
+    let left = make_box([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]).unwrap();
+    let right = make_box([52.0, 0.0, 0.0], [48.0, 40.0, 5.0]).unwrap();
+    let cover = make_box([40.0, 10.0, 5.0], [20.0, 10.0, 3.0]).unwrap();
+    let found = flush(&left, &right, REACH);
+    let top = found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[2] - 5.0).abs() < 1e-6) && length(j.run) > 39.0)
+        .unwrap();
+    for (got, want) in top.air.iter().zip([0.0, 0.0, 1.0]) {
+        close(*got, want);
+    }
+    let open = cover.open_stretches(top.run, top.air, TOL).unwrap();
+    for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
+        .into_iter()
+        .zip([10.0, 20.0])
+    {
+        close(got, want);
+    }
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(matches!(
+        cover.open_stretches(top.run, top.air, 0.0),
+        Err(Error::Argument)
+    ));
+}
+
+#[test]
+fn a_run_passing_a_body_clear_of_it_is_open_however_close_the_tolerance_asked() {
+    // CodeRabbit's case on #24184: a unit sphere, tol 0.01, the run moved 0.1 along +z passes
+    // it 0.005 off at x = 0, closer than tol but clear of the sphere: open all along.
+    let sphere = make_sphere([0.0, 0.0, 0.0], 1.0).unwrap();
+    let run = [[-10.0, 1.005, -0.1], [10.0, 1.005, -0.1]];
+    let open = sphere.open_stretches(run, [0.0, 0.0, 1.0], 0.01).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    close(open[0].t[0], 0.0);
+    close(open[0].t[1], 1.0);
+}
+
+#[test]
+fn an_air_direction_counts_for_its_way_only_whatever_its_size() {
+    let (_, _, plate) = wall_and_plate();
+    let run = [[-60.0, 10.0, 0.0], [60.0, 10.0, 0.0]];
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = plate.open_stretches(run, [0.0, h, h], TOL).unwrap();
+    let huge = plate.open_stretches(run, [0.0, 1e200, 1e200], TOL).unwrap();
+    assert_eq!((unit.len(), huge.len()), (2, 2), "{unit:?} {huge:?}");
+    for (u, v) in unit.iter().zip(&huge) {
+        close(u.t[0], v.t[0]);
+        close(u.t[1], v.t[1]);
     }
 }

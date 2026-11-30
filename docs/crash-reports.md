@@ -122,7 +122,7 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
     - `device_lost`: the graphics device was lost after the window opened (the driver stopped responding or was reset, or the GPU went away). The app closes and starts again by itself; the run that lost the device writes this report first, with the driver's reason in `message`, so the next start opens Crash Reports with it as it does after a crash. The same reason again is counted.
   - `message`, `location` (file:line), `thread`
   - `run`: `{pid, start}` of the run the report is about. The app's log starts with the same run on its first line (`SolidCraft log of process <pid>, started <start>`), so Report… attaches the end of that run's own log, even several starts later: each start keeps the last 5 runs' logs (`solidcraft.previous.log`, `solidcraft.previous.2.log` … `.5.log`, the older ones within 8 MB together).
-  - `backtrace`: frames `symbol (file:line)`, without the panic machinery, std internals or the user's home folder
+  - `backtrace`: frames `symbol (file:line)`, without the panic machinery, std internals or the user's home folder. The symbol comes from the package's symbol index on macOS, Linux and FreeBSD (see the end of this page; Windows has none yet); the line from line tables, when the build keeps them.
   - `app` (version, commit, build date), `system` (OS, architecture, renderer and GPU), `session.uptime_s`
   - `command`: the command that crashed, with its parameters
   - `recent_commands`: up to 32, with ok or error
@@ -193,3 +193,21 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
 
 Release builds keep line tables (`debug = "line-tables-only"`), so backtraces name the file
 and line. Stripping a binary (`strip`) removes them, and the function names too.
+
+The shipped app is stripped: on macOS its symbol table was 104 MB of each architecture inside
+SolidCraft.app, and on Linux and FreeBSD the packages strip it too. Those packages carry a symbol
+index instead, written at packaging time by `cargo xtask symbols` from the unstripped
+executable (about 6 MB per architecture). The crash reporter names the frames
+from it (`crates/engine/src/crash_symbols.rs`); a development build, or any build without the
+index, names them from the running binary's own symbol table. A stripped binary without its index
+may have none of those names left: such a report names no frame (macOS prints
+`__mh_execute_header`).
+
+| Package | The index |
+|---|---|
+| macOS `SolidCraft.app` | `Contents/Resources/SolidCraft-<arch>.sym.gz` |
+| Linux deb, rpm, tar, AppImage | `usr/lib/solidcraft/SolidCraft.sym.gz` |
+| FreeBSD tar | `share/solidcraft/SolidCraft.sym.gz` next to `bin/` |
+
+Windows packages carry no index yet, so a Windows report names no frame; a follow-up can read the
+names from the `solidcraft.pdb` the release already publishes.

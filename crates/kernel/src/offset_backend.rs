@@ -32,7 +32,7 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
-    match e {
+    crate::failure::translated(e, |e| match e {
         // Offset Face has no wall: what it moves in is the picked face.
         SmError::NoRoom if op == "offset faces" => {
             KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
@@ -52,10 +52,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
              which the {op} does not build; move the feature clear of the edge"
         )),
         // solidcore's one construction: a face curves tighter than the wall is thick.
-        SmError::WallFolds { largest } => {
-            let largest = largest.map(|w| format!("; the largest wall that works is {} mm", crate::blend::trimmed_mm(w))).unwrap_or_default();
-            KernelError::Invalid(format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}"))
-        }
+        SmError::WallFolds { largest } => KernelError::WallFolds { op: op.to_string(), largest },
         // A face the drafted face runs into without meeting it, a hole's wall near the side
         // (#19686): the draft trims only the faces around the drafted one.
         SmError::DraftCutsThrough { at: [x, y, z], depth } => KernelError::Invalid(format!(
@@ -86,7 +83,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         }
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
-    }
+    })
 }
 
 /// How far a selection point may be from the face it picks: the kernel's own picking reach.
@@ -141,9 +138,12 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.record())?
     {
-        let input = sb.check(CheckLevel::All).is_ok_and(|c| !c.is_valid());
-        let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-        return Err(failed(name, what, detail));
+        let input = sb.check(CheckLevel::All);
+        if !crate::validation::inherited(&detail, std::slice::from_ref(&input)) {
+            let input = input.is_ok_and(|c| !c.is_valid());
+            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
+            return Err(failed(name, what, detail));
+        }
     }
     let history = match (ob, or) {
         (Some(ob), Some(or)) => r.history().map_err(|e| failed(name, "history", e))?.history(&[ob], &or).map(Some).unwrap_or_else(|e| {
@@ -180,11 +180,13 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
         Err(first) => {
+            let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
-            return Err(match failure {
+            let error = match failure {
                 Some(f) if shell_may_be_thinner(&f) => thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok()),
                 _ => first,
-            });
+            };
+            return Err(crate::failure::remember(error, code));
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
@@ -223,20 +225,61 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     let t = crate::blend::trimmed_mm(thickness);
     if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
         let w = crate::blend::trimmed_mm(w);
-        let why = if matches!(failure, SmError::WallFolds { .. }) {
-            "a face curves tighter than the wall is thick, so its offset would fold"
-        } else {
-            "the walls offset from this body do not close into a solid"
-        };
+        let why = shell_refusal_cause(failure);
         return KernelError::Invalid(format!("shell: a wall of {t} mm does not fit: {why}; a wall of {w} mm builds"));
     }
     match first {
-        KernelError::Invalid(_) | KernelError::Failed(_) if matches!(failure, SmError::WallFolds { .. }) => KernelError::Invalid(format!(
-            "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+        KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::WallFolds { .. } if matches!(failure, SmError::WallFolds { .. }) => {
+            KernelError::Invalid(format!(
+                "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
              a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
-        )),
+            ))
+        }
         other => other,
+    }
+}
+
+/// Why the kernel refused a shell's wall, in the words of the cause it gives (#18284, #18239):
+/// a fold only where it says the wall folds, an edge of the offset that closes to nothing
+/// where it says so (a thin crest), and a result that is not a solid only where its check
+/// says that. A refusal with no cause the shell can name says only that the kernel refused
+/// it, never a cause it did not give.
+fn shell_refusal_cause(failure: &SmError) -> String {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
+    const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+    let refusal = match failure {
+        SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
+        SmError::NotSolid => return NOT_SOLID.into(),
+        SmError::Refused(r) | SmError::RefusedWithDiagnostic { refusal: r, .. } => r,
+        _ => return "the kernel cannot offset this body's faces into that wall".into(),
+    };
+    let mm = crate::blend::trimmed_mm;
+    match refusal {
+        Ops::NotSolid => NOT_SOLID.into(),
+        r if r.not_solid_test().is_some() => NOT_SOLID.into(),
+        Ops::OffsetRefused { why, .. } => match why {
+            Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
+            Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
+                                  (a thin crest or ridge, for example)"
+                .into(),
+            Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
+                                           (a hole or a boss that crosses the round's edge on the open face, for example)"
+                .into(),
+            Why::Collapses { radius, .. } => {
+                format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
+            }
+            Why::WallsMeetAcross { largest, .. } => format!(
+                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                mm(*largest)
+            ),
+            Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
+            // the kernel's statement only in words: its own, never a cause read into it
+            Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
+            why => format!("the kernel refuses the offset: {why}"),
+        },
+        other => format!("the kernel refuses the offset: {other}"),
     }
 }
 

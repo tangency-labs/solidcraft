@@ -78,16 +78,17 @@ fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-/// A body's record as the blends' checks read it: the record and each face's side in its shell.
+/// A body's record as the blends' checks read it: the record (the body's own, shared with it, not
+/// a copy) and each face's side in its shell.
 pub(crate) struct Faces {
-    pub(crate) rec: Brep,
+    pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
 }
 
 impl Faces {
     pub(crate) fn of(body: &Body) -> Result<Faces> {
-        let rec = crate::native::brep_record(body)?;
+        let rec = crate::native::shared_brep_record(body)?;
         let mut forward = vec![None; rec.faces.len()];
         for sh in &rec.shells {
             if let Shell::Faces { faces, .. } = sh {
@@ -317,9 +318,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))) => match edges {
-            [pick] => concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))?
-                .map(|b| (b, Vec::new()))
-                .ok_or(e),
+            [pick] => {
+                let code = crate::failure::code_for(&e);
+                match concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))? {
+                    Some(b) => Ok((b, Vec::new())),
+                    None => Err(crate::failure::remember(e, code)),
+                }
+            }
             _ => Err(e),
         },
         Err(e) => Err(e),
@@ -1840,24 +1845,26 @@ fn concave_round_centre(rec: &Faces, e: usize, r: Option<f64>) -> Option<(Vec3, 
 /// blend there, so the reason and the way out are named.
 pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
     let Some(p) = next else { return e };
+    let code = crate::failure::code_for(&e);
     let why = format!(
         " (a picked edge continues tangentially into the edge at ({:.3}, {:.3}, {:.3}), which is not blended with it, and the blend \
          cannot end there: with tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
         p.x, p.y, p.z
     );
-    match e {
+    let error = match e {
         KernelError::Invalid(m) => KernelError::Invalid(m + &why),
         KernelError::Failed(m) => KernelError::Failed(m + &why),
         KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
         e => e,
-    }
+    };
+    crate::failure::remember(error, code)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
     fn boss_on_rounded_plate() -> Body {
@@ -2386,14 +2393,27 @@ mod tests {
         let mut last = before;
         for c in [10.01, 10.02, 12.0] {
             let r = c * half.tan();
-            assert!(matches!(fillet(&body, &[WALL_EDGE], r), Err(KernelError::TooLarge(_))), "{wedge}°: SMLib refuses r {r}");
+            let plain = fillet(&body, &[WALL_EDGE], r);
+            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
+            let onto_edge = wedge == 60.0 && c == 12.0;
+            match &plain {
+                Ok(_) if onto_edge => {}
+                Err(KernelError::TooLarge(_)) if !onto_edge => {}
+                other => panic!("{wedge}°, r {r}: SMLib gave {:?}", other.as_ref().map(|_| ())),
+            }
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
-            let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);
-            let w = c - 10.0;
-            let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).asin();
+            let full = if onto_edge {
+                let plain = plain.unwrap();
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, r {r}");
+                20.0 * wall_round_on_the_tops_end(wedge, r)
+            } else {
+                let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);
+                let w = c - 10.0;
+                let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).asin();
+                20.0 * (section - past)
+            };
             let m = crate::measure(&out).unwrap();
-            let full = 20.0 * (section - past);
             assert!(
                 m.shells == 1 && m.volume > last && (full - (m.volume - before)).abs() < 1e-6,
                 "{wedge}°, r {r}: added {} of {full}",
@@ -2408,6 +2428,28 @@ mod tests {
         }
     }
 
+    /// The section of [`walled_plate`]'s round of radius `r` whose ball touches the wall and the
+    /// top's sharp end at (30, 10): its centre `C = E + s u + r n` (E the edge, u up the wall, n
+    /// off it into the wedge) with `|C - (30, 10)| = r`; the section is the quad of the edge, the
+    /// wall contact, the centre and the end less the sector between the two contacts.
+    fn wall_round_on_the_tops_end(wedge: f64, r: f64) -> f64 {
+        let (sin, cos) = wedge.to_radians().sin_cos();
+        let (u, n) = ((cos, sin), (sin, -cos));
+        // E + r n - P, with E (20, 10) and P (30, 10)
+        let a = (r * n.0 - 10.0, r * n.1);
+        let b = a.0 * u.0 + a.1 * u.1;
+        let s = -b + (b * b - (a.0 * a.0 + a.1 * a.1 - r * r)).sqrt();
+        let t = (s * u.0, s * u.1);
+        let centre = (t.0 + r * n.0, t.1 + r * n.1);
+        let end = (10.0, 0.0);
+        // shoelace of (0, 0), t, centre, end, in the edge's frame
+        let quad = 0.5 * ((t.0 * centre.1 - centre.0 * t.1) + (centre.0 * end.1 - end.0 * centre.1)).abs();
+        let to_t = (t.0 - centre.0, t.1 - centre.1);
+        let to_end = (end.0 - centre.0, end.1 - centre.1);
+        let angle = ((to_t.0 * to_end.0 + to_t.1 * to_end.1) / (r * r)).acos();
+        quad - 0.5 * r * r * angle
+    }
+
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
     /// it continues the blend SMLib builds below it.
@@ -2418,7 +2460,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did.
+    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp
+    /// end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
@@ -3890,6 +3933,206 @@ mod tests {
             let after = crate::measure(&out).unwrap().volume;
             let removed = 10.0 * 0.5 * 1.5 * 1.5;
             assert!(((before - after) - removed).abs() < 1e-5, "len={side_edge_len}: {} vs {removed}", before - after);
+        }
+    }
+
+    /// Stepped 3 mm plate (`z` in `63.5..66.5`) with a closed profile of 8 lines and 6 R3 arcs:
+    /// main body `x` in `x_step..1027`, `y` in `-48..48` (right corners R3), neck `x` in
+    /// `955..x_step`, `|y| <= 32` (sharp 90° corners at `x = 955, y = ±32`), each step
+    /// transitioning between `|y| = 32` and `|y| = 48` via concave and convex R3 arcs, plus two
+    /// countersunk M4 clearance holes at `(964.5, ±20)`.
+    ///
+    /// When `kink_rad > 0`, the `+y` step's concave arc passes through the exact same endpoints
+    /// `(x_top, 35)` and `(x_top - 3, 32)` with a slightly larger radius so both joints form a
+    /// concave kink of `kink_rad` radians (forcing a mitred `Turn` corner when above the
+    /// intersection-tolerance join bound).
+    fn stepped_plate_with_csk_holes(x_top: f64, x_bot: f64, kink_rad: f64) -> (Body, Vec<Vec3>, f64) {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+        let r = 3.0;
+        let p = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+
+        // Top step concave arc between (x_top, 35) and (x_top - 3, 32).
+        let (top_concave_arc, top_concave_len, top_concave_mid) = if kink_rad > 0.0 {
+            let half_chord = 1.5 * std::f64::consts::SQRT_2;
+            let alpha = FRAC_PI_4 - kink_rad;
+            let rk = half_chord / alpha.sin();
+            let dist = (rk * rk - half_chord * half_chord).sqrt();
+            let mid_chord = p(x_top - 1.5, 33.5);
+            let n = p(-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+            let center = p(mid_chord.x + dist * n.x, mid_chord.y + dist * n.y);
+            let start = -kink_rad;
+            let sweep = -2.0 * alpha;
+            let mid_ang = start + 0.5 * sweep;
+            let mid = p(center.x + rk * mid_ang.cos(), center.y + rk * mid_ang.sin());
+            (Seg2::Arc { center, radius: rk, start, sweep }, rk * 2.0 * alpha, mid)
+        } else {
+            let center = p(x_top - r, 35.0);
+            let mid_ang = -FRAC_PI_4;
+            let mid = p(center.x + r * mid_ang.cos(), center.y + r * mid_ang.sin());
+            (Seg2::Arc { center, radius: r, start: 0.0, sweep: -FRAC_PI_2 }, r * FRAC_PI_2, mid)
+        };
+
+        let segs = vec![
+            line(p(955.0, 32.0), p(955.0, -32.0)),
+            line(p(955.0, -32.0), p(x_bot - r, -32.0)),
+            Seg2::Arc { center: p(x_bot - r, -35.0), radius: r, start: FRAC_PI_2, sweep: -FRAC_PI_2 },
+            line(p(x_bot, -35.0), p(x_bot, -45.0)),
+            Seg2::Arc { center: p(x_bot + r, -45.0), radius: r, start: PI, sweep: FRAC_PI_2 },
+            line(p(x_bot + r, -48.0), p(1024.0, -48.0)),
+            Seg2::Arc { center: p(1024.0, -45.0), radius: r, start: -FRAC_PI_2, sweep: FRAC_PI_2 },
+            line(p(1027.0, -45.0), p(1027.0, 45.0)),
+            Seg2::Arc { center: p(1024.0, 45.0), radius: r, start: 0.0, sweep: FRAC_PI_2 },
+            line(p(1024.0, 48.0), p(x_top + r, 48.0)),
+            Seg2::Arc { center: p(x_top + r, 45.0), radius: r, start: FRAC_PI_2, sweep: FRAC_PI_2 },
+            line(p(x_top, 45.0), p(x_top, 35.0)),
+            top_concave_arc,
+            line(p(x_top - r, 32.0), p(955.0, 32.0)),
+        ];
+
+        let r_bore = 2.25;
+        let csk = 1.95;
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![Loop2::circle(p(964.5, 20.0), r_bore), Loop2::circle(p(964.5, -20.0), r_bore)] };
+        let plate = crate::build::extrude(&Plane::XY, &[region], 63.5, 66.5).unwrap().remove(0);
+        // 90° countersinks on the top face (`z = 66.5`) at `(964.5, ±20)`.
+        let hole_rims = [Vec3::new(964.5 + r_bore, 20.0, 66.5), Vec3::new(964.5 + r_bore, -20.0, 66.5)];
+        let body = chamfer(&plate, &hole_rims, csk).unwrap();
+
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let outline_xy = vec![
+            p(955.0, 0.0),
+            p(0.5 * (955.0 + x_bot - r), -32.0),
+            p(x_bot - r + r * s45, -35.0 + r * s45),
+            p(x_bot, -40.0),
+            p(x_bot + r - r * s45, -45.0 - r * s45),
+            p(0.5 * (x_bot + r + 1024.0), -48.0),
+            p(1024.0 + r * s45, -45.0 - r * s45),
+            p(1027.0, 0.0),
+            p(1024.0 + r * s45, 45.0 + r * s45),
+            p(0.5 * (1024.0 + x_top + r), 48.0),
+            p(x_top + r - r * s45, 45.0 + r * s45),
+            p(x_top, 40.0),
+            top_concave_mid,
+            p(0.5 * (x_top - r + 955.0), 32.0),
+        ];
+        let mut all_picks = Vec::with_capacity(28);
+        for z in [66.5, 63.5] {
+            for &q in &outline_xy {
+                all_picks.push(Vec3::new(q.x, q.y, z));
+            }
+        }
+        let perim = 64.0
+            + (x_bot - 958.0)
+            + 10.0
+            + (1021.0 - x_bot)
+            + 90.0
+            + (1021.0 - x_top)
+            + 10.0
+            + (x_top - 958.0)
+            + 5.0 * (r * FRAC_PI_2)
+            + top_concave_len;
+        (body, all_picks, perim)
+    }
+
+    #[test]
+    fn stepped_plate_outline_chamfers_after_step_moves_and_near_tangent_turns() {
+        use std::f64::consts::PI;
+
+        let d = 0.5;
+        // Exact tangent stepped plate across original, +13 both, +y alone +13, -y alone +13,
+        // and -1 both — tested with both default tangent propagation from `(996, 48, 66.5)`
+        // (plus bottom `(996, 48, 63.5)`) and explicit 14-edge selection (`tangent_chain: false`).
+        for (x_top, x_bot) in [(965.0, 965.0), (978.0, 978.0), (978.0, 965.0), (965.0, 978.0), (964.0, 964.0)] {
+            let (body, all_picks, perim) = stepped_plate_with_csk_holes(x_top, x_bot, 0.0);
+            let before = crate::measure(&body).unwrap().volume;
+
+            // Tangent chain from one pick on top +y `(996, 48, 66.5)` and bottom `(996, 48, 63.5)`:
+            // propagates through all 13 tangent edges per face (stopping at the sharp 90° neck
+            // corners `x = 955, y = ±32`).
+            let chain_picks = tangent_chain(&body, &[Vec3::new(996.0, 48.0, 66.5), Vec3::new(996.0, 48.0, 63.5)]).unwrap();
+            assert_eq!(chain_picks.len(), 26, "({x_top}, {x_bot})");
+            let chained = chamfer(&body, &chain_picks, d).unwrap_or_else(|e| panic!("chained ({x_top}, {x_bot}): {e}"));
+            assert!(chained.validity().is_empty(), "chained ({x_top}, {x_bot}): {:?}", chained.validity());
+            let removed_chain = 2.0 * (0.5 * d * d * (perim - 64.0) - (PI / 6.0) * d * d * d);
+            let actual_chain = before - crate::measure(&chained).unwrap().volume;
+            assert!((actual_chain - removed_chain).abs() < 1e-3, "chained ({x_top}, {x_bot}): {actual_chain} vs {removed_chain}");
+
+            // Explicit all 14 outline edges on top and bottom (`tangent_chain: false`).
+            let explicit = chamfer(&body, &all_picks, d).unwrap_or_else(|e| panic!("explicit ({x_top}, {x_bot}): {e}"));
+            assert!(explicit.validity().is_empty(), "explicit ({x_top}, {x_bot}): {:?}", explicit.validity());
+            let removed_all = 2.0 * (0.5 * d * d * perim - (PI / 6.0 + 2.0 / 3.0) * d * d * d);
+            let actual_all = before - crate::measure(&explicit).unwrap().volume;
+            assert!((actual_all - removed_all).abs() < 1e-3, "explicit ({x_top}, {x_bot}): {actual_all} vs {removed_all}");
+        }
+
+        // Shallow concave kink (`1e-4 rad` > `behind_deg = 4e-5 rad`, well inside `TANGENT_CHAIN`)
+        // on the moved `+y` step (`x_top = 978`): forces mitred `Turn` (`FilletXFillet`) between
+        // planar and curved chamfers where the crossing endpoint lies just behind `u_min`.
+        let (kinked, all_picks, perim) = stepped_plate_with_csk_holes(978.0, 978.0, 1.0e-4);
+        let before = crate::measure(&kinked).unwrap().volume;
+        let chain_picks = tangent_chain(&kinked, &[Vec3::new(996.0, 48.0, 66.5), Vec3::new(996.0, 48.0, 63.5)]).unwrap();
+        assert_eq!(chain_picks.len(), 26);
+        let chained = chamfer(&kinked, &chain_picks, d).unwrap_or_else(|e| panic!("kinked chained: {e}"));
+        assert!(chained.validity().is_empty(), "kinked chained: {:?}", chained.validity());
+        let removed_chain = 2.0 * (0.5 * d * d * (perim - 64.0) - (PI / 6.0) * d * d * d);
+        let actual_chain = before - crate::measure(&chained).unwrap().volume;
+        assert!((actual_chain - removed_chain).abs() < 2e-3, "kinked chained: {actual_chain} vs {removed_chain}");
+
+        let explicit = chamfer(&kinked, &all_picks, d).unwrap_or_else(|e| panic!("kinked explicit: {e}"));
+        assert!(explicit.validity().is_empty(), "kinked explicit: {:?}", explicit.validity());
+        let removed_all = 2.0 * (0.5 * d * d * perim - (PI / 6.0 + 2.0 / 3.0) * d * d * d);
+        let actual_all = before - crate::measure(&explicit).unwrap().volume;
+        assert!((actual_all - removed_all).abs() < 2e-3, "kinked explicit: {actual_all} vs {removed_all}");
+    }
+
+    /// Chamfering both rims of a through-hole cut in a 3 mm bent plate far from the origin must
+    /// not depend on the hole's `(x, y)` coordinates or fail `SmFace::Test #36` ("Face Near
+    /// missing Seam") when straight seam edges are canonical unbounded lines over finite edge
+    /// intervals.
+    #[test]
+    fn off_origin_through_hole_rim_chamfers_succeed_across_positions() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+        // 3 mm bent L-bracket extruded along X from a (Y, Z) profile far from the origin:
+        // horizontal flange in z in [160, 163], vertical leg rising to z = 180.
+        let profile = [
+            Vec2::new(-220.0, 160.0),
+            Vec2::new(-180.0, 160.0),
+            Vec2::new(-180.0, 180.0),
+            Vec2::new(-183.0, 180.0),
+            Vec2::new(-183.0, 163.0),
+            Vec2::new(-220.0, 163.0),
+        ];
+        let plate = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&profile), holes: vec![] }], -90.0, -30.0).unwrap().remove(0);
+
+        // Sketch plane flush with the horizontal flange's bottom face (z = 160, normal -Z).
+        let bottom_plane = Plane { origin: Vec3::new(0.0, 0.0, 160.0), x: Vec3::X, y: Vec3::new(0.0, -1.0, 0.0) };
+        let r = 2.25;
+        let d = 0.5;
+        let both_chamfers_removed = 2.0 * std::f64::consts::PI * d * d * (r + d / 3.0);
+
+        for (cx, cy) in [(-74.0, -200.0), (-64.0, -202.0), (-61.5, -201.3), (-58.2, -199.7), (-52.7, -204.1)] {
+            let hole = crate::extrude(&bottom_plane, &[Region2 { outer: Loop2::circle(Vec2::new(cx, -cy), r), holes: vec![] }], -4.0, 0.0)
+                .unwrap()
+                .remove(0);
+            let with_hole = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+            let vol_before = crate::measure(&with_hole).unwrap().volume;
+
+            let bot_done =
+                chamfer(&with_hole, &[Vec3::new(cx + r, cy, 160.0)], d).unwrap_or_else(|e| panic!("bottom chamfer at ({cx}, {cy}) failed: {e}"));
+            assert!(bot_done.validity().is_empty(), "bottom at ({cx}, {cy}): {:?}", bot_done.validity());
+            let vb = crate::validity(&bot_done);
+            assert!(matches!(vb.smlib, Some(crate::SmlibCheck::Valid)), "bottom at ({cx}, {cy}): {:?}", vb.smlib);
+
+            let both_done =
+                chamfer(&bot_done, &[Vec3::new(cx + r, cy, 163.0)], d).unwrap_or_else(|e| panic!("top chamfer at ({cx}, {cy}) failed: {e}"));
+            assert!(both_done.validity().is_empty(), "both at ({cx}, {cy}): {:?}", both_done.validity());
+            let vt = crate::validity(&both_done);
+            assert!(matches!(vt.smlib, Some(crate::SmlibCheck::Valid)), "both at ({cx}, {cy}): {:?}", vt.smlib);
+
+            let removed = vol_before - crate::measure(&both_done).unwrap().volume;
+            assert!((removed - both_chamfers_removed).abs() < 1e-4, "at ({cx}, {cy}): {removed} vs {both_chamfers_removed}");
         }
     }
 }
