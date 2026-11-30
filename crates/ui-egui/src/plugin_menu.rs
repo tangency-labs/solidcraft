@@ -2845,9 +2845,9 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         app.plugin_menu.dialogs.remove(at);
         let mut done = tr!("plugin_export.done", path = crate::display_user_path(&path));
         for note in notes {
-            done = std::format!("{done} · {note}");
+            done = std::format!("{done} · {}", crate::i18n::tr_diagnostic(&note));
         }
-        app.set_status(done, false);
+        app.set_localized_status(done, false);
         return;
     }
     if dialog.read {

@@ -75,8 +75,8 @@ crates/solidcore-step/src/write/topology.rs	BrepWriter::edge_geometry	with_capac
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	1	proven	Vec::with_capacity(face.loops.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::shell	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	1	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	2	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	signed_area	int-rem	1	proven	(i + 1) % n	inside a range 0..n, so n > 0

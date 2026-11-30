@@ -104,6 +104,18 @@ fn world_picks_map_into_the_component() {
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
 }
 
+/// (b) A loft's face sections picked on a moved component, in the world (#21216): the block's
+/// top (z = 10) to the bottom of a block above it (z = 30), both 30 x 20, a prism 20 high.
+#[test]
+fn loft_face_sections_map_into_the_component() {
+    let mut s = moved_part();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [50, 0, 30], "operation": "new", "body_name": "Lid"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [65, 10, 10]}, {"face": [65, 10, 30], "body": "Lid"}], "body_name": "Neck"}));
+    let (lo, hi) = world_bbox(&s, "Neck");
+    assert!(near(lo, Vec3::new(50.0, 0.0, 10.0)) && near(hi, Vec3::new(80.0, 20.0, 30.0)), "{lo:?} {hi:?}");
+    assert!((volume(&mut s) - 2.0 * 6000.0 - 12000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
 /// (b) A pasted instance's pick fillets the component (every instance).
 #[test]
 fn picks_on_an_instance_map_through_its_placement() {
@@ -1220,6 +1232,20 @@ fn coincident_round_edges_of_two_parts_are_refused() {
         assert_eq!(blend_body(&s).as_deref(), Some("A rod"), "{pick:?}");
         let (v, b) = (body_volume(&s, "A rod"), body_volume(&s, "B disc"));
         assert!((v - rounded).abs() < 2e-4 * rounded && (b - disc(10.2)).abs() < 1e-6 * b, "{pick:?}: {v} vs {rounded}, {b}");
+    }
+}
+
+/// #21216: a loft's face sections on two parts placed apart, picked in the world without `body`.
+/// Base's top (z = 10) to Cap's bottom (z = 50), and to Cap's top (z = 60), which is the same
+/// point as Base's top in its part's frame: each section is the face under its own pick.
+#[test]
+fn loft_face_sections_on_two_parts_are_each_the_face_under_its_pick() {
+    for top in [50.0, 60.0] {
+        let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+        run(&mut s, "solid.loft", json!({"sections": [{"face": [20, 15, 10]}, {"face": [20, 15, top]}], "body_name": "Neck"}));
+        let (lo, hi) = world_bbox(&s, "Neck");
+        assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(40.0, 30.0, top)), "{top}: {lo:?} {hi:?}");
+        assert!((body_volume(&s, "Neck") - 1200.0 * (top - 10.0)).abs() < 1e-6, "{top}: {}", body_volume(&s, "Neck"));
     }
 }
 
