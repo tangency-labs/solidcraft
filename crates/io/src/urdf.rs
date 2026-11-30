@@ -345,13 +345,20 @@ impl Names {
     /// among the files of that extension. Link and joint names hold no `.`, so they never meet.
     pub(crate) fn file_with(&mut self, raw: &str, ext: &str) -> String {
         let base = sanitise(raw, true);
-        let mut name = format!("{base}.{ext}");
-        let mut k = 2;
-        while !self.taken.insert(file_key(&name)) {
-            name = format!("{base}_{k}.{ext}");
-            k += 1;
+        let name = format!("{base}.{ext}");
+        let key = file_key(&name);
+        if self.taken.insert(key.clone()) {
+            return name;
         }
-        name
+        // Include the extension in the key. Earlier suffixes remain taken.
+        let k = self.next.entry(key).or_insert(2);
+        loop {
+            let name = format!("{base}_{k}.{ext}");
+            *k += 1;
+            if self.taken.insert(file_key(&name)) {
+                return name;
+            }
+        }
     }
     fn unique(&mut self, base: String) -> String {
         self.free(base, false)
@@ -1763,6 +1770,26 @@ mod tests {
         // A long name is cut on a character, leaving room for the suffix and extension.
         let long = n.file(&"块".repeat(100));
         assert!(long.len() <= 255 && long.ends_with(".stl") && long.starts_with("块"), "{long}");
+    }
+
+    #[test]
+    fn repeated_file_names_resume_at_the_next_suffix() {
+        let mut n = Names::default();
+        assert_eq!(n.file_with("Logo_3", "PNG"), "Logo_3.PNG");
+        assert_eq!(n.file_with("Logo", "png"), "Logo.png");
+        assert_eq!(n.file_with("logo", "PNG"), "logo_2.PNG");
+        assert_eq!(n.file_with("LOGO", "png"), "LOGO_4.png");
+        assert_eq!(n.next.get("logo.png"), Some(&5));
+        assert_eq!(n.file_with("Logo", "dae"), "Logo.dae");
+        assert_eq!(n.file_with("Logo", "dae"), "Logo_2.dae");
+        assert_eq!(n.next.get("logo.dae"), Some(&3));
+        for k in 5..1005 {
+            assert_eq!(n.file_with("Logo", "png"), format!("Logo_{k}.png"));
+        }
+        assert_eq!(n.next.get("logo.png"), Some(&1005));
+        assert_eq!(n.file_with("logo_1004", "PNG"), "logo_1004_2.PNG");
+        assert_eq!(n.file_with("café", "png"), "café.png");
+        assert_eq!(n.file_with("café", "PNG"), "café_2.PNG");
     }
 
     #[test]
