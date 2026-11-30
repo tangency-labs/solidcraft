@@ -711,7 +711,7 @@ mod tests {
         let hint = if command == "canvas.decal" { "Click a face to place the decal" } else { "Click a plane or face to place the canvas" };
         assert!(placement_hint_painted(&mut h, hint), "{command}: placement instruction is visible");
         // An expired ordinary status must not dismiss the active placement instruction.
-        h.app.status = Some(("Old status".into(), crate::now_ms() - 7000.0, false));
+        h.app.status = Some(("Old status".into(), h.app.status_now_ms() - 7000.0, false));
         assert!(placement_hint_painted(&mut h, hint));
         (h, hint)
     }

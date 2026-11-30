@@ -2025,6 +2025,97 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+Z is Ctrl+Alt+Z");
     }
 
+    /// A harness with one box body, for the Ctrl+Alt chord tests below.
+    fn box_harness() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        h
+    }
+
+    /// #23867: New, Save and Preferences answer Ctrl+N, Ctrl+S and Ctrl+Comma only. A chord with
+    /// Alt (left Ctrl+Alt, or AltGr on Windows) goes to the keymap, so a binding on it runs.
+    #[test]
+    fn built_in_ctrl_keys_leave_ctrl_alt_chords_to_the_keymap() {
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+N", true).unwrap();
+        let done = h.app.session.undo.len();
+        h.step(&json!({"key": "N", "cmd": true, "alt": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1, "Ctrl+Alt+N makes no new design");
+        assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Alt+N runs the command bound to it");
+        h.step(&json!({"key": "Comma", "cmd": true, "alt": true})).unwrap();
+        h.frames(2);
+        assert!(!h.app.prefs_window.shell.open, "Ctrl+Alt+Comma doesn't open Preferences");
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
+    }
+
+    /// A key press, the text the layout typed with it, and its release, in one frame's order as
+    /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
+    fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
+        h.app.synthetic.extend([
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Text(text.into()),
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]);
+        h.frames(1);
+        h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.frames(2);
+    }
+
+    /// #23867: a Ctrl+Alt chord that runs a command doesn't type: AltGr+Q bound to command search
+    /// opens it with an empty field, not with the `@` the layout typed.
+    #[test]
+    fn a_ctrl_alt_chord_that_runs_a_command_types_nothing() {
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Q", true).unwrap();
+        typed_key(&mut h, egui::Key::Q, egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }, "@");
+        assert!(h.app.ui.palette_open, "Ctrl+Alt+Q opens command search");
+        assert_eq!(h.app.sbox.text, "", "the typed @ goes nowhere");
+    }
+
+    /// #23867 on Windows: AltGr+N runs a Ctrl+Alt+N binding, not New; AltGr+Q bound to command
+    /// search opens it empty; and with a menu open, AltGr+Q runs the menu's Show/Hide when that
+    /// is on Ctrl+Alt+Q.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn altgr_chords_reach_bindings_menus_and_drop_their_character_on_windows() {
+        // AltGr as winit reports it on Windows: the right Alt key, then the key and its text with
+        // no modifiers at all.
+        let altgr = |h: &mut crate::scenario::Harness, key: egui::Key, text: &str| {
+            h.step(&json!({"key": "AltRight", "pressed": true})).unwrap();
+            typed_key(h, key, egui::Modifiers::NONE, text);
+            h.step(&json!({"key": "AltRight", "pressed": false})).unwrap();
+            h.frames(2);
+        };
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+N", true).unwrap();
+        let done = h.app.session.undo.len();
+        altgr(&mut h, egui::Key::N, "");
+        assert_eq!(h.app.docs.count(), 1, "AltGr+N makes no new design");
+        assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+N is Ctrl+Alt+N");
+
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Q", true).unwrap();
+        altgr(&mut h, egui::Key::Q, "@");
+        assert!(h.app.ui.palette_open, "AltGr+Q opens command search");
+        assert_eq!(h.app.sbox.text, "", "the @ AltGr+Q typed goes nowhere");
+
+        let mut h = box_harness();
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        bind(&mut h.app, "ui.toggle_visibility", "Ctrl+Alt+Q", true).unwrap();
+        crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::Body { name: body.clone() });
+        h.frames(2);
+        altgr(&mut h, egui::Key::Q, "@");
+        assert!(h.app.session.visibility.hidden_bodies.contains(&body), "AltGr+Q runs the menu's Show/Hide");
+        assert!(h.app.viewport.context_menu.is_none(), "the menu closes as after a click");
+    }
+
     #[test]
     fn recorder_accumulates_late_modifiers_and_settles_for_one_second() {
         let mut a = app();
