@@ -200,6 +200,8 @@ fn round_r0_4_beside_the_pins_seam_equals_its_twin() {
 fn round_r0_5_of_a_centred_hole_beside_the_pins_seam_equals_its_twin() {
     // the opening's sides on the pin r 3 are at acos(1 / 3) = 70.5 and 109.5 degrees
     let build = |seam| cross_hole(pin(), seam, 0.0);
+    // the twin's seam at -90 crosses the bottom opening (-70.5 to -109.5), off the chain: its
+    // edge counts are not the others', so only the volume and face count are compared
     let seams = [56.0, 60.0, 64.0, 68.0, 112.0, 116.0, 120.0, 124.0];
     sweep(&build, [20.0, -9.0, 8.0], 0.5, &seams, -90.0);
 }
@@ -214,10 +216,11 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
     equals_twin(1.0, Blend::Chamfer, 0.3, SEAM);
 }
 
-/// A round too large for the opening, beside the pin's seam: the turned pass is refused as the
-/// twin's untouched one is (the same `Debug` text, entities named by their places in the body
-/// as given), and the rollback gives the body back as it was: its counts, volume and validity,
-/// its seam on its ruling.
+/// A round too large for the opening, beside the pin's seam: the blend that takes the turn is
+/// refused as its twin's, which takes none, is (the same `Debug` text), and the body is given
+/// back as it was: its counts, volume and validity, its seam on its ruling. (The public blend
+/// works on a copy, so this holds with or without the pass's own rollback; that rollback is
+/// `Brep::with_rollback`'s, tested with it.)
 #[test]
 fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body() {
     all_fixes();
