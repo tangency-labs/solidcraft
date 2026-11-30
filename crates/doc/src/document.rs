@@ -7373,6 +7373,17 @@ impl Document {
             PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
+                if !(a.is_finite() && a.abs() <= 1e6_f64.to_radians()) {
+                    let trimmed = angle.trim();
+                    let shown = if trimmed.chars().count() > 64 {
+                        format!("`{}…`", trimmed.chars().take(64).collect::<String>())
+                    } else {
+                        format!("`{trimmed}`")
+                    };
+                    return Err(DocError::Invalid(format!(
+                        "the plane's angle ({shown}) is out of range: give an angle of at most 1e6 deg either way"
+                    )));
+                }
                 let (axis_origin, axis_dir) = match line {
                     Some(g) => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
@@ -7868,4 +7879,52 @@ pub fn material_density(name: &str) -> Option<f64> {
 /// How a textual reference matches a feature name: ASCII case does not matter.
 pub fn same_feature_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_angle_plane_bounds_angle() {
+        let doc = Document::default();
+        let vals = doc.param_values().0;
+        let at_angle = |angle: &str, direction_only: bool| PlaneRef::AtAngle {
+            base: Box::new(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "10".into() }),
+            axis_origin: ["5".into(), "0".into(), "0".into()],
+            axis_dir: Vec3::X,
+            angle: angle.into(),
+            line: None,
+            direction_only,
+            pivot: None,
+            through_axis: false,
+        };
+
+        for bad in ["1e308 deg", "-1e308 deg", "1e308 rad", "1000001 deg", "-1000001 deg", "  1000001 deg  "] {
+            for direction_only in [false, true] {
+                let err = doc.resolve_plane(&vals, &at_angle(bad, direction_only), 0).unwrap_err();
+                assert!(matches!(err, DocError::Invalid(_)), "{bad}: {err:?}");
+                let msg = err.to_string();
+                assert!(msg.contains("angle"), "{bad}: {msg}");
+                assert!(msg.contains("out of range"), "{bad}: {msg}");
+                assert!(msg.contains("1e6 deg"), "{bad}: {msg}");
+                assert!(msg.contains(bad.trim()), "{bad}: {msg}");
+            }
+        }
+
+        let long = format!("1e308 deg{}", " + 0 deg".repeat(20));
+        let msg = doc.resolve_plane(&vals, &at_angle(&long, false), 0).unwrap_err().to_string();
+        assert!(msg.contains("angle") && msg.contains("out of range") && msg.contains("1e6 deg") && msg.contains('…'), "{msg}");
+        assert!(msg.chars().count() < 180, "{msg}");
+
+        for (bound, wrapped) in [("1e6 deg", "280 deg"), ("-1e6 deg", "-280 deg")] {
+            for direction_only in [false, true] {
+                let got = doc.resolve_plane(&vals, &at_angle(bound, direction_only), 0).unwrap();
+                let want = doc.resolve_plane(&vals, &at_angle(wrapped, direction_only), 0).unwrap();
+                assert!(got.origin.dist(want.origin) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
+                assert!(got.x.dist(want.x) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
+                assert!(got.y.dist(want.y) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
+            }
+        }
+    }
 }

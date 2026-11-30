@@ -1084,6 +1084,54 @@ fn plane_at_angle_far_numeric_axis_origin_of_an_older_design_rebuilds() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+#[test]
+fn plane_at_angle_rejects_angles_out_of_range() {
+    let mut s = Session::default();
+    for direction_only in [false, true] {
+        for angle in ["1e308 deg", "-1e308 deg", "1e308 rad", "1000001 deg", "-1000001 deg", "1e7 deg"] {
+            let before = s.doc.to_json();
+            let mut params = json!({"base": "XY", "axis": "Y", "angle": angle});
+            if direction_only {
+                params["direction_only"] = json!(true);
+            }
+            let error = s.execute("construct.plane.at_angle", &params).unwrap_err().to_string();
+            let lower = error.to_lowercase();
+            assert!(lower.contains("angle") && lower.contains("out of range"), "direction_only={direction_only}, angle={angle}: {error}");
+            assert_eq!(s.doc.to_json(), before, "direction_only={direction_only}, angle={angle}");
+        }
+    }
+
+    // Parametric rebuild: changing `tilt` out of range must fail or record a plane error.
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "45 deg"}));
+    let plane_id =
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "tilt", "name": "Tilt"}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "Tilt", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": "360 deg", "body_name": "Turned"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    if s.execute("parameters.change", &json!({"name": "tilt", "expression": "1e308 deg"})).is_ok() {
+        let plane_result = s.model.results.iter().find(|r| r.id == plane_id).expect("plane result");
+        let error = plane_result.error.as_deref().expect("plane feature should record an error");
+        assert!(error.to_lowercase().contains("angle"), "{error}");
+    }
+}
+
+#[test]
+fn plane_at_angle_accepts_boundary_and_multi_turn_angles() {
+    let mut s = Session::default();
+    let axis = json!({"origin": [10, 0, 5], "dir": [0, 1, 0]});
+    for (idx, angle) in ["1e6 deg", "-1e6 deg", "720 deg", "-720 deg", "0 deg"].iter().enumerate() {
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": angle, "name": format!("A{idx}")}));
+    }
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": "280 deg", "name": "Expected"}));
+    // 1e6 deg = 2777 * 360 + 280 deg.
+    let big = plane(&s, "A0");
+    let expected = plane(&s, "Expected");
+    assert!(near(big.origin, expected.origin) && near(big.x, expected.x) && near(big.y, expected.y), "big={big:?}, expected={expected:?}");
+}
+
 /// A construction plane named like an origin plane, as an older saved design can hold.
 fn legacy_plane_name(s: &mut Session, id: u64, name: &str) {
     s.doc_mut().feature_mut(id).unwrap().name = name.to_string();
