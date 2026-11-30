@@ -20,6 +20,7 @@ macro_rules! planned {
     };
 }
 
+pub mod assembly_stability;
 mod board_import;
 mod board_layers;
 mod bom;
@@ -740,6 +741,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
+    v.extend(assembly_stability::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
