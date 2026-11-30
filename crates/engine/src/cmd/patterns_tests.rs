@@ -138,6 +138,25 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
 }
 
+/// The read-only Mirror operation choice must understand the same exact face
+/// picks as the command itself, without committing an attachment or adding a copy.
+#[test]
+fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30,0,0], "body_name": "Other"}));
+    let before = s.doc.to_json();
+    for fixed in [false, true] {
+        let on_face = json!({"bodies":["Block"],"plane":{"face":[10,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&on_face).unwrap(), Some(true));
+        let apart = json!({"bodies":["Block"],"plane":{"face":[30,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&apart).unwrap(), Some(false));
+    }
+    assert!(s.mirror_meets(&json!({"bodies":["Block"],"plane":{"face":[100,100,100]}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.state().bodies.len(), 2);
+}
+
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
 fn plate_with_hole() -> Session {
     let mut s = Session::default();
