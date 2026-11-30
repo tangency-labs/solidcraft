@@ -67,6 +67,19 @@ struct Base {
     faces: Vec<(String, Option<usize>)>,
 }
 
+/// The base feature of body `b` kept as a mesh: a mesh body's own mesh, or the body exported as
+/// one at `quality` (what the export could not keep goes to `left_out`).
+fn mesh_base(s: &Session, b: &ModelBody, quality: solidcraft_io::MeshQuality, left_out: &mut Vec<String>) -> Result<FeatureKind> {
+    let mesh = if b.body.is_mesh() {
+        b.mesh()
+    } else {
+        let (mesh, notes) = solidcraft_io::export_mesh_noted(&b.body, quality).map_err(|e| bad(CMD, format!("{}: {e}", b.name)))?;
+        left_out.extend(notes.into_iter().map(|n| format!("{}: {n}", b.name)));
+        std::sync::Arc::new(mesh)
+    };
+    Ok(FeatureKind::MeshImport { file: b.name.clone(), meshes: vec![super::file::mesh_data(&s.doc, b, &mesh)] })
+}
+
 /// `s` (a packaged design: links broken) with its history flattened away; see the module notes.
 pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened> {
     if !s.doc.links.is_empty() {
@@ -114,20 +127,8 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
                 }
             }
             BodyKind::Mesh => {
-                let mesh = if b.body.is_mesh() {
-                    b.mesh()
-                } else {
-                    let (mesh, notes) = solidcraft_io::export_mesh_noted(&b.body, opts.quality).map_err(|e| bad(CMD, format!("{}: {e}", b.name)))?;
-                    left_out.extend(notes.into_iter().map(|n| format!("{}: {n}", b.name)));
-                    std::sync::Arc::new(mesh)
-                };
                 meshes.push(b.name.clone());
-                Base {
-                    name: b.name.clone(),
-                    component,
-                    kind: FeatureKind::MeshImport { file: b.name.clone(), meshes: vec![super::file::mesh_data(&s.doc, b, &mesh)] },
-                    faces: Vec::new(),
-                }
+                Base { name: b.name.clone(), component, kind: mesh_base(s, b, opts.quality, &mut left_out)?, faces: Vec::new() }
             }
         };
         bases.push(base);
