@@ -756,12 +756,12 @@ fn counterbore_on_top(h: &mut Harness) {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
 }
 
-/// Remember the last hole's settings (Preferences › Tools › Hole, off by default): a new Hole
+/// Remember the last hole's settings (the new Hole dialog's Options, off by default): a new Hole
 /// opens with the type and sizes of the last new hole made, picks empty, and after a restart too.
-/// An edit opens with its own hole's settings, and with the setting off a new Hole opens with the
-/// usual defaults again.
+/// An edit opens with its own hole's settings and has no such option, and with the option off a
+/// new Hole opens with the usual defaults again.
 #[test]
-fn a_new_hole_opens_with_the_last_hole_s_settings_when_preferences_say_so() {
+fn a_new_hole_opens_with_the_last_hole_s_settings_when_its_option_is_on() {
     let mut h = block_as_installed();
     h.step(&json!({"start": "solid.hole"})).unwrap();
     let defaults = hole_form(&h);
@@ -772,8 +772,15 @@ fn a_new_hole_opens_with_the_last_hole_s_settings_when_preferences_say_so() {
     h.step(&json!({"start": "solid.hole"})).unwrap();
     assert_eq!(hole_form(&h), defaults);
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
-    // On: the next new Hole starts from the last one's settings, with nothing picked yet.
-    crate::prefs::set(&mut h.app, &json!({"hole_remember": true})).unwrap();
+    // On, from the dialog's Options: the next new Hole starts from the last one's settings, with
+    // nothing picked yet.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.frames(2);
+    let at = h.widget("Remember the last hole's settings").expect("a new Hole has the option");
+    h.step(&json!({"click": at})).unwrap();
+    assert!(h.app.preferences.hole_remember, "the option is on");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    assert!(h.app.preferences.hole_remember, "and stays on after Cancel");
     h.app.run("edit.undo", json!({})).unwrap();
     counterbore_on_top(&mut h);
     let remembered = ("7 mm".to_string(), "6 mm".to_string(), "11 mm".to_string(), 1, false);
@@ -788,6 +795,7 @@ fn a_new_hole_opens_with_the_last_hole_s_settings_when_preferences_say_so() {
     h.frames(3);
     let (diameter, _, _, kind, all) = hole_form(&h);
     assert_eq!((diameter.as_str(), kind, all), ("10", 0, true), "Bore is a 10 mm simple hole through all");
+    assert!(h.widget("Remember the last hole's settings").is_none(), "an edit has no such option");
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     h.settle();
     // Saved and read back, as after a restart.
@@ -809,4 +817,29 @@ fn a_new_hole_opens_with_the_last_hole_s_settings_when_preferences_say_so() {
     h.step(&json!({"start": "solid.hole"})).unwrap();
     assert_eq!(hole_form(&h), defaults);
     assert_ne!(h.app.preferences.hole_last, crate::hole_presets::LastHole::default());
+}
+
+/// Edit Holes on a folder changes holes already made, so the last hole's settings stay as they
+/// were.
+#[test]
+fn edit_holes_on_a_folder_leaves_the_last_hole_s_settings() {
+    let mut h = block_as_installed();
+    // A beside Bore, so the two make one run of History for the folder.
+    h.app.run("solid.hole", json!({"position": [30, 8, 20], "diameter": 6, "depth": 4, "name": "A"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A"]})).unwrap();
+    crate::prefs::set(&mut h.app, &json!({"hole_remember": true})).unwrap();
+    counterbore_on_top(&mut h);
+    let last = h.app.preferences.hole_last.clone();
+    assert_ne!(last, crate::hole_presets::LastHole::default(), "the counterbore's settings are kept");
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { diameter, .. }) => *diameter = "4 mm".into(),
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(hole_fields(&h).iter().filter(|(diameter, ..)| diameter == "4 mm").count(), 2, "both holes in the folder were edited");
+    assert_eq!(h.app.preferences.hole_last, last);
 }

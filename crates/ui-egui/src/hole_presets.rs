@@ -6,7 +6,7 @@ use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::{self, Button, Text};
+use crate::ui_kit::{self, BackingTooltipExt as _, Button, Text};
 use solidcraft_ui_text::tr_by_id;
 
 const MAX_PRESETS: usize = 64;
@@ -482,9 +482,9 @@ impl<'de> Deserialize<'de> for LastHole {
 
 /// After a new Hole is applied: with `hole_remember` on, its settings become the last hole's.
 /// A dialog whose settings can't be kept (no Hole, a value that no longer evaluates) leaves the
-/// last ones as they were.
+/// last ones as they were, and so does Edit Holes on a folder, which edits holes already made.
 pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
-    if !app.preferences.hole_remember || d.editing.is_some() {
+    if !app.preferences.hole_remember || d.editing.is_some() || crate::hole_folder::active(d) {
         return;
     }
     if let Ok(preset) = Preset::capture(d, LAST_HOLE, &app.session.doc)
@@ -492,6 +492,18 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     {
         app.preferences.hole_last = LastHole(Some(preset));
     }
+}
+
+/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
+/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
+/// made, so its dialog has no such option.
+pub(crate) fn options(app: &mut crate::SolveApp, ui: &mut egui::Ui, d: &Dialog) {
+    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
+        return;
+    }
+    ui_kit::section(ui, "hole_options", "Options", true, |ui| {
+        ui_kit::checkbox(ui, tr!("hole.remember_last"), &mut app.preferences.hole_remember).backing_on_hover_text(tr!("hole.remember_last_tip"));
+    });
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks

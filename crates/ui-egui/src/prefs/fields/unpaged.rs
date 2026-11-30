@@ -51,6 +51,12 @@ macro_rules! unpaged_preferences {
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
+            /// A new Hole opens with the settings of the last new hole applied (`hole_last`): its type,
+            /// sizes, extent and thread or clearance, never its picks. A mode of the Hole tool, set in
+            /// the Options of a new Hole's dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
+            /// defaults (or the session's, with `remember_dialog_values`).
+            hole_remember: bool = false;
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
