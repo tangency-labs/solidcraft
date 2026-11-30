@@ -408,6 +408,8 @@ struct Turn {
     changes: u32,
     requests: u32,
     limit_told: bool,
+    /// Identical gate refusals shown during this turn.
+    refusals: HashMap<String, u32>,
     tools_available: bool,
     tool_called: bool,
     replied: bool,
@@ -1006,6 +1008,29 @@ impl AgentChat {
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.push(Item::Notice { text: text.into(), error });
     }
+    /// Keep one notice per refusal in a turn, even with other calls between repeats.
+    fn gate_refused(&mut self, reason: &str) {
+        let text = tr!("ui.agent_chat_refused", reason = reason).to_string();
+        let Some(turn) = self.turn.as_mut() else {
+            self.notice(text, false);
+            return;
+        };
+        let count = turn.refusals.entry(text.clone()).or_default();
+        let previous =
+            if *count > 1 { tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string() } else { text.clone() };
+        *count = count.saturating_add(1);
+        let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
+        if *count > 1
+            && let Some(Item::Notice { text, .. }) =
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+        {
+            *text = repeated;
+            return;
+        }
+        let shown = if *count > 1 { repeated } else { text };
+        self.notice(shown, false);
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
@@ -2496,6 +2521,7 @@ fn start_turn_with_on(
         changes: 0,
         requests: 0,
         limit_told: false,
+        refusals: HashMap::new(),
         label,
         tools_available: chat.tools_available.unwrap_or(chat.tools_port.is_some()),
         tool_called: false,
@@ -3185,7 +3211,7 @@ fn pump_tools_for(
                 chat.held.push(Held { id, req, since: crate::now_ms() });
             }
             gate::Verdict::Refuse(e) => {
-                chat.notice(tr!("ui.agent_chat_refused", reason = &e), false);
+                chat.gate_refused(&e);
                 refuse(req, e);
             }
             // A mistyped id: the agent hears what the engine would have said, and nothing runs.
