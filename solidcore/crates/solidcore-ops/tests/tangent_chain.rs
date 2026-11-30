@@ -1,5 +1,5 @@
-//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141) and
-//! `tangent::curve_chain_ordered`, on record order.
+//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141),
+//! `tangent::edges_smooth_ordered` and `tangent::curve_chain_ordered`, on record order.
 //!
 //! A stadium prism: two straight walls and two half-cylinders, 4 high. Its top outline is
 //! four edges each running on tangentially into the next, so a pick of one top edge chains
@@ -23,7 +23,9 @@
 use solidcore_ops::blend::tangent_chain;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-use solidcore_ops::tangent::{curve_chain_ordered, tangent_face_chain_ordered};
+use solidcore_ops::tangent::{
+    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+};
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -459,5 +461,35 @@ fn a_chain_on_a_body_without_uv_trims_builds_them() {
         members.sort_unstable();
         rim.sort_unstable();
         assert_eq!(members, rim, "z {z}: {chain:?}");
+    }
+}
+
+/// A stadium's vertical edges, where a wall runs on into a half-cylinder, are smooth; its top
+/// edges and a box's edges, square, are not; an index past the order or an angle not between 0
+/// and a right angle is refused.
+#[test]
+fn edges_smooth_reads_each_edge_as_the_chains_do() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let top = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
+        [Some(true), Some(false)]
+    );
+    assert_eq!(edges_smooth_ordered(&b, &order, &[], ANGLE).unwrap(), []);
+    let boxed = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (rb, ob) = boxed.to_record().unwrap();
+    let front = edge(&rb, [0.0, 0.0, H], [10.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&boxed, &ob, &[front], ANGLE).unwrap(),
+        [Some(false)]
+    );
+    assert!(edges_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
+    for angle in [0.0, FRAC_PI_2, f64::NAN] {
+        assert!(
+            edges_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
+            "{angle}"
+        );
     }
 }
