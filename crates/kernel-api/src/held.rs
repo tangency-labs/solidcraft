@@ -140,6 +140,16 @@ pub enum HeldSurface {
     Other,
 }
 
+/// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
+/// point on it, and two unit directions in it at a right angle whose cross product points out
+/// of the material as the face is used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldPlane {
+    pub origin: [f64; 3],
+    pub x: [f64; 3],
+    pub y: [f64; 3],
+}
+
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
 /// behind one handle.
 pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
@@ -206,6 +216,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
     /// reads the record's.
     fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// The plane face `face` (its id in [`HeldBody::topology`]) lies on, with its frame, when the
+    /// face is flat: a plane, or a B-spline face the kernel finds flat. `Some(Ok(None))`: the face
+    /// is not flat. `None`: the router reads the record's.
+    fn face_plane(&self, _face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
         None
     }
 }

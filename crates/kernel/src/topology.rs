@@ -630,12 +630,21 @@ mod tests {
                 None => crate::surface_kind::held_label(&self.0, face),
             }))
         }
+        fn face_plane(
+            &self,
+            face: u64,
+        ) -> Option<std::result::Result<Option<solidcraft_kernel_api::HeldPlane>, solidcraft_kernel_api::BackendError>> {
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            let arr = |v: Vec3| [v.x, v.y, v.z];
+            Some(Ok(self.0.planar_face(face).map(|p| solidcraft_kernel_api::HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+        }
     }
 
-    /// A held body's faces lie on the surfaces its kernel gives, found by their ids in its
-    /// topology, with no record read: the same surface and kind, face by face, as the record's.
+    /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
+    /// its topology, with no record read: the same surface, kind and plane, face by face, as the
+    /// record's.
     #[test]
-    fn a_held_body_gives_its_face_surfaces_without_its_record() {
+    fn a_held_body_gives_its_face_surfaces_and_planes_without_its_record() {
         let mut all = bodies();
         all.push(("torus", crate::torus(Vec3::new(0.0, 0.0, 0.0), 10.0, 2.0).unwrap()));
         for (what, body) in all {
@@ -645,6 +654,7 @@ mod tests {
                 assert_eq!(crate::surface_kind::face_surface(&held, f), want, "{what}: face {f}");
                 assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
+                assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
             }
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }

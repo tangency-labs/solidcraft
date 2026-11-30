@@ -1020,19 +1020,32 @@ impl Body {
         }
     }
 
-    /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
-    /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None` when no other
-    /// kernel holds it, its kernel gives no topology to find the face's id by or gives no answer,
-    /// or the answer is an error or a panic (logged): the caller reads the record then.
-    pub(crate) fn held_face_surface(&self, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+    /// What its kernel answers about face `face` (canonical index) with `ask`, when another kernel
+    /// holds the body and answers; `past` for a face past the body's faces (no record is read to
+    /// say there is none). `None` when no other kernel holds it, its kernel gives no topology to
+    /// find the face's id by or gives no answer, or the answer is an error or a panic (logged):
+    /// the caller reads the record then.
+    fn held_face_answer<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<T> {
         let RecordCell::Held(cell) = &self.record else { return None };
-        // A face past the body's faces lies on no surface: no record is read to say so.
-        let Some(id) = cell.numbering()?.face_id(face) else { return Some(solidcraft_kernel_api::HeldSurface::Other) };
-        let given = crate::guard("held face surface", || cell.body.face_surface(id).transpose().map_err(KernelError::from));
+        let Some(id) = cell.numbering()?.face_id(face) else { return Some(past) };
+        let given = crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from));
         given.unwrap_or_else(|e| {
-            log::warn!("the body {} holds gives no surface for face {face} ({e}); its record answers", cell.body.backend());
+            log::warn!("the body {} holds gives no {what} for face {face} ({e}); its record answers", cell.body.backend());
             None
         })
+    }
+
+    /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
+    /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None`: the caller
+    /// reads the record ([`Body::held_face_answer`]).
+    pub(crate) fn held_face_surface(&self, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+        self.held_face_answer("face surface", face, solidcraft_kernel_api::HeldSurface::Other, |b, id| b.face_surface(id))
     }
 
     /// The body's topology, no geometry: faces, edges, vertices and how they bound each other,
@@ -1391,6 +1404,9 @@ impl Body {
     /// face's plane as the face faces (out of the material in a closed shell). A plane surface,
     /// or a B-spline face the kernel finds flat ([`Body::flat_spline_face`], #14346).
     pub fn planar_face(&self, index: usize) -> Option<solidcore_record::Plane> {
+        if let Some(given) = self.held_face_answer("face plane", index, None, |b, id| b.face_plane(id)) {
+            return given.map(|p| solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) });
+        }
         let face = self.record.faces.get(index)?;
         let (o, u, v) = match &face.surface {
             Surface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis), v3(*v_axis)),

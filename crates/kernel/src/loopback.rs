@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh, HeldSurface};
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
 
@@ -139,6 +139,14 @@ impl HeldBody for Loopback {
             Some(s) => crate::surface_kind::to_held(s),
             None => crate::surface_kind::held_label(&self.body, face),
         }))
+    }
+
+    fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
