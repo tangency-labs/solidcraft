@@ -1149,10 +1149,10 @@ pub fn face_sphere(target: &Body, face: usize) -> Result<Option<FaceSphere>> {
     let tolerance = solidcore_ops::facing_cup::pair_tolerance(record.tolerance, record.tolerance);
     let few = surface.grid(&coarse(16, u0, u1), &coarse(16, v0, v1)).map_err(|e| KernelError::Failed(format!("face points: {e}")))?;
     let few: Vec<[f64; 3]> = few.into_iter().flatten().collect();
-    if let Some((center, _, off)) = solidcore_ops::facing_cup::fit_sphere(&few) {
-        if solidcore_ops::facing_cup::coarse_fit_rejects(center, &few, off, tolerance) {
-            return Ok(None);
-        }
+    if let Some((center, _, off)) = solidcore_ops::facing_cup::fit_sphere(&few)
+        && solidcore_ops::facing_cup::coarse_fit_rejects(center, &few, off, tolerance)
+    {
+        return Ok(None);
     }
     // Four samples per knot span ([`SAMPLES_PER_SPAN`]): a sphere is fixed by four points, and
     // the exact bound proves the fit. At least 64 along each way is four times the 16-by-16
