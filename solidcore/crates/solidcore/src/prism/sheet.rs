@@ -218,7 +218,7 @@ fn short_runs(segs: &[Seg2], near: f64) -> Vec<Option<usize>> {
         if n < 2 || !short(s) {
             continue;
         }
-        let next = (k + 1) % n;
+        let next = (k + 1) % n.max(1);
         let run = runs.get(k).copied().flatten().unwrap_or(k);
         let old = runs.get(next).copied().flatten();
         for r in &mut runs {
