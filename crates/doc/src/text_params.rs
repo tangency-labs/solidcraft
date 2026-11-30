@@ -182,6 +182,9 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
             ')' if depth == 0 => break,
             ')' => depth -= 1,
             ',' if depth == 0 => break,
+            // An inch or foot mark is a unit only straight after a number (`1"`, `2.5'`), as in
+            // the numeric lexer; any other quote starts a text, which number() does not take.
+            '\'' | '"' if end > i && cs.get(end - 1).is_some_and(|x| x.1.is_ascii_digit() || x.1 == '.') => {}
             '\'' | '"' => return Err(usage()),
             _ => {}
         }
@@ -215,7 +218,9 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
-    let bare = arg.chars().all(|c| c.is_alphanumeric() || c == '_') && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str())
+        && arg.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
     let at = (at(first), at(last));
     let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
     Ok((term, i + 1))
@@ -487,5 +492,24 @@ mod tests {
         for bad in ["number(m_left +, 0)", "number(m_left / 0)", "number(nope + 1)", "number((m_left)", "number(m_left,)", "number('a' + 1)"] {
             assert!(doc.eval_words(bad, &vals).is_err(), "{bad}");
         }
+    }
+
+    /// Inch and foot marks after a number and constants work in `number()`; quoted texts do not.
+    #[test]
+    fn number_takes_unit_marks_and_constants() {
+        let doc = Document::new("Mark labels");
+        let (vals, _) = crate::expr::eval_params(&[], 1.0);
+        assert_eq!(doc.eval_words("number(1\" / (1 mm), 1)", &vals).unwrap(), "25.4");
+        assert_eq!(doc.eval_words("number(1' / (1 mm), 1)", &vals).unwrap(), "304.8");
+        assert_eq!(doc.eval_words("number(pi, 2)", &vals).unwrap(), "3.14");
+        for bad in ["number('a')", "number(\"a\")", "number('a)')", "number(\"a,1\")", "number(1 + 'a)')"] {
+            assert!(doc.eval_words(bad, &vals).is_err(), "{bad}");
+        }
+        let look = |n: &str, _: Show| match n {
+            "Pitch" => Ok("1.5".to_string()),
+            _ => Err(DocError::Expr(format!("unknown `{n}`"))),
+        };
+        assert_eq!(eval("number(Pitch)", &look).unwrap(), "1.5");
+        assert_eq!(references("number(Pitch, 1)"), ["Pitch"]);
     }
 }
