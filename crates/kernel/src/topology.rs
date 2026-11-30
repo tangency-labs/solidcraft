@@ -41,8 +41,8 @@ pub enum TopoLoop {
 pub struct TopoEdge {
     /// Its start and end vertices.
     pub vertices: [u32; 2],
-    /// Where loops use it: face, loop and position in the loop, by face, then loop, then
-    /// position.
+    /// Where loops use it: face, loop and position in the loop, in the order the canonical walk
+    /// meets them.
     pub uses: Vec<TopoUse>,
 }
 
@@ -186,19 +186,27 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
     }
     for (f, id) in face_order.walked.iter().enumerate() {
         let face = u32::try_from(f).map_err(|_| bad("more faces than an index holds"))?;
+        let back = backwards.get(id).copied().unwrap_or(false);
         let mut loops = Vec::new();
         for (l, held) in faces.get(id).map(|f| f.loops.as_slice()).unwrap_or_default().iter().enumerate() {
             let r#loop = u32::try_from(l).map_err(|_| bad("more loops than an index holds"))?;
             loops.push(match held {
                 HeldLoop::Edges(list) => {
                     let mut out = Vec::with_capacity(list.len());
-                    for (p, &(e, forward)) in list.iter().enumerate() {
-                        let edge = edge_order.index(e, "edge")?;
+                    for &(e, forward) in list {
+                        out.push((edge_order.index(e, "edge")?, forward));
+                    }
+                    // An edge's uses are listed as the walk meets them: backwards round a face
+                    // walked backwards.
+                    let mut at: Vec<usize> = (0..out.len()).collect();
+                    if back {
+                        at.reverse();
+                    }
+                    for p in at {
                         let position = u32::try_from(p).map_err(|_| bad("a loop longer than an index holds"))?;
-                        if let Some(te) = topology.edges.get_mut(edge as usize) {
+                        if let Some(te) = out.get(p).and_then(|&(edge, _)| topology.edges.get_mut(edge as usize)) {
                             te.uses.push(TopoUse { face, r#loop, position });
                         }
-                        out.push((edge, forward));
                     }
                     TopoLoop::Edges(out)
                 }
