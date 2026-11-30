@@ -2351,9 +2351,16 @@ fn occurrence_rows_inner(
         toggle(app, key, true);
     }
     if r.eye {
-        let paths = selected_occurrence_paths(app, path);
-        let show = selected_eye_visible(rows.ui().ctx(), paths.iter().all(|p| app.session.occurrence_hidden(p)));
-        let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
+        // Ctrl/Command-click isolates just this occurrence; a plain click retains
+        // the newer multi-selection visibility behaviour.
+        let isolate = rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if isolate {
+            let _ = app.run("browser.visibility", json!({"visible": true, "paths": [path], "isolate": true}));
+        } else {
+            let paths = selected_occurrence_paths(app, path);
+            let show = selected_eye_visible(rows.ui().ctx(), paths.iter().all(|p| app.session.occurrence_hidden(p)));
+            let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
+        }
     }
     let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
@@ -2886,6 +2893,9 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let selected = app.tree.picked_canvases.contains(&id);
         let badges: &[&str] = if locked { &["lock"] } else { &[] };
         let canvas_key = format!("canvas:{id}");
+        let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
+        let lost = canvas.and_then(|c| crate::browser_canvas::lost_frame(&app.session.doc, c));
+        let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
             Spec { key: &canvas_key, ..Default::default() },
@@ -2899,6 +2909,8 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
                 selected,
                 dim: !visible || !shown,
                 badges,
+                status: lost.as_ref().map(|_| Status::Warning),
+                status_tip: lost.as_ref(),
                 ..Default::default()
             },
         );
@@ -2952,7 +2964,9 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let locked = canvas.is_some_and(|c| c.locked);
     let why = locked.then(|| tr!("browser.canvas_locked").to_string());
     // An anchored canvas is placed by its sketch's points: change the sketch instead.
-    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| tr!("browser.canvas_anchored").to_string());
+    let follows = canvas
+        .filter(|c| c.anchor.is_some())
+        .map(|c| crate::browser_canvas::lost_frame(&app.session.doc, c).unwrap_or_else(|| tr!("browser.canvas_anchored").to_string()));
     let placed = why.clone().or(follows);
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
@@ -3892,7 +3906,14 @@ fn entry_row(
         app.tree.reveal_construction = None;
     }
     if r.eye {
-        set_visible(app, folder, &[e], !visible);
+        // Ctrl-click (Command on macOS) isolates this body. The engine's isolate
+        // command keeps this body and hides other bodies in one undo step (#17864).
+        let isolate = folder == "bodies" && rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if isolate && !e.bodies.is_empty() {
+            let _ = app.run("browser.visibility", json!({"items": e.bodies, "visible": true, "isolate": true}));
+        } else {
+            set_visible(app, folder, &[e], !visible);
+        }
     }
     if r.double
         && folder == "sketches"

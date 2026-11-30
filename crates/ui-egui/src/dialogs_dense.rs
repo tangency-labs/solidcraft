@@ -1078,6 +1078,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         }
         _ => enter |= additional_rows(app, d, ui),
     }
+    crate::hole_presets::options(app, ui, d);
     enter |= body_name_row(d, ui);
     error_rows(app, ctx, d, ui);
     enter
