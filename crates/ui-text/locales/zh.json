@@ -1,4 +1,5 @@
 {
+  "prefs.accent_vibrancy": "鲜艳度",
   "prefs.anti_aliasing_amd_dx12": "由于启动检查在启用多重采样时未绘制任何内容，而在1×时通过了检查，抗锯齿已设为1×。您可以在上方选择其他设置；重启后若检查通过，该设置将生效。",
   "prefs.appearance.colour_vision_help": "更改具有含义的颜色：草图状态、坐标轴、折弯、分析和图标。",
   "prefs.appearance.interface_scale": "界面缩放",
