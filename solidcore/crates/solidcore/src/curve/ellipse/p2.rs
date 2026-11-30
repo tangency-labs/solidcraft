@@ -3010,7 +3010,7 @@ pub(crate) fn foot_angle(dx: f64, dy: f64, rx: f64, ry: f64, start: f64) -> f64 
 /// (`e0 y0 < e0² − e1²`), where the two nearest points are off the axis at
 /// `x0 = e0² y0 / (e0² − e1²)`; this returns the one with `x1 > 0`, and [`foot_angle`] gives it
 /// the sign of `dy` (so of `-0`). Radii whose squared ratio overflows make an ellipse flat to
-/// doubles, whose foot is the point's projection onto the major axis; a point so far out that
+/// doubles, solved in units of `e0` ([`flat_foot`]); a point so far out that
 /// `|(r0 z0, z1)|` overflows takes the foot whose normal is along it; and a point whose `z0` or
 /// `z1` overflows returns NaN, for [`foot_angle`] to keep its start.
 fn foot_in_first_quadrant(y0: f64, y1: f64, e0: f64, e1: f64) -> (f64, f64) {
@@ -3026,10 +3026,7 @@ fn foot_in_first_quadrant(y0: f64, y1: f64, e0: f64, e1: f64) -> (f64, f64) {
         let r0 = (e0 / e1) * (e0 / e1);
         let q = ((e0 - e1) / e1) * ((e0 + e1) / e1);
         if !(r0.is_finite() && q.is_finite()) {
-            // flat to doubles: the ellipse is its major axis, and the foot is the point's
-            // projection onto it (the limit of the root as `r0` grows without bound)
-            let c = z0.min(1.0);
-            return (c, (1.0 - c * c).max(0.0).sqrt());
+            return flat_foot(z0, y1 / e0 * (e1 / e0));
         }
         let n0 = r0 * z0;
         let top = det::hypot(n0, z1);
@@ -3065,12 +3062,65 @@ fn foot_in_first_quadrant(y0: f64, y1: f64, e0: f64, e1: f64) -> (f64, f64) {
         let u = 0.5 * lo + 0.5 * hi;
         return (n0 / (u + q), z1 / u);
     }
-    let (num, den) = (e0 * y0, (e0 - e1) * (e0 + e1));
-    if num < den {
-        let c = num / den;
+    // on the major axis, in units of `e0` so that no product leaves the doubles: inside the
+    // cusp, `y0 / e0 < 1 - (e1 / e0)²`, the foot is off the axis at `c = (y0 / e0) / (1 - k²)`
+    let (z0, k) = (y0 / e0, e1 / e0);
+    let den = (1.0 - k) * (1.0 + k);
+    if z0 < den {
+        let c = z0 / den;
         return (c, (1.0 - c * c).max(0.0).sqrt());
     }
     (1.0, 0.0)
+}
+
+/// [`foot_in_first_quadrant`] for an ellipse flat to doubles (`(e0 / e1)²` overflows), in units of
+/// `e0`: the curve is `(cos t, k sin t)` with `k = e1 / e0` below about 1e-154, and the point is
+/// `(z0, v)`, `z0 = y0 / e0 > 0`, `v = y1 / e0 > 0`, given as `z0` and `w = k v`. Its squared
+/// distance is `cos² t - 2 z0 cos t - 2 w sin t + k² sin² t` plus a constant, and `k² sin² t`
+/// (below 1e-308) is dropped. On the unit circle the minimum of what is left is at
+/// `(c, s) = (z0 / (λ + 1), w / λ)` for the one `λ > 0` with `c² + s² = 1` (Lagrange), and
+/// `G(λ) = (z0 / (λ + 1))² + (w / λ)² - 1` falls strictly there: `G(w) ≥ 0` and
+/// `G(|(z0, w)|) ≤ 0`, so it is bracketed and halved as the main case is. The minor-axis term
+/// `w` matters only for a point about `e0² / e1` from the curve; where it underflows to 0 the
+/// foot is the point's projection onto the major axis, `c = min(z0, 1)`. A `w` or bracket that
+/// overflows takes the limit of the point receding along its own direction.
+fn flat_foot(z0: f64, w: f64) -> (f64, f64) {
+    if w <= 0.0 {
+        let c = z0.min(1.0);
+        return (c, (1.0 - c * c).max(0.0).sqrt());
+    }
+    let m = z0.max(w);
+    let top = det::hypot(z0, w);
+    if !top.is_finite() {
+        if !m.is_finite() {
+            return (0.0, 1.0);
+        }
+        let h = det::hypot(z0 / m, w / m);
+        return (z0 / m / h, w / m / h);
+    }
+    let (mut lo, mut hi) = (w, top);
+    for _ in 0..FOOT_HALVINGS {
+        #[allow(clippy::float_cmp)] // exact: every λ in the bracket rounds to the same foot
+        if lo + 1.0 == hi + 1.0 && w / lo == w / hi {
+            break;
+        }
+        let mid = 0.5 * lo + 0.5 * hi;
+        #[allow(clippy::float_cmp)] // exact: the bracket's ends are adjacent doubles
+        if mid == lo || mid == hi {
+            break;
+        }
+        let (a, b) = (z0 / (mid + 1.0), w / mid);
+        let gm = a * a + b * b - 1.0;
+        if gm > 0.0 {
+            lo = mid;
+        } else if gm < 0.0 {
+            hi = mid;
+        } else {
+            return (a, b);
+        }
+    }
+    let l = 0.5 * lo + 0.5 * hi;
+    (z0 / (l + 1.0), w / l)
 }
 
 #[cfg(test)]
@@ -3349,8 +3399,8 @@ mod tests {
     }
 
     /// An ellipse flat to doubles (radii 1 and 5e-324, so `(rx / ry)²` overflows and the affine
-    /// angle is `atan2(inf * 0, x)`, NaN): a point's angle is that of its projection onto the
-    /// major axis. And a point 1e300 out on a 3 x 1 ellipse: the foot whose normal is along it.
+    /// angle is `atan2(inf * 0, x)`, NaN): a point near it (its `dy ry` underflows) takes the
+    /// angle of its projection onto the major axis. And a point 1e300 out on a 3 x 1 ellipse: the foot whose normal is along it.
     #[test]
     fn foot_angle_on_a_flat_ellipse_and_from_far_away() {
         let (rx, ry) = (1.0, 5e-324);
@@ -3372,6 +3422,36 @@ mod tests {
         let t = foot_angle(1e300, 1e300, 3.0, 1.0, 0.0);
         // the normal (cos t / 3, sin t) is along (1, 1): tan t = 1 / 3
         assert!((t - det::atan(1.0 / 3.0)).abs() < 1e-15, "{t}");
+    }
+
+    /// On a flat ellipse a point about `rx² / ry` from the curve feels the minor axis: radii 1 and
+    /// 1e-160, point (0.5, 1e160), so `dy ry = 1`. The nearest point is at t = 1.3221463754715161
+    /// (cos t = 0.2461), found at 50 digits by minimising the full squared distance, not at the
+    /// projection's pi / 3 (objective -2.1240 against -1.9821, with `dx² + dy²` taken off).
+    #[test]
+    fn foot_angle_on_a_flat_ellipse_keeps_the_minor_axis_term() {
+        let t = foot_angle(0.5, 1e160, 1.0, 1e-160, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        // and the same ellipse and point scaled by 1e100 and 1e-100: rx 1e100, ry 1e-60
+        let t = foot_angle(0.5e100, 1e260, 1e100, 1e-60, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        let t = foot_angle(0.5e-100, 1e60, 1e-100, 1e-260, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+    }
+
+    /// A point on the major axis inside the evolute's cusp, at three scales: radii 3 and 1 and
+    /// point (1, 0) times 1, 1e200 and 1e-200, and the same with the axes swapped. The two nearest points are off the axis at
+    /// `cos t = (x / rx) / (1 - (ry / rx)²) = 3 / 8`, whatever the scale (the products of the
+    /// closed form would overflow at 1e200 and underflow at 1e-200).
+    #[test]
+    fn foot_angle_on_the_major_axis_is_scale_free() {
+        for scale in [1.0, 1e200, 1e-200] {
+            let t = foot_angle(scale, 0.0, 3.0 * scale, scale, 0.0);
+            assert!((t - det::acos(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+            // the same with the axes swapped and the point below: sin t = -3 / 8, cos t > 0
+            let t = foot_angle(0.0, -scale, scale, 3.0 * scale, 0.0);
+            assert!((t + det::asin(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+        }
     }
 
     /// The review's point 4.61e-12 outside the 3 x 1 ellipse at t = 0.313738, where Newton's
