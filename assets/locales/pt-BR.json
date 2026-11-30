@@ -7144,6 +7144,7 @@
   "ui.plugin_dialog_done": "{entry} finalizado.",
   "ui.plugin_dialog_failed": "O plugin não rodou: {error}",
   "ui.plugin_dialog_finish_tool": "Conclua ou cancele a ferramenta aberta para selecionar neste campo.",
+  "ui.plugin_dialog_help": "Mais sobre este campo",
   "ui.plugin_dialog_invalid": "{field} está fora dos valores que ele permite.",
   "ui.plugin_dialog_missing": "Preencha {field} para rodar.",
   "ui.plugin_dialog_needs_groups": "Este plugin pede permissões que não foram concedidas: {groups}. Rodar fica desligado até que sejam.",

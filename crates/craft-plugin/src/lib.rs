@@ -82,6 +82,7 @@ pub mod dialog;
 pub mod images;
 mod input;
 pub mod layout;
+pub mod localization;
 mod schema_order;
 mod schema_refs;
 pub mod swatches;
@@ -226,6 +227,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("localization", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
@@ -404,6 +406,10 @@ impl FileGrant {
 /// An importer with user storage leaves its transaction pending after conversion; the app
 /// commits only when it accepts the validated design, or discards it on failure.
 pub trait PluginHost {
+    /// Translate static plugin interface text using the active app language, then default/key.
+    fn translate(&self, key: &str, default: Option<&str>) -> String {
+        default.unwrap_or(key).to_owned()
+    }
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -859,6 +865,10 @@ pub struct Manifest {
     pub min_host_version: Option<String>,
     #[serde(default)]
     pub description: String,
+    /// Optional package-local interface catalogs keyed by BCP-47 language tag. Catalog files
+    /// contain presentation strings only; they never change command schemas or values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub localizations: BTreeMap<String, String>,
     /// The host capabilities the plugin needs, as `name@major.minor` (`commands@0.1`). A runtime
     /// needs `commands`. The host refuses a capability it does not serve, before any code runs.
     #[serde(default)]
@@ -881,6 +891,19 @@ pub struct Manifest {
     /// Where newer versions are published. SolidCraft before 0.49 refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
+}
+
+/// Whether `language` is a bounded language tag and `path` is a safe package-relative JSON file.
+pub fn valid_localization(language: &str, path: &str) -> bool {
+    let language_ok = (2..=35).contains(&language.len())
+        && language.split('-').all(|part| !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let path_ok = path.len() <= 240
+        && path.ends_with(".json")
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    language_ok && path_ok
 }
 
 /// The plugin's GitHub repository, `owner/repo`: its latest release is the update.
@@ -1491,6 +1514,15 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     }
     if manifest.description.chars().count() > 240 || manifest.description.chars().any(char::is_control) {
         return Err(invalid("description", "requires at most 240 printable characters"));
+    }
+    let mut localization_languages = BTreeSet::new();
+    if manifest.localizations.len() > 64
+        || manifest
+            .localizations
+            .iter()
+            .any(|(language, path)| !valid_localization(language, path) || !localization_languages.insert(language.to_ascii_lowercase()))
+    {
+        return Err(invalid("localizations", "requires at most 64 language tags mapped to safe package-relative JSON paths"));
     }
     check_capability_declarations(&manifest.capabilities, &manifest.optional_capabilities)?;
     check_capabilities(&manifest.capabilities, app)?;

@@ -4955,6 +4955,7 @@ impl SolveApp {
     /// are there. Returns the frame's language; text drawn while it lives is in that language.
     /// The starting page uses it too, before the app's own frames (#1210).
     pub fn prepare_text(&mut self, ctx: &egui::Context) -> solidcraft_ui_text::LanguageScope {
+        self.session.interface_language = solidcraft_ui_text::effective_language(&self.preferences.language).to_owned();
         // The first frames draw with the bundled faces while the system's CJK, Hangul and Thai
         // faces are read on a thread; the fonts are installed again once they are there.
         crate::fonts::load_system_fonts_in_background(ctx);

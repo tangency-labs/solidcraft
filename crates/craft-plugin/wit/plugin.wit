@@ -17,6 +17,7 @@ package craft:plugin@0.2.0;
 // - `ui@0.1`: ui and ui-provider (world `panel-plugin`).
 // - `forms@0.1`: with `commands`, forms.open, to request a populated command form;
 //   programs receive an interactive-required refusal instead of a window.
+// - `localization@0.1`: localization.translate, for host-resolved static plugin interface text.
 // - `dialog@0.1`: dialog-provider, for command field patches or file-aware importer updates.
 // Later capabilities (viewport) arrive as their own interfaces. While the version is
 // 0.x, a minor version may break the one before it. 0.2 added `plugin-error.unsupported`. A host
@@ -71,6 +72,11 @@ interface commands {
 interface forms {
     use types.{json, plugin-error};
     open: func(entry: string, params: json) -> result<_, plugin-error>;
+}
+// Optional host-translated strings. Request `localization@0.1`; fallback is `default`, then key.
+interface localization {
+    use types.{plugin-error};
+    translate: func(key: string, default: option<string>) -> result<string, plugin-error>;
 }
 // Per-user settings for the calling plugin alone. Keys: 1..128 bytes without control characters.
 // At most 128 keys and 64 KiB for the compact JSON map; set accepts up to 1 MiB of JSON text.
@@ -181,6 +187,7 @@ interface formats-provider {
     export-file: func(slot: string, options: json) -> result<list<u8>, plugin-error>;
 }
 world command-plugin {
+    import localization;
     import forms;
     import commands;
     import user-storage;
@@ -193,6 +200,7 @@ world command-plugin {
     export entry;
 }
 world importer-plugin {
+    import localization;
     import log;
     import control;
     import clock;
@@ -222,6 +230,7 @@ world folder-reader {
 }
 world command-with-folders {
     // Keep this world's original imports: design-state is optional and belongs to command-plugin.
+    import localization;
     import commands;
     import log;
     import control;
@@ -236,6 +245,7 @@ world importer-with-folders {
 }
 
 world exporter-plugin {
+    import localization;
     import commands;
     import log;
     import control;
@@ -420,6 +430,7 @@ interface dialog-provider {
     update-fields: func(entry: string, values: json) -> result<json, plugin-error>;
 }
 world dialog-plugin {
+    import localization;
     import commands;
     import log;
     import control;

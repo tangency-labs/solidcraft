@@ -382,6 +382,29 @@ impl<H: PluginHost> commands::Host for State<H> {
         Ok(text)
     }
 }
+impl<H: PluginHost> localization::Host for State<H> {
+    fn translate(&mut self, key: String, default: Option<String>) -> std::result::Result<String, PluginError> {
+        self.check()?;
+        if !self.granted_capabilities.iter().any(|capability| capability.starts_with("localization@")) {
+            return Err(self.fail(HostError::PermissionDenied { permission: "localization@0.1 is not requested".into() }));
+        }
+        if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+            return Err(self.fail(HostError::InvalidInput {
+                field: "localization.key".into(),
+                reason: "requires 1..256 bytes without control characters".into(),
+            }));
+        }
+        if let Some(default) = default.as_deref() {
+            if default.len() > 8192 || default.chars().any(char::is_control) {
+                return Err(self.fail(HostError::InvalidInput {
+                    field: "localization.default".into(),
+                    reason: "requires at most 8192 bytes without control characters".into(),
+                }));
+            }
+        }
+        Ok(self.host.translate(&key, default.as_deref()))
+    }
+}
 impl<H: PluginHost> State<H> {
     fn user_storage_check(&mut self, key: Option<&str>, write: Option<&str>) -> std::result::Result<(), PluginError> {
         self.check()?;

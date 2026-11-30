@@ -25,6 +25,45 @@ are lists. Entries may declare named menu or ribbon slots; each app decides
 which slots exist and draws forms from the input schemas. Plugins ship no UI
 code. SolidCraft retains approval, cancellation and plugin preferences.
 
+## Plugin interface translations
+
+Plugins may ship optional JSON catalogs for static interface text. Add a top-level `localizations`
+object to `plugin.json`; each key is a BCP-47 language tag and each value is a safe package-relative
+JSON path. The host reads at most 64 catalogs, each no larger than 256 KiB, with at most 2,048
+messages. A catalog is a flat object from stable message keys to text. Keep command IDs, field keys,
+enum values and execution arguments unchanged.
+
+```json
+{
+  "id": "localized-gear",
+  "name": "Localized Gear",
+  "version": "1.0.0",
+  "localizations": {"pt-BR": "locales/pt-BR.json"}
+}
+```
+
+Catalog keys use `plugin.name`, `plugin.description`, `entry.<entry-id>.menu`,
+`entry.<entry-id>.ribbon`, `ribbon.<zero-based-index>.label`,
+`entry.<entry-id>.field.<field-key>.title`, `.description`, `.section`, and
+`.option.<enum-value>`. Context-specific field keys take precedence; legacy
+`field.<field-key>.*` keys remain a fallback for plugins with shared wording. Omit any message
+that should retain its source text.
+The host chooses an exact language tag first, then the base language (`pt` for `pt-BR`), then
+English (`en`), and falls back per message to the supplied source text or, when absent, the key.
+A malformed, unreadable, oversized or duplicate-key
+catalog is ignored as a whole; a missing translation never prevents a plugin from loading.
+Duplicate keys in JSON are rejected, not resolved by order. Legacy packages without `localizations`
+continue to display their authored labels. Changing the interface language updates open plugin forms
+in place, preserving their current values and the arguments sent when Run is pressed.
+
+Guest code may also ask the host to translate a string at runtime. Declare `localization@0.1` and
+import `craft:plugin/localization`; call `localization.translate(key, optional-default)` (Rust component
+bindings expose the imported `localization::translate` function). The host uses the same catalog and
+language fallback as the UI. Pass `none` to fall back to the key itself. The call only returns text; it does not change command IDs, form values
+or arguments. Plugins that do not request this capability keep working unchanged.
+
+See the original minimal package in [`examples/plugins/localized-gear`](../examples/plugins/localized-gear/plugin.json).
+
 ## Design revisions and notifications
 
 Declare `design@0.1` alongside `commands@0.2` to import the optional

@@ -265,6 +265,8 @@ fn run_importer<R>(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
+        scratch.interface_language.clone_from(&session.interface_language);
+        scratch.plugin_localizations.clone_from(&package.localizations);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller = user_storage.then(|| package.manifest.id.clone());
         scratch.plugin_state.user.defer_user_settings = session.plugin_state.user.defer_user_settings;
@@ -479,6 +481,8 @@ pub fn import_dialog(
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
+        scratch.interface_language.clone_from(&session.interface_language);
+        scratch.plugin_localizations.clone_from(&package.localizations);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());

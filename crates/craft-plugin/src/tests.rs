@@ -6,6 +6,26 @@ fn manifest() -> Value {
         "module":"plugin.wasm","entries":["make"],"commands":["app.make"]
     }})
 }
+
+#[test]
+fn plugin_localization_manifest_is_optional_and_paths_are_bounded() {
+    assert!(manifest().get("localizations").is_none());
+    let mut value = manifest();
+    value["localizations"] = json!({"pt-BR":"locales/pt-BR.json", "ja":"locales/ja.json"});
+    let parsed = parse(&value).expect("valid package-local catalogs");
+    assert_eq!(parsed.localizations.len(), 2);
+    value["localizations"] = json!({"pt-BR":"locales/pt-BR.json", "pt-br":"locales/pt-lower.json"});
+    assert!(parse(&value).is_err(), "language tags are case-insensitive identifiers");
+    for (language, path, valid) in [
+        ("pt-BR", "locales/pt-BR.json", true),
+        ("en", "../outside.json", false),
+        ("en", "C:\\outside.json", false),
+        ("en", "locales/catalog.txt", false),
+        ("e", "locale.json", false),
+    ] {
+        assert_eq!(valid_localization(language, path), valid, "{language} {path}");
+    }
+}
 fn parse(value: &Value) -> Result<Manifest> {
     parse_manifest(&serde_json::to_vec(value).unwrap(), "sample")
 }
@@ -1132,11 +1152,16 @@ fn capabilities_are_checked_at_load_with_plain_refusals() {
     // The frozen 0.1 WIT is 0.1.0 without `unsupported`, and the host still serves its capabilities.
     assert!(WIT_0_1.contains("\npackage craft:plugin@0.1.0;") && !WIT_0_1.contains("unsupported") && WIT.contains("unsupported(string)"));
     assert_eq!(WIT_VERSIONS.first().copied(), API.split_once('@').map(|(_, v)| v));
+    assert!(
+        WIT.contains("interface localization {")
+            && WIT.contains("translate: func(key: string, default: option<string>) -> result<string, plugin-error>;")
+    );
     // The commands capability is the WIT package's version.
     let (_, version) = API.split_once('@').unwrap();
     let (major, minor) = CAPABILITIES.iter().find(|(name, _)| *name == "commands").unwrap().1;
     assert!(version.starts_with(&format!("{major}.{minor}.")));
     let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert!(check_capabilities(&caps(&["commands@0.2", "localization@0.1"]), "Craft").is_ok());
     assert!(check_capabilities(&caps(&["commands@0.1"]), "Craft").is_ok());
     assert!(check_capabilities(&caps(&["commands@0.1.3"]), "Craft").is_ok());
     assert!(check_capabilities(&caps(&["commands@0.2"]), "Craft").is_ok());

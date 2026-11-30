@@ -991,6 +991,9 @@ pub struct Session {
     pub plugin_limits: plugin::HostLimits,
     /// Trusted package locations and folder grants, kept outside the design.
     pub plugin_state: plugin::AppState,
+    /// Transient active locale and current package catalogs for a plugin invocation.
+    pub interface_language: String,
+    pub plugin_localizations: craft_plugin::localization::Catalogs,
     /// Trusted UI invocation context; never a command parameter or a saved preference.
     pub plugin_forms_interactive: bool,
     /// How calls that break a command's parameter contract are treated (off by default). It
@@ -1544,6 +1547,8 @@ impl Session {
             disabled_plugins: Default::default(),
             plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
+            interface_language: "en".into(),
+            plugin_localizations: Default::default(),
             plugin_forms_interactive: false,
             param_check: schema::ParamCheck::Off,
             easyprint_upload: None,
@@ -3939,6 +3944,8 @@ impl Session {
                 state
             },
             plugin_forms_interactive: self.plugin_forms_interactive,
+            interface_language: self.interface_language.clone(),
+            plugin_localizations: self.plugin_localizations.clone(),
             param_check: self.param_check,
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,

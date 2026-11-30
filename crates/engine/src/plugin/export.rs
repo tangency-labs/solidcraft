@@ -81,8 +81,10 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        let mut scratch = session.scratch();
+        scratch.plugin_localizations.clone_from(&package.localizations);
         let host = SolidCraftHost {
-            session: session.scratch(),
+            session: scratch,
             input_folders: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),

@@ -1,0 +1,12 @@
+{
+  "id": "localized-gear",
+  "name": "Localized Gear",
+  "version": "1.0.0",
+  "description": "An original example of a plugin with a translated menu and form.",
+  "localizations": {
+    "pt-BR": "locales/pt-BR.json",
+    "ja": "locales/ja.json"
+  },
+  "capabilities": [],
+  "runtime": null
+}

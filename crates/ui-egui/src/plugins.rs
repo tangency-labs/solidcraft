@@ -80,6 +80,9 @@ pub struct Plugin {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// Package translations, loaded once during discovery and reapplied to the active language
+    /// while drawing. Keys only target visible metadata and never change submitted values.
+    pub localizations: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub path: String,
     /// The package hash checked by `plugin.run`.
     pub approval: String,
@@ -165,6 +168,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         name: name.to_string(),
         version: version.to_string(),
         description: description.to_string(),
+        localizations: Default::default(),
         path: String::new(),
         approval: String::new(),
         disabled: false,
@@ -191,7 +195,10 @@ type ListedKey = (Vec<u8>, Option<(u64, std::time::SystemTime)>);
 /// (Preferences, menus, ribbon slots). Hashing a large component stalls the thread that does it
 /// (#21228), so an unchanged manifest and component reuse the hash worked out before. Running a
 /// plugin never takes this path: it reads and hashes the package again (`read_package`).
-fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::plugin::Manifest, String), String> {
+fn read_package_listed(
+    dir: &Path,
+    folder: &str,
+) -> Result<(solidcraft_engine::plugin::Manifest, String, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>), String> {
     static LISTED: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (ListedKey, String)>>> = std::sync::Mutex::new(None);
     let key = || -> Option<(solidcraft_engine::plugin::Manifest, ListedKey)> {
         let bytes = std::fs::read(dir.join("plugin.json")).ok()?;
@@ -211,7 +218,8 @@ fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::p
         && let Some((seen, approval)) = listed.as_ref().and_then(|m| m.get(dir))
         && seen == key
     {
-        return Ok((manifest.clone(), approval.clone()));
+        let localizations = solidcraft_engine::plugin::read_localizations_for_ui(dir, &manifest);
+        return Ok((manifest.clone(), approval.clone(), localizations));
     }
     let package = solidcraft_engine::plugin::read_package(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
     if let Some((_, key)) = known
@@ -219,7 +227,7 @@ fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::p
     {
         listed.get_or_insert_with(Default::default).insert(dir.to_path_buf(), (key, package.approval.clone()));
     }
-    Ok((package.manifest, package.approval))
+    Ok((package.manifest, package.approval, package.localizations))
 }
 
 fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
@@ -228,7 +236,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
         return Err("plugin.json is missing or larger than 64 KiB".into());
     }
-    let (parsed, approval) = read_package_listed(dir, folder)?;
+    let (parsed, approval, localizations) = read_package_listed(dir, folder)?;
     let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {
         parsed.shaders.iter().filter(|s| s.kind == kind).map(|shader| (format!("{}/{}", parsed.id, shader.id), shader.name.clone())).collect()
     };
@@ -257,6 +265,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let mut plugin = check(Manifest { id: parsed.id, name: parsed.name, version: parsed.version, description: parsed.description }, folder)?;
     plugin.path = dir.to_string_lossy().into_owned();
     plugin.approval = approval;
+    plugin.localizations = localizations;
     plugin.shaders = shaders;
     plugin.tints = tints;
     plugin.panels = panels;
@@ -1017,12 +1026,15 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         update: update_label.as_deref(),
     };
     let remove_label = app.tr("prefs.plugin_remove").to_owned();
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
+    let name = plugin_text(plugin, language, "plugin.name", &plugin.name);
+    let description = plugin_text(plugin, language, "plugin.description", &plugin.description);
     let can_remove = !busy(app) && Path::new(&plugin.path) == dir.join(&plugin.id);
     let card = ui
         .push_id(&plugin.id, |ui| {
             ui_kit::settings_plugin_card_with_actions(
                 ui,
-                ui_kit::PluginCardContent { key: &plugin.id, name: &plugin.name, version: &plugin.version, description: &plugin.description },
+                ui_kit::PluginCardContent { key: &plugin.id, name: &name, version: &plugin.version, description: &description },
                 &mut on,
                 &labels,
                 |ui| {
@@ -1091,6 +1103,10 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     for text in texts {
         crate::ui_kit::settings_search::follow(ui, text, response.rect);
     }
+}
+
+fn plugin_text(plugin: &Plugin, language: &str, key: &str, fallback: &str) -> String {
+    craft_plugin::localization::translate(&plugin.localizations, language, key, Some(fallback)).to_owned()
 }
 
 /// The plugin's own settings, inside its card above Remove. A background and a tint (`shaders@0.2`)
@@ -2449,6 +2465,7 @@ mod tests {
             name: "FTC and FRC parts".into(),
             version: "0.1.0".into(),
             description: "Commercial robot parts.".into(),
+            localizations: Default::default(),
         };
         assert!(matches_query(&plugin, ""));
         assert!(matches_query(&plugin, " frc "));

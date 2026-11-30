@@ -562,6 +562,7 @@ mod tests {
             name: "Helper".into(),
             version: "1".into(),
             description: String::new(),
+            localizations: Default::default(),
             path: String::new(),
             approval: String::new(),
             disabled: false,

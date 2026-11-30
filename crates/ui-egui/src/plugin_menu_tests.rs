@@ -87,6 +87,26 @@ fn edit_form_prefills_values_picks_conditions_and_draws_field_errors() {
 }
 
 #[test]
+fn plugin_field_text_prefers_context_and_falls_back_to_legacy_keys() {
+    let mut plugin = listed("woodwork", vec![entry("cabinet", "edit", json!([])), entry("panel", "edit", json!([]))]);
+    plugin.localizations = std::collections::BTreeMap::from([(
+        "pt-BR".into(),
+        std::collections::BTreeMap::from([
+            ("plugin.description".into(), "Armários e móveis em painéis de madeira.".into()),
+            ("entry.cabinet.field.width.title".into(), "Largura".into()),
+            ("entry.panel.field.width.title".into(), "Largura do arremate".into()),
+            ("field.depth.title".into(), "Profundidade".into()),
+        ]),
+    )]);
+    assert_eq!(localized_field_text(&plugin, "cabinet", "width", "title", "pt-BR", "Width"), "Largura");
+    assert_eq!(localized_field_text(&plugin, "panel", "width", "title", "pt-BR", "Filler width"), "Largura do arremate");
+    assert_eq!(localized_field_text(&plugin, "cabinet", "depth", "title", "pt-BR", "Depth"), "Profundidade");
+    assert_eq!(localized_field_text(&plugin, "cabinet", "height", "title", "pt-BR", "Height"), "Height");
+    assert_eq!(localized(&plugin, "pt-BR", "plugin.description", "Cabinets and furniture."), "Armários e móveis em painéis de madeira.");
+    assert_eq!(plugin_about(&plugin, "pt-BR"), "woodwork plugin 0.1.0 · Armários e móveis em painéis de madeira.");
+}
+
+#[test]
 fn prefilled_validation_runs_off_thread_and_discards_changed_inputs() {
     let mut h = box_and_pick_plugin();
     open_form(&mut h.app, "inserts", "seats", &json!({"depth":2,"edges":[],"body":[]})).unwrap();
@@ -2114,6 +2134,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         name: format!("{id} plugin"),
         version: "0.1.0".into(),
         description: String::new(),
+        localizations: Default::default(),
         path: String::new(),
         disabled: false,
         approval: String::new(),

@@ -343,6 +343,7 @@ fn panel_host() -> SolidCraftHost {
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
         approval: "approved".into(),
         component: Vec::new(),
+        localizations: Default::default(),
     };
     let mut session = Session::default();
     panels::register_package(&mut session, &package).unwrap();
@@ -362,6 +363,50 @@ fn panel_host() -> SolidCraftHost {
         form_source: None,
         messages: Vec::new(),
     }
+}
+
+#[test]
+fn plugin_catalogs_are_flat_bounded_and_reject_duplicate_keys() {
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("locales")).unwrap();
+    std::fs::write(root.path().join("locales/en.json"), r#"{"entry.make.menu":"Make","field.size.title":"Size"}"#).unwrap();
+    std::fs::write(root.path().join("locales/pt.json"), r#"{"entry.make.menu":"Criar","entry.make.menu":"Duplicado"}"#).unwrap();
+    std::fs::write(root.path().join("locales/bad.json"), r#"{"entry.make.menu":3}"#).unwrap();
+    #[cfg(unix)]
+    let _outside = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("escape.json"), r#"{"outside":"must not load"}"#).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("escape.json"), root.path().join("locales/escape.json")).unwrap();
+        outside
+    };
+    let mut manifest = parse_manifest(manifest().to_string().as_bytes(), "sample").unwrap();
+    let mut localizations =
+        BTreeMap::from([("en".into(), "locales/en.json".into()), ("pt".into(), "locales/pt.json".into()), ("ja".into(), "locales/bad.json".into())]);
+    #[cfg(unix)]
+    localizations.insert("de".into(), "locales/escape.json".into());
+    manifest.localizations = localizations;
+    let catalogs = read_localizations_for_ui(root.path(), &manifest);
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs["en"]["field.size.title"], "Size");
+}
+
+#[test]
+fn guest_translation_uses_the_session_locale_and_catalog_fallback() {
+    use std::collections::BTreeMap;
+    let mut host = panel_host();
+    host.session.interface_language = "pt-BR".into();
+    host.session.plugin_localizations = BTreeMap::from([
+        ("pt".into(), BTreeMap::from([("base".into(), "Base".into()), ("en-only".into(), "English fallback".into())])),
+        ("en".into(), BTreeMap::from([("english".into(), "Hello".into())])),
+        ("pt-br".into(), BTreeMap::from([("exact".into(), "Exato".into())])),
+    ]);
+    assert_eq!(PluginHost::translate(&host, "exact", Some("Default")), "Exato");
+    assert_eq!(PluginHost::translate(&host, "base", Some("Default")), "Base");
+    assert_eq!(PluginHost::translate(&host, "english", Some("Default")), "Hello");
+    assert_eq!(PluginHost::translate(&host, "en-only", Some("Default")), "English fallback");
+    assert_eq!(PluginHost::translate(&host, "missing", Some("Default")), "Default");
+    assert_eq!(PluginHost::translate(&host, "missing", None), "missing");
 }
 
 #[test]
@@ -5978,7 +6023,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         "sample",
     )
     .unwrap();
-    let package = Package { manifest, approval: "reviewed".into(), component: Vec::new() };
+    let package = Package { manifest, approval: "reviewed".into(), component: Vec::new(), localizations: Default::default() };
     let mut s = Session::default();
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");

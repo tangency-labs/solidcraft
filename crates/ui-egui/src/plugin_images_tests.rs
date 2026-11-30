@@ -139,6 +139,7 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         name: "Inserts".into(),
         version: "1.0.0".into(),
         description: String::new(),
+        localizations: Default::default(),
         path: dir.to_string_lossy().into_owned(),
         approval: String::new(),
         disabled: false,
