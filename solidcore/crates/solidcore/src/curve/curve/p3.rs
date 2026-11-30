@@ -1739,7 +1739,7 @@ fn projected_minimum_stationary<C: CurveEvaluate + ?Sized>(
 
 /// The local curve/curve solve of every operation but
 /// [`SolverOperation::Signed3dDirectedMinimize`] (see [`local_curve_solve`]).
-fn curve_solve_newton<O: Copy, C1, C2>(
+pub(super) fn curve_solve_newton<O: Copy, C1, C2>(
     k: &Kernel,
     this: &C1,
     interval: &Extent1d,
@@ -1751,6 +1751,7 @@ fn curve_solve_newton<O: Copy, C1, C2>(
     opt_vectors: Option<&[Vec3]>,
     guesses: [f64; 2],
     objects: [Option<O>; 2],
+    rejected_feasible_distance: Option<&mut f64>,
 ) -> Result<(bool, Solution<O>)>
 where
     C1: CurveEvaluate + ?Sized,
@@ -1918,6 +1919,18 @@ where
             )?
         {
             found = false;
+            // A nonstationary pair is not a minimum, but its evaluated distance
+            // still bounds the minimum from above when both parameters are feasible.
+            let distance = solution.start.solution_value;
+            if let Some(best) = rejected_feasible_distance {
+                if interval.contains_value(sol0, 0.0)
+                    && other_interval.contains_value(sol1, 0.0)
+                    && distance.is_finite()
+                    && distance >= 0.0
+                {
+                    *best = best.min(distance);
+                }
+            }
         }
     }
 
@@ -1974,6 +1987,7 @@ where
         opt_vectors,
         guesses,
         objects,
+        None,
     )
 }
 
@@ -2016,6 +2030,7 @@ impl Curve {
                 opt_vectors,
                 guesses,
                 objects,
+                None,
             );
         }
 
