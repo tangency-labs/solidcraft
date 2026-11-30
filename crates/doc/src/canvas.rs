@@ -153,6 +153,13 @@ impl crate::Document {
         Ok(Plane::new(crate::apply_point(&m, p.origin), crate::apply_vector(&m, p.x), crate::apply_vector(&m, p.y)).unwrap_or(p))
     }
 
+    /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes
+    /// its place in history from that sketch, so it is not shown until the sketch is.
+    pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {
+        let (Some(anchor), Some(marker)) = (&c.anchor, self.marker) else { return false };
+        self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
+    }
+
     /// A canvas's corners in the world: the bottom-left, bottom-right, top-right and top-left of
     /// the image. An anchored canvas follows its sketch's solved points; while they give no frame
     /// (the sketch or a point is gone), its own centre, width and angle place it.

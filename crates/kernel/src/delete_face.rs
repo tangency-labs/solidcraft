@@ -842,7 +842,31 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    crate::validation::failing_check_local(result, &faces, &edges)
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+        return Ok(Some(failure));
+    }
+    Ok(crossing_loop(result, &faces))
+}
+
+/// A face among `faces` (record indices of `body`) whose loop runs across itself: SMLib's check
+/// compares two loops of a face (SmFace test #38), never one loop with itself, so a grown face
+/// whose new corner lies past a curved face of the part (a fillet's sharp corner beyond a larger
+/// round on the far side of the wall, T-3331) folds into a bow tie that the check lets pass. Its
+/// faces' normals then point the wrong way over the fold. A check that cannot run says nothing.
+fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::CheckFailure> {
+    let form = body.ops_body()?;
+    let (operand, order) = &*form;
+    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces)).ok()?;
+    let times = crossing.len();
+    (times > 0).then(|| crate::validation::CheckFailure {
+        failures: times,
+        tests: vec![crate::validation::FailedTest {
+            name: "a face's loop crosses itself".into(),
+            number: None,
+            owners: vec!["SmLoop".into()],
+            times,
+        }],
+    })
 }
 
 /// The operand of an origin that has one.
@@ -1640,5 +1664,67 @@ mod tests {
             }
             Ok(b) => panic!("PROBE-OK check={:?} volume={:?}", crate::failing_check(&b), b.volume_at(1e-8)),
         }
+    }
+
+    /// An L bracket 40 wide with 4 thick legs 60 long (the base y -30..30, z 0..4, the upright
+    /// y -30..-26, z 0..60), its inner corner rounded r5 (about y = -21, z = 9) and its outer
+    /// corner by `outer` (about y = -30 + outer, z = outer).
+    fn rounded_bracket(outer: f64) -> crate::Body {
+        let base = box_solid(Vec3::new(-20.0, -30.0, 0.0), Vec3::new(20.0, 30.0, 4.0)).unwrap();
+        let upright = box_solid(Vec3::new(-20.0, -30.0, 4.0), Vec3::new(20.0, -26.0, 60.0)).unwrap();
+        let l = boolean(&base, &upright, BoolOp::Union).unwrap().unwrap();
+        let inner = fillet(&l, &[Vec3::new(0.0, -26.0, 4.0)], 5.0).unwrap();
+        fillet(&inner, &[Vec3::new(0.0, -30.0, 0.0)], outer).unwrap()
+    }
+
+    /// The bracket's inner r5 round.
+    fn inner_round(b: &crate::Body) -> Vec<usize> {
+        let round = faces_where(b, |p| ((p.y + 21.0).hypot(p.z - 9.0) - 5.0).abs() < 1e-2);
+        assert_eq!(round.len(), 1, "{round:?}");
+        round
+    }
+
+    /// The inner round of a bracket whose outer round is r10 (about y = -20, z = 10) comes off
+    /// with the inner corner made sharp again: the corner (-26, 4) is 6√2 < 10 from the outer
+    /// round's axis, inside the wall. The bracket is then the L, 40 × (60·4 + 56·4) = 18560, less
+    /// the outer round's corner, 40 × (10² - π 10²/4).
+    #[test]
+    fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
+        let bracket = rounded_bracket(10.0);
+        let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
+        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
+        assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
+    }
+
+    /// T-3331: with the outer corner rounded r18 (about y = -12, z = 18), the inner corner
+    /// (-26, 4) is √(14² + 14²) ≈ 19.8 from the outer round's axis, past the round: the r18 round
+    /// leaves the corner 0.27 thick only because the r5 round fills it. Delete Face grew the
+    /// inner walls out to the sharp corner and kept the r18 round, so each end face's loop ran
+    /// across itself where the walls passed the round: a bow tie with the triangle beyond the
+    /// round turned inside out, shown with its normals flipped. SMLib's check compares two loops
+    /// of a face (test #38), never one loop with itself, so that body passed it. Now the fold is
+    /// found and the round's wedge is taken away instead, trimmed against every face: with the
+    /// r5 round gone nothing joins the legs past the r18 round, and the bracket is its two legs.
+    ///
+    /// Closed form: the L's section, 60·4 + 56·4 = 464, less the outer round's corner,
+    /// 18² - π 18²/4, gives back the part of that corner outside the L, the lobe past the inner
+    /// walls: with u = y + 12, ∫ (14 - √(18² - u²)) du from u = -14 to -√128 (where the round
+    /// meets z = 4), all over 40 wide.
+    #[test]
+    fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
+        let bracket = rounded_bracket(18.0);
+        let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
+        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).asin()) / 2.0;
+        let meet = -(128.0f64.sqrt());
+        let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
+        let want = 40.0 * (464.0 - (324.0 - 81.0 * std::f64::consts::PI) + lobe);
+        assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
+        assert_eq!(healed.lumps().unwrap().len(), 2);
+        // No inside-out triangle past the round: the old sharp corner is outside the part.
+        assert_eq!(healed.classify_point(Vec3::new(0.0, -25.5, 4.5)).unwrap(), crate::PointClass::Outside);
+        assert_eq!(healed.classify_point(Vec3::new(0.0, -28.0, 40.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(healed.classify_point(Vec3::new(0.0, 0.0, 2.0)).unwrap(), crate::PointClass::Inside);
     }
 }

@@ -874,29 +874,51 @@ impl<'t> Assembly<'t> {
     /// that is refused, the slivers the refusal names (each refused on its own: such a face has
     /// no area in its own parameters) are left out, their sides made one, and it is read again. A
     /// sliver the refusal does not name reads, and is kept; a refusal that names none stands.
+    /// So does the refusal where the read after a face of no area is left out (its edges not one
+    /// pair, or none long) is refused again: it stays the first read's.
     pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         if !self.has_slivers()? {
-            return self.finish_as_given(item, name, shells, kind, &mut Vec::new());
+            return self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new());
         }
-        let mut named = Vec::new();
-        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named) {
+        let (mut named, mut empty) = (Vec::new(), Vec::new());
+        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named, &mut empty) {
             Ok(solid) => return Ok(solid),
             Err(m) => m,
         };
-        let (shells, slivers) = self.collapse_slivers(shells, &named)?;
-        if slivers == 0 {
+        let (shells, dropped) = self.collapse_slivers(shells, &named, &empty)?;
+        if dropped.is_empty() {
             return Err(refusal);
         }
-        let note = format!("{slivers} faces narrower than {} mm left out, their two sides made one edge", self.tol);
-        let mut solid = self.finish_as_given(item, name, shells, kind, &mut Vec::new())?;
+        // A face of the shapes the collapse was not first made for (a dot, several pairs of edges)
+        // that leaves the body refused stays as the first read refused it: the body is refused as
+        // it was, never by what the collapse made of it.
+        let wide = dropped.iter().any(|(_, wide)| *wide);
+        let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
+        if wide {
+            let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
+            note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
+        }
+        let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
+            Ok(solid) => solid,
+            Err(_) if wide => return Err(refusal),
+            Err(e) => return Err(e),
+        };
         solid.notes.insert(0, note);
         Ok(solid)
     }
 
     /// [`Self::finish`] with the faces as the reader gave them. The file faces a refusal names
     /// (each whose pcurves failed, up to [`MAX_NAMED_FAILURES`], or the one the record check
-    /// disagrees on) are added to `named`.
-    fn finish_as_given(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, named: &mut Vec<u64>) -> R<Solid> {
+    /// disagrees on) are added to `named`, and the one a loop of no (u, v) area refuses to `empty`.
+    fn finish_as_given(
+        mut self,
+        item: u64,
+        name: String,
+        shells: Vec<Vec<(u32, bool)>>,
+        kind: Kind,
+        named: &mut Vec<u64>,
+        empty: &mut Vec<u64>,
+    ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
@@ -1409,6 +1431,9 @@ impl<'t> Assembly<'t> {
                 && let Some(o) = face_origin.get(f as usize)
             {
                 named.push(*o);
+                if matches!(e.problem, solidcore_ops::record_check::Problem::Empty { .. }) {
+                    empty.push(*o);
+                }
             }
             disagreement(&e, &face_origin)
         })?;

@@ -3315,3 +3315,42 @@ fn a_thread_through_an_earlier_cross_hole_keeps_its_length() {
     let length = (st.threads[0].end - st.threads[0].start).abs();
     assert!((length - 30.0).abs() < 1e-6, "{length}");
 }
+
+/// A tolerance class is text: a number, a flag or an object is refused by name, and a hole made
+/// with a text class still keeps it.
+#[test]
+fn a_hole_thread_class_that_is_not_text_is_refused() {
+    for class in [json!(6), json!(true), json!({"a": 1})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+        let before = s.doc.to_json();
+        for params in [
+            json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":class}),
+            json!({"position":[10,10,10],"diameter":6,"depth":8,"thread_class":class}),
+        ] {
+            let error = s.execute("solid.hole", &params).expect_err("a non-text thread_class is refused");
+            assert!(
+                matches!(&error, crate::EngineError::BadParams { cmd, msg } if cmd == "solid.hole" && msg.contains("thread_class")),
+                "{params}: {error:?}"
+            );
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":"6H","name":"H"}));
+}
+
+/// Editing a hole's class to something that is not text is refused too.
+#[test]
+fn editing_a_hole_thread_class_to_a_non_text_value_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":"M8","depth":8,"thread_class":"6H","name":"H"}));
+    let before = s.doc.to_json();
+    for class in [json!(6), json!(true), json!([1]), json!({"a": 1})] {
+        let error = s.execute("timeline.edit", &json!({"feature":"H","set":{"thread_class":class}})).expect_err("refused");
+        assert!(matches!(&error, crate::EngineError::BadParams { .. }), "{class}: {error:?}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
