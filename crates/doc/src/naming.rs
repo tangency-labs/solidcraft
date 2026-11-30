@@ -919,16 +919,8 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
 
 /// Pairs of faces of a body that share an edge (from its exact B-rep edges).
 pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
-    crate::history_names::face_pairs(b.body.record().edges.iter().map(|e| {
-        let mut faces: Vec<usize> = Vec::with_capacity(e.uses.len());
-        for u in &e.uses {
-            let f = u.face as usize;
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-        faces.into_iter()
-    }))
+    let topology = b.body.topology();
+    crate::history_names::face_pairs((0..topology.edge_count()).map(|e| topology.edge_faces(e).into_iter()))
 }
 
 /// Work out a body's face names from the feature that made it and the model before it, by
@@ -1469,12 +1461,12 @@ pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
 }
 
 /// Incident face indices (sorted, deduplicated) for each B-rep vertex in `record`.
-pub(crate) fn vertex_incident_faces(record: &solidcore_record::brep::Brep) -> Vec<Vec<u32>> {
-    let mut per_vertex = vec![Vec::new(); record.vertices.len()];
-    for edge in &record.edges {
-        for &v in &edge.vertices {
+pub(crate) fn vertex_incident_faces(topology: solidcraft_kernel::topology::BodyTopology<'_>) -> Vec<Vec<u32>> {
+    let mut per_vertex = vec![Vec::new(); topology.vertex_count()];
+    for e in 0..topology.edge_count() {
+        for v in topology.edge_vertices(e).into_iter().flatten() {
             if let Some(fs) = per_vertex.get_mut(v as usize) {
-                fs.extend(edge.uses.iter().map(|u| u.face));
+                fs.extend(topology.edge_uses(e).into_iter().flatten().map(|u| u.face));
             }
         }
     }
@@ -1492,7 +1484,7 @@ pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
             return Arc::new(VertexNameIndex::empty());
         }
         let record = b.body.record();
-        let incident = vertex_incident_faces(record);
+        let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let names = vertex_names_from_record(record, &incident, &faces);
         Arc::new(VertexNameIndex::from_parts(names, incident))
@@ -1531,7 +1523,7 @@ pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
         return None;
     }
     let record = b.body.record();
-    let incident = vertex_incident_faces(record);
+    let incident = vertex_incident_faces(b.body.topology());
     let reach = (b.body.size() * 2e-3).max(1e-3);
     record
         .vertices
@@ -2246,7 +2238,7 @@ mod tests {
             return Vec::new();
         }
         let record = b.body.record();
-        let incident = vertex_incident_faces(record);
+        let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let mut out: Vec<String> = incident
             .iter()

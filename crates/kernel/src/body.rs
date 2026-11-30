@@ -1020,6 +1020,23 @@ impl Body {
         }
     }
 
+    /// The body's topology, no geometry: faces, edges, vertices and how they bound each other,
+    /// in the body's own order. A body solidcore holds borrows its record's (a lazily placed
+    /// copy its part's, unmoved); a body another kernel holds gives its own, numbered into the
+    /// same order once and kept, and reads its record (counted here) only when its kernel gives
+    /// none. Empty for a mesh body.
+    #[track_caller]
+    pub fn topology(&self) -> crate::topology::BodyTopology<'_> {
+        use crate::topology::BodyTopology;
+        match &self.record {
+            RecordCell::Held(h) => match h.topology() {
+                Some(t) => BodyTopology::Held(t),
+                None => BodyTopology::Record(h.record(std::panic::Location::caller())),
+            },
+            RecordCell::Ready(_) | RecordCell::Moved(_) => BodyTopology::Record(self.record.topology()),
+        }
+    }
+
     /// For tests: whether another kernel holds this body and its record was made, and how
     /// many times the record was read. `None` for a body no other kernel holds.
     #[doc(hidden)]

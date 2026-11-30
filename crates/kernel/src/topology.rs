@@ -218,6 +218,107 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
     Ok((topology, Numbering { faces: face_order.of, edges: edge_order.of, vertices: vertex_order.of }))
 }
 
+/// A body's topology as naming reads it ([`crate::Body::topology`]): the record's, borrowed,
+/// for a body solidcore holds (or another kernel's that gives no topology: that read is counted),
+/// or the one its kernel gave, numbered into canonical order ([`canonical`]). The same faces,
+/// edges, vertices and uses in the same order either way, so a name built on it is the same.
+#[derive(Clone, Copy, Debug)]
+pub enum BodyTopology<'a> {
+    Record(&'a Brep),
+    Held(&'a Topology),
+}
+
+/// One edge's uses ([`BodyTopology::edge_uses`]), in the record's order.
+#[derive(Clone, Debug)]
+pub enum Uses<'a> {
+    Record(std::slice::Iter<'a, brep::EdgeUseRef>),
+    Held(std::slice::Iter<'a, TopoUse>),
+}
+
+impl Iterator for Uses<'_> {
+    type Item = TopoUse;
+
+    fn next(&mut self) -> Option<TopoUse> {
+        match self {
+            Uses::Record(it) => it.next().map(|u| TopoUse { face: u.face, r#loop: u.r#loop, position: u.position }),
+            Uses::Held(it) => it.next().copied(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Uses::Record(it) => it.size_hint(),
+            Uses::Held(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for Uses<'_> {}
+
+impl<'a> BodyTopology<'a> {
+    /// How many faces.
+    pub fn face_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.faces.len(),
+            BodyTopology::Held(t) => t.faces.len(),
+        }
+    }
+
+    /// How many edges.
+    pub fn edge_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.edges.len(),
+            BodyTopology::Held(t) => t.edges.len(),
+        }
+    }
+
+    /// How many vertices.
+    pub fn vertex_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.vertices.len(),
+            BodyTopology::Held(t) => t.vertices,
+        }
+    }
+
+    /// Edge `e`'s uses: face, loop and position of each, the primary use first. `None` past the
+    /// edges.
+    pub fn edge_uses(self, e: usize) -> Option<Uses<'a>> {
+        match self {
+            BodyTopology::Record(r) => r.edges.get(e).map(|e| Uses::Record(e.uses.iter())),
+            BodyTopology::Held(t) => t.edges.get(e).map(|e| Uses::Held(e.uses.iter())),
+        }
+    }
+
+    /// Edge `e`'s start and end vertices.
+    pub fn edge_vertices(self, e: usize) -> Option<[u32; 2]> {
+        match self {
+            BodyTopology::Record(r) => r.edges.get(e).map(|e| e.vertices),
+            BodyTopology::Held(t) => t.edges.get(e).map(|e| e.vertices),
+        }
+    }
+
+    /// The faces of edge `e`'s two uses, in use order, when it has exactly two; `None` for a
+    /// wire, boundary or non-manifold edge, or past the edges.
+    pub fn edge_face_pair(self, e: usize) -> Option<[u32; 2]> {
+        let mut uses = self.edge_uses(e)?;
+        if uses.len() != 2 {
+            return None;
+        }
+        Some([uses.next()?.face, uses.next()?.face])
+    }
+
+    /// The faces edge `e` bounds: each once, in the order of its uses. Empty past the edges.
+    pub fn edge_faces(self, e: usize) -> Vec<usize> {
+        let mut faces: Vec<usize> = Vec::with_capacity(2);
+        for u in self.edge_uses(e).into_iter().flatten() {
+            if !faces.contains(&(u.face as usize)) {
+                faces.push(u.face as usize);
+            }
+        }
+        faces
+    }
+}
+
 /// `items` by id, an error when an id is listed twice.
 fn unique<'a, T>(items: impl Iterator<Item = (u64, &'a T)>, what: &str) -> Result<HashMap<u64, &'a T>> {
     let mut out = HashMap::new();
@@ -375,6 +476,56 @@ mod tests {
             assert_eq!(topology, record_topology(record), "{what}: in another kernel's ids and order");
             assert_eq!(numbering.edges.len(), record.edges.len(), "{what}");
             assert_eq!(numbering.vertices.len(), record.vertices.len(), "{what}");
+        }
+    }
+
+    /// A kernel that gives a record's topology in its own ids and order, and the record only
+    /// when it is read.
+    #[derive(Debug)]
+    struct Scrambled(Brep);
+
+    impl solidcraft_kernel_api::HeldBody for Scrambled {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("scrambled")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Ok(solidcraft_kernel_api::Exported { record: self.0.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A held body's topology view answers as its record's does, edge by edge, and reads no
+    /// record; a solidcore body's view is its record's.
+    #[test]
+    fn a_held_body_gives_its_topology_without_its_record() {
+        for (what, body) in bodies() {
+            let record = body.record().clone();
+            let held = crate::Body::held(std::sync::Arc::new(Scrambled(record.clone())));
+            let (view, plain) = (held.topology(), BodyTopology::Record(&record));
+            assert!(matches!(view, BodyTopology::Held(_)), "{what}");
+            assert!(matches!(body.topology(), BodyTopology::Record(_)), "{what}");
+            assert_eq!(
+                (view.face_count(), view.edge_count(), view.vertex_count()),
+                (record.faces.len(), record.edges.len(), record.vertices.len()),
+                "{what}"
+            );
+            for e in 0..=record.edges.len() {
+                assert_eq!(
+                    view.edge_uses(e).map(Iterator::collect::<Vec<_>>),
+                    plain.edge_uses(e).map(Iterator::collect::<Vec<_>>),
+                    "{what}: edge {e}"
+                );
+                assert_eq!(view.edge_vertices(e), plain.edge_vertices(e), "{what}: edge {e}");
+                assert_eq!(view.edge_face_pair(e), plain.edge_face_pair(e), "{what}: edge {e}");
+                assert_eq!(view.edge_faces(e), plain.edge_faces(e), "{what}: edge {e}");
+            }
+            assert_eq!(plain.edge_faces(0), crate::history::faces_of(&record.edges[0]), "{what}");
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }
     }
 
