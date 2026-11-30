@@ -535,6 +535,7 @@ impl Shared {
         for (id, output) in outputs {
             let ViewportOutput { parent, class, builder, viewport_ui_cb, commands, repaint_delay } = output;
             let ids = ViewportIdPair::from_self_and_parent(id, parent);
+            let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
             match &viewport.window {
                 Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
@@ -645,6 +646,15 @@ fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDe
         Some(pending) => pending.append(std::mem::take(&mut output.textures_delta)),
         None => output.textures_delta.clear(),
     }
+}
+
+/// The class of viewport `id` as a pass's output lists it, with `callback` when it has a
+/// deferred one. egui keeps a viewport's class `Deferred` once it was shown deferred, also after
+/// it is shown immediate (as a pop-out view window is, once its window exists), so a viewport
+/// other than the main one without a callback is immediate: its parent's pass draws it. Painted
+/// on its own it would run the app's whole UI, which shows it again inside its own pass (#24651).
+fn shown_class(id: ViewportId, class: ViewportClass, callback: bool) -> ViewportClass {
+    if id != ViewportId::ROOT && !callback { ViewportClass::Immediate } else { class }
 }
 
 /// The input of a pass for viewport `id`, which has no window yet: no events, and default info
@@ -781,7 +791,7 @@ impl Runner<'_> {
             (input, ui_cb, shared.painter.render_state(), shared.ctx.clone())
         };
         // No borrow is held here: immediate viewports shown by this pass take it.
-        let root = ui_cb.is_none();
+        let root = id == ViewportId::ROOT;
         if root {
             app.raw_input_hook(&ctx, &mut input);
         }
@@ -1048,6 +1058,19 @@ mod tests {
     use web_time::Instant;
 
     use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
+    /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the
+    /// main window's pass, not painted on its own as if it were the main window.
+    #[test]
+    fn a_viewport_shown_immediate_after_deferred_is_immediate() {
+        use egui::{ViewportClass, ViewportId};
+        let pop_out = ViewportId::from_hash_of("pop-out view");
+        assert!(super::shown_class(pop_out, ViewportClass::Deferred, false) == ViewportClass::Immediate, "no callback: drawn by its parent");
+        assert!(super::shown_class(pop_out, ViewportClass::Deferred, true) == ViewportClass::Deferred, "a real deferred viewport stays");
+        assert!(super::shown_class(pop_out, ViewportClass::Immediate, false) == ViewportClass::Immediate);
+        assert!(super::shown_class(ViewportId::ROOT, ViewportClass::Root, false) == ViewportClass::Root, "the main window is the root");
+    }
 
     /// #24651: a pop-out window's UI can run before its window exists (a control request's
     /// logic pass comes first); that pass must not panic in egui for want of its viewport's info.
