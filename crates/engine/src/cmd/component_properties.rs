@@ -322,10 +322,10 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("inertia").is_some_and(|v| !v.is_null()) && inertia.is_none() {
         return Err(bad(cmd, "`inertia` must be [xx, yy, zz, xy, xz, yz]"));
     }
-    if p.get("mass").is_some_and(|v| !v.is_null()) && crate::params::num(p, "mass").is_none() {
+    if p.get("mass").is_some_and(|v| !v.is_null()) && crate::params::opt_num(cmd, p, "mass")?.is_none() {
         return Err(bad(cmd, "`mass` must be a usable number"));
     }
-    let saved = match crate::params::num(p, "mass") {
+    let saved = match crate::params::opt_num(cmd, p, "mass")? {
         Some(mass) => {
             let o = PhysicalOverride { mass, com, inertia };
             if !o.is_sane() {

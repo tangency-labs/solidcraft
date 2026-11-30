@@ -19,7 +19,7 @@ use super::sketch::{
 };
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
+use crate::params::{bad, opt_expr, opt_num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
@@ -334,13 +334,16 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
     }
     // An expression (a string) is `text_source`'s to read.
     if p.get("letter_spacing").is_some_and(|v| !v.is_null() && !v.is_string()) {
-        style.letter_spacing = num(p, "letter_spacing")
+        style.letter_spacing = opt_num(cmd, p, "letter_spacing")?
             .filter(|v| v.is_finite())
             .ok_or_else(|| bad(cmd, "`letter_spacing` must be a length in mm, or an expression"))?;
     }
     if p.get("line_spacing").is_some_and(|v| !v.is_null() && !v.is_string()) {
-        let s =
-            num(p, "line_spacing").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`line_spacing` must be a positive factor, or an expression"))?;
+        let s = opt_num(cmd, p, "line_spacing")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| bad(cmd, "`line_spacing` must be a positive factor, or an expression"))?;
         if s <= 0.0 {
             return Err(bad(cmd, "`line_spacing` must be a positive factor"));
         }
@@ -897,7 +900,11 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let a = c.dist(m);
     let typed = if p.get("minor_radius").is_some_and(Value::is_string) { Some(length_expr(s, p, "minor_radius", cmd)?) } else { None };
     let size = typed.as_ref().and_then(|(_, e)| e.clone());
-    let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), p.get("minor").and_then(crate::params::vec2)) {
+    let minor_radius = match typed {
+        Some((r, _)) => Some(r),
+        None => opt_num(cmd, p, "minor_radius")?,
+    };
+    let r = match (minor_radius, crate::params::opt_vec2(cmd, p, "minor")?) {
         (Some(r), _) => r,
         (None, Some(q)) => {
             // Minor radius so the ellipse passes through q.
@@ -1242,7 +1249,7 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
 fn conic(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.conic";
     let on_sheet = s.sheet_sketching();
-    let rho = num(p, "rho").unwrap_or(0.5);
+    let rho = opt_num(cmd, p, "rho")?.unwrap_or(0.5);
     if !(rho > 1e-6 && rho < 1.0 - 1e-6) {
         return Err(bad(cmd, "`rho` must be between 0 and 1"));
     }
@@ -1543,7 +1550,7 @@ fn tangent_circle(s: &mut Session, p: &Value, cmd: &str, n: usize, radius: Optio
 
 fn circle_tan_tan(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.circle.two_tangent";
-    let r = match (crate::params::expr(p, "radius"), num(p, "diameter")) {
+    let r = match (opt_expr(cmd, p, "radius")?, opt_num(cmd, p, "diameter")?) {
         // A bare number typed as text reads in the design's unit, as in `sketch.dimension`.
         (Some(r), _) if p.get("radius").is_some_and(Value::is_string) => s.doc.with_design_unit(r.as_str(), solidcraft_doc::expr::Kind::Length),
         (Some(r), _) => r.into_string(),
@@ -1647,7 +1654,7 @@ fn arc_slot_center(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let t0 = (a - o).angle();
     let sweep = if p.get("sweep").is_some() {
-        num(p, "sweep").ok_or_else(|| bad(cmd, "`sweep` must be finite degrees"))?.to_radians()
+        opt_num(cmd, p, "sweep").ok().flatten().ok_or_else(|| bad(cmd, "`sweep` must be finite degrees"))?.to_radians()
     } else {
         let b = req_vec2(cmd, p, "end")?;
         if o.dist(b) < 1e-9 {

@@ -895,7 +895,7 @@ fn sweep_values_match_the_handler_readers() {
     for (v, accepted) in
         [(json!(10), true), (json!("90 deg"), true), (json!(" a / 2 "), true), (json!("  "), false), (json!(true), false), (json!(1e9), false)]
     {
-        let want = crate::params::expr(&json!({ "v": v.clone() }), "v");
+        let want = crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v.clone() }), "v").ok();
         assert_eq!(serde_json::from_value::<SweepTwist>(v.clone()).ok().map(|t| t.0), want, "{v}");
         assert_eq!(want.is_some(), accepted, "{v}");
     }

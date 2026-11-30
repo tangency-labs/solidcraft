@@ -132,7 +132,11 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         };
         let n = count(&params, "count", cmd)?;
         let (kind, center) = if circular {
-            let total = if params.get("angle").is_some() { num(&params, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 360.0 };
+            let total = if params.get("angle").is_some() {
+                opt_num(cmd, &params, "angle").ok().flatten().ok_or_else(|| bad(cmd, "`angle` must be finite"))?
+            } else {
+                360.0
+            };
             if !(total.abs() > 1e-9 && total.abs() <= 360.0) {
                 return Err(bad(cmd, "`angle` must be nonzero and at most 360 degrees"));
             }
@@ -151,10 +155,10 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let reversed = reversed_param(&params, "reversed", cmd)?;
             (SketchPatternKind::Circular { center: id, count: n, angle: total, alignment, reversed }, Some(center))
         } else {
-            let spacing = num(&params, "spacing").ok_or_else(|| bad(cmd, "`spacing` must be finite"))?;
+            let spacing = opt_num(cmd, &params, "spacing").ok().flatten().ok_or_else(|| bad(cmd, "`spacing` must be finite"))?;
             let count2 = if params.get("count2").is_some() { count(&params, "count2", cmd)? } else { 1 };
             let spacing2 = if params.get("spacing2").is_some() {
-                num(&params, "spacing2").ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?
+                opt_num(cmd, &params, "spacing2").ok().flatten().ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?
             } else {
                 spacing
             };
@@ -223,7 +227,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
 }
 
 fn count(p: &Value, k: &str, cmd: &str) -> Result<usize> {
-    let n = num(p, k).ok_or_else(|| bad(cmd, format!("`{k}` must be a number or expression")))?;
+    let n = opt_num(cmd, p, k).ok().flatten().ok_or_else(|| bad(cmd, format!("`{k}` must be a number or expression")))?;
     if !(1.0..=MAX_COPIES as f64).contains(&n) || n.fract() != 0.0 {
         return Err(bad(cmd, format!("`{k}` must be a positive integer from 1 to {MAX_COPIES}")));
     }

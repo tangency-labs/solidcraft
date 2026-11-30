@@ -8,7 +8,7 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, vec3};
+use crate::params::{bad, bool_, opt_num, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
 use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
@@ -187,7 +187,7 @@ fn set(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Result<Value> {
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
-    let stripes = num(p, "stripes").unwrap_or(12.0);
+    let stripes = opt_num("inspect.zebra", p, "stripes")?.unwrap_or(12.0);
     if !(stripes.is_finite() && (1.0..=200.0).contains(&stripes)) {
         return Err(bad("inspect.zebra", "`stripes` must be 1…200"));
     }
@@ -200,7 +200,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => vec3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
-    let angle = num(p, "angle").unwrap_or(1.0);
+    let angle = opt_num(cmd, p, "angle")?.unwrap_or(1.0);
     if !(angle.is_finite() && (0.0..90.0).contains(&angle)) {
         return Err(bad(cmd, "`angle` must be 0…90 degrees"));
     }
@@ -217,7 +217,7 @@ fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.curvature_map";
-    let radius = match num(p, "radius") {
+    let radius = match opt_num(cmd, p, "radius")? {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {

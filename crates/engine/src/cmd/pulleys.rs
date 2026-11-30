@@ -17,7 +17,7 @@
 use serde_json::{Value, json};
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_};
+use crate::params::{bad, bool_, opt_num, str_};
 use crate::schema::pulleys::{InsertedPulley, PulleyInsertParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -137,9 +137,11 @@ pub(crate) fn pulley_from(p: &Value, cmd: &str) -> Result<Pulley> {
         .ok_or_else(|| bad(cmd, format!("`teeth` must be a whole number {}..{}", TEETH.0, TEETH.1)))?;
     let belt_width = match p.get("belt_width") {
         None | Some(Value::Null) => profile.belt_width,
-        Some(_) => {
-            num(p, "belt_width").filter(|w| *w >= 1.0 && *w <= MAX_BELT).ok_or_else(|| bad(cmd, format!("`belt_width` must be 1..{MAX_BELT} mm")))?
-        }
+        Some(_) => opt_num(cmd, p, "belt_width")
+            .ok()
+            .flatten()
+            .filter(|w| *w >= 1.0 && *w <= MAX_BELT)
+            .ok_or_else(|| bad(cmd, format!("`belt_width` must be 1..{MAX_BELT} mm")))?,
     };
     let flanges = match p.get("flanges") {
         None | Some(Value::Null) => true,
@@ -148,12 +150,16 @@ pub(crate) fn pulley_from(p: &Value, cmd: &str) -> Result<Pulley> {
     let pulley = Pulley { profile, teeth, belt_width, flanges, bore: None };
     let offset = match p.get("bore_offset") {
         None | Some(Value::Null) => 0.0,
-        Some(_) => num(p, "bore_offset").ok_or_else(|| bad(cmd, "`bore_offset` must be a number (mm)"))?,
+        Some(_) => opt_num(cmd, p, "bore_offset").ok().flatten().ok_or_else(|| bad(cmd, "`bore_offset` must be a number (mm)"))?,
     };
     let bore = match p.get("bore_diameter") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let d = num(p, "bore_diameter").filter(|d| *d > 0.0).ok_or_else(|| bad(cmd, "`bore_diameter` must be more than 0 mm"))?;
+            let d = opt_num(cmd, p, "bore_diameter")
+                .ok()
+                .flatten()
+                .filter(|d| *d > 0.0)
+                .ok_or_else(|| bad(cmd, "`bore_diameter` must be more than 0 mm"))?;
             // The hole stays inside the grooves' bottoms with a wall left round it.
             let room = pulley.root_radius() - MIN_WALL;
             if offset.abs() + d / 2.0 > room {

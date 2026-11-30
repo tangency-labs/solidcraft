@@ -4,7 +4,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
-use crate::params::{bad, num, req_vec2, req_vec3, vec3};
+use crate::params::{bad, opt_num, req_vec2, req_vec3, vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
@@ -750,7 +750,11 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
             }
         }
         Some("zoom") => {
-            let factor = num(p, "factor").filter(|f| (0.05..=20.0).contains(f)).ok_or_else(|| bad(cmd, "factor must be in 0.05..20"))?;
+            let factor = opt_num(cmd, p, "factor")
+                .ok()
+                .flatten()
+                .filter(|f| (0.05..=20.0).contains(f))
+                .ok_or_else(|| bad(cmd, "factor must be in 0.05..20"))?;
             let anchor = p.get("anchor").map(|_| req_vec3(cmd, p, "anchor")).transpose()?;
             cam.zoom_at(factor, anchor);
         }

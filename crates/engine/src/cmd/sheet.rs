@@ -15,7 +15,7 @@ use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, profiles, sketch_id};
-use crate::params::{bad, bool_, expr, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
     BeadParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams, ExportDxfResult,
@@ -334,7 +334,7 @@ pub(crate) fn then_list(v: Option<&Value>) -> std::result::Result<Vec<ThenStep>,
             Some(v) => Some(v.as_bool().ok_or_else(|| format!("then[{i}]: `flip` must be true or false"))?),
             None => None,
         };
-        let height = expr(step, "height").ok_or_else(|| format!("then[{i}]: `height` is required"))?;
+        let height = req_expr("", step, "height").ok().ok_or_else(|| format!("then[{i}]: `height` is required"))?;
         let angle = crate::params::opt_expr("", step, "angle")
             .map_err(|_| format!("then[{i}]: `angle` must be a number between -1e9 and 1e9"))?
             .unwrap_or_else(|| "90 deg".into());
@@ -418,7 +418,7 @@ pub(crate) fn flange_edge(i: usize, v: &Value) -> std::result::Result<FlangeEdge
         if o.get(k).is_none_or(Value::is_null) {
             return Ok(None);
         }
-        expr(v, k).map(Some).ok_or_else(|| format!("edges[{i}]: `{k}` {}", expr_problem(v.get(k))))
+        req_expr("", v, k).ok().map(Some).ok_or_else(|| format!("edges[{i}]: `{k}` {}", expr_problem(v.get(k))))
     };
     let segments = match o.get("segments").filter(|v| !v.is_null()) {
         Some(v) => flange_segments(i, v)?,
@@ -470,7 +470,7 @@ pub(crate) fn flange_segments(i: usize, v: &Value) -> std::result::Result<Vec<Fl
             if o.get(k).is_none_or(Value::is_null) {
                 return Ok(None);
             }
-            expr(seg, k).map(Some).ok_or_else(|| format!("edges[{i}].segments[{j}]: `{k}` {}", expr_problem(o.get(k))))
+            req_expr("", seg, k).ok().map(Some).ok_or_else(|| format!("edges[{i}].segments[{j}]: `{k}` {}", expr_problem(o.get(k))))
         };
         let angle = own("angle")?;
         let height = own("height")?;
@@ -1165,7 +1165,7 @@ fn bead(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.path_flange";
-    let edge = p.get("edge").and_then(vec3).ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a sheet edge"))?;
+    let edge = crate::params::opt_vec3(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a sheet edge"))?;
     let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
     let curves = string_list(cmd, p, "curves")?;
     if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
@@ -1414,7 +1414,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
         // chart's value for one thickness: the rule goes back to its K-factor (the pick's), unless
         // the call says how it unfolds (#6794).
         let by_chart = sheet::UnfoldMethod::parse(&rule.unfold_method).is_some_and(|m| m != sheet::UnfoldMethod::KFactor);
-        if by_chart && unfold_given.is_none() && expr(p, "unfold_value").is_none() {
+        if by_chart && unfold_given.is_none() && opt_expr(cmd, p, "unfold_value")?.is_none() {
             rule.unfold_method = sheet::UnfoldMethod::KFactor.name().into();
             rule.unfold_value.clear();
             notes.push("the rule now unfolds from its K-factor: its 90° bend deduction or allowance was for the thickness it had".to_string());
@@ -1487,7 +1487,7 @@ fn library_k_and_radius(
     let v = s.doc.rule_values(vals, rule).map_err(|e| bad(cmd, e.to_string()))?;
     // No estimate for a rule that unfolds from a 90° bend deduction or allowance: its K-factor is
     // that value's, not the rule's `k_factor`.
-    if expr(p, "k_factor").is_none()
+    if opt_expr(cmd, p, "k_factor")?.is_none()
         && !entry.given.k_factor
         && sheet::UnfoldMethod::parse(&rule.unfold_method) == Some(sheet::UnfoldMethod::KFactor)
         && let Some(hardness) = entry.hardness

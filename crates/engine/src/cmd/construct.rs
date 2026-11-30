@@ -518,7 +518,7 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
     let face = geo(s, p.get("face"), cmd, "face")?;
-    let at = match (p.get("at").and_then(vec3), &face) {
+    let at = match (crate::params::opt_vec3(cmd, p, "at")?, &face) {
         (Some(a), _) => a,
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),

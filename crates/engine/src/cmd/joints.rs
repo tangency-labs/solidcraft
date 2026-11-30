@@ -15,7 +15,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, unique_reference, vec3};
+use crate::params::{bad, bool_, opt_num, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ContactStop, CouplingResult, CreateJointParams, DeleteJointParams,
     DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams, HeldValue, InspectJointParams,
@@ -2645,8 +2645,8 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
     if a == b {
         return Err(bad(cmd, "link two different joints"));
     }
-    let ratio = num(p, "ratio").ok_or_else(|| bad(cmd, "`ratio` must be a number"))?;
-    let (ia, ib) = (num(p, "ia").unwrap_or(0.0).max(0.0) as usize, num(p, "ib").unwrap_or(0.0).max(0.0) as usize);
+    let ratio = opt_num(cmd, p, "ratio").ok().flatten().ok_or_else(|| bad(cmd, "`ratio` must be a number"))?;
+    let (ia, ib) = (opt_num(cmd, p, "ia")?.unwrap_or(0.0).max(0.0) as usize, opt_num(cmd, p, "ib")?.unwrap_or(0.0).max(0.0) as usize);
     let dofs = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind.dofs().len()).unwrap_or(0);
     if ia >= dofs(a) || ib >= dofs(b) {
         return Err(bad(cmd, "the linked joints need moving values at those indices"));
@@ -3017,7 +3017,7 @@ fn ratio_scale(s: &Session, a: u64, ia: usize, b: u64, ib: usize) -> f64 {
 fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.limits";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    let i = num(p, "index").unwrap_or(0.0).max(0.0) as usize;
+    let i = opt_num(cmd, p, "index")?.unwrap_or(0.0).max(0.0) as usize;
     let kind = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind).ok_or_else(|| bad(cmd, "joint"))?;
     if i >= kind.dofs().len() {
         return Err(bad(cmd, "no such value"));
@@ -3076,7 +3076,7 @@ fn dynamics(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = |k: &str| match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(_) => num(p, k).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a number"))),
+        Some(_) => opt_num(cmd, p, k).ok().flatten().map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a number"))),
     };
     let asked = JointDynamics { effort: given("effort")?, velocity: given("velocity")?, damping: given("damping")?, friction: given("friction")? };
     if asked.sane() != asked {
@@ -3383,7 +3383,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if let Some(i) = num(p, "link") {
+    if let Some(i) = opt_num(cmd, p, "link")? {
         let i = i.max(0.0) as usize;
         let doc = s.doc_mut();
         if i >= doc.assembly.links.len() {

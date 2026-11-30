@@ -17,7 +17,7 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, num, str_, vec3};
+use crate::params::{bad, opt_num, str_, vec3};
 use crate::schema::parts::{
     BoreOrigin, BorePick, BorePickKind, BoreSeat, InsertedPart, PartFamily, PartsInsertParams, PartsLibrary, PartsLibraryParams, PartsResizeParams,
     PartsSeats, PartsSeatsParams, ResizedPart,
@@ -1306,7 +1306,11 @@ fn length_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
     match p.get("length") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => {
-            let l = num(p, "length").filter(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0).ok_or_else(|| bad(cmd, "`length` must be 0…2000 mm"))?;
+            let l = opt_num(cmd, p, "length")
+                .ok()
+                .flatten()
+                .filter(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0)
+                .ok_or_else(|| bad(cmd, "`length` must be 0…2000 mm"))?;
             Ok(Some(l))
         }
     }
@@ -1421,9 +1425,9 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
         out.occurrences = Some(occurrences);
         out.joints = Some(joints);
-    } else if let Some(pt) = p.get("point").and_then(vec3) {
+    } else if let Some(pt) = crate::params::opt_vec3(cmd, p, "point")? {
         // Placed at a point, its +z along `direction`.
-        let dir = p.get("direction").and_then(vec3).and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
+        let dir = crate::params::opt_vec3(cmd, p, "direction")?.and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
         let dir = if flip { dir * -1.0 } else { dir };
         let m = solidcraft_doc::rigid(
             Vec3::ZERO,

@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
 
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, opt_expr, opt_num, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
@@ -1404,7 +1404,7 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
-    Ok(match expr(p, "offset") {
+    Ok(match opt_expr(cmd, p, "offset")? {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
     })
@@ -2581,7 +2581,8 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
-    let r = match (num(p, "radius"), num(p, "diameter")) {
+    // A number out of range is refused below as one of no number's kind is, never passed over.
+    let r = match (opt_num(cmd, p, "radius").ok().flatten(), opt_num(cmd, p, "diameter").ok().flatten()) {
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
         (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
@@ -2638,8 +2639,8 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             (w, driven.then_some(e))
         }
         // A value that is there but is no number is not a missing one.
-        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, "`width` must be a number")),
-        _ => (num(p, "width").unwrap_or(0.0), None),
+        Some(v) if !v.is_null() && opt_num(cmd, p, "width").ok().flatten().is_none() => return Err(bad(cmd, "`width` must be a number")),
+        _ => (opt_num(cmd, p, "width")?.unwrap_or(0.0), None),
     };
     if w > 1e-9 && w < 1e9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
@@ -2806,7 +2807,7 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let paper = s.sheet_sketching();
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
-    let sweep = num(p, "sweep");
+    let sweep = opt_num(cmd, p, "sweep")?;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -2933,7 +2934,7 @@ fn polygon(
 }
 
 fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
+    sides_count(opt_num(cmd, p, "sides")?.unwrap_or(6.0), cmd)
 }
 
 /// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
@@ -2960,7 +2961,7 @@ fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let r = radius_arg(p, cmd)?;
     let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = opt_num(cmd, p, "angle")?.unwrap_or(90.0).to_radians();
     polygon(s, p, cmd, c, r, a, n, true, None)
 }
 
@@ -2969,7 +2970,7 @@ fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = opt_num(cmd, p, "angle")?.unwrap_or(90.0).to_radians();
     polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
@@ -4515,8 +4516,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // The model's optional-value compatibility stays untouched. A sheet value,
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
-    let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
-    let text_at = p.get("text_at").and_then(vec2);
+    let value =
+        if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { opt_expr(cmd, p, "value")? };
+    let text_at = crate::params::opt_vec2(cmd, p, "text_at")?;
     let mut driven = bool_(p, "driven").unwrap_or(false);
     let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // Sheet dimensions have their own authored paper expression and never define
@@ -5966,7 +5968,9 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         p.get("moves").and_then(Value::as_array).filter(|m| !m.is_empty()).ok_or_else(|| bad(cmd, "`moves` must be a list of {point | near, to}"))?;
     let tol = match p.get("tolerance") {
         None | Some(Value::Null) => 0.1,
-        Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
+        Some(_) => {
+            opt_num(cmd, p, "tolerance").ok().flatten().filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?
+        }
     };
     let id = sketch_store::target(s, p, cmd)?;
     let state = s.model.result(id).map(|r| r.state.clone());

@@ -764,7 +764,7 @@ pub struct TwoTangentCircleParams(pub TwoTangentCircleKeys);
 impl<'de> Deserialize<'de> for TwoTangentCircleParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut value = Value::deserialize(d)?;
-        let radius = params::expr(&value, "radius").is_some();
+        let radius = crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &value, "radius").ok().is_some();
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "diameter" } else { "radius" });
         }
@@ -967,7 +967,7 @@ impl<'de> Deserialize<'de> for MinorRadius {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         if v.is_string() {
-            return match params::expr(&json!({ "v": v }), "v") {
+            return match crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v }), "v").ok() {
                 Some(_) => Ok(MinorRadius(v)),
                 None => Err(D::Error::custom(whole(format!("`minor_radius` {}", params::expr_problem(Some(&v)))))),
             };
@@ -1078,7 +1078,8 @@ pub struct EllipseParams(pub EllipseKeys);
 impl<'de> Deserialize<'de> for EllipseParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut value = Value::deserialize(d)?;
-        let radius = params::num(&value, "minor_radius").is_some() || value.get("minor_radius").is_some_and(Value::is_string);
+        let radius = crate::params::opt_num(crate::params::UNKNOWN_COMMAND, &value, "minor_radius").ok().flatten().is_some()
+            || value.get("minor_radius").is_some_and(Value::is_string);
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "minor" } else { "minor_radius" });
         }

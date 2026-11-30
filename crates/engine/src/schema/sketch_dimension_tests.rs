@@ -139,6 +139,12 @@ fn strict_refuses_what_the_handler_ignores() {
         let strict = editing(ParamCheck::Strict).execute("sketch.dimension", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(strict.contains(message), "{p}: {strict}");
         let off = editing(ParamCheck::Off).execute("sketch.dimension", &p);
+        // A value out of range was given and cannot be used: the handler refuses it in every
+        // check level, rather than keeping the current value as if it were left out (#24312).
+        if p["value"].is_number() {
+            assert!(off.as_ref().is_err_and(|e| e.to_string().contains(message)), "{p} is refused with the check off: {off:?}");
+            continue;
+        }
         assert!(off.is_ok(), "{p} works with the check off: {off:?}");
     }
 }

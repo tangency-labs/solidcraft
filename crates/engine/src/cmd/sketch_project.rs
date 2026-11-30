@@ -1143,7 +1143,7 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
 
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
+    let at = crate::params::opt_vec3(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
@@ -1197,7 +1197,7 @@ fn spun_profile(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.isoparametric_curve";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
+    let at = crate::params::opt_vec3(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let dir = match p.get("direction") {
         None => "u".to_string(),

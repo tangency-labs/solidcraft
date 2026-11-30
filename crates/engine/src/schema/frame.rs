@@ -299,7 +299,9 @@ pub struct Density(pub f64);
 
 impl<'de> Deserialize<'de> for Density {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::num(&wrap("density", Value::deserialize(d)?), "density")
+        crate::params::opt_num(crate::params::UNKNOWN_COMMAND, &wrap("density", Value::deserialize(d)?), "density")
+            .ok()
+            .flatten()
             .filter(|d| *d > 0.0 && *d <= 1e6)
             .map(Density)
             .ok_or_else(|| D::Error::custom(whole("`density` must be a positive number of kg/m³ (at most 1e6)")))
@@ -613,7 +615,9 @@ pub struct Radians(pub f64);
 
 impl<'de> Deserialize<'de> for Radians {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::num(&wrap("angle", Value::deserialize(d)?), "angle")
+        crate::params::opt_num(crate::params::UNKNOWN_COMMAND, &wrap("angle", Value::deserialize(d)?), "angle")
+            .ok()
+            .flatten()
             .filter(|a| a.abs() <= 1e6)
             .map(Radians)
             .ok_or_else(|| D::Error::custom(whole("`angle` must be a number of radians")))
@@ -749,7 +753,7 @@ pub fn corner_entry(v: &Value) -> Option<(CornerOverride, Option<bool>)> {
     // `gap` as any length parameter: a number or an expression.
     let gap = match v.get("gap") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(params::expr(v, "gap")?),
+        Some(_) => Some(crate::params::req_expr(crate::params::UNKNOWN_COMMAND, v, "gap").ok()?),
     };
     let mut v = v.clone();
     v.as_object_mut()?.remove("gap");
@@ -902,7 +906,8 @@ pub struct MemberAngle(pub Expr);
 
 impl<'de> Deserialize<'de> for MemberAngle {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::expr(&wrap("angle", Value::deserialize(d)?), "angle")
+        crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap("angle", Value::deserialize(d)?), "angle")
+            .ok()
             .map(MemberAngle)
             .ok_or_else(|| D::Error::custom(whole("`angle` must be an angle expression")))
     }
@@ -927,7 +932,8 @@ pub struct MemberGap(pub Expr);
 
 impl<'de> Deserialize<'de> for MemberGap {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::expr(&wrap("gap", Value::deserialize(d)?), "gap")
+        crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &wrap("gap", Value::deserialize(d)?), "gap")
+            .ok()
             .map(MemberGap)
             .ok_or_else(|| D::Error::custom(whole("`gap` must be a length expression")))
     }
@@ -1450,7 +1456,10 @@ pub struct SeamAngle(pub Expr);
 impl<'de> Deserialize<'de> for SeamAngle {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = json!({ "v": Value::deserialize(d)? });
-        params::expr(&v, "v").map(SeamAngle).ok_or_else(|| D::Error::custom(params::expr_problem(v.get("v"))))
+        crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &v, "v")
+            .ok()
+            .map(SeamAngle)
+            .ok_or_else(|| D::Error::custom(params::expr_problem(v.get("v"))))
     }
 }
 

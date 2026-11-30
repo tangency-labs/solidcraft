@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCirc
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, solve_current};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec2_list};
+use crate::params::{bad, bool_, opt_expr, opt_num, req_expr, req_vec2, str_, string_list, vec2, vec2_list};
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
@@ -3203,21 +3203,21 @@ fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
 
 fn chamfer_equal(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.chamfer.equal_distance";
-    let d = num(p, "distance").ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
+    let d = opt_num(cmd, p, "distance").ok().flatten().ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
     chamfer(s, p, cmd, d, ChamferSecond::Equal)
 }
 
 fn chamfer_two(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.chamfer.two_distance";
-    let d = num(p, "distance").ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
-    let d2 = num(p, "distance2").ok_or_else(|| bad(cmd, "`distance2` must be a number"))?;
+    let d = opt_num(cmd, p, "distance").ok().flatten().ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
+    let d2 = opt_num(cmd, p, "distance2").ok().flatten().ok_or_else(|| bad(cmd, "`distance2` must be a number"))?;
     chamfer(s, p, cmd, d, ChamferSecond::Distance(d2))
 }
 
 fn chamfer_dist_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.chamfer.distance_angle";
-    let d = num(p, "distance").ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
-    let a = num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?;
+    let d = opt_num(cmd, p, "distance").ok().flatten().ok_or_else(|| bad(cmd, "`distance` must be a number"))?;
+    let a = opt_num(cmd, p, "angle").ok().flatten().ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?;
     chamfer(s, p, cmd, d, ChamferSecond::Angle(a))
 }
 
@@ -3782,9 +3782,11 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
 /// Numbers remain millimetres for programmatic callers; expressions use design units.
 fn offset_length(s: &Session, p: &Value, key: &str, positive: bool) -> Result<(f64, String)> {
     let cmd = "sketch.offset";
-    let expression = match num(p, key) {
-        Some(v) => format!("{v} mm"),
-        None => expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a length expression")))?.into_string(),
+    // A value that is given and cannot be used (a number out of range, an overlong text) is
+    // refused with the same words as one of the wrong kind.
+    let expression = match opt_expr(cmd, p, key).ok().flatten() {
+        Some(e) if p.get(key).is_some_and(Value::is_number) => format!("{} mm", e.into_string()),
+        e => e.ok_or_else(|| bad(cmd, format!("`{key}` must be a length expression")))?.into_string(),
     };
     let expression = s.doc.with_design_unit(&expression, solidcraft_doc::expr::Kind::Length);
     let value = s.doc.eval(&expression, solidcraft_doc::expr::Kind::Length)?;
@@ -3800,9 +3802,9 @@ fn offset_instances(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     let message = format!("`instances` must be a whole number from 1 to {MAX_INSTANCES}, or an expression for one");
     let count = match p.get("instances") {
         None | Some(Value::Null) => return Ok(1),
-        Some(Value::Number(_)) => num(p, "instances").ok_or_else(|| bad(cmd, message.clone()))?,
+        Some(Value::Number(_)) => opt_num(cmd, p, "instances").ok().flatten().ok_or_else(|| bad(cmd, message.clone()))?,
         Some(_) => {
-            let expression = expr(p, "instances").ok_or_else(|| bad(cmd, message.clone()))?.into_string();
+            let expression = opt_expr(cmd, p, "instances").ok().flatten().ok_or_else(|| bad(cmd, message.clone()))?.into_string();
             s.doc.eval(&expression, solidcraft_doc::expr::Kind::Unitless).map_err(|error| bad(cmd, format!("`instances`: {error}")))?
         }
     };
@@ -4150,7 +4152,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let (value, expression) = offset_length(s, p, "distance", false)?;
     let expression = if value > 0.0 { expression } else { format!("-({expression})") };
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
-    let side = p.get("side").and_then(vec2);
+    let side = crate::params::opt_vec2(cmd, p, "side")?;
     let use_chain = bool_(p, "chain").unwrap_or(true);
     // Both sides at once: `symmetric` is
     // one distance applied each way, `distance2` is an independent distance the other way.
@@ -4880,7 +4882,8 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
 fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move";
     let t = if p.get("translate").is_some() { req_vec2(cmd, p, "translate")? } else { Vec2::ZERO };
-    let ang = if p.get("angle").is_some() { num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }.to_radians();
+    let ang = if p.get("angle").is_some() { opt_num(cmd, p, "angle").ok().flatten().ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }
+        .to_radians();
     let copy = bool_(p, "copy").unwrap_or(false);
     let z = match p.get("z") {
         None => 0.0,
@@ -5178,7 +5181,8 @@ fn broken_at(sk: &Sketch, kind: &ConstraintKind) -> f64 {
 
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.scale";
-    let k = num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?;
+    let k =
+        opt_num(cmd, p, "factor").ok().flatten().filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, ps) = entities(sk, p, cmd)?;
         with_ellipse_axes(sk, &mut cs);

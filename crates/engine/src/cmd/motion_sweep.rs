@@ -16,7 +16,7 @@ use solidcraft_doc::joints::JointKind;
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
 use super::contact_sweep::{ContactGeometry, Gap, ran_out};
 use super::{drive_with_contact, joint_id, value};
-use crate::params::{bad, bool_, num};
+use crate::params::{bad, bool_, opt_num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
 use crate::schema::motion::{FindLimitsResult, FoundLimits, Overlap, PartPlace, Stop, Why};
 use crate::{EngineError, Result, Session};
@@ -172,7 +172,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let apply = bool_(p, "apply").unwrap_or(false);
     let budget_s = match p.get("budget_s") {
         None | Some(Value::Null) => None,
-        Some(_) => match num(p, "budget_s") {
+        Some(_) => match opt_num(cmd, p, "budget_s")? {
             Some(v) if v > 0.0 && v <= MAX_BUDGET_S => Some(v),
             _ => return Err(bad(cmd, format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))),
         },

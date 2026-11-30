@@ -7,7 +7,7 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, expr, str_};
+use crate::params::{bad, bool_, opt_expr, str_};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, Session};
@@ -180,7 +180,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (origin, normal, axis) = plane(s, p, cmd)?;
     let length = |key: &str| -> Result<Option<f64>> {
-        match expr(p, key) {
+        match opt_expr(cmd, p, key)? {
             Some(e) => s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}"))),
             None => Ok(None),
         }

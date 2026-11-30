@@ -16,7 +16,7 @@ use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult,
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
-    params::{bad, bool_, expr, opt_expr, str_},
+    params::{bad, bool_, opt_expr, str_},
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
@@ -184,7 +184,7 @@ fn material_outlines(profiles: &[solidcraft_sketch::Profile]) -> Vec<Vec<String>
 /// A length key: `None` when absent, else its value in mm, refused when it doesn't evaluate as a
 /// finite length.
 fn length(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(e) = expr(p, k) else {
+    let Some(e) = opt_expr(cmd, p, k)? else {
         return match p.get(k) {
             None | Some(Value::Null) => Ok(None),
             Some(_) => Err(bad(cmd, format!("`{k}` must be a length: a number or an expression such as \"2 mm\""))),

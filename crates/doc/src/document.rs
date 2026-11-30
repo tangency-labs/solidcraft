@@ -4322,6 +4322,39 @@ pub enum HoleKind {
     },
 }
 
+/// What a blind hole's bore ends in for a drill point of a given included angle: the rule the
+/// rebuild follows, which the hole command checks a new `tip_angle` against, so a hole is built as
+/// asked or refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrillPoint {
+    /// A cone of that angle, of more than [`DrillPoint::MIN_HALF_ANGLE`] in half angle and less
+    /// than 180° in all.
+    Cone,
+    /// A flat bottom: an angle of 180° is a flat point.
+    Flat,
+    /// No point that angle names can be built: 0 or less, too narrow for the cone to be drawn
+    /// (the rebuild ends the bore flat there), or more than 180°.
+    Unbuildable,
+}
+
+impl DrillPoint {
+    /// The narrowest half angle of a drawn drill point, in radians: below it the cone would be
+    /// over 1000 radii long, and the rebuild ends the bore flat.
+    pub const MIN_HALF_ANGLE: f64 = 1e-3;
+
+    /// The bottom of a bore with a drill point of `tip` radians (the included angle).
+    pub fn of(tip: f64) -> DrillPoint {
+        let half = tip / 2.0;
+        if half > Self::MIN_HALF_ANGLE && half < std::f64::consts::FRAC_PI_2 {
+            DrillPoint::Cone
+        } else if (half - std::f64::consts::FRAC_PI_2).abs() <= 1e-12 {
+            DrillPoint::Flat
+        } else {
+            DrillPoint::Unbuildable
+        }
+    }
+}
+
 /// The press-in hardware a sheet metal hole is for (#17752), kept so that a drawing's hole
 /// callout or table can name it: its kind, its thread as written (`M3`), its length when it has
 /// one (a stud's or a standoff's) and the id of the part (`nut.m3`, see

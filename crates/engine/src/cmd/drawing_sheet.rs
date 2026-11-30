@@ -18,7 +18,7 @@ use solidcraft_geom::drawing_sheet::{Orientation, SheetSize};
 use solidcraft_geom::title_block::{self, TitleBlock};
 
 use super::CommandSpec;
-use crate::params::{bad, num, str_};
+use crate::params::{bad, opt_num, str_};
 use crate::schema::drawing_sheet::{SheetAddParams, SheetDeleteParams, SheetName, SheetReorderParams, SheetSetParams, SheetsResult};
 use crate::schema::drawing_view::OutsideResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -167,7 +167,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         Some(_) => return Err(bad(cmd, "`title_block_overrides` is {cell: text or null} or null")),
     }
     if p.get("dpi").is_some() {
-        sheet.dpi = num(p, "dpi").ok_or_else(|| bad(cmd, "`dpi` must be a number"))?;
+        sheet.dpi = opt_num(cmd, p, "dpi").ok().flatten().ok_or_else(|| bad(cmd, "`dpi` must be a number"))?;
     }
     match p.get("line_group") {
         None => {}

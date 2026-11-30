@@ -8,7 +8,7 @@ use solidcraft_sketch::{LinkKind, LinkSource};
 
 use super::sketch_project::{one_link, source};
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, num, str_, vec3};
+use crate::params::{bad, opt_num, str_};
 use crate::schema::surface_offset_curve::{FROM_MESSAGE, OffsetCurveParams, OffsetCurveResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -28,14 +28,17 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.offset_curve",
 
 fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset_curve";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
+    let at = crate::params::opt_vec3(cmd, p, "face")?.ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let from = match source(s, p.get("from").ok_or_else(|| bad(cmd, FROM_MESSAGE))?, cmd)? {
         x @ (LinkSource::Edge { .. } | LinkSource::SketchCurve { .. }) => x,
         _ => return Err(bad(cmd, FROM_MESSAGE)),
     };
-    let distance =
-        num(p, "distance").filter(|d| d.is_finite() && *d > 0.0).ok_or_else(|| bad(cmd, "`distance` must be a number of mm more than 0"))?;
+    let distance = opt_num(cmd, p, "distance")
+        .ok()
+        .flatten()
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or_else(|| bad(cmd, "`distance` must be a number of mm more than 0"))?;
     let tolerance = match p.get("tolerance") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a number of mm more than 0"))?),

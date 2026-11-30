@@ -13,7 +13,7 @@ use super::features::{
     add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, profiles,
     typed_length_unit,
 };
-use crate::params::{bad, bool_, expr, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
@@ -401,7 +401,7 @@ struct EmbossPlacement {
 /// as left out.
 fn placement_expr(s: &Session, p: &Value, key: &str, kind: Kind) -> Result<Option<Expr>> {
     let Some(given) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
-    let e = expr(p, key).ok_or_else(|| bad("solid.emboss", format!("`{key}` {}", expr_problem(Some(given)))))?;
+    let e = opt_expr("solid.emboss", p, key).ok().flatten().ok_or_else(|| bad("solid.emboss", format!("`{key}` {}", expr_problem(Some(given)))))?;
     check_expr(s, &e, kind, "solid.emboss", key)?;
     Ok(Some(e))
 }
@@ -640,7 +640,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }
-    let target = match p.get("target_face").and_then(vec3) {
+    let target = match crate::params::opt_vec3(cmd, p, "target_face")? {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
             let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;

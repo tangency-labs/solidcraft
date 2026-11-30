@@ -435,10 +435,11 @@ impl<'de> Deserialize<'de> for ThenSteps {
         let v = Value::deserialize(d)?;
         let steps = crate::cmd::then_list(Some(&v)).map_err(|why| D::Error::custom(whole(why)))?;
         let bends = v.as_array().map(Vec::as_slice).unwrap_or_default();
-        let wrong = bends
-            .iter()
-            .enumerate()
-            .find_map(|(i, b)| b.get("angle").filter(|a| !a.is_null() && crate::params::expr(b, "angle").is_none()).map(|a| (i, a)));
+        let wrong = bends.iter().enumerate().find_map(|(i, b)| {
+            b.get("angle")
+                .filter(|a| !a.is_null() && crate::params::req_expr(crate::params::UNKNOWN_COMMAND, b, "angle").ok().is_none())
+                .map(|a| (i, a))
+        });
         match wrong {
             Some((i, a)) => Err(D::Error::custom(whole(format!("then[{i}]: `angle` {}", crate::params::expr_problem(Some(a)))))),
             None => Ok(ThenSteps(steps)),

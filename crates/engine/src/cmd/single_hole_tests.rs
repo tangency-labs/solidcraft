@@ -277,7 +277,12 @@ fn a_hole_key_out_of_range_is_refused_not_left_out() {
     assert!((volume(&mut s) - want).abs() < 1e-1, "{want}");
     for (key, bads) in [
         ("depth", vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 mm")]),
-        ("tip_angle", vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 deg"), json!(0), json!(180), json!(-30)]),
+        // A point the rebuild cannot draw as asked: 0.1 degrees is narrower than its narrowest
+        // cone (a half angle of 1e-3 rad, 0.1146 degrees in all), and more than 180 is no point.
+        (
+            "tip_angle",
+            vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 deg"), json!(0), json!(0.1), json!(180.5), json!(-30), json!("NaN"), json!("inf")],
+        ),
     ] {
         for bad in bads {
             for kind in ["drilled", "counterbore", "countersink", "simple"] {
@@ -295,5 +300,13 @@ fn a_hole_key_out_of_range_is_refused_not_left_out() {
                 assert!(!err.contains("SMLib"), "{kind} {key} {bad}: {err}");
             }
         }
+    }
+    // 180 degrees is a flat point, as the rebuild draws it and old designs hold it: the bore
+    // alone, pi r^2 x 5. Just under 180 is a cone of height r / tan(89.95 deg) on that.
+    for (tip, want) in [(180.0_f64, 8000.0 - PI * r * r * 5.0), (179.9, 8000.0 - PI * r * r * (5.0 + r / (89.95_f64.to_radians().tan()) / 3.0))] {
+        let mut s = rig();
+        run(&mut s, "solid.hole", hole(json!({"tip_angle": tip})));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "tip {tip}: volume {got}, want {want}");
     }
 }

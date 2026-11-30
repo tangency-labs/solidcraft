@@ -28,10 +28,6 @@ pub fn finite(x: f64) -> Option<f64> {
     (x.is_finite() && x.abs() < 1e9).then_some(x)
 }
 
-pub fn num(p: &Value, k: &str) -> Option<f64> {
-    p.get(k).and_then(Value::as_f64).and_then(finite)
-}
-
 pub fn str_<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
@@ -56,12 +52,48 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
     }
 }
 
+/// Whether `v` has the shape of a point of `n` coordinates whose numbers are not all usable (a
+/// coordinate of 1e9 or more in size): a point given that cannot be used, never one left out.
+fn unusable_point(v: &Value, n: usize) -> bool {
+    let out_of_range = |c: &Value| c.as_f64().is_some() && c.as_f64().and_then(finite).is_none();
+    match v {
+        Value::Array(a) if a.len() == n => a.iter().all(Value::is_number) && a.iter().any(out_of_range),
+        Value::Object(o) => {
+            let cs: Vec<Option<&Value>> = ["x", "y", "z"].iter().take(n).map(|c| o.get(*c)).collect();
+            cs.iter().all(|c| c.is_some_and(Value::is_number)) && cs.iter().flatten().any(|c| out_of_range(c))
+        }
+        _ => false,
+    }
+}
+
+fn point_out_of_range(cmd: &str, k: &str) -> EngineError {
+    bad(cmd, format!("`{k}` must be a point with coordinates between -1e9 and 1e9"))
+}
+
+/// An optional point `[x, y]`: as [`vec2`] reads it, with a point whose coordinates are out of
+/// range (1e9 or more in size) refused rather than read as not given. A value of another shape
+/// keeps its reading as not given.
+pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
+    match p.get(k) {
+        Some(v) if unusable_point(v, 2) => Err(point_out_of_range(cmd, k)),
+        v => Ok(v.and_then(vec2)),
+    }
+}
+
+/// An optional point `[x, y, z]`, as [`opt_vec2`].
+pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
+    match p.get(k) {
+        Some(v) if unusable_point(v, 3) => Err(point_out_of_range(cmd, k)),
+        v => Ok(v.and_then(vec3)),
+    }
+}
+
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    opt_vec2(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
 }
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
-    p.get(k).and_then(vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
+    opt_vec3(cmd, p, k)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
 }
 
 pub fn vec2_list(cmd: &str, p: &Value, k: &str, max: usize) -> Result<Vec<Vec2>> {
@@ -78,46 +110,129 @@ pub fn number_text(n: &serde_json::Number) -> Option<String> {
     n.as_f64().and_then(finite).map(|v| format!("{v}"))
 }
 
-/// An expression parameter: a number (mm or degrees by context) or an expression string.
-pub fn expr(p: &Value, k: &str) -> Option<Expr> {
-    match p.get(k)? {
-        Value::Number(n) => number_text(n).map(Expr::new),
-        Value::String(s) if !s.trim().is_empty() && s.len() <= 4096 => Some(Expr::new(s.trim())),
-        _ => None,
+/// The longest expression text a parameter may carry.
+const MAX_EXPR_TEXT: usize = 4096;
+
+/// How a value given for a number reads. Every number parameter of every command is read
+/// through this one classification ([`opt_expr`], [`req_expr`], [`opt_num`], [`req_num`]), so
+/// a value that was given is never taken for one that was left out:
+///
+/// - `Absent`: the key is missing or `null`.
+/// - `Lenient`: a value of a kind that is no number at all (a flag, a blank text, a list or an
+///   object). An optional parameter reads it as not given, as it always has; the parameter
+///   check reports it in `Warn` and refuses it in `Strict`. A required parameter refuses it.
+/// - `Number`: a finite number of less than 1e9 in size.
+/// - `Text`: a text that is not blank, read as an expression (it is evaluated, and refused if
+///   it does not evaluate, by the command).
+/// - `Unusable`: a number of 1e9 or more in size, or a text too long to be an expression. This
+///   is a value that was given and cannot be used, so every reader refuses it, in every
+///   parameter-check level, naming the parameter.
+enum Given<'a> {
+    Absent,
+    Lenient,
+    Number(f64),
+    Text(&'a str),
+    Unusable(&'static str),
+}
+
+fn given(v: Option<&Value>) -> Given<'_> {
+    match v {
+        None | Some(Value::Null) => Given::Absent,
+        Some(Value::Number(n)) => match n.as_f64().and_then(finite) {
+            Some(x) => Given::Number(x),
+            None => Given::Unusable("must be a number between -1e9 and 1e9"),
+        },
+        Some(Value::String(s)) if s.trim().is_empty() => Given::Lenient,
+        Some(Value::String(s)) if s.len() > MAX_EXPR_TEXT => Given::Unusable("must be an expression of at most 4096 characters"),
+        Some(Value::String(s)) => Given::Text(s.trim()),
+        Some(Value::Bool(_) | Value::Array(_) | Value::Object(_)) => Given::Lenient,
     }
 }
 
 /// Why `v` isn't an expression parameter, for the message: a number out of range or a text too
 /// long says so, rather than that it isn't a number or an expression at all.
 pub fn expr_problem(v: Option<&Value>) -> &'static str {
-    match v {
-        Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => "must be a number between -1e9 and 1e9",
-        Some(Value::String(s)) if s.len() > 4096 => "must be an expression of at most 4096 characters",
+    match given(v) {
+        Given::Unusable(why) => why,
         _ => "must be a number or an expression",
     }
 }
 
-/// An optional expression parameter: `Ok(None)` when the key is absent or `null`, `Ok(Some(_))`
-/// for a value [`expr`] reads, and an error naming the parameter when a number is given that is
-/// out of range (1e9 or more in size). [`expr`] reads such a number as no value at all, so a
-/// caller that then defaults (a 1e9 degree revolve as a full turn, a 1e9 mm hole depth as a
-/// through hole) would take a value the caller gave for one it left out. As [`req_expr`] does
-/// for a required parameter, this refuses it in every parameter-check mode.
-///
-/// A value of another kind that is no expression (a boolean, an empty text) still reads as not
-/// given here: the parameter check reports those, and `Off` keeps its lenient reading of them.
-pub fn opt_expr(cmd: &str, p: &Value, k: &str) -> Result<Option<Expr>> {
-    match p.get(k) {
-        Some(v @ Value::Number(_)) => match expr(p, k) {
-            Some(e) => Ok(Some(e)),
-            None => Err(bad(cmd, format!("`{k}` {} ({v} is out of range)", expr_problem(Some(v))))),
-        },
-        _ => Ok(expr(p, k)),
+/// The refusal of a value that is given and cannot be used. An optional parameter says what was
+/// given, as it is not the absence of a value; a required one keeps the words of its schema
+/// contract, which strict checking refuses with.
+fn unusable(cmd: &str, k: &str, why: &str, v: Option<&Value>, optional: bool) -> EngineError {
+    match v {
+        Some(Value::Number(n)) if optional => bad(cmd, format!("`{k}` {why} ({n} is out of range)")),
+        Some(Value::String(s)) if optional && s.len() > MAX_EXPR_TEXT => {
+            bad(cmd, format!("`{k}` {why} (a text of {} characters was given)", s.len()))
+        }
+        Some(Value::Number(_)) => bad(cmd, format!("`{k}` {why}")),
+        Some(Value::String(s)) if s.len() > MAX_EXPR_TEXT => bad(cmd, format!("`{k}` {why}")),
+        Some(v) => bad(cmd, format!("`{k}` {why}, not {}", json_brief(v))),
+        None => bad(cmd, format!("`{k}` {why}")),
     }
 }
 
+/// An optional expression parameter: `Ok(None)` when the key is absent or `null` (or holds a
+/// value of no number's kind, see [`Given`]), `Ok(Some(_))` for a number or a text, and an error
+/// naming the parameter when the value is given but cannot be used (a number of 1e9 or more in
+/// size, a text over 4096 characters). Such a value is never read as left out, so a caller that
+/// then defaults (a 1e9 degree revolve as a full turn, a 1e9 mm offset as no offset) cannot take
+/// a value the caller gave for one it left out.
+pub fn opt_expr(cmd: &str, p: &Value, k: &str) -> Result<Option<Expr>> {
+    match given(p.get(k)) {
+        Given::Absent | Given::Lenient => Ok(None),
+        Given::Number(x) => Ok(Some(Expr::new(format!("{x}")))),
+        Given::Text(s) => Ok(Some(Expr::new(s))),
+        Given::Unusable(why) => Err(unusable(cmd, k, why, p.get(k), true)),
+    }
+}
+
+/// A required expression parameter: as [`opt_expr`], with a missing or lenient value refused.
 pub fn req_expr(cmd: &str, p: &Value, k: &str) -> Result<Expr> {
-    expr(p, k).ok_or_else(|| bad(cmd, format!("`{k}` {}", expr_problem(p.get(k)))))
+    match given(p.get(k)) {
+        Given::Number(x) => Ok(Expr::new(format!("{x}"))),
+        Given::Text(s) => Ok(Expr::new(s)),
+        Given::Unusable(why) => Err(unusable(cmd, k, why, p.get(k), false)),
+        Given::Absent | Given::Lenient => Err(bad(cmd, format!("`{k}` {}", expr_problem(p.get(k))))),
+    }
+}
+
+/// The expression of an element `v` of a list parameter `k` (a list of expressions), refused in
+/// words when it is not one.
+pub fn expr_item(cmd: &str, k: &str, v: &Value) -> Result<Expr> {
+    match given(Some(v)) {
+        Given::Number(x) => Ok(Expr::new(format!("{x}"))),
+        Given::Text(s) => Ok(Expr::new(s)),
+        Given::Unusable(why) => Err(unusable(cmd, k, why, Some(v), false)),
+        Given::Absent | Given::Lenient => Err(bad(cmd, format!("`{k}` must hold numbers or expressions, not {}", json_brief(v)))),
+    }
+}
+
+/// An optional plain-number parameter (no expression): `Ok(None)` when absent or `null`,
+/// `Ok(Some(x))` for a finite number of less than 1e9 in size, and an error naming the parameter
+/// for a number out of that range, which is given and cannot be used.
+///
+/// A text is no number this parameter takes, so it is a value of the wrong kind, as a flag or a
+/// list is (see [`Given`]): read as not given, reported by the parameter check in `Warn` and
+/// refused in `Strict`. `"NaN"` and `"inf"` are texts like any other here: they give exactly the
+/// result of leaving the parameter out, never a number.
+pub fn opt_num(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
+    plain_number(cmd, p, k, true)
+}
+
+fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<f64>> {
+    match (given(p.get(k)), p.get(k)) {
+        (Given::Number(x), _) => Ok(Some(x)),
+        (Given::Unusable(why), Some(v @ Value::Number(_))) => Err(unusable(cmd, k, why, Some(v), optional)),
+        _ => Ok(None),
+    }
+}
+
+/// A required plain-number parameter: as [`opt_num`], with anything but a usable number refused.
+pub fn req_num(cmd: &str, p: &Value, k: &str) -> Result<f64> {
+    plain_number(cmd, p, k, false)?.ok_or_else(|| bad(cmd, format!("`{k}` must be a number")))
 }
 
 /// The most names a list parameter may carry.
@@ -263,6 +378,72 @@ mod tests {
 
     fn keys(p: &Value) -> Result<Vec<Value>> {
         name_or_id_values(CMD, p, "features").map(<[Value]>::to_vec)
+    }
+
+    /// The values given for a number that no number parameter can use: out of range, or a
+    /// text that names no number.
+    fn unusable_numbers() -> [Value; 5] {
+        [json!(1e9), json!(-1e9), json!(1e308), json!("NaN"), json!("inf")]
+    }
+
+    /// Every reader of a number parameter, given each unusable value: refused naming the
+    /// parameter, never read as left out. A text reads as an expression for the expression
+    /// readers, and evaluating it is refused.
+    #[test]
+    fn every_number_reader_refuses_a_value_it_cannot_use() {
+        let doc = solidcraft_doc::Document::default();
+        for v in unusable_numbers() {
+            let p = json!({ "k": v.clone() });
+            let names_k = |r: Result<()>| matches!(&r, Err(EngineError::BadParams { cmd, msg }) if cmd == CMD && msg.contains("`k`"));
+            if v.is_number() {
+                assert!(names_k(opt_num(CMD, &p, "k").map(drop)), "opt_num {v}");
+            } else {
+                assert!(matches!(opt_num(CMD, &p, "k"), Ok(None)), "a text is no plain number: {v} reads as left out");
+            }
+            assert!(names_k(req_num(CMD, &p, "k").map(drop)), "req_num {v}");
+            for e in [opt_expr(CMD, &p, "k").map(|e| e.map(Expr::into_string)), req_expr(CMD, &p, "k").map(|e| Some(e.into_string()))]
+                .into_iter()
+                .chain([expr_item(CMD, "k", &v).map(|e| Some(e.into_string()))])
+            {
+                match (&v, e) {
+                    (Value::String(_), Ok(Some(text))) => {
+                        for kind in [solidcraft_doc::expr::Kind::Length, solidcraft_doc::expr::Kind::Angle, solidcraft_doc::expr::Kind::Unitless] {
+                            assert!(doc.eval(&text, kind).is_err(), "{v} evaluates as {kind:?}");
+                        }
+                    }
+                    (_, e) => assert!(names_k(e.map(drop)), "{v}"),
+                }
+            }
+            if v.is_number() {
+                for (n, point) in [(2, json!([0, v.clone()])), (3, json!([v.clone(), 0, 0])), (3, json!({"x": 0, "y": 0, "z": v.clone()}))] {
+                    let p = json!({ "k": point.clone() });
+                    let r = if n == 2 { opt_vec2(CMD, &p, "k").map(drop) } else { opt_vec3(CMD, &p, "k").map(drop) };
+                    assert!(names_k(r), "{point}");
+                }
+            }
+        }
+        let long = json!({ "k": "1".repeat(5000) });
+        assert!(opt_expr(CMD, &long, "k").is_err() && req_expr(CMD, &long, "k").is_err(), "a text too long to be an expression");
+    }
+
+    /// What reads as not given: a missing key and `null`, and the documented lenient kinds (a flag,
+    /// a blank text, a list, an object, and a text where only a plain number goes), which the
+    /// parameter check reports instead.
+    #[test]
+    fn only_a_missing_value_or_a_lenient_kind_reads_as_not_given() {
+        for v in [Value::Null, json!(true), json!(""), json!("  "), json!([]), json!({})] {
+            let p = json!({ "k": v.clone() });
+            assert!(matches!(opt_num(CMD, &p, "k"), Ok(None)), "{v}");
+            assert!(matches!(opt_expr(CMD, &p, "k"), Ok(None)), "{v}");
+            assert!(req_num(CMD, &p, "k").is_err() && req_expr(CMD, &p, "k").is_err(), "{v} is no value for a required number");
+        }
+        assert!(matches!(opt_num(CMD, &json!({}), "k"), Ok(None)));
+        let p = json!({ "k": 999_999_999.5, "e": " 2 mm " });
+        assert_eq!(opt_num(CMD, &p, "k").ok().flatten(), Some(999_999_999.5));
+        assert_eq!(opt_expr(CMD, &p, "k").ok().flatten().map(Expr::into_string).as_deref(), Some("999999999.5"));
+        assert_eq!(opt_expr(CMD, &p, "e").ok().flatten().map(Expr::into_string).as_deref(), Some("2 mm"));
+        assert!(matches!(opt_num(CMD, &p, "e"), Ok(None)), "a text is no plain number");
+        assert!(req_num(CMD, &p, "e").is_err());
     }
 
     #[test]

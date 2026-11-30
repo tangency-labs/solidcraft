@@ -7,7 +7,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, string_list, vec3};
+use crate::params::{bad, bool_, opt_num, string_list, vec3};
 use crate::schema::sketch_inspect::{
     AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, IsoFace,
     IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
@@ -169,7 +169,11 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let add = bool_(p, "add").unwrap_or(false);
     let shown = if add { s.comb.clone() } else { None };
-    let density = num(p, "density")
+    // The density clamps to the teeth a comb can carry: a number of any size is that many
+    // teeth or the nearest bound, so a large one reads as the most, never as left out.
+    let density = p
+        .get("density")
+        .and_then(Value::as_f64)
         .filter(|d| d.is_finite())
         .map(|d| d.clamp(crate::kernel::MIN_COMB_TEETH as f64, crate::kernel::MAX_COMB_TEETH as f64) as usize)
         .unwrap_or(shown.as_ref().map_or(40, |v| v.density));
@@ -179,7 +183,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fixed_scale = match p.get("scale") {
         None | Some(Value::Null) => shown.as_ref().and_then(|v| v.fixed_scale),
-        Some(_) => num(p, "scale").filter(|x| x.is_finite() && *x > 0.0),
+        Some(_) => opt_num(cmd, p, "scale")?.filter(|x| x.is_finite() && *x > 0.0),
     };
     let mut picks: Vec<CombPick> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
@@ -196,9 +200,12 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
         let faces = faces.as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, "`faces` must list points [x,y,z]"))?;
         let count = match p.get("count") {
             None | Some(Value::Null) => 4,
-            Some(_) => {
-                num(p, "count").filter(|c| c.is_finite()).map(|c| c.clamp(1.0, 50.0) as usize).ok_or_else(|| bad(cmd, "`count` must be a number"))?
-            }
+            Some(_) => opt_num(cmd, p, "count")
+                .ok()
+                .flatten()
+                .filter(|c| c.is_finite())
+                .map(|c| c.clamp(1.0, 50.0) as usize)
+                .ok_or_else(|| bad(cmd, "`count` must be a number"))?,
         };
         for v in faces.iter().take(100) {
             picks.push(CombPick::Face { at: vec3(v).ok_or_else(|| bad(cmd, "`faces` must list points [x,y,z]"))?, count });

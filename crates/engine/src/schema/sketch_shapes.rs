@@ -306,7 +306,7 @@ impl JsonSchema for DrawIds {
 fn size_form(v: &Value, key: &str) -> Result<(), String> {
     match v {
         Value::Number(n) if n.as_f64().and_then(params::finite).is_some() => Ok(()),
-        Value::String(_) if params::expr(&json!({ "v": v }), "v").is_some() => Ok(()),
+        Value::String(_) if crate::params::req_expr(crate::params::UNKNOWN_COMMAND, &json!({ "v": v }), "v").ok().is_some() => Ok(()),
         Value::String(_) => Err(format!("`{key}` {}", params::expr_problem(Some(v)))),
         _ => Err(format!("`{key}` must be a number")),
     }

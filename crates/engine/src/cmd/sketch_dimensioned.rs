@@ -16,7 +16,7 @@ use solidcraft_doc::expr::{Kind, definition};
 
 use crate::{
     Result, Session,
-    params::{bad, bool_, expr, str_},
+    params::{bad, bool_, opt_expr, str_},
     schema::{frame::SketchSolve, sketch_dimensioned::DrawDimensionedResult},
 };
 
@@ -103,7 +103,9 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     let mut overall_length = None;
     let mut slot_width = None;
     for (role, value) in dimensions {
-        let e = expr(&json!({"value": value}), "value")
+        let e = opt_expr(cmd, &json!({"value": value}), "value")
+            .ok()
+            .flatten()
             .filter(|e| e.len() <= 4096)
             .ok_or_else(|| bad(cmd, "dimension values must be bounded expressions or finite numbers"))?;
         let kind = if role == "angle" || role == "sweep" { Kind::Angle } else { Kind::Length };

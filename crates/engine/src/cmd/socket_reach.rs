@@ -10,7 +10,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::affine;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, string_list};
+use crate::params::{bad, bool_, opt_num, string_list};
 use crate::schema::socket_reach::{Blocker, MAX_SIZE, SocketReach, SocketReachParams, Unchecked};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -79,7 +79,7 @@ pub(crate) fn space(s: &Session, pick: Vec3, diameter: f64, length: f64, flip: b
 fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.socket_reach";
     let size = |k: &str| -> Result<f64> {
-        num(p, k)
+        opt_num(cmd, p, k)?
             .filter(|x| *x > 0.0 && *x <= MAX_SIZE)
             .ok_or_else(|| bad(cmd, format!("`{k}` must be a length in mm above 0 and at most {MAX_SIZE}")))
     };
@@ -89,7 +89,7 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => bool_(p, "flip").ok_or_else(|| bad(cmd, "`flip` must be true or false"))?,
     };
     let ignore = string_list(cmd, p, "ignore")?;
-    let pick = p.get("edge").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
+    let pick = crate::params::opt_vec3(cmd, p, "edge")?.ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
     let st = s.world_state()?;
     if st.bodies.len() > MAX_BODIES {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
