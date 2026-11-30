@@ -3436,9 +3436,11 @@ impl Body {
         out
     }
 
-    /// Face shells (a mesh body is one).
+    /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
+    /// for a body another kernel holds that gives its topology.
+    #[track_caller]
     pub fn shell_count(&self) -> usize {
-        if self.mesh.is_some() { 1 } else { self.record.shells.iter().filter(|s| matches!(s, Shell::Faces { .. })).count() }
+        if self.mesh.is_some() { 1 } else { self.topology().face_shell_count() }
     }
 
     /// The separate pieces of a body: each material region with the voids inside it, read from
@@ -3446,10 +3448,11 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
-        let regions = self.record.material_regions();
-        if self.is_mesh() || regions.len() < 2 {
+        // A body in one piece is itself, with no record read when its topology says so.
+        if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
         }
+        let regions = self.record.material_regions();
         self.parts(&(0..regions.len()).map(|k| vec![k]).collect::<Vec<_>>())
     }
 

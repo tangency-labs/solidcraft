@@ -14046,7 +14046,7 @@ fn joined_shells_limit() -> usize {
 /// left as they are.
 fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     let limit = joined_shells_limit().max(1);
-    let shells: Vec<usize> = tools.iter().map(|t| t.body.record().shells.len().max(1)).collect();
+    let shells: Vec<usize> = tools.iter().map(|t| t.body.topology().shell_count().max(1)).collect();
     let total: usize = shells.iter().sum();
     // Even groups: as many as the limit asks for, each holding about as many shells.
     let most = total.div_ceil(total.div_ceil(limit).max(1));
