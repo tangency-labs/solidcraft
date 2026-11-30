@@ -223,6 +223,7 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     // angle) is cut over the whole crossing it reaches, and every tool that far off is looked at.
     let out = w + kernel::reach_past(&member.body, end_point, toward)?;
     let half = end_point.dist(middle);
+    let end = Plane::from_normal(end_point, toward).ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no end plane")))?;
     // The tools that reach the end zone, each with how deep its crossing may run: the section plus the tool's
     // own size.
     let mut reach = Vec::new();
@@ -237,9 +238,16 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
         let size = b.max - b.min;
         let depth = w + size.x.min(size.y).min(size.z);
         let gate = zone(end_point, toward, (w, out), depth.min(half / 2.0))?;
-        if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_some() {
-            reach.push((tool, depth));
+        if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_none() {
+            continue;
         }
+        // One that comes near the end without reaching past it may cross the member short of its end, leaving a
+        // piece between it and the end: a crossing too, which keeps that piece.
+        let past = zone(end_point, toward, (w, out), 0.0)?;
+        if kernel::boolean(&tool.body, &past, BoolOp::Intersect)?.is_none() && crosses_short(&member.body, &tool.body, &end, middle)? {
+            continue;
+        }
+        reach.push((tool, depth));
     }
     if reach.is_empty() {
         return Ok(Some(member.clone()));
@@ -299,6 +307,18 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
         rest = kernel::boolean(&b, &tool.body, BoolOp::Cut)?;
     }
     Ok(rest.map(|_| piece))
+}
+
+/// Whether `tool` cuts `member` short of its end (`end`, its normal out of the member): a piece of what is left,
+/// without `middle`, reaches back from the end towards it.
+fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle: Vec3) -> Result<bool> {
+    let Some(cut) = kernel::boolean(member, tool, BoolOp::Cut)? else { return Ok(false) };
+    for lump in cut.lumps()? {
+        if lump.classify_point(middle)? == PointClass::Outside && kernel::half_space(&lump, end, false)?.0.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The end zone: a box `w` out from the member's line each way, from `out` past `end` (its line's end; `out` is `w`

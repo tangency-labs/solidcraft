@@ -10688,3 +10688,32 @@ fn a_corner_inside_an_earlier_channel_leaves_nothing_outside_the_frame() {
         assert_eq!(bs.iter().filter(|b| b.0.starts_with("Arm")).count(), 2, "{corner}: {bs:?}");
     }
 }
+
+/// In a channel frame (600 x 400), I-beams up x = 550 and along (400, 0)-(450, 400); a round tube
+/// (90 mm, Fit Ends, 5 mm gap) along y = 150 from the left channel to the post crosses the diagonal
+/// between its middle and its end, some 100 mm short of it. The diagonal is a crossing, not its end:
+/// the tube is split there, and the piece past it runs on to the post and is fitted to it.
+#[test]
+fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[400, 0], [450, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 90, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert_eq!(tubes.len(), 2, "{bs:?}");
+    // The piece past the diagonal reaches the post's face (x = 525), 5 mm short of it.
+    let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(reach > 500.0 && reach < 550.0, "{bs:?}");
+}
