@@ -7,7 +7,9 @@
 //! `/solidcraft/elsewhere/` on the same origin, and drives headless Chrome through the DevTools
 //! protocol through these steps (twenty-two page launches, which failures are numbered by):
 //!
-//! 1. online, build v1: the page loads, the service worker takes over and keeps every file;
+//! 1. online, build v1: the page loads, the service worker takes over and keeps every file; the
+//!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page); the
+//!    compute worker's files are kept only once the app has started (not asked for before);
 //! 2. offline: v1 starts from the kept copy, including a worker with module and Wasm imports;
 //! 3. the other copy (build v2) is opened and kept; offline, v1 still starts (copies at
 //!    different paths keep their own builds);
@@ -21,6 +23,8 @@
 //! 7. v3's files download, but v4 is deployed meanwhile (its `index.html` comes): v1 starts, and
 //!    v3 isn't marked complete (a kept build never mixes deployments);
 //! 8. online: the first launch already gets v3 (resuming its download), and only v3 stays kept;
+//!    before its app has started, its compute worker isn't kept: offline its first use fails with a
+//!    message saying so, online it is downloaded and kept, and then it works offline;
 //! 9. offline: v3 starts;
 //! 10. network hangs: after waiting for it a few seconds, v3 starts from the kept copy;
 //! 11. build v4 deployed, but the check for it is held back while v4's worker takes over (as
@@ -50,8 +54,8 @@
 //! A real build's copies each get a file of their own, as successive deployments have files
 //! named differently.
 //!
-//! The stand-in app has a content-named script, a `shared.js` whose name is the same in every
-//! build (a page must get its own build's), more files under `icons/` than the browser asks for
+//! The stand-in app has a content-named script, a wasm the page fetches itself (served `no-store`),
+//! a `shared.js` whose name is the same in every build (a page must get its own build's), more files under `icons/` than the browser asks for
 //! at once, and an on-demand file under `fonts/` (not kept).
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -77,6 +81,11 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(240);
 const SLOW_NETWORK_WAIT: Duration = Duration::from_secs(3);
 /// Where Mode::SignIn redirects to (on `localhost`: another origin than the 127.0.0.1 app).
 const SIGN_IN: &str = "/sign-in";
+/// The files of a compute worker bundle (loader, glue, wasm), kept once the app has started.
+const COMPUTE_FILES: usize = 3;
+/// Run before a stand-in page's scripts: its app doesn't take the loading screen away (has not
+/// started) until the test does.
+const HOLD_START: &str = "window.holdAppStart = true;";
 /// How many requests Chrome sends to one server at a time over HTTP/1.1; the rest wait for a
 /// free connection.
 const CONNECTIONS_PER_SERVER: usize = 6;
@@ -948,9 +957,34 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     let step = |what: &str, t: Duration| println!("ok    {what} ({:.1}s)", t.as_secs_f64());
 
     server.set(Mode::Serve(v1));
+    // The stand-in's app doesn't start yet: the worker keeps all but the compute worker's files.
+    // Scripts to run on a new document only run with the Page domain enabled.
+    cdp.call("Page.enable", json!({}))?;
+    let held = if site.is_none() { Some(cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HOLD_START }))?) } else { None };
     let t = launch(&mut cdp, "v1")?;
+    if let Some(held) = held {
+        if cdp.eval("Boolean(document.getElementById('solidcraft_loading'))")? != true {
+            return Err("the stand-in's app started although the test held it".into());
+        }
+        let (name, main) = kept.first().map(|(v, n)| (cache_name(PREFIX, v), n.saturating_sub(COMPUTE_FILES))).unwrap_or_default();
+        wait_for(&mut cdp, &state_js, "the worker keeps build v1's app", |s| {
+            s["controlled"] == true && s["usable"] == json!([name.clone()]) && s["kept"] == json!({ name.clone(): main })
+        })?;
+        std::thread::sleep(Duration::from_millis(500));
+        let s = cdp.eval(&state_js)?;
+        let asked = server.compute.load(Ordering::SeqCst);
+        if asked != 0 || s["complete"] != json!([]) {
+            return Err(format!("the compute worker was kept before the app started ({asked} requests): {s}"));
+        }
+        cdp.eval("document.getElementById('solidcraft_loading').remove(), true")?;
+        cdp.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": held["identifier"] }))?;
+    }
     wait_for(&mut cdp, &state_js, "the worker keeps build v1", keeps(0))?;
-    step("online: build v1 starts and is kept for offline use", t);
+    // The worker kept the page's own download of the app's wasm instead of asking again.
+    if site.is_none() && server.app_wasm.load(Ordering::SeqCst) != 1 {
+        return Err(format!("app-v1.wasm was asked for {} times, not once (by the page)", server.app_wasm.load(Ordering::SeqCst)));
+    }
+    step("online: build v1 starts and is kept for offline use, the app downloaded once, the compute worker once it started", t);
 
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
@@ -999,9 +1033,34 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     step("deployed mid-download: v4's page doesn't fit v3's files, so v1 starts", t);
 
     server.set(Mode::Serve(v3.clone()));
+    let held = if site.is_none() { Some(cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HOLD_START }))?) } else { None };
     let t = launch(&mut cdp, "v3")?;
+    if let Some(held) = held {
+        // The app hasn't started, so v3's compute worker isn't kept yet. Its first use offline fails
+        // visibly (never another build's); online it is downloaded, kept, and then works offline.
+        let (name, main) = kept.get(2).map(|(v, n)| (cache_name(PREFIX, v), n.saturating_sub(COMPUTE_FILES))).unwrap_or_default();
+        wait_for(&mut cdp, &state_js, "the worker keeps build v3's app only", |s| {
+            s["usable"].as_array().is_some_and(|u| u.contains(&json!(name))) && s["kept"] == json!({ name.clone(): main })
+        })?;
+        server.set(Mode::Refuse);
+        let refused =
+            cdp.eval("fetch(document.querySelector('meta[name=solidcraft-compute-worker]').content).then(async (r) => [r.status, await r.text()])")?;
+        if refused[0] != 503 || !refused[1].as_str().is_some_and(|t| t.contains("isn't kept for offline use yet")) {
+            return Err(format!("offline, a compute worker not kept yet was answered with {refused}, not the visible failure"));
+        }
+        if check_compute_bundle(&mut cdp, "v3").is_ok() {
+            return Err("offline, a compute worker not kept yet started".into());
+        }
+        server.set(Mode::Serve(v3.clone()));
+        check_compute_bundle(&mut cdp, "v3")?;
+        wait_for(&mut cdp, &state_js, "its first use keeps v3's compute worker", keeps(2))?;
+        server.set(Mode::Refuse);
+        check_compute_bundle(&mut cdp, "v3")?;
+        server.set(Mode::Serve(v3.clone()));
+        cdp.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": held["identifier"] }))?;
+    }
     wait_for(&mut cdp, &state_js, "the worker keeps build v3 only", keeps(2))?;
-    step("update: build v3 starts on the first launch; only it stays kept", t);
+    step("update: build v3 starts on the first launch; only it stays kept; its compute worker on first use (offline: a clear failure)", t);
 
     server.set(Mode::Refuse);
     step("offline: build v3 starts from the kept copy", launch(&mut cdp, "v3")?);
@@ -1119,14 +1178,17 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "v5's worker starts downloading", |s| s["caches"].get(&name5).is_some())?;
     // Chrome sends a server at most six requests at once: a build with more files has the rest
-    // wait for the first ones. v6 is deployed once all of v5's are asked for (any asked later
-    // would get v6's file, which rightly ends v5's download, but that isn't this step).
-    server.wait_asked_slowly(asked + file_count(&v5)?)?;
+    // wait for the first ones. v6 is deployed once all of v5's files that v6 changes are asked for
+    // (any asked later would get v6's file, which rightly ends v5's download, but that isn't this
+    // step). The others may never be asked for: the worker takes a copy from the browser's HTTP
+    // cache when its SHA-256 is v5's, as a real build's copies share most files.
+    server.wait_asked_slowly(asked + changed_by(&v5, &v6)?)?;
     server.set(Mode::Serve(v6));
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
-    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
+    // Usable: no page of v5 starts its app, so a real build's compute worker isn't kept yet.
+    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["usable"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
     step("overlapping downloads: v6 starts; v5's worker still finishes its own; v6 takes over", t);
@@ -1178,7 +1240,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 const STATE_JS: &str = "(async () => {
   const scope = new URL('.', location.href).href;
   const prefix = 'solidcraft-app ' + new URL(scope).pathname + ' ';
-  const caches_ = {}, kept = {}, retired = [], complete = [];
+  const caches_ = {}, kept = {}, retired = [], complete = [], usable = [];
   // Each cache is read with `caches.match`, never opened: opening a cache that a worker has just
   // deleted makes it again (empty), and nothing would delete it after that.
   const marks = ['build-complete', 'build-retired'];
@@ -1189,6 +1251,7 @@ const STATE_JS: &str = "(async () => {
     for (const file of BUILD_FILES.concat(marks)) if (await here(file)) n += 1;
     caches_[k] = n;
     if (await here('build-complete')) complete.push(k);
+    if (await here('build-usable')) usable.push(k);
     if (await here('build-retired')) retired.push(k);
     else kept[k] = n;
   }
@@ -1196,20 +1259,25 @@ const STATE_JS: &str = "(async () => {
   return { search: location.search, ready: document.readyState, build: document.documentElement.dataset.build ?? null,
     scriptStartedBuild: document.documentElement.dataset.started ?? null,
     scriptSharedBuild: document.documentElement.dataset.shared ?? null,
-    started: STARTED, controlled: !!navigator.serviceWorker.controller, caches: caches_, kept, retired, complete, filling,
+    started: STARTED, controlled: !!navigator.serviceWorker.controller, caches: caches_, kept, retired, complete, usable, filling,
     registered: (await navigator.serviceWorker.getRegistrations()).filter((r) => r.scope === scope).length,
     // The newest worker is active and controls this page (not still taking over from an older one).
     settled: await navigator.serviceWorker.getRegistration(scope).then((r) => Boolean(r && r.active && r.active.state === 'activated'
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
 
-/// Every file this build downloads, including names shared with the next build.
-fn file_count(build: &Path) -> Result<usize, String> {
+/// How many files of `build` `next` changes: has with other bytes, or doesn't have.
+fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
     let path = build.join("build.json");
     let json: Value =
         std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| format!("{}: not readable", path.display()))?;
     let files = json["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str());
-    Ok(files.count())
+    Ok(files.filter(|f| changes(build, next, f)).count())
+}
+
+/// `next` has `file` with other bytes than `build`, or doesn't have it.
+fn changes(build: &Path, next: &Path, file: &str) -> bool {
+    std::fs::read(next.join(file)).ok() != std::fs::read(build.join(file)).ok()
 }
 
 /// The worker's cache for a build of the copy at `path` (sw.js's CACHE_PREFIX + version).
@@ -1288,11 +1356,19 @@ fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let page = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<div id=\"solidcraft_loading\">Loading</div>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n<script type=\"module\">await WebAssembly.instantiateStreaming(fetch(\"app-{build}.wasm\"));</script>\n</body>\n</html>\n"
     );
     write("index.html", mark(&page, build)?)?;
-    write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
+    // The app has started: its loading screen goes (not while the test holds it, HOLD_START).
+    write(
+        &format!("app-{build}.js"),
+        format!(
+            "document.documentElement.dataset.started = \"{build}\";\nif (!window.holdAppStart) document.getElementById(\"solidcraft_loading\").remove();\n"
+        ),
+    )?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
+    // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
+    std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
     if matches!(build, "v1" | "v3" | "v4") {
         write("solidcraft-compute-worker_loader.js", "import { build } from './solidcraft-compute-worker.js';\nself.postMessage(build);\n".into())?;
         write(
@@ -1378,10 +1454,14 @@ enum Mode {
 struct Server {
     port: u16,
     mode: Arc<Mutex<Mode>>,
-    /// How many files were asked for in Mode::SlowFiles.
+    /// How many files that the next build changes were asked for in Mode::SlowFiles (and files in Mode::FailFast).
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
+    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for at PREFIX.
+    app_wasm: Arc<AtomicUsize>,
+    /// How many times a compute worker file (under `workers/`) was asked for at PREFIX.
+    compute: Arc<AtomicUsize>,
     /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
     gate: Arc<Gate>,
@@ -1421,15 +1501,22 @@ impl Server {
         let mode = Arc::new(Mutex::new(Mode::Refuse));
         let slow = Arc::new(AtomicUsize::new(0));
         let checks = Arc::new(AtomicUsize::new(0));
+        let app_wasm = Arc::new(AtomicUsize::new(0));
+        let compute = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(Gate { open: Mutex::new(true), changed: Condvar::new() });
-        let (shared, asked, held, door) = (mode.clone(), slow.clone(), checks.clone(), gate.clone());
+        let (shared, asked, held, wasm, workers, door) =
+            (mode.clone(), slow.clone(), checks.clone(), app_wasm.clone(), compute.clone(), gate.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (shared, asked, held, door, elsewhere) = (shared.clone(), asked.clone(), held.clone(), door.clone(), elsewhere.clone());
-                std::thread::spawn(move || answer(stream, &shared, &Counters { slow: &asked, checks: &held, gate: &door }, &elsewhere));
+                let (shared, asked, held, wasm, workers, door, elsewhere) =
+                    (shared.clone(), asked.clone(), held.clone(), wasm.clone(), workers.clone(), door.clone(), elsewhere.clone());
+                std::thread::spawn(move || {
+                    let seen = Counters { slow: &asked, checks: &held, app_wasm: &wasm, compute: &workers, gate: &door };
+                    answer(stream, &shared, &seen, &elsewhere)
+                });
             }
         });
-        Ok(Server { port, mode, slow, checks, gate })
+        Ok(Server { port, mode, slow, checks, app_wasm, compute, gate })
     }
 
     /// Wait until `n` files in all were asked for in Mode::SlowFiles.
@@ -1472,6 +1559,8 @@ fn hold(shared: &Mutex<Mode>, still: impl Fn(&Mode) -> bool) {
 struct Counters<'a> {
     slow: &'a AtomicUsize,
     checks: &'a AtomicUsize,
+    app_wasm: &'a AtomicUsize,
+    compute: &'a AtomicUsize,
     gate: &'a Gate,
 }
 
@@ -1512,6 +1601,13 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         None => (path.strip_prefix(PREFIX), false),
     };
     let file = file.map(|f| if f.is_empty() { "index.html" } else { f }).filter(|f| !f.contains(".."));
+    let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
+    if app_wasm && !other {
+        seen.app_wasm.fetch_add(1, Ordering::SeqCst);
+    }
+    if file.is_some_and(|f| f.starts_with("workers/")) && !other {
+        seen.compute.fetch_add(1, Ordering::SeqCst);
+    }
     // The mode when the request comes, not when the connection was opened: Chrome opens
     // connections ahead of use.
     let mode = if other { Mode::Serve(elsewhere.to_path_buf()) } else { shared.lock().map(|m| m.clone()).unwrap_or(Mode::Refuse) };
@@ -1521,11 +1617,14 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
-            if !small && file.is_some() {
+            if let Some(f) = file.filter(|_| !small) {
                 // Count shared names too: switching builds before their requests arrive would
-                // serve the next build's bytes and correctly cancel this download's hash check.
-                seen.slow.fetch_add(1, Ordering::SeqCst);
-                if file.is_some_and(|f| !next.join(f).exists()) {
+                // serve the next build's other bytes and correctly cancel this download's hash
+                // check. A file with the same bytes in both is served the same either way.
+                if changes(&dir, &next, f) {
+                    seen.slow.fetch_add(1, Ordering::SeqCst);
+                }
+                if !next.join(f).exists() {
                     seen.gate.pass();
                 }
             }
@@ -1577,7 +1676,15 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     // GitHub Pages caches everything for ten minutes. The stand-in's shared.js is the exception:
     // with that, the browser would reuse an older build's copy without asking the worker (a real
     // build names its files after their contents), and the test checks the worker's choice.
-    let cache = if file == Some("shared.js") { "no-cache" } else { "max-age=600" };
+    // The stand-in's wasm isn't kept by the browser at all, as Firefox keeps no file over 50 MB
+    // (a real build's wasm is 80): the worker can only get it from the page or the network.
+    let cache = if file == Some("shared.js") {
+        "no-cache"
+    } else if app_wasm {
+        "no-store"
+    } else {
+        "max-age=600"
+    };
     let head =
         format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));

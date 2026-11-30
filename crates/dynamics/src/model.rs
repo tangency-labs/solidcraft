@@ -60,6 +60,12 @@ impl Body {
             angular_velocity: Vec3::ZERO,
         }
     }
+
+    /// A world point in the body's own coordinates (origin at its centre of mass, its axes), for
+    /// its starting pose: where [`Anchor::point`] and [`Marker::origin`] are given.
+    pub fn local_point(&self, world: Vec3) -> Vec3 {
+        self.orientation.to_mat3().transpose().mul_vec(world - self.position)
+    }
 }
 
 /// A frame on a body (in the body's own coordinates: origin at its centre of mass) or, with no

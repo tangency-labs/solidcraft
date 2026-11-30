@@ -1206,6 +1206,45 @@ fn an_overall_size_reads_the_width_of_a_plate_with_rounded_corners() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A 40 x 30 x 1.5 mm plate, called Box, centred on the origin and turned 45° about Y in the model,
+/// with `lobe` (when given) a disc of that radius joined to its +X end first; and a drawing of it,
+/// open, with a view along the plate's face normal at 1:1: the session and the view's id.
+fn turned_plate(lobe: Option<f64>) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 1.5, "corner": [-20, -15, -0.75], "body_name": "Box"}));
+    if let Some(radius) = lobe {
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 1.5, "base": [20, 0, -0.75], "operation": "join"}));
+    }
+    run(&mut s, "solid.move", json!({"bodies": ["Box"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 45}));
+    run(&mut s, "drawing.create", json!({}));
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": {"direction": [r, 0, r], "up": [0, 1, 0]}, "scale": "1:1"}));
+    let view = ids::decode(base["view"].as_str().unwrap()).unwrap();
+    (s, view)
+}
+
+/// An overall size reads a plate turned in the model on a view square to it: the plate turned 45°
+/// about Y, drawn along its face normal, is 40 wide and 30 high, as the dimension picked between
+/// its end faces reads. Its box in the design's frame reaches 1.5 mm farther along the view's width
+/// than its end faces, which refused the width as a rounded side would be. A disc joined to one
+/// end, which does reach 5 mm past it, is still refused, by that 5 mm.
+#[test]
+fn an_overall_size_reads_a_plate_turned_in_the_model_on_a_view_square_to_it() {
+    let (mut s, view) = turned_plate(None);
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let picked = add(&mut s, view, json!({"faces": {"a": [-20.0 * r, 0, 20.0 * r], "b": [20.0 * r, 0, -20.0 * r]}}));
+    reads(&picked, 40.0, "40.00");
+    let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 40.0, "40.00");
+    assert_eq!(width["exact"], json!(true), "{width}");
+    let height = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "vertical"}}));
+    reads(&height, 30.0, "30.00");
+
+    let (mut lobed, view) = turned_plate(Some(5.0));
+    let e = refused(&mut lobed, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Box"}}}));
+    assert!(e.contains("reaches 5.000 mm past"), "{e}");
+}
+
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
 /// overall size is (#20123): the top edge of the rounded plate reads 70 of 80. The same edge of the
 /// plain box, and an edge the body reaches no farther than, say nothing.

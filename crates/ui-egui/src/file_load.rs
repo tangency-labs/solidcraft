@@ -735,7 +735,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                     if request.note.is_none()
                         && let Some(note) = linked_signing_note(&request.path)
                     {
-                        app.set_status(note, false);
+                        app.set_localized_status(note, false);
                     }
                     if let Some(note) = &request.note {
                         app.set_status(note.clone(), false);
@@ -763,7 +763,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 if let Ok(reply) = &r
                     && !request.path.is_empty()
                 {
-                    app.set_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), reply), false);
+                    app.set_localized_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), reply), false);
                 }
                 r
             }
@@ -980,7 +980,7 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     if let Some(Ok(_)) = kept {
         let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
-    app.set_status(format!("recovered {}: save it to keep it", request.path), false);
+    app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
     app.say_plugin_data();
 }
@@ -1778,7 +1778,7 @@ fn show_provisional(app: &mut SolveApp) {
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
     }
-    app.set_status(tr!("file_load.provisional", name = &name), false);
+    app.set_localized_status(tr!("file_load.provisional", name = &name), false);
 }
 
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish.
@@ -1968,7 +1968,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 recovered_behind(app, uid, id, dir.as_deref());
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-            app.set_status(tr!("file_load.opened_behind", name = &name), false);
+            app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2025,7 +2025,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
     {
         let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
-            app.set_status(tr!("file_load.provisional_done", name = &name), false);
+            app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
             running.request.answer(Ok(made.result));
             crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         } else {
@@ -2055,7 +2055,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             }
             Ok(made) if request.kind.exports() && (!request.sheet_in_reply() || !running.cancelled()) => {
                 if !request.path.is_empty() {
-                    app.set_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), &made.result), false);
+                    app.set_localized_status(
+                        crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), &made.result),
+                        false,
+                    );
                 }
                 request.answer(Ok(made.result));
             }
@@ -2088,7 +2091,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 // A design it could not read is said as when that was all it was asked.
                 if let Some(f) = r.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
                     let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
-                    app.set_status(format!("{name}: {why}"), true);
+                    app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
                 }
                 // What the file's reading left out is said too.
                 if let Some(w) =
@@ -2161,38 +2164,35 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 if let Kind::Recover { .. } = request.kind {
                     recovered(app, request);
                 } else {
-                    app.set_status(
-                        if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
-                            tr!("document.opened_read_only").to_string()
-                        } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
-                            summary
+                    if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
+                        app.set_status(tr!("document.opened_read_only").to_string(), false);
+                    } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
+                        app.set_status(summary, false);
+                    } else {
+                        // Built here, outside the window's language scope: in the language
+                        // chosen, as the other statuses of this file are.
+                        let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                        // An opened design is named as its tab names it, an inserted one as
+                        // its component is named.
+                        let name = if request.insert() {
+                            made.result.get("component_name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+                                std::path::Path::new(&request.path)
+                                    .file_stem()
+                                    .map_or_else(|| request.path.clone(), |n| n.to_string_lossy().into_owned())
+                            })
                         } else {
-                            // Built here, outside the window's language scope: in the language
-                            // chosen, as the other statuses of this file are.
-                            let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-                            // An opened design is named as its tab names it, an inserted one as
-                            // its component is named.
-                            let name = if request.insert() {
-                                made.result.get("component_name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
-                                    std::path::Path::new(&request.path)
-                                        .file_stem()
-                                        .map_or_else(|| request.path.clone(), |n| n.to_string_lossy().into_owned())
-                                })
-                            } else {
-                                language.given_name(&app.session.doc.name)
-                            };
-                            // A blank design is replaced in place; anything else gets a tab of its own.
-                            let key = if request.insert() {
-                                "file_load.inserted"
-                            } else if app.docs.count() > tabs {
-                                "file_load.opened_in_tab"
-                            } else {
-                                "file_load.opened"
-                            };
-                            language.format(key, &[("name", &name)])
-                        },
-                        false,
-                    );
+                            language.given_name(&app.session.doc.name)
+                        };
+                        // A blank design is replaced in place; anything else gets a tab of its own.
+                        let key = if request.insert() {
+                            "file_load.inserted"
+                        } else if app.docs.count() > tabs {
+                            "file_load.opened_in_tab"
+                        } else {
+                            "file_load.opened"
+                        };
+                        app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                    }
                     if !request.insert() {
                         app.say_newer_file();
                         app.say_plugin_data();
@@ -2200,7 +2200,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else if request.note.is_none()
                         && let Some(note) = linked_signing_note(&request.path)
                     {
-                        app.set_status(note, false);
+                        app.set_localized_status(note, false);
                     }
                     if let Some(note) = &request.note {
                         app.set_status(note.clone(), false);
@@ -2243,7 +2243,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.finish_command(request.command().0, &Err(e));
                 } else if let Kind::Recover { id, dir } = &request.kind {
                     reoffer(app, id, dir.as_deref());
-                    app.set_status(format!("could not recover {}: {e}. Discard it or choose Later", request.path), true);
+                    let shown = crate::i18n::tr_diagnostic(&e);
+                    app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
                 } else {
                     app.set_status(e, true);
                 }
@@ -2636,7 +2637,7 @@ mod tests {
                 "limits":{"fuel":10_000_000,"memory_mib":2,"deadline_ms":5000}}});
         std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
         let code = "i32.const 512 i32.const 5 i32.const 2048 i32.const 2 i32.const 128 call $set";
-        let fixture = include_str!("../../craft-plugin-wasm/src/importer_storage_fixture.wat").replace("__CODE__", code);
+        let fixture = craft_plugin_wasm::IMPORTER_STORAGE_FIXTURE.replace("__CODE__", code);
         std::fs::write(folder.join("importer.wasm"), wat::parse_str(fixture).unwrap()).unwrap();
         let path = h.dir.join("part.smp");
         let doc = solidcraft_engine::doc::Document::new("Imported settings");
@@ -2818,7 +2819,7 @@ M30
     /// one Import feature, as before.
     #[test]
     fn freecad_history_preference_keeps_the_solids_only_import() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../io/src/native_cad/fixtures/bracket.FCStd");
+        let path = solidcraft_io::BRACKET_FCSTD_PATH;
         assert!(crate::prefs::Prefs::default().freecad_history, "on by default");
         for (on, types) in [(true, vec!["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]), (false, vec!["BaseFeature"])] {
             let mut app = SolveApp::new(Session::default(), Default::default());
@@ -2871,7 +2872,7 @@ M30
         let body = solidcraft_engine::kernel::ExportBody { name: "Block".into(), body: &block, color: None };
         let iges = dir.join("block.igs");
         std::fs::write(&iges, solidcraft_engine::kernel::iges_export_bodies(&[body], &Default::default()).unwrap()).unwrap();
-        let washer = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step").to_string();
+        let washer = solidcraft_kernel::STEP_WASHER_PATH.to_string();
         for (path, want) in [(washer, None), (iges.to_string_lossy().to_string(), Some(6000.0))] {
             let file = &path;
             let mut volumes = Vec::new();
@@ -3487,6 +3488,68 @@ M30
         }
     }
 
+    /// The two statuses of a rebuild that shows the saved model first name the design. A design
+    /// named like an English engine sentence keeps its name in German, in the tab shown and in
+    /// the tab behind.
+    #[cfg(unix)]
+    #[test]
+    fn german_provisional_statuses_keep_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        for behind in [false, true] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.preferences.language = "de".into();
+            app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            let part = || {
+                let mut part = Session::default();
+                part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+                part.doc_mut().name = sentence.into();
+                part.path = Some("part.sc".into());
+                part
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+            app.file_load.running = Some(Running {
+                request: Request::new("part.sc", Kind::Open),
+                base: app.session.doc.clone(),
+                base_revision: app.session.revision,
+                before: Vec::new(),
+                rx,
+                phase: Arc::new(AtomicU8::new(0)),
+                progress: Arc::new(Progress::default()),
+                preview_rx: None,
+                preview: None,
+                partial_rx: None,
+                built: None,
+                provisional: Provisional { rx: Some(stale_rx), tab: None },
+                staged: None,
+                ready: None,
+                sketch: None,
+            });
+            let mut saved = part();
+            saved.provisional = true;
+            saved.read_only = true;
+            stale_tx.send(saved).unwrap();
+            tick(&mut app, &ctx);
+            let status = status_line(&app);
+            assert_eq!(status, tr!("file_load.provisional", name = sentence), "{status}");
+            assert!(!status.contains(&stitch), "{status}");
+            if behind {
+                let first = app.docs.active.saturating_sub(1);
+                crate::documents::switch(&mut app, first);
+                tx.send(Ok(Made { session: part(), result: json!({"path": "part.sc"}), thumbnail: false })).unwrap();
+                tick(&mut app, &ctx);
+                let status = status_line(&app);
+                assert_eq!(status, tr!("file_load.provisional_done", name = sentence), "{status}");
+                assert!(!status.contains(&stitch), "{status}");
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn provisional_picture_renders_without_adopting_cached_meshes() {
@@ -3674,7 +3737,7 @@ M30
     fn a_step_file_cadmpeg_reads_is_staged_by_its_reader() {
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-cadmpeg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
+        let path = solidcraft_kernel::STEP_WASHER_PATH;
         let request = |path: &str| {
             let mut r = Request::new(path, Kind::Insert);
             r.options.insert("reader".into(), serde_json::json!("cadmpeg"));
@@ -3734,7 +3797,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
-        let step = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
         let mut part = Session::default();
         part.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
@@ -3801,7 +3864,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-work-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
-        let step = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
         let mut part = Session::default();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
@@ -3859,6 +3922,84 @@ M30
         assert_eq!(asked(&app, "a.step", Some(false)), Some(Value::Bool(false)), "the caller's choice stays");
         assert_eq!(asked(&app, "a.stl", None), None, "a mesh has no folders");
     }
+
+    /// A file whose name is the English stitch diagnostic. The colon keeps these tests on Unix.
+    #[cfg(unix)]
+    const STITCH_FILE: &str = "Stitch result `A` remains open (boundary edges: 2).sc";
+
+    #[cfg(unix)]
+    fn stitch_path(dir: &std::path::Path) -> String {
+        dir.join(STITCH_FILE).to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn status_line(app: &SolveApp) -> String {
+        app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
+    }
+
+    /// a finished native export (`land_now`, not the wasm copy) says where it saved, and a
+    /// file name that equals an English stitch diagnostic is not rewritten into German.
+    #[cfg(unix)]
+    #[test]
+    fn german_export_status_keeps_a_stitch_diagnostic_file_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let path = stitch_path(&h.dir);
+        completed_open(&mut h.app, Request::new(&path, Kind::ExportDxf), Session::default());
+        let mut running = h.app.file_load.running.take().expect("the export is running");
+        running.ready = Some(running.rx.recv().expect("the export finished"));
+        land_now(&mut h.app, running);
+        let status = status_line(&h.app);
+        assert_eq!(status, format!("Gespeichert: {path}"));
+        assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// `recovered` names the path it brought back. A blank design has nothing for
+    /// `say_newer_file` or `say_plugin_data` to say afterwards, so that line is what remains.
+    #[cfg(unix)]
+    #[test]
+    fn german_recovered_status_keeps_a_stitch_diagnostic_file_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let path = stitch_path(&h.dir);
+        let request = Request::new(&path, Kind::Recover { id: "kept".into(), dir: None });
+        recovered(&mut h.app, &request);
+        let status = status_line(&h.app);
+        assert_eq!(status, format!("recovered {path}: save it to keep it"));
+        assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// a design that lands in a tab behind names that file, not a translated diagnostic.
+    #[cfg(unix)]
+    #[test]
+    fn german_opened_behind_status_keeps_a_stitch_diagnostic_file_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let path = stitch_path(&h.dir);
+        completed_open(&mut h.app, Request::new(&path, Kind::Open), Session::default());
+        let mut running = h.app.file_load.running.take().expect("the open is running");
+        running.ready = Some(running.rx.recv().expect("the open finished"));
+        behind(&mut h.app, running);
+        let status = status_line(&h.app);
+        assert_eq!(status, format!("{STITCH_FILE} in einem neuen Tab geöffnet"));
+        assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// the same sentence, shown as an engine diagnostic and not as a file name, is still
+    /// translated.
+    #[cfg(unix)]
+    #[test]
+    fn german_status_translates_a_bare_stitch_diagnostic() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        h.app.set_status("Stitch result `A` remains open (boundary edges: 2).", true);
+        assert_eq!(status_line(&h.app), "Das Ergebnis des Vernähens `A` bleibt offen (Randkanten: 2).");
+    }
+
     #[test]
     fn interactive_import_folder_question_draws_a_dialog() {
         let mut app = SolveApp::new(Session::default(), Default::default());
