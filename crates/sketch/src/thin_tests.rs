@@ -472,6 +472,25 @@ fn walls_that_run_into_each_other_or_themselves_are_still_one_region() {
 }
 
 #[test]
+fn a_wall_that_overlaps_a_huge_ring_by_a_few_um_joins_it() {
+    // A circle of radius 10 m in two halves, with a 1 mm wall outside: its arcs' polylines may
+    // stray from them by a millionth of the radius, 10 µm. A line 2 mm long lies 3 µm inside the
+    // wall's outer edge, so its wall overlaps the ring's (CodeRabbit on #24653).
+    let r = 10_000.0;
+    let circle = [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start, sweep: PI }]);
+    let ring = PI * ((r + 1.0) * (r + 1.0) - r * r);
+    for (y, apart) in [(r + 0.997, false), (r + 1.01, true)] {
+        let curves = [circle.to_vec(), vec![line([1.0, y], [-1.0, y])]].concat();
+        let regions = thin_wall_regions(&curves, 0.0, 1.0).unwrap();
+        let total: f64 = regions.iter().map(|w| w.area()).sum();
+        // What the line's wall shares with the ring's: under the ring's outer edge, above the line.
+        let shared = if apart { 0.0 } else { 2.0 * (r + 1.0 - y) - 1.0 / (3.0 * (r + 1.0)) };
+        assert_eq!(regions.len(), if apart { 2 } else { 1 }, "line at {y}");
+        assert!((total - (ring + 2.0 - shared)).abs() < 1e-4, "line at {y}: {total} != {}", ring + 2.0 - shared);
+    }
+}
+
+#[test]
 fn a_segment_shorter_than_the_cuts_at_its_ends_is_left_out_of_the_inner_side() {
     // Two 10 mm lines with a 0.01 mm line between them, turning left by 2° at each of its
     // ends: 0.5 mm to the left, the cuts at the two corners leave nothing of the short line's

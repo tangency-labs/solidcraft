@@ -1183,11 +1183,28 @@ fn outline_is_clean(chain: &Chain, region: &Region2, sides: [(&Side, f64); 2]) -
     true
 }
 
+/// How far a region's polylines may stray from its arcs, however fine a tolerance they are asked
+/// for: an arc's polyline is never finer than its sampler allows ([`Seg2Geom::polyline`]), so a
+/// large arc's chords can lie further inside it than the tolerance asked for. Measured at each
+/// chord's middle, where a chord strays furthest from an arc, sampled as finely as the sampler goes.
+fn arc_polyline_stray(region: &Region2) -> f64 {
+    let mut most: f64 = 0.0;
+    for s in region.loops().flat_map(|l| &l.segs).filter(|s| matches!(s, Seg2::Arc { .. })) {
+        let pts = s.polyline(0.0);
+        let n = (pts.len().max(2) - 1) as f64;
+        for (i, (p, q)) in pts.iter().zip(pts.iter().skip(1)).enumerate() {
+            most = most.max(s.point_at((i as f64 + 0.5) / n).dist(p.lerp(*q, 0.5)));
+        }
+    }
+    most
+}
+
 /// Leaves only walls that stand clear of every other chain's wall built from their own sides:
 /// chains whose walls could reach each other (their boxes, grown by the furthest a mitre
 /// reaches, meet) are built that way only when all of them are and no two of their walls come
 /// within [`CLEAR_GAP`] of each other or hold one another. The rest are cleared, for the union
-/// to build together.
+/// to build together. The gap asked of two walls grows by how far their arcs' polylines may stray
+/// ([`arc_polyline_stray`]), so walls the polylines cannot hold apart go to the union.
 fn keep_walls_apart(chains: &[Chain], direct: &mut [Option<Region2>], thickness: f64) {
     let n = chains.len();
     if n < 2 {
@@ -1221,10 +1238,16 @@ fn keep_walls_apart(chains: &[Chain], direct: &mut [Option<Region2>], thickness:
             *t = true;
         }
     }
+    let mut strays: Vec<Option<f64>> = vec![None; n];
+    let mut stray = |k: usize, wall: &Region2| match strays.get_mut(k) {
+        Some(Some(s)) => *s,
+        Some(slot) => *slot.insert(arc_polyline_stray(wall)),
+        None => arc_polyline_stray(wall),
+    };
     for (i, j) in pairs {
         let Some(t) = group.get(i).and_then(|g| together.get_mut(*g)) else { continue };
         if let (false, Some(Some(a)), Some(Some(b))) = (*t, direct.get(i), direct.get(j)) {
-            *t = !regions_apart(&[a.clone(), b.clone()], CLEAR_GAP);
+            *t = !regions_apart(&[a.clone(), b.clone()], CLEAR_GAP + stray(i, a) + stray(j, b));
         }
     }
     for (wall, g) in direct.iter_mut().zip(&group) {
