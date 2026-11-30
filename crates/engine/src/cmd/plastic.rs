@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, bool_, expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
     AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions, RuleInfo,
@@ -219,7 +219,7 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
     let (position, direction) = placed(s, p, cmd)?;
     let along = match p.get("along") {
         Some(v) => Some(
-            vec3(v)
+            direction3(v)
                 .and_then(|a| a.normalized())
                 .filter(|a| a.cross(direction).len() > 1e-6)
                 .ok_or_else(|| bad(cmd, "`along` must be a direction across the face"))?,
@@ -260,7 +260,7 @@ fn required(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<so
 fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
     let at = p.get("position").and_then(vec3).ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
-        Some(v) => vec3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
+        Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
         None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
     };
     Ok((at, dir))
@@ -315,7 +315,8 @@ fn lip(s: &mut Session, p: &Value) -> Result<Value> {
 fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.snap_fit";
     let (position, direction) = placed(s, p, cmd)?;
-    let hook = p.get("hook").and_then(vec3).and_then(|h| h.normalized()).ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
+    let hook =
+        p.get("hook").and_then(direction3).and_then(|h| h.normalized()).ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
     if hook.cross(direction).len() < 1e-6 {
         return Err(bad(cmd, "`hook` must point across the arm"));
     }

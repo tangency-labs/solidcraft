@@ -2402,6 +2402,45 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
+/// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
+/// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
+/// solidcore's test `a_section_with_an_edge_on_the_axis_builds_its_coil`): here the coil also
+/// takes its names and passes the check a feature's body passes.
+#[test]
+fn a_coil_with_an_edge_on_the_axis_builds() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, -1.0), Vec2::new(4.0, -1.0), Vec2::new(4.0, 1.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
+    let coil = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+    crate::validation::check_kept(&coil).unwrap();
+    let m = measure(&coil).unwrap();
+    assert_eq!(m.shells, 1);
+    // the walls are within 8e-4 (|pitch| 1e-4) of their screw surfaces, under 600 mm^2 of them
+    // (the helicoids 2 x 3 x 2 pi x 9.9, the cylinder 3 x 2 pi x 4 x 2): within 0.48 mm^3, 1.6e-3
+    // of 96 pi
+    assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
+}
+
+/// Issue #23808: a coil whose section crosses the axis on a plane through it (a 4 x 2 rectangle
+/// centred on the axis, pitch 8, 3 turns) built a body whose volume could not be measured, and
+/// the coil feature's check refused it as folding, asking for a plane through the axis it was
+/// already on. Its two sides' coils meet along the axis alone where the sweep starts and ends,
+/// which no solid holds (solidcore's test `a_section_across_the_axis_is_refused_with_the_reason`):
+/// both refuse it, saying it crosses the axis.
+#[test]
+fn a_coil_across_the_axis_is_refused_with_the_reason() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(-2.0, -1.0), Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0), Vec2::new(-2.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    let swept = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).map(|b| measure(&b).map(|m| m.volume));
+    assert!(matches!(&swept, Err(e) if e.to_string().contains("crosses the axis")), "{swept:?}");
+    let checked = require_unfolded_screw_section(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0);
+    assert!(matches!(&checked, Err(e) if e.to_string().contains("crosses the axis")), "{checked:?}");
+}
+
 #[test]
 fn booleans_found_by_the_survey() {
     // A tool wholly inside: a void (the solid keeps an inner shell).
@@ -4192,6 +4231,112 @@ fn ray_meets_exact_bounds_culls_misses_and_keeps_hits_for_solid_and_mesh() {
     let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
     assert!(mesh.ray_meets_exact_bounds(Vec3::new(2.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
     assert!(!mesh.ray_meets_exact_bounds(Vec3::new(25.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
+}
+
+/// #24499: the box entry is the distance along the ray to the padded exact box, never beyond the
+/// ray's hit on the body, 0 from inside, and `None` exactly where the ray misses the box.
+#[test]
+fn ray_bounds_entry_is_never_beyond_the_hit() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let down = (Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -4.0));
+    let entry = solid.ray_bounds_entry(down.0, down.1).unwrap();
+    let hit = solid.fire_ray(down.0, down.1).unwrap().unwrap();
+    assert!(entry <= hit.depth && hit.depth - entry < 1e-2, "{entry} {}", hit.depth);
+    assert_eq!(solid.ray_bounds_entry(Vec3::new(5.0, 5.0, 5.0), Vec3::X), Some(0.0));
+    for (o, d) in [(Vec3::new(5.0, 5.0, 50.0), Vec3::Z), (Vec3::new(25.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)), down] {
+        assert_eq!(solid.ray_bounds_entry(o, d).is_some(), solid.ray_meets_exact_bounds(o, d), "{o} {d}");
+    }
+}
+
+/// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
+/// miss, a ray that is no ray (its own error, the others still answered), a ray from inside.
+#[test]
+fn rays_fired_together_at_a_body_answer_as_each_alone() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let rays = [
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -2.0)),
+        (Vec3::new(10.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(30.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::ZERO),
+        (Vec3::new(5.0, 5.0, 5.0), Vec3::X),
+    ];
+    let together = solid.fire_rays(&rays);
+    let alone: Vec<_> = rays.iter().map(|&(o, d)| solid.fire_ray(o, d)).collect();
+    assert_eq!(together, alone);
+    assert!(matches!(together[3], Err(KernelError::Invalid(_))), "{:?}", together[3]);
+    assert!(together[0].as_ref().is_ok_and(|h| h.is_some_and(|h| (h.depth - 10.0).abs() < 1e-9)), "{:?}", together[0]);
+    assert!(together[1].as_ref().is_ok_and(|h| h.is_some_and(|h| h.edge.is_some())), "{:?}", together[1]);
+    assert_eq!(together[2], Ok(None));
+    assert!(solid.fire_rays(&[]).is_empty());
+}
+
+/// #24499: the faces a ray's hit reads, kept with the body, share the body's record rather than
+/// copy it: the kept faces' record is the body's own, and a clone of the body (which shares the
+/// record) shares them too.
+#[test]
+fn the_faces_a_ray_reads_share_the_bodys_record() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(solid.fire_ray(Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).is_ok_and(|h| h.is_some()));
+    let kept = solid.ray_faces().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0.rec, solid.record.arc()), "the kept faces copied the record");
+    assert!(std::sync::Arc::ptr_eq(&kept, &solid.clone().ray_faces().unwrap()));
+}
+
+/// #24499: a grid of rays through boxes that overlap along the rays, two of them sharing a top
+/// face: every hit and every error of firing each ray at each body alone is what `fire_rays_at`
+/// lists without `nearest`, in the bodies' order. With `nearest`, its nearest hit (the lowest
+/// body at a tie) is the one of that whole list, and some rays are fired at fewer bodies.
+#[test]
+fn rays_at_many_bodies_give_the_brute_force_hits() {
+    let boxes = [
+        box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(5.0, 0.0, 15.0), Vec3::new(15.0, 10.0, 25.0)).unwrap(),
+        // Its top is the second box's: a ray down meets both at one depth.
+        box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap(),
+    ];
+    let bodies: Vec<&Body> = boxes.iter().collect();
+    let mut rays = Vec::new();
+    for x in [2.5, 7.5, 12.5, 45.0, 60.0] {
+        for y in [2.5, 7.5, 45.0] {
+            rays.push((Vec3::new(x, y, 100.0), Vec3::new(0.0, 0.0, -3.0)));
+            rays.push((Vec3::new(x, y, -100.0), Vec3::new(0.0, 0.0, 1.0)));
+        }
+    }
+    rays.push((Vec3::new(-50.0, 5.0, 22.0), Vec3::X));
+    let every = fire_rays_at(&bodies, &rays, false);
+    let near = fire_rays_at(&bodies, &rays, true);
+    assert_eq!(every.len(), rays.len());
+    assert_eq!(near.len(), rays.len());
+    // The nearest hit of a list in the bodies' order, the first at a tie (as view.pick takes it).
+    let first = |list: &[BodyRayHit]| -> Option<(usize, f64)> {
+        list.iter().filter_map(|h| h.hit.as_ref().ok().map(|p| (h.body, p.depth))).fold(None, |best: Option<(usize, f64)>, (b, t)| match best {
+            Some((_, bt)) if bt <= t => best,
+            _ => Some((b, t)),
+        })
+    };
+    let mut fewer = false;
+    for (i, &(o, d)) in rays.iter().enumerate() {
+        let brute: Vec<BodyRayHit> = bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(b, body)| match body.fire_ray(o, d) {
+                Ok(None) => None,
+                Ok(Some(p)) => Some(BodyRayHit { body: b, hit: Ok(p) }),
+                Err(e) => Some(BodyRayHit { body: b, hit: Err(e) }),
+            })
+            .collect();
+        assert_eq!(every[i], brute, "ray {i}");
+        assert_eq!(first(&near[i]), first(&brute), "ray {i}");
+        assert!(near[i].iter().all(|h| brute.contains(h)), "ray {i}");
+        fewer |= near[i].len() < brute.len();
+    }
+    assert!(fewer, "a nearest hit leaves out the bodies behind it");
+    // Straight down at (2.5, 2.5): the second and fourth boxes' tops at depth 70, both listed.
+    let down: Vec<usize> = near[0].iter().map(|h| h.body).collect();
+    assert_eq!(down, [1, 3], "{:?}", near[0]);
+    assert!(first(&near[0]).is_some_and(|(b, t)| (b == 1 || b == 3) && (t - 70.0).abs() < 1e-9), "{:?}", near[0]);
 }
 
 /// #21519: a panic the mesher catches is one a crash report marks recovered. Two loops with

@@ -53,6 +53,7 @@ pub use curve_display::PixelCurveView;
 pub use curve_display::SampledPath;
 pub use curve_display::SamplingBudget;
 pub use curve_display::SamplingQuality;
+pub use curve_display::dash_phase;
 pub use curve_display::sample_segment;
 pub use curve_display::sample_segment_unclipped;
 pub use gif::delays as gif_delays;

@@ -190,13 +190,15 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let row = Box::new(pattern_row_param(&params, cmd, "1", distance)?);
             let row2 = Box::new(pattern_row_param(&params, cmd, "2", distance2)?);
             let dir = match params.get("dir") {
-                Some(value) => vec2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir` must be a finite nonzero vector"))?,
+                Some(value) => {
+                    crate::params::direction2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir` must be a finite nonzero vector"))?
+                }
                 None => Vec2::X,
             };
             let dir2 = match params.get("dir2") {
-                Some(value) if !value.is_null() => {
-                    Some(vec2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir2` must be a finite nonzero vector"))?)
-                }
+                Some(value) if !value.is_null() => Some(
+                    crate::params::direction2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir2` must be a finite nonzero vector"))?,
+                ),
                 _ => None,
             };
             let direction = direction_ref(sk, &params, "direction", cmd)?;

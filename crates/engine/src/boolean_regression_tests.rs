@@ -2061,8 +2061,8 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
 
 /// #4434: a Join whose profile stands apart from the body still joins it, as a second piece of
 /// `Body1`, and says so; scripts read it from the reply as History shows it. A join that meets
-/// the body, one that closes a cavity (a void is not a piece) and a Combine of bodies chosen
-/// apart say nothing.
+/// the body or closes a cavity (a void is not a piece) says nothing. Combine of bodies
+/// chosen apart explicitly reports the disconnected result (#18974).
 #[test]
 fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     let apart = "`Body1` is now in 2 separate pieces";
@@ -2112,12 +2112,29 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     assert_eq!(s.model.state().body("Body1").map(|b| b.body.shell_count()), Some(2));
     assert!(lid["warning"].is_null(), "{lid}");
 
-    // Combine joins the bodies it is given, apart or not.
+    // Combine keeps the disconnected pieces in one body and reports them.
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "A"})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [30, 0, 5], "operation": "new", "body_name": "B"})).unwrap();
     let combine = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
-    assert!(combine["warning"].is_null(), "{combine}");
+    assert!(combine["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{combine}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "A") - 2000.0).abs() < 1e-6);
+}
+
+#[test]
+fn combine_join_reports_disconnected_pieces_but_not_a_connected_union() {
+    for keep_tools in [false, true] {
+        for (x, disconnected) in [(5.0, false), (30.0, true)] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"})).unwrap();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new","body_name":"B"})).unwrap();
+            let reply = s.execute("solid.combine", &json!({"target":"A","tools":["B"],"operation":"join","keep_tools":keep_tools})).unwrap();
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), disconnected, "{reply}");
+            assert_eq!(s.model.state().bodies.len(), if keep_tools { 2 } else { 1 });
+            assert!((volume(&s, "A") - if disconnected { 2000.0 } else { 1500.0 }).abs() < 1e-6);
+        }
+    }
 }
 
 /// #12996: a circular pattern of an untargeted cut made in a component, run with another
@@ -2903,6 +2920,57 @@ fn a_twisted_strip_joins_its_quarter_turned_copy() {
     assert!((joined + common - both).abs() < 1e-6 * both, "{joined} + {common} vs {both}");
 }
 
+/// #19957: a 2 mm thickened ruled loft between a 100 mm line along x at z = 0 and one along y at
+/// z = 100, joined with and intersected with its copy turned about the z axis by 60° and by
+/// 89.9°. Each end face of a strip is a saddle, z = -xy/100 for the strip at the bottom, and
+/// the turned copy's is that saddle turned: the two cross along two lines through the origin,
+/// where they touch with the normal z, a branch point (and so at the top). The intersector
+/// traced each line through it and split it where the normals turn parallel along that line,
+/// so the two lines' pieces ended 6e-6 to 4.5e-5 apart, more than the tolerance; the loop was
+/// left open and both operations were refused. Expected values: each strip is the offset of
+/// the saddle x = (1 - t) w, y = t w, z = 100 t by ±1 mm along its normal, 17215.0799 mm³ by
+/// numerical integration (the kernel's 17215.0775); the common part, integrated in the first
+/// strip's coordinates (adaptive Gauss-Kronrod, estimated error below 2e-7 mm³), is
+/// 461.9442 mm³ at 60° (the rhombus 2 mm by 2 mm at 60° times 100 mm, 400 / sin 60°, less
+/// the ends) and 400.0149 mm³ at 89.9°.
+#[test]
+fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
+    for (angle, common) in [("-60 deg", 461.9442), ("-89.9 deg", 400.0149)] {
+        let strips = |s: &mut Session| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Low"})),
+                ("sketch.line", json!({"points": [[50, 0], [-50, 0]]})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "High"})),
+                ("sketch.line", json!({"points": [[0, 50], [0, -50]]})),
+                ("sketch.finish", json!({})),
+                ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
+                ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "body_name": "Strip"})),
+                ("solid.move", json!({"bodies": ["Strip"], "angle": angle, "origin": [0, 0, 50], "copy": true})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{angle} {command}: {e}"));
+            }
+        };
+        let combined = |operation: &str| {
+            let mut s = Session::default();
+            strips(&mut s);
+            let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
+            assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{angle}: {a} vs {b}");
+            s.execute("solid.combine", &json!({"target": "Strip", "tools": ["Strip (2)"], "operation": operation}))
+                .unwrap_or_else(|e| panic!("{angle} {operation}: {e}"));
+            let state = s.model.state();
+            let body = state.body("Strip").unwrap();
+            assert!(body.body.validity().is_empty(), "{angle} {operation}: {:?}", body.body.validity());
+            assert!(state.body("Strip (2)").is_none(), "{angle} {operation}");
+            (a + b, volume(&s, "Strip"))
+        };
+        let (both, got) = combined("intersect");
+        assert!((got - common).abs() < 1e-5 * common, "{angle}: {got} vs {common}");
+        let (_, joined) = combined("join");
+        assert!((joined + got - both).abs() < 1e-6 * both, "{angle}: {joined} + {got} vs {both}");
+    }
+}
+
 /// A cube with a 20 mm bore through its middle, cut by a Two Sides revolve, 90° each way, of
 /// the bore's own circle about the cube's bottom edge 40 mm away. The torus meets the bore
 /// tangentially along that circle, and the boolean refuses it ("no radial sector of the edge
@@ -3166,6 +3234,107 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
     let want = cradle + 50.0 * segment;
     assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
+}
+
+/// #24090: the same two bodies as the join above, cut and intersected. Both were refused: the
+/// cradle's bottom faces inside the box lie on the box's bottom, but the edge between them, on
+/// the line where the trough touches the bottom, is a second edge beside the edge between the
+/// trough's two faces, and the box's split line was related to that one. The bottom pairs were
+/// not taken as coincident; the box's bottom was put inside the cradle from the trough's edge,
+/// and the cradle's bottom stayed unclassified, so a cut kept both bottoms and an intersection
+/// kept two copies of one.
+///
+/// Expected, from the geometry: the box is B = 178 x 50 x 25; the part of it in the trough is
+/// 50 S (S as in the join above), so the intersection is B - 50 S, the cut the cradle less that,
+/// and the join and the intersection add up to the cradle and the box. The cut leaves the cradle
+/// apart at y 20 and 70 (two pieces); the intersection fills the box's box. Volumes are SMLib's,
+/// integrated on the exact faces to within 2e-7 of a primitive's closed form
+/// (`solidcraft_smlib::MEASURE_ACCURACY`), the bound below.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    let filled = boxed - 50.0 * segment;
+    let mut results = Vec::new();
+    for operation in ["cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        let joined = volume(&s, "Body1");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}})).unwrap_or_else(|e| panic!("{operation}: {e}"));
+        // (a cut that leaves pieces apart gives each its own body)
+        let state = s.model.state();
+        let pieces: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+                solidcraft_kernel::measure(&b.body).unwrap()
+            })
+            .collect();
+        s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+        let cradle = volume(&s, "Body1");
+        results.push((joined, cradle, pieces));
+    }
+    let (joined, cradle, cut) = &results[0];
+    let want = cradle - filled;
+    let cut_volume: f64 = cut.iter().map(|m| m.volume).sum();
+    assert!(close(cut_volume, want), "cut {cut_volume} against {want} (cradle {cradle})");
+    assert_eq!(cut.len(), 2, "cut: the pieces before y = 20 and after y = 70");
+    let mut ys: Vec<(f64, f64)> = cut.iter().map(|m| (m.bbox.min.y, m.bbox.max.y)).collect();
+    ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(ys[0].0.abs() <= MEASURED * 90.0 && close(ys[0].1, 20.0) && close(ys[1].0, 70.0) && close(ys[1].1, 90.0), "cut pieces in y {ys:?}");
+    assert!(cut.iter().all(|m| m.shells == 1), "cut: one shell each");
+    let common = &results[1].2;
+    assert_eq!(common.len(), 1, "intersect: the two halves touch along the trough's lowest line, as in the cradle");
+    let common = &common[0];
+    assert!(close(common.volume, filled), "intersect {} against {filled}", common.volume);
+    assert!(close(joined + common.volume, cradle + boxed), "join {joined} + intersect {} against cradle {cradle} + box {boxed}", common.volume);
+    let (lo, hi) = (common.bbox.min, common.bbox.max);
+    assert!(
+        close(lo.x, 20.0) && close(hi.x, 198.0) && close(lo.y, 20.0) && close(hi.y, 70.0) && lo.z.abs() <= MEASURED * 25.0 && close(hi.z, 25.0),
+        "intersect box {lo:?} {hi:?}"
+    );
+}
+
+/// #24090 the other way round: the box is the target and the cradle the tool, so the cradle's two
+/// edges on the touching line are in the tool. The join was refused ("the union deleted face 5
+/// and the solid it bounded merged into the outside"): the box's split edge was related to the
+/// trough's edge, not to the edge the cradle's bottom faces share. Expected as above: the join
+/// is the cradle and the trough's 50 mm, 50 S; the cut leaves the box's part in the trough, 50 S;
+/// the intersection is B - 50 S. Bound as above.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_tool() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    for operation in ["join", "cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
+        let cradle = volume(&s, "Body1");
+        assert!(close(volume(&s, "Body2"), boxed), "the box alone: {}", volume(&s, "Body2"));
+        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut total = 0.0;
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+            total += solidcraft_kernel::measure(&b.body).unwrap().volume;
+        }
+        let want = match operation {
+            "join" => cradle + 50.0 * segment,
+            "cut" => 50.0 * segment,
+            _ => boxed - 50.0 * segment,
+        };
+        assert!(close(total, want), "{operation}: {total} against {want} (cradle {cradle})");
+    }
 }
 
 /// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
