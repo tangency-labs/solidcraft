@@ -28,7 +28,8 @@ source, built into every native and browser build. Around it we have about 19,00
   `solidcraft-kernel` builds cadmpeg.
 - **io.** `crates/io` depends on `cadmpeg-core`, `-ir` and `-registry` (which brings every codec) and calls them in
   12 files: import (`native_cad.rs`), export (`cadir_out.rs`, `cadir_physics.rs`, `cadir_textures.rs`,
-  `export.rs`, `usd.rs`) and the STEP validation properties (`validation.rs`).
+  `export.rs`, `usd.rs`) and the check of a file's validation properties against the bodies (`validation.rs`),
+  which runs only on cadmpeg's records route; a STEP file read by our own reader is not checked.
 - **STEP, twice.**
   - FreeCAD and Rhino import by default goes file → CADIR → cadmpeg's STEP writer → STEP text → our STEP reader
     (`native_cad_to_step`); the direct route, CADIR → records through `solidcore-cadir`, is behind
@@ -62,8 +63,9 @@ Saved designs are not affected: an import keeps STEP text or our own records, ne
   MCP export `writer: cadmpeg` and the STEP half of "Export STEP and IGES with cadmpeg". IGES export keeps cadmpeg
   (we have no IGES writer), with no switch.
 - Turn off `cadmpeg-registry`'s `step` feature; `cadmpeg-codec-step` (about 86,000 lines) leaves the build.
-- Before that, `solidcore-step` reads the STEP geometric validation properties (stated volume, area and centre)
-  that `validation.rs` gets from cadmpeg today, and anything the Y-up offer for STEP files reads through cadmpeg.
+- The STEP validation properties (stated volume, area and centre) are checked today only when cadmpeg reads the
+  STEP file. Reading them in `solidcore-step` would give every STEP import that check; it is a follow-up, not a
+  condition of this RFC. The Y-up offer for STEP files already reads the header our reader keeps.
 - Review the cadmpeg cases in `solidcore-step` and `solidcore-record`: keep a case that is a legal STEP form
   another producer writes, documented as that form; remove the rest.
 - A design saved with `reader: "cadmpeg"` on a STEP import or component reads with our reader (one file in
@@ -132,16 +134,21 @@ Each step is one pull request and lands on its own:
 2. `crates/cadmpeg` with the API in our types; the CADIR mapping moves in from `crates/io`.
 3. `crates/io` calls it; `kernel-api` and `kernel` drop `read_cadir`, `write_cadir` and `cadmpeg-ir`.
 4. The corpus comparison, then every non-STEP import on the direct route; the STEP-text route removed.
-5. STEP out of cadmpeg: validation properties and the Y-up offer in `solidcore-step`, the options, settings and
-   MCP writer removed, the registry's `step` feature off, the legacy format file, the review of the STEP cases.
+5. STEP out of cadmpeg: the options, settings and MCP writer removed, the registry's `step` feature off, the
+   legacy format file, the review of the STEP cases.
 6. The `cadmpeg` feature, opt-in, and the CI build without it; the allowlist emptied.
 
 ## 5. Costs and risks
 
 - **Step 4 can change imports.** The direct route is newer than the STEP-text route; some FreeCAD or Rhino files
   may import differently until `solidcore-cadir` matches. The corpus comparison before the switch is the guard.
-- **Validation properties need our reader first.** If step 5 lands before `solidcore-step` reads them, STEP
-  imports lose that check.
+- **Face names of linked parts.** A design keeps the STEP text a FreeCAD or Rhino file was restated as, so it
+  opens as before; but a linked part read again from its file (an update or relink) comes through the direct
+  route, and its faces may be named differently, which breaks features that pick them. The comparison in step 4
+  covers names as well as geometry (the naming corpus, `apps/solidcraft-cli/tests/naming_corpus.rs`), and a part
+  whose names change is fixed before the switch.
+- **The validation-property check** leaves with cadmpeg's STEP route until `solidcore-step` reads those
+  properties; only imports that chose "Import with cadmpeg" have it today.
 - **IGES and USD stay cadmpeg's.** A defect in those codecs waits for an upstream release or a `[patch]`;
   we do not vendor cadmpeg.
 - **USD still carries cadmpeg's second mesh** of curved faces. Writing our mesh in its place needs the USD writer
