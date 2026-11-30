@@ -824,6 +824,17 @@ fn voronoi_cells_take_their_three_parameters() {
 }
 
 #[test]
+fn a_snap_inset_is_refused_with_voronoi_cells() {
+    // A voronoi grid has no lattice lines to move an edge in along: an inset would be ignored.
+    let mut s = plate(62.0, 3.0);
+    let e = cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", "clip": "snap", "snap_inset": 1})).unwrap_err().to_string();
+    assert!(e.contains("`snap_inset` is not for `shape: voronoi`"), "{e}");
+    assert!((volume(&s) - 62.0 * 62.0 * 3.0).abs() < 1e-6, "a refused grid cuts nothing");
+    // An inset of 0 is no inset.
+    cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", "clip": "snap", "snap_inset": 0})).unwrap();
+}
+
+#[test]
 fn the_help_says_the_voronoi_parameters_are_refused_with_other_shapes() {
     let help = crate::cmd::find_command("solid.cell_grid").map(|c| c.params).unwrap_or_default();
     assert!(help.contains("seed, irregularity and corner_radius are refused with any other shape"), "{help}");

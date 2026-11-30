@@ -3065,6 +3065,15 @@ fn voronoi_cells_with_rounded_corners_are_smaller_and_as_many() {
         let area = r.loops[0].signed_area().unwrap().value;
         assert!((area - r.area).abs() < 1e-6, "{area} {}", r.area);
     }
+    // Every join closes: `signed_area` bridges a gap with a chord, so it would not show one.
+    let closed = |plan: &CellGridPlan| {
+        for cell in &plan.cells {
+            for lp in &cell.loops {
+                assert!(lp.is_closed(OPEN_TOL), "cell ({}, {})", cell.i, cell.j);
+            }
+        }
+    };
+    closed(&round);
     // Trimmed rounded cells chain into closed loops too.
     let free = run(
         &field,
@@ -3075,6 +3084,7 @@ fn voronoi_cells_with_rounded_corners_are_smaller_and_as_many() {
     );
     assert!(free.warnings.is_empty(), "{:?}", free.warnings);
     assert!(free.partial > 0);
+    closed(&free);
 }
 
 #[test]
@@ -3460,12 +3470,7 @@ fn a_snapped_voronoi_grid_fills_the_field_up_to_a_rim_of_one_web() {
         // The cells away from the outline are the ones `Whole` keeps.
         for cell in snap.cells.iter().filter(|c| c.kind == CellKind::Whole) {
             let same = whole.cells.iter().find(|c| (c.i, c.j) == (cell.i, cell.j));
-            assert!(
-                same.is_none_or(|c| c == cell),
-                "cell ({}, {})",
-                cell.i,
-                cell.j
-            );
+            assert!(same == Some(cell), "cell ({}, {})", cell.i, cell.j);
         }
     }
 }
@@ -4622,4 +4627,20 @@ fn a_voronoi_keep_out_too_near_the_outline_keeps_its_cells_whole_and_the_rest_fi
         // Far from the keep-out the field is filled up to a rim of one web.
         assert!(right && top && bottom, "{seed} {irregularity}");
     }
+}
+
+#[test]
+fn a_snap_inset_is_refused_with_voronoi_cells() {
+    // A voronoi grid has no lattice lines to move an edge in along: an inset would be ignored.
+    let field = [rect(0.0, 0.0, 40.0, 30.0)];
+    let inset = CellGridSpec {
+        snap_inset: 1,
+        ..voronoi(5, 0.6, Clip::Snap)
+    };
+    let Err(CellGridError::Parameter(e)) = plan(&field, &inset) else {
+        panic!("a snap inset with voronoi cells is refused");
+    };
+    assert!(e.contains("snap inset"), "{e}");
+    // An inset of 0 is no inset.
+    assert!(plan(&field, &voronoi(5, 0.6, Clip::Snap)).is_ok());
 }

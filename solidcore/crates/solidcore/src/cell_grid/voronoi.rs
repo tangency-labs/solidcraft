@@ -507,6 +507,15 @@ fn keeps_rim(
 /// The cells of a voronoi grid over a field given as closed loops (see the module docs).
 pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     let lat = spec.lattice()?;
+    // A voronoi grid has no lattice lines for a field edge to move in along: its snapped rim is
+    // one web wide.
+    if spec.snap_inset > 0 {
+        return Err(CellGridError::Parameter(
+            "a snap inset is not for voronoi cells: they have no lattice lines to move the \
+             field's edges in along"
+                .into(),
+        ));
+    }
     let mut warnings = Vec::new();
     let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
     let mut field_clip = spec.clip;
