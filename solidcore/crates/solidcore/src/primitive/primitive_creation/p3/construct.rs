@@ -1322,7 +1322,10 @@ fn legs_along_line(start: Point3, end: Point3, legs: &[(Point3, Point3)], tol: f
 /// queries and the line construction.
 pub fn join_collinear_path_lines(pieces: &[BSplineCurve], tol: f64) -> Result<Vec<BSplineCurve>> {
     if !tol.is_finite() {
-        return Err(SolidError::invalid_input(OP, "path join tolerance not finite"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "path join tolerance not finite",
+        ));
     }
     let mut straight = Vec::new();
     for b in pieces {
@@ -2251,7 +2254,8 @@ mod tests {
     /// Lines that do not make one line stay apart: a path doubling back along its line, a joint
     /// 2e-5 off the line through the run's ends (over the tolerance 1e-5), a next line starting
     /// 9e-6 from the joint but 1.5e-5 off that line, and a rational degree-1 line (no straight
-    /// piece by its form). A joint 5e-6 off the line joins.
+    /// piece by its form). A joint 2e-6 off the line joins: its lines' directions, carried the
+    /// run's 3 mm, stay 6e-6 and 3e-6 off the line's.
     #[test]
     fn a_path_s_lines_that_are_not_one_line_stay_apart() {
         let tol = 1e-5;
@@ -2287,8 +2291,8 @@ mod tests {
         assert_eq!(out.len(), 2);
         let joined = join_collinear_path_lines(
             &[
-                path_line([0.0; 3], [1.0, 5e-6, 0.0]),
-                path_line([1.0, 5e-6, 0.0], [3.0, 0.0, 0.0]),
+                path_line([0.0; 3], [1.0, 2e-6, 0.0]),
+                path_line([1.0, 2e-6, 0.0], [3.0, 0.0, 0.0]),
             ],
             tol,
         )
