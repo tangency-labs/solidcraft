@@ -857,12 +857,19 @@ impl System {
         Ok(pushes)
     }
 
-    /// The bodies' states.
-    pub(crate) fn body_states(&self, y: &[f64]) -> Vec<BodyState> {
+    /// The bodies' states, with the accelerations `acc` found at `y`.
+    pub(crate) fn body_states(&self, y: &[f64], acc: &Accel) -> Vec<BodyState> {
         (0..self.bodies.len())
             .map(|i| {
                 let at = i * STRIDE;
-                BodyState { position: v3(y, at), orientation: quat(y, at + 3), velocity: v3(y, at + 7), angular_velocity: v3(y, at + 10) }
+                BodyState {
+                    position: v3(y, at),
+                    orientation: quat(y, at + 3),
+                    velocity: v3(y, at + 7),
+                    angular_velocity: v3(y, at + 10),
+                    acceleration: v3(&acc.ydot, at + 7),
+                    angular_acceleration: v3(&acc.ydot, at + 10),
+                }
             })
             .collect()
     }

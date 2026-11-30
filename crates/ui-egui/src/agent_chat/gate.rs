@@ -904,6 +904,27 @@ mod tests {
         assert_eq!(exec("solid.sweep", json!({"path": ["sc", "c.1"], "path_sketch": "S"})), Verdict::Run { change: true });
     }
 
+    /// A part load case that writes its result to a file asks like any other file writer; one that
+    /// writes nothing runs without a question (#24244).
+    #[test]
+    fn a_load_case_with_an_output_path_asks() {
+        let case = |extra: serde_json::Value| {
+            let mut p = json!({"occurrence": "Arm", "simulation": {"duration": 1}});
+            if let (Some(map), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            p
+        };
+        for path in ["case.json", "out/case.csv", "/tmp/case.csv"] {
+            let p = case(json!({"output_path": path}));
+            assert!(matches!(exec("motion.load_case", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+        for extra in [json!({}), json!({"output_path": null})] {
+            let p = case(extra);
+            assert!(!matches!(exec("motion.load_case", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+    }
+
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
     /// name (the read-only ones, `reads_only`, are the listed exceptions).
     #[test]

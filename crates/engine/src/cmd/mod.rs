@@ -735,6 +735,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
+    v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());

@@ -322,7 +322,7 @@ impl Run<'_> {
         self.stats.redundant_equations = self.stats.redundant_equations.max(acc.row_count().saturating_sub(acc.rank));
         Ok(Sample {
             time: t,
-            bodies: self.sys.body_states(y),
+            bodies: self.sys.body_states(y, &acc),
             joints: self.sys.joint_results(y, &acc),
             drives: self.sys.drive_efforts(&acc),
             energy: self.sys.energy(y),

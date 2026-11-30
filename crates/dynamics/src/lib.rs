@@ -10,7 +10,9 @@
 //! end-stops and end-of-stroke dampers on joint values ([`StopLaw`], see `endstop.rs`);
 //! [`simulate`] returns a [`Trajectory`] of poses, joint values and rates, joint reactions and
 //! energies at a fixed output interval, with every impact on a stop ([`Impact`]). The assembly
-//! layer maps occurrences and joints to it.
+//! layer maps occurrences and joints to it. [`loads`] has the mechanics of the loads on a body at
+//! one instant (wrenches, cuts by Newton–Euler, bolt groups) that a part's load case reads a run
+//! with.
 //!
 //! The formulation is the textbook one for constrained rigid bodies in maximal coordinates
 //! (Lagrange multipliers, index-1 form, see `system.rs`), stepped by Runge–Kutta 4 or
@@ -27,6 +29,7 @@
 mod endstop;
 mod integrate;
 mod linalg;
+pub mod loads;
 pub mod math;
 mod model;
 mod system;
@@ -101,6 +104,13 @@ pub struct BodyState {
     pub velocity: Vec3,
     /// Angular velocity (rad/s).
     pub angular_velocity: Vec3,
+    /// Acceleration of the centre of mass (mm/s²), as the equations of motion give it at this
+    /// state (joint reactions, gravity, springs and loads included).
+    #[serde(default)]
+    pub acceleration: Vec3,
+    /// Angular acceleration (rad/s²), world axes.
+    #[serde(default)]
+    pub angular_acceleration: Vec3,
 }
 
 /// A joint's state at one time.
@@ -206,5 +216,7 @@ pub struct Trajectory {
 
 #[cfg(test)]
 mod endstop_tests;
+#[cfg(test)]
+mod loads_tests;
 #[cfg(test)]
 mod tests;
