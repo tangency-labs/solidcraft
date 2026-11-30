@@ -57,6 +57,13 @@ impl HeldCell {
             .map(|(t, _)| t)
     }
 
+    /// The canonical index of each of the kernel's ids, from the same walk as
+    /// [`HeldCell::topology`]; `None` when that gives none.
+    pub(crate) fn numbering(&self) -> Option<&crate::topology::Numbering> {
+        self.topology()?;
+        self.topology.get().and_then(Option::as_ref).map(|(_, n)| n)
+    }
+
     /// The record, exported the first time it is read; every read counted at `at`. A body that
     /// does not export (or panics exporting), or exports a record that fails the record check,
     /// reads as an empty record, and every operation on it is refused with why

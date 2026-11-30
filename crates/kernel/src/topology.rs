@@ -10,8 +10,9 @@
 
 use std::collections::HashMap;
 
+use solidcore_record::brep::history::{EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use solidcore_record::brep::{self, Brep};
-use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
+use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
 use crate::{KernelError, Result};
 
@@ -319,6 +320,78 @@ impl<'a> BodyTopology<'a> {
     }
 }
 
+/// A held body's history ([`HeldHistory`]) in canonical indices: each face and edge of the body
+/// put at its index in `result` (the walk of the body's topology, [`canonical`]), each origin
+/// renumbered through its operand's walk (`None`: a solidcore operand, whose ids are its record
+/// indices already), and each edge's faces read from the body's topology. An error names what
+/// does not hold: an operand count that is not the history's, a face or edge listed twice, one
+/// the topology does not have or one it has that the history leaves out, an origin on an
+/// operand past the operands or on an id its operand does not have. What it gives is checked as
+/// every history is ([`crate::history::BodyHistory::check`]) by whoever keeps it.
+pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopology<'_>, operands: &[Option<&Numbering>]) -> Result<History> {
+    if operands.len() != h.operands {
+        return Err(bad(&format!("a history over {} operands, given {}", h.operands, operands.len())));
+    }
+    let numbering = |operand: usize| operands.get(operand).copied().ok_or_else(|| bad(&format!("an origin on operand {operand}, past the operands")));
+    let index = |map: Option<&HashMap<u64, u32>>, id: usize, what: &str| -> Result<usize> {
+        match map {
+            None => Ok(id),
+            Some(map) => {
+                let id = u64::try_from(id).map_err(|_| bad("an id past 64 bits"))?;
+                map.get(&id).map(|&i| i as usize).ok_or_else(|| bad(&format!("an origin on {what} {id}, which its operand does not have")))
+            }
+        }
+    };
+    let face_origin = |o: FaceOrigin| -> Result<FaceOrigin> {
+        Ok(match o {
+            FaceOrigin::Face { operand, face } => FaceOrigin::Face { operand, face: index(numbering(operand)?.map(|n| &n.faces), face, "face")? },
+            FaceOrigin::Offset { operand, face } => {
+                FaceOrigin::Offset { operand, face: index(numbering(operand)?.map(|n| &n.faces), face, "face")? }
+            }
+            FaceOrigin::Edge { operand, edge } => FaceOrigin::Edge { operand, edge: index(numbering(operand)?.map(|n| &n.edges), edge, "edge")? },
+            other @ (FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. }) => other,
+        })
+    };
+
+    let mut faces: Vec<Option<FaceProv>> = vec![None; topology.face_count()];
+    for (id, prov) in &h.faces {
+        let at = result.faces.get(id).ok_or_else(|| bad(&format!("the history names face {id}, which the topology does not have")))?;
+        let slot = faces.get_mut(*at as usize).ok_or_else(|| bad("a face past the topology's"))?;
+        if slot.is_some() {
+            return Err(bad(&format!("the history lists face {id} twice")));
+        }
+        let origins = prov.origins.iter().map(|&o| face_origin(o)).collect::<Result<Vec<_>>>()?;
+        *slot = Some(FaceProv { origins, change: prov.change });
+    }
+    let faces = faces.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| bad("the history leaves a face out"))?;
+
+    let mut edges: Vec<Option<Vec<EdgeOrigin>>> = vec![None; topology.edge_count()];
+    for (id, origins) in &h.edges {
+        let at = result.edges.get(id).ok_or_else(|| bad(&format!("the history names edge {id}, which the topology does not have")))?;
+        let slot = edges.get_mut(*at as usize).ok_or_else(|| bad("an edge past the topology's"))?;
+        if slot.is_some() {
+            return Err(bad(&format!("the history lists edge {id} twice")));
+        }
+        let origins = origins
+            .iter()
+            .map(|o| match o {
+                EdgeOrigin::Edge { operand, edge } => {
+                    Ok(EdgeOrigin::Edge { operand: *operand, edge: index(numbering(*operand)?.map(|n| &n.edges), *edge, "edge")? })
+                }
+                EdgeOrigin::Meet { a, b } => Ok(EdgeOrigin::meet(a.try_map(&face_origin)?, b.try_map(&face_origin)?)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        *slot = Some(origins);
+    }
+    let edges = edges
+        .into_iter()
+        .enumerate()
+        .map(|(e, origins)| origins.map(|origins| EdgeProv { faces: topology.edge_faces(e), origins }))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| bad("the history leaves an edge out"))?;
+    Ok(History { operands: h.operands, faces, edges })
+}
+
 /// `items` by id, an error when an id is listed twice.
 fn unique<'a, T>(items: impl Iterator<Item = (u64, &'a T)>, what: &str) -> Result<HashMap<u64, &'a T>> {
     let mut out = HashMap::new();
@@ -497,6 +570,109 @@ mod tests {
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(&self.0))))
         }
+    }
+
+    /// A kernel that gives a record's topology and the history that made it in its own ids and
+    /// order, and the record only when it is read.
+    #[derive(Debug)]
+    struct Historied {
+        record: Brep,
+        history: Option<HeldHistory>,
+    }
+
+    impl solidcraft_kernel_api::HeldBody for Historied {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("historied")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Ok(solidcraft_kernel_api::Exported { record: self.record.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(&self.record))))
+        }
+        fn history(&self) -> Option<std::result::Result<HeldHistory, solidcraft_kernel_api::BackendError>> {
+            self.history.clone().map(Ok)
+        }
+    }
+
+    /// `h` as a kernel holding its result in the ids [`scrambled`] gives would report it: the
+    /// result's faces and edges by those ids, in reverse order, and the origins on each operand
+    /// whose ids are scrambled too (`scrambled_operands`) by its ids.
+    fn held_history(h: &History, scrambled_operands: &[bool]) -> HeldHistory {
+        let id = |i: usize| 1_000_003 * i + 17;
+        let on = |operand: usize, i: usize| if scrambled_operands.get(operand).copied().unwrap_or(false) { id(i) } else { i };
+        let face = |o: FaceOrigin| match o {
+            FaceOrigin::Face { operand, face } => FaceOrigin::Face { operand, face: on(operand, face) },
+            FaceOrigin::Offset { operand, face } => FaceOrigin::Offset { operand, face: on(operand, face) },
+            FaceOrigin::Edge { operand, edge } => FaceOrigin::Edge { operand, edge: on(operand, edge) },
+            other => other,
+        };
+        let faces = h
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (id(i) as u64, FaceProv { origins: f.origins.iter().map(|&o| face(o)).collect(), change: f.change }))
+            .rev()
+            .collect();
+        let edges = h
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let origins = e
+                    .origins
+                    .iter()
+                    .map(|o| match o {
+                        EdgeOrigin::Edge { operand, edge } => EdgeOrigin::Edge { operand: *operand, edge: on(*operand, *edge) },
+                        EdgeOrigin::Meet { a, b } => EdgeOrigin::meet(
+                            a.try_map(|o| Ok::<_, ()>(face(o))).unwrap(),
+                            b.try_map(|o| Ok::<_, ()>(face(o))).unwrap(),
+                        ),
+                    })
+                    .collect();
+                (id(i) as u64, origins)
+            })
+            .rev()
+            .collect();
+        HeldHistory { operands: h.operands, faces, edges }
+    }
+
+    /// A held body's history, given in its kernel's ids over operands in theirs, is renumbered
+    /// into exactly the history the record has, with no record read; a history over the wrong
+    /// operands, or one leaving a face out, is refused.
+    #[test]
+    fn a_held_history_in_kernel_ids_is_renumbered_into_the_records() {
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tool = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = drilled.history().expect("a cut reports its history").clone();
+        let hold = |record: &Brep, history: Option<HeldHistory>| {
+            crate::Body::held(std::sync::Arc::new(Historied { record: record.clone(), history }))
+        };
+
+        let over_solidcore = hold(drilled.record(), Some(held_history(&want, &[false, false])));
+        assert_eq!(over_solidcore.kernel_history(Some(&[&boxed, &tool])).unwrap().unwrap(), want);
+        assert_eq!(over_solidcore.held_record_reads(), Some((false, 0)));
+
+        let (held_box, held_tool) = (hold(boxed.record(), None), hold(tool.record(), None));
+        let over_held = hold(drilled.record(), Some(held_history(&want, &[true, true])));
+        assert_eq!(over_held.kernel_history(Some(&[&held_box, &held_tool])).unwrap().unwrap(), want);
+        assert_eq!(over_held.held_record_reads(), Some((false, 0)));
+        assert_eq!(held_box.held_record_reads(), Some((false, 0)));
+        let tool_in_record_ids = hold(drilled.record(), Some(held_history(&want, &[true, false])));
+        assert!(
+            tool_in_record_ids.kernel_history(Some(&[&held_box, &held_tool])).unwrap().is_err(),
+            "the held tool's kernel has no such ids"
+        );
+
+        assert!(over_solidcore.kernel_history(Some(&[&boxed])).unwrap().is_err(), "one operand short");
+        let mut short = held_history(&want, &[false, false]);
+        short.faces.pop();
+        assert!(hold(drilled.record(), Some(short)).kernel_history(Some(&[&boxed, &tool])).unwrap().is_err_and(|e| e.to_string().contains("leaves a face out")));
+        assert!(boxed.kernel_history(None).is_none(), "a solidcore body's history is its own");
     }
 
     /// A held body's topology view answers as its record's does, edge by edge, and reads no
