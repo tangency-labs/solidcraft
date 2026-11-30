@@ -485,6 +485,28 @@ fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
 }
 
+/// Text that reads as a path under a key that is not about files asks an endpoint's model (its
+/// only way to files is the app) but not an agent program, which reads files itself; a file
+/// parameter asks both.
+#[test]
+fn path_text_asks_an_endpoint_but_not_an_agent_program() {
+    let cases = [
+        (None, json!({"name": "/home/u/Documents/secret.png"}), true),
+        (Some(agents::Kind::Api), json!({"name": "/home/u/Documents/secret.png"}), true),
+        (Some(agents::Kind::Anthropic), json!({"name": "/home/u/Documents/secret.png"}), true),
+        (Some(agents::Kind::Acp), json!({"name": "/home/u/Documents/secret.png"}), false),
+        (Some(agents::Kind::Acp), json!({"file": "/home/u/Documents/secret.png"}), true),
+    ];
+    for (kind, params, asks) in cases {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = kind;
+        let _reply = ask(&tx, "engine.execute", json!({"command": "solid.box", "params": params}));
+        pump_tools(&mut app);
+        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{kind:?} {params}");
+        assert_eq!(app.chat_jobs.held.is_empty(), asks, "{kind:?} {params}");
+    }
+}
+
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
 /// that undo while nothing else has happened since.
 #[test]

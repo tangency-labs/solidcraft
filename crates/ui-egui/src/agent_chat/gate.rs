@@ -28,6 +28,21 @@ pub enum Verdict {
     Unknown(String),
 }
 
+/// What the agent can reach without the app. An agent program on this computer (ACP: Claude
+/// Code, Codex and the like) reads and writes the user's files itself, so the gate asks it only
+/// about the files the app's own file commands and file parameters name. A model behind an
+/// endpoint has no tools but the app's: for it, any text that reads as a path asks as well, so a
+/// prompt in a design or a page can't reach the user's files through the app. Unknown agents are
+/// taken to be endpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// The app's tools are its only way to files.
+    #[default]
+    AppOnly,
+    /// It reads and writes files on this computer itself.
+    OwnFiles,
+}
+
 /// Methods the bridged MCP server uses; nothing else (clicks, preferences, quitting, the chat
 /// itself) is the agent's.
 const METHODS: &[&str] = &[
@@ -204,7 +219,7 @@ fn looks_like_file(s: &str) -> bool {
 }
 
 /// Whether `s`, under a key that is not about files or inside a list, still reads as a file or
-/// folder: absolute (`/`, `\\`, `C:\\`), in the home folder (`~/`), relative from here (`./`,
+/// folder (asked for an agent whose only way to files is the app, [`Reach::AppOnly`]): absolute (`/`, `\\`, `C:\\`), in the home folder (`~/`), relative from here (`./`,
 /// `../`), or a name with a file extension. A `/` inside is not enough there (`w/2` is an
 /// expression), nor a leading `~` (`~ 10 mm` is a note).
 fn reads_as_path(s: &str) -> bool {
@@ -229,9 +244,11 @@ const MAX_PARAM_VALUES: usize = 100_000;
 /// (any value, for a command that is about files by its nature), in nested objects and arrays as
 /// well. Parameters too deep or too large to read through count as naming a file. `id`: the
 /// command (empty for methods that are not commands).
-fn names_a_file(id: &str, params: &Value) -> Option<String> {
+fn names_a_file(id: &str, params: &Value, reach: Reach) -> Option<String> {
     struct Walk {
         by_nature: bool,
+        /// Text under any key that reads as a path ([`reads_as_path`]) counts too.
+        any_path: bool,
         names: Vec<String>,
         seen: usize,
         too_big: bool,
@@ -273,7 +290,7 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
                 return;
             }
             match v {
-                Value::String(s) if reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
+                Value::String(s) if self.any_path && reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
                 Value::Object(o) => {
                     for k in FILE_KEYS {
                         if let Some(x) = o.get(*k) {
@@ -296,7 +313,7 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
             }
         }
     }
-    let mut walk = Walk { by_nature: is_file_verb(id), names: Vec::new(), seen: 0, too_big: false };
+    let mut walk = Walk { by_nature: is_file_verb(id), any_path: reach == Reach::AppOnly, names: Vec::new(), seen: 0, too_big: false };
     walk.any_value(params, 0);
     if walk.too_big {
         return Some("(parameters too large to check)".into());
@@ -326,6 +343,11 @@ fn refuse_shape(what: &str, kind: &str) -> Verdict {
 /// One command as the agent would run it. `undo_left`: steps this turn may still undo without
 /// reaching changes made before it.
 pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
+    command_as(id, params, undo_left, Reach::AppOnly)
+}
+
+/// [`command`] for an agent that reaches files as `reach` says.
+pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
     // Every rule below compares registered ids: decide on the command the engine will run.
     let Some(id) = resolve(id) else { return unknown(id) };
     if id.starts_with("diagnostics.") || id.contains("crash") {
@@ -360,7 +382,7 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
     }
-    if let Some(p) = names_a_file(id, params) {
+    if let Some(p) = names_a_file(id, params, reach) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
     if file_command && !reads_only(id) {
@@ -375,6 +397,11 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
 
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
 pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
+    request_as(method, params, undo_left, Reach::AppOnly)
+}
+
+/// [`request`] for an agent that reaches files as `reach` says.
+pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
     // A method's params are read as named fields too (a list fills them in order): any other
     // shape would get past every check below that reads a field by name.
     if let Some(kind) = not_named_fields(params) {
@@ -386,7 +413,7 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
     match method {
         "engine.execute" => {
             let id = command_of(params).unwrap_or("");
-            command(id, params.get("params").unwrap_or(&Value::Null), undo_left)
+            command_as(id, params.get("params").unwrap_or(&Value::Null), undo_left, reach)
         }
         "engine.batch" => {
             let Some(steps) = params.get("commands").and_then(Value::as_array) else {
@@ -398,7 +425,7 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
             let mut undo_left = undo_left;
             for s in steps.iter().take(10_000) {
                 let id = command_of(s).unwrap_or("");
-                match command(id, s.get("params").unwrap_or(&Value::Null), undo_left) {
+                match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
                     Verdict::Refuse(e) => return Verdict::Refuse(e),
                     Verdict::Unknown(e) => return Verdict::Unknown(e),
                     Verdict::Ask(a) => asks.push(a),
@@ -421,7 +448,7 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
         // A picture saved to a file names it.
         // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
         // limits, added to every request, not files the picture is written to.
-        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params)) {
+        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params), reach) {
             Some(_) if is_scratch(params) => Verdict::Run { change: false },
             Some(p) => Verdict::Ask(format!("{method}: {p}")),
             None => Verdict::Run { change: false },
@@ -460,6 +487,11 @@ pub fn tool_key(method: &str, params: &Value) -> String {
 /// asks (by its registered id), or the request's [`tool_key`]. An answer given for one batch never
 /// covers another batch's file, design, upload or slicer steps.
 pub fn asking_keys(method: &str, params: &Value, undo_left: usize) -> Vec<String> {
+    asking_keys_as(method, params, undo_left, Reach::AppOnly)
+}
+
+/// [`asking_keys`] for an agent that reaches files as `reach` says.
+pub fn asking_keys_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Vec<String> {
     if method != "engine.batch" {
         return vec![tool_key(method, params)];
     }
@@ -468,7 +500,7 @@ pub fn asking_keys(method: &str, params: &Value, undo_left: usize) -> Vec<String
     let mut undo_left = undo_left;
     for s in steps.iter().take(10_000) {
         let id = command_of(s).unwrap_or("");
-        match command(id, s.get("params").unwrap_or(&Value::Null), undo_left) {
+        match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
             Verdict::Ask(_) => {
                 let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), String::from);
                 if !keys.contains(&key) {
@@ -694,14 +726,11 @@ mod tests {
     /// reads from its fields in order), still asks.
     #[test]
     fn files_under_other_keys_and_in_lists_ask() {
+        let exec_as = |id: &str, p: &Value, reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
+        // File parameters and the commands that are about files ask whatever the agent.
         for (id, p) in [
             // Writes the overlay PNG.
-            ("inspect.compare_picture", json!({"reference": "/home/u/Documents/a.png", "overlay": "/home/u/Documents/victim.png"})),
-            // A nested struct read from a list of its fields: the engine never sees a key.
-            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png", null]}})),
-            ("solid.box", json!({"items": [["a", "C:\\Users\\u\\x"]]})),
-            // Reads a DXF profile file.
-            ("sheet.export_dxf", json!({"profile": "/home/u/Documents/profile.json"})),
+            ("inspect.compare_picture", json!({"reference": "a", "overlay": "/home/u/Documents/victim.png"})),
             // Write a file named by a plain word.
             ("assembly.bom", json!({"path": "victim", "format": "csv"})),
             ("motion.study", json!({"study": "a", "path": "victim"})),
@@ -710,22 +739,44 @@ mod tests {
             // Reads the HDR its environment names to check the render.
             ("render.preflight", json!({"environment": {"kind": "hdr", "path": "sky"}})),
         ] {
-            assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                assert!(matches!(exec_as(id, &p, reach), Verdict::Ask(_)), "{id} {p} {reach:?}");
+            }
         }
+        // Text that reads as a path under any other key, or in a list (a nested struct the engine
+        // reads from its fields in order), asks a model whose only way to files is the app. An
+        // agent program reads files itself: for it, these are no question.
+        for (id, p) in [
+            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png", null]}})),
+            ("solid.box", json!({"items": [["a", "C:\\Users\\u\\x"]]})),
+            // Reads a DXF profile file.
+            ("sheet.export_dxf", json!({"profile": "/home/u/Documents/profile.json"})),
+            ("inspect.compare_picture", json!({"reference": "/home/u/Documents/a.png"})),
+        ] {
+            assert!(matches!(exec_as(id, &p, Reach::AppOnly), Verdict::Ask(_)), "{id} {p}");
+            assert!(matches!(exec_as(id, &p, Reach::OwnFiles), Verdict::Run { .. }), "{id} {p}");
+        }
+        // The default is the careful one.
+        assert!(matches!(exec("solid.box", json!({"options": {"image": ["/home/u/x.png"]}})), Verdict::Ask(_)));
         // A screenshot with the chat's folder limits and no file of its own takes no question.
         let shot = json!({"allow_paths": ["/home/u/chat", "C:\\Users\\u\\designs"], "design_folders": ["/home/u/designs"]});
-        assert_eq!(request("ui.screenshot", &shot, 0), Verdict::Run { change: false });
-        assert_eq!(request("ui.render", &shot, 0), Verdict::Run { change: false });
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            assert_eq!(request_as("ui.screenshot", &shot, 0, reach), Verdict::Run { change: false });
+            assert_eq!(request_as("ui.render", &shot, 0, reach), Verdict::Run { change: false });
+        }
         // Expressions, notes, names and ids are not paths, in lists or under any key.
         for (id, p) in [
             ("sketch.line", json!({"points": [["w/2", 0], ["-w/2", "h/2"]], "closed": true})),
             ("parameters.change", json!({"name": "d1", "expression": "width/2 + 1.5"})),
+            ("parameters.change", json!({"name": "d1.5", "expression": "1.2.3 + 4 mm"})),
             ("drawing.note.add", json!({"text": "~ 10 mm, M6/M8", "at": [1, 2]})),
             ("solid.fillet", json!({"body": "Body1", "edges": ["edge-3", "e.12"], "radius": "r/4"})),
             ("solid.extrude", json!({"profile": "S1", "distance": "10 mm"})),
             ("construct.plane.along_path", json!({"path": "edge-3", "t": 0.5})),
         ] {
-            assert_eq!(exec(id, p.clone()), Verdict::Run { change: true }, "{id} {p}");
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                assert_eq!(exec_as(id, &p, reach), Verdict::Run { change: true }, "{id} {p}");
+            }
         }
         // A long list of coordinates (a scan's plane points) is not too large to check: numbers
         // name no file. A path among them still asks.
@@ -734,6 +785,25 @@ mod tests {
         let mut with_file = points;
         with_file.push(json!(["/home/u/Documents/victim.png"]));
         assert!(matches!(exec("solid.box", json!({"plane": {"points": with_file}})), Verdict::Ask(q) if q.contains("victim")));
+    }
+
+    /// Reading the design, the selection and the view never asks or is refused, whatever the agent.
+    #[test]
+    fn reading_never_asks_any_agent() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for (method, p) in [
+                ("engine.commands", json!({})),
+                ("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": true, "allow_paths": ["/home/u/chat"]})),
+                ("document.selection", json!({})),
+                ("ui.view", json!({"preset": "iso"})),
+                ("mcp.options", json!({})),
+            ] {
+                assert_eq!(request_as(method, &p, 0, reach), Verdict::Run { change: false }, "{method} {reach:?}");
+            }
+            for (id, p) in [("inspect.measure", json!({"a": "Body1"})), ("selection.get", json!({})), ("sketch.inspect", json!({"sketch": "S1"}))] {
+                assert_eq!(request_as("engine.execute", &json!({"command": id, "params": p}), 0, reach), Verdict::Run { change: false }, "{id}");
+            }
+        }
     }
 
     /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
