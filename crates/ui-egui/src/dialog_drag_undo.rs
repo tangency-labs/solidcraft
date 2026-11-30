@@ -85,20 +85,15 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         return false;
     }
     // Any key: Undo and Redo may be bound to other keys than Z and Y.
-    let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
-        i.events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-            .collect()
-    });
-    for (key, mods) in presses {
-        let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods));
+    let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+    for press in presses {
+        // In the value box AltGr types (AltGr+Z is `ż` on a Polish keyboard); elsewhere AltGr
+        // is Ctrl+Alt on Windows (#23867).
+        let mods = if focus.is_some() { press.raw } else { press.modifiers };
+        let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, mods));
         let done = (commands.contains(&"edit.undo") && step(app, true)) || (commands.contains(&"edit.redo") && step(app, false));
         if done {
-            ctx.input_mut(|i| i.consume_key(mods, key));
+            ctx.input_mut(|i| i.consume_key(press.raw, press.key));
             return true;
         }
     }
