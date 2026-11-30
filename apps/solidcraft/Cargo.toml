@@ -136,6 +136,10 @@ block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
+# The CLI, linked in so the macOS, Linux and FreeBSD packages ship one copy of the engine:
+# `solidcraft-cli` starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+# Windows keeps the real CLI: its CLI must start on a headless Server Core box.
+solidcraft-cli = { path = "../solidcraft-cli" }
 # A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs), through a safe API (no unsafe);
 # its signal-hook-registry is already in the tree.
 signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }

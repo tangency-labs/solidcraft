@@ -13,12 +13,13 @@ use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
+use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
-use crate::topology::{edge, Brep, EdgeId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "prism::sheet::sheet_regions";
 const OP_LOOPS: &str = "prism::sheet::region_loops";
@@ -94,8 +95,9 @@ fn refused(reason: &'static str) -> SolidError {
 /// each hole clockwise, split where a loop passes a point twice (two of its segments starting
 /// within ten times `tol` of each other: pieces of material touching at a corner, an outline
 /// passing a point twice), as the kernel's face builder takes no point where more than two
-/// curves meet. Pieces running counter-clockwise are material, the others holes (turned to run
-/// counter-clockwise).
+/// curves meet. The ends of a segment that short (a step under a micron in an edge) are not such
+/// a point: the loop runs along it ([`short_runs`]). Pieces running counter-clockwise are
+/// material, the others holes (turned to run counter-clockwise).
 ///
 /// # Errors
 ///
@@ -166,14 +168,34 @@ pub fn region_loops_with_data<T: Clone>(
         )
         .collect::<Result<Vec<_>>>()?;
     for lp in loops {
+        let n = lp.boundary.segs.len();
+        let short: Vec<bool> = lp
+            .boundary
+            .segs
+            .iter()
+            .map(|s| short_seg(s, near))
+            .collect();
+        let runs = short_runs(&short);
         let keyed = lp
             .boundary
             .segs
             .into_iter()
             .zip(lp.data)
-            .map(|(s, data)| (s.start(), s, data))
+            .zip(runs)
+            .enumerate()
+            .map(|(k, ((s, data), run))| ((s.start(), run, k), s, data))
             .collect();
-        for (piece, data) in simple_loops_with_data(keyed, |a, b| a.distance(*b) < near) {
+        let along =
+            |i: usize, j: usize| short.get(i).copied().unwrap_or(false) && (i + 1) % n.max(1) == j;
+        for (piece, data) in
+            simple_loops_with_data(keyed, |a: &(Point2, Option<usize>, usize), b| {
+                let d = a.0.distance(b.0);
+                match (a.1, b.1) {
+                    (Some(x), Some(y)) if x == y => !along(a.2, b.2) && !along(b.2, a.2) && d < tol,
+                    _ => d < near,
+                }
+            })
+        {
             match piece.signed_area()?.sign() {
                 Some(true) => out.material.push(LoopWithData {
                     boundary: piece,
@@ -193,6 +215,59 @@ pub fn region_loops_with_data<T: Clone>(
         }
     }
     Ok(out)
+}
+
+/// For each segment of a closed loop, the run of short segments its start belongs to, if any
+/// (`short`, each segment's [`short_seg`]): a short segment's start and its end share the run, as
+/// do a chain of short segments. The starts of one run are as close as the loop's points that
+/// [`region_loops_with_data`] takes for one, but the loop runs along a short segment between its
+/// two ends rather than passing a point twice, so they are not split; two starts of a run further
+/// apart along the loop are split where they are one point, as any two points the loop passes
+/// twice are.
+fn short_runs(short: &[bool]) -> Vec<Option<usize>> {
+    let n = short.len();
+    let mut runs: Vec<Option<usize>> = vec![None; n];
+    for (k, is_short) in short.iter().enumerate() {
+        if n < 2 || !is_short {
+            continue;
+        }
+        let next = (k + 1) % n.max(1);
+        let run = runs.get(k).copied().flatten().unwrap_or(k);
+        let old = runs.get(next).copied().flatten();
+        for r in &mut runs {
+            if r.is_some() && *r == old {
+                *r = Some(run);
+            }
+        }
+        for i in [k, next] {
+            if let Some(r) = runs.get_mut(i) {
+                *r = Some(run);
+            }
+        }
+    }
+    runs
+}
+
+/// Whether every point of `s` lies within `near` of its start, by a bound that holds for the
+/// whole segment: a line's end; an arc's end where it turns at most half a turn (its farthest
+/// point from the start), its diameter where it turns more; a Bézier's or a conic's control
+/// points, whose hull holds it (a conic's only with a positive weight).
+fn short_seg(s: &Seg2, near: f64) -> bool {
+    let start = s.start();
+    let within = |q: Point2| q.distance(start) < near;
+    match *s {
+        Seg2::Line { b, .. } => within(b),
+        Seg2::Arc { radius, sweep, .. } => {
+            if sweep.abs() <= std::f64::consts::PI {
+                within(s.end())
+            } else {
+                2.0 * radius.abs() < near
+            }
+        }
+        Seg2::Cubic { p1, p2, p3, .. } => [p1, p2, p3].into_iter().all(within),
+        Seg2::Conic { apex, b, w, .. } => w > 0.0 && within(apex) && within(b),
+        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| within(*q)),
+    }
 }
 
 /// A loop's straight pieces, read from their curves, made to meet their neighbours: at each
@@ -278,7 +353,25 @@ pub(super) fn weld_lines<T>(
 /// `Unsupported` for a face not on a plane parallel to the frame, an edge not read exactly in
 /// it, a hole held by no piece or not decided; those of the topology walk.
 pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<SheetRegions> {
-    let out = sheet_regions_with_data(k, b, frame, tol, |_, _| ())?;
+    planar_face_regions(k, b, frame, tol, |_, _| Ok(true))
+}
+
+/// As [`sheet_regions`], over the faces of `b` that `keep` keeps: it is asked each face with its
+/// surface's natural unit normal (`None` for a face not on a plane) and keeps it, skips it or
+/// refuses the read. A kept face must be on a plane parallel to the frame, else the read is
+/// refused as in [`sheet_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions`], and `keep`'s.
+pub(crate) fn planar_face_regions(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+) -> Result<SheetRegions> {
+    let out = planar_face_regions_with_data(k, b, frame, tol, keep, |_, _| ())?;
     Ok(SheetRegions {
         regions: out.regions.into_iter().map(|r| r.region).collect(),
         touching: out.touching,
@@ -299,6 +392,22 @@ pub fn sheet_regions_with_data<T: Clone>(
     tol: f64,
     data: impl Fn(EdgeId, bool) -> T,
 ) -> Result<SheetRegionsWithData<T>> {
+    planar_face_regions_with_data(k, b, frame, tol, |_, _| Ok(true), data)
+}
+
+/// [`sheet_regions_with_data`] over the faces `keep` keeps, as in [`planar_face_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions_with_data`], and `keep`'s.
+fn planar_face_regions_with_data<T: Clone>(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+    data: impl Fn(EdgeId, bool) -> T,
+) -> Result<SheetRegionsWithData<T>> {
     let (_, _, _, n) = super::profile::axes(frame);
     let mut work = READ_WORK;
     let mut owner: HashMap<VertexId, usize> = HashMap::new();
@@ -312,10 +421,17 @@ pub fn sheet_regions_with_data<T: Clone>(
             .surface
             .as_ref()
             .ok_or_else(|| refused("a face without a surface"))?;
-        let SurfaceKind::Plane(plane) = surface.kind() else {
+        let normal = match surface.kind() {
+            SurfaceKind::Plane(plane) => Some(plane.evaluate_normal()),
+            _ => None,
+        };
+        if !keep(face, normal)? {
+            continue;
+        }
+        let Some(normal) = normal else {
             return Err(refused("a face not on a plane"));
         };
-        let up = plane.evaluate_normal().dot(n);
+        let up = normal.dot(n);
         if up.abs() < 1.0 - 1e-9 {
             return Err(refused("a face not in the plane of the regions"));
         }
@@ -463,6 +579,25 @@ fn canonical_with_data<T>(regions: &mut Vec<RegionWithData<T>>, tol: f64) -> Res
     }
     keyed.sort_by(|a, b| by_key(&a.0, &b.0));
     regions.extend(keyed.into_iter().map(|(_, r)| r));
+    Ok(())
+}
+
+/// [`canonical_with_data`] for regions that carry no segment data.
+pub(crate) fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
+    let mut with: Vec<RegionWithData<()>> = std::mem::take(regions)
+        .into_iter()
+        .map(|region| RegionWithData {
+            outer: vec![(); region.outer.segs.len()],
+            holes: region
+                .holes
+                .iter()
+                .map(|h| vec![(); h.segs.len()])
+                .collect(),
+            region,
+        })
+        .collect();
+    canonical_with_data(&mut with, tol)?;
+    regions.extend(with.into_iter().map(|r| r.region));
     Ok(())
 }
 
