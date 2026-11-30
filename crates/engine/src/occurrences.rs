@@ -25,6 +25,14 @@ fn invalid(message: &str) -> EngineError {
     EngineError::Other(message.to_string())
 }
 
+/// The world names of the bodies inside disabled placements, for the paths and revision they were
+/// worked out for ([`Session::body_disabled`]).
+pub(crate) struct DisabledCache {
+    revision: u64,
+    paths: Vec<Vec<u64>>,
+    bodies: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
 pub(crate) struct VisibilityCache {
     revision: u64,
     paths: Vec<Vec<u64>>,
@@ -615,8 +623,11 @@ impl Session {
     }
 
     /// Document with uncaptured occurrence positions applied, without changing saved geometry.
+    /// The document as it is shown, without changing the design: with the occurrence positions
+    /// not captured yet, and with the poses a previewed motion shows in place of the design's
+    /// own ([`Session::pending_poses`]).
     pub fn placed_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
-        if self.pending_moves.is_empty() {
+        if self.pending_moves.is_empty() && self.pending_poses.is_none() {
             return std::borrow::Cow::Borrowed(&self.doc);
         }
         let mut doc = (*self.doc).clone();
@@ -625,8 +636,23 @@ impl Session {
                 o.transform = *transform;
             }
         }
+        if self.pending_poses.is_some() {
+            doc.assembly.poses = self.shown_poses().into_owned();
+        }
         std::borrow::Cow::Owned(doc)
     }
+
+    /// The poses the world shows for the copies that flexible occurrences of linked
+    /// subassemblies have of their parts: a previewed motion's ([`Session::pending_poses`]) in
+    /// place of the design's own, in the order lookups search them, whoever listed them. What
+    /// [`Self::placed_document`] has, for a lookup that needs no copy of the design.
+    fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
+        match &self.pending_poses {
+            Some(poses) => solidcraft_doc::joints::Assembly::poses_in_order(poses),
+            None => std::borrow::Cow::Borrowed(self.doc.assembly.poses.as_slice()),
+        }
+    }
+
     /// The occurrence moves of the design not captured yet: `pending_moves` without the
     /// placements the exploded view shows ([`Session::exploded`]), which are display only. An
     /// entry the exploded view put there and nothing has moved since is left out; one moved since
@@ -656,7 +682,8 @@ impl Session {
     }
 
     /// Resolve only the supplied path, never an exponentially expanded assembly: placed where
-    /// it is shown (uncaptured moves and the exploded view included).
+    /// it is shown (uncaptured moves, the exploded view and the poses a previewed motion shows
+    /// included, as [`Self::placed_document`] has them).
     /// The placement index answers from lookups; the plain walk stays as the fallback and the error reporter.
     pub fn occurrence_placement(&self, path: &[u64]) -> Result<OccurrencePlacement> {
         if !path.is_empty()
@@ -678,14 +705,18 @@ impl Session {
         let mut world = IDENTITY;
         let mut parent_world = IDENTITY;
         let mut leaf = None;
-        for id in path {
+        // Where the world shows a copy: a previewed motion's poses in place of the design's own.
+        let poses = self.shown_poses();
+        for (k, id) in path.iter().enumerate() {
             let i = *index.by_parent_id.get(&(component, *id))?;
             let o = &index.doc.occurrences[i];
             if !index.components.contains(&o.component) {
                 return None;
             }
             parent_world = world;
-            world = mat_mul(&world, self.pending_moves.get(id).unwrap_or(&o.transform));
+            // Inside a flexible occurrence of a linked subassembly: where that occurrence has it.
+            let own = solidcraft_doc::Document::posed_local_among(&poses, path.get(..=k).unwrap_or_default(), o);
+            world = mat_mul(&world, self.pending_moves.get(id).unwrap_or(&own));
             if world.iter().flatten().any(|x| !x.is_finite()) {
                 return None;
             }
@@ -702,7 +733,7 @@ impl Session {
             path: path.to_vec(),
             name: leaf.name.clone(),
             world,
-            local: self.pending_moves.get(&leaf.id).copied().unwrap_or(leaf.transform),
+            local: self.pending_moves.get(&leaf.id).copied().unwrap_or_else(|| solidcraft_doc::Document::posed_local_among(&poses, path, leaf)),
             parent_world,
             grounded: leaf.grounded,
             bodies,
@@ -723,13 +754,26 @@ impl Session {
     /// The plain walk over `doc.occurrences`, kept as the fallback for paths the index can't
     /// answer and as the reference the indexed answers are checked against (#7502).
     pub(crate) fn occurrence_placement_walk(&self, path: &[u64]) -> Result<OccurrencePlacement> {
-        self.occurrence_placement_with(path, &self.pending_moves)
+        self.occurrence_placement_among(path, &self.pending_moves, &self.shown_poses())
     }
 
     /// [`Session::occurrence_placement`] with the occurrences moved by `moves` instead of
     /// `pending_moves` (the design's own, [`Session::uncaptured_moves`], for what reports the
-    /// design's placements). The placement index holds `pending_moves`, so this walks the path.
+    /// design's placements), and in the design's own poses whatever a previewed motion shows.
+    /// The placement index holds `pending_moves`, so this walks the path.
     pub fn occurrence_placement_with(&self, path: &[u64], moves: &std::collections::BTreeMap<u64, Mat>) -> Result<OccurrencePlacement> {
+        self.occurrence_placement_among(path, moves, &self.doc.assembly.poses)
+    }
+
+    /// The walk of `path` with the occurrences moved by `moves`, and with the copies that
+    /// flexible occurrences of linked subassemblies have of their parts in `poses`: the ones
+    /// shown, or the design's own.
+    fn occurrence_placement_among(
+        &self,
+        path: &[u64],
+        moves: &std::collections::BTreeMap<u64, Mat>,
+        poses: &[solidcraft_doc::joints::PlacedPose],
+    ) -> Result<OccurrencePlacement> {
         if path.is_empty() || path.len() > 64 {
             return Err(invalid("occurrence path must contain 1..64 ids"));
         }
@@ -738,7 +782,7 @@ impl Session {
         let mut parent_world = IDENTITY;
         let mut seen = std::collections::BTreeSet::new();
         let inactive = self.doc.inactive_pattern_occurrences();
-        for id in path {
+        for (k, id) in path.iter().enumerate() {
             if !seen.insert(*id) {
                 return Err(invalid("occurrence path repeats an id"));
             }
@@ -752,7 +796,9 @@ impl Session {
                 return Err(invalid("occurrence path has a missing component"));
             }
             parent_world = world;
-            world = mat_mul(&world, moves.get(id).unwrap_or(&o.transform));
+            // Inside a flexible occurrence of a linked subassembly: where that occurrence has it.
+            let own = solidcraft_doc::Document::posed_local_among(poses, path.get(..=k).unwrap_or_default(), o);
+            world = mat_mul(&world, moves.get(id).unwrap_or(&own));
             if world.iter().flatten().any(|x| !x.is_finite()) {
                 return Err(invalid("occurrence path has a non-finite transform"));
             }
@@ -773,7 +819,7 @@ impl Session {
             path: path.to_vec(),
             name: leaf.name.clone(),
             world,
-            local: moves.get(&leaf.id).copied().unwrap_or(leaf.transform),
+            local: moves.get(&leaf.id).copied().unwrap_or_else(|| solidcraft_doc::Document::posed_local_among(poses, path, leaf)),
             parent_world,
             grounded: leaf.grounded,
             bodies,
@@ -984,6 +1030,56 @@ impl Session {
 
     pub fn occurrence_hidden(&self, path: &[u64]) -> bool {
         self.visibility.hidden_occurrences.iter().any(|hidden| hidden == path)
+    }
+
+    /// Is this placement turned off itself (Enable/Disable)? A placement above it may still
+    /// disable it: [`Session::occurrence_enabled`].
+    pub fn occurrence_disabled(&self, path: &[u64]) -> bool {
+        self.visibility.disabled_occurrences.iter().any(|off| off == path)
+    }
+
+    /// Is this placement enabled: neither it nor a placement above it turned off?
+    pub fn occurrence_enabled(&self, path: &[u64]) -> bool {
+        !self.visibility.disabled_occurrences.iter().any(|off| path.starts_with(off))
+    }
+
+    /// Is body `name` (its world name) inside a disabled placement? Such a body is drawn
+    /// see-through, and a click on its faces goes through to an enabled body behind it.
+    pub fn body_disabled(&self, name: &str) -> bool {
+        !self.visibility.disabled_occurrences.is_empty() && self.disabled_bodies().contains(name)
+    }
+
+    /// The world names of every body inside a disabled placement, worked out once per design
+    /// and list: the viewport asks about every body several times a frame.
+    pub fn disabled_bodies(&self) -> std::sync::Arc<std::collections::HashSet<String>> {
+        let paths = &self.visibility.disabled_occurrences;
+        if paths.is_empty() {
+            return Default::default();
+        }
+        let Ok(mut cache) = self.disabled_cache.lock() else {
+            // The lock is poisoned: worked out each time.
+            return std::sync::Arc::new(self.work_out_disabled_bodies());
+        };
+        if let Some(c) = cache.as_ref()
+            && c.revision == self.revision
+            && &c.paths == paths
+        {
+            return c.bodies.clone();
+        }
+        let bodies = std::sync::Arc::new(self.work_out_disabled_bodies());
+        *cache = Some(DisabledCache { revision: self.revision, paths: paths.clone(), bodies: bodies.clone() });
+        bodies
+    }
+
+    fn work_out_disabled_bodies(&self) -> std::collections::HashSet<String> {
+        let paths = &self.visibility.disabled_occurrences;
+        let st = self.model.state();
+        self.doc
+            .body_frames_with_source(&st)
+            .into_iter()
+            .filter(|(_, _, _, path, _)| !path.is_empty() && paths.iter().any(|off| path.starts_with(off)))
+            .map(|(name, ..)| name)
+            .collect()
     }
 
     /// Number of placements affected by editing this shared occurrence definition.
@@ -1496,7 +1592,8 @@ impl Session {
         // of the model, while still pruning paths that were actually deleted.
         let shown = std::mem::take(&mut self.visibility.shown_component_origins);
         let opacity = self.visibility.opacity.clone();
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() {
+        let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
+        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -1509,10 +1606,12 @@ impl Session {
         };
         let hidden = hidden.into_iter().filter(&kept).collect();
         let shown = shown.into_iter().filter(&kept).collect();
+        let disabled = disabled.into_iter().filter(&kept).collect();
         let mut pruned = (*opacity).clone();
         pruned.retain_placements(kept);
         self.visibility.hidden_occurrences = hidden;
         self.visibility.shown_component_origins = shown;
+        self.visibility.disabled_occurrences = disabled;
         if pruned != *opacity {
             self.visibility.opacity = pruned.into();
         }

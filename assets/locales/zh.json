@@ -3796,7 +3796,7 @@
   "nav.prefer_option_drag_rotation.help": "当指针位于任一选中的 3D 画笔笔画上时，按住 Option 或 Alt 拖动可旋转选中的笔画。其他情况下，按鼠标映射操作视图。",
   "nav.prefer_option_drag_rotation.label": "按住 Option/Alt 拖动以旋转 3D 画笔笔画",
   "nav.right-drag-orbit.help": "右键拖动可旋转；中键拖动或Ctrl/Cmd+右键拖动可平移；滚轮可缩放",
-  "nav.right-drag-orbit.label": "右键拖动旋转",
+  "nav.right-drag-orbit.label": "Onshape (右键拖动旋转)",
   "nav.right_drag_orbits.help": "关闭：右键拖动不会移动相机，右键只打开上下文菜单。选择 SolidWorks 鼠标映射时会关闭此项。",
   "nav.right_drag_orbits.label": "右键拖动旋转",
   "nav.roll_key.help": "在旋转拖动开始时按住此键，该次拖动改为滚转视图：模型绕穿过旋转中心的视线转动，像旋钮一样随指针绕该点转动。径直朝该点或背离该点移动不起作用。鼠标映射已用于旋转的按键在此不起作用，且不能与“按住按键时自由旋转”使用同一个键。",

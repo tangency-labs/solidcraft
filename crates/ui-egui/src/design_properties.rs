@@ -148,6 +148,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// A refusal goes to the status line.
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
+    app.menu.props_follows = Some(app.session.selection.clone());
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -182,6 +183,39 @@ pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: 
 pub fn close_object(app: &mut SolveApp) {
     app.menu.props = None;
     app.menu.props_measuring = None;
+    app.menu.props_follows = None;
+}
+
+/// What Properties measures for `selection`: the one placement selected, or the bodies when
+/// only bodies are selected. Nothing for an empty selection or one of faces, edges or sketches.
+fn selected_object(selection: &[solidcraft_engine::Sel]) -> Option<(&'static str, Value, String)> {
+    use solidcraft_engine::Sel;
+    if let [Sel::Occurrence { path }] = selection
+        && !path.is_empty()
+    {
+        return Some(("occurrence.properties", json!({"occurrence": path.last(), "path": path}), String::new()));
+    }
+    let bodies: Vec<&str> = selection.iter().map(|s| if let Sel::Body { name } = s { Some(name.as_str()) } else { None }).collect::<Option<_>>()?;
+    let fallback = match bodies.as_slice() {
+        [] => return None,
+        [one] => one.to_string(),
+        many => format!("{} bodies", many.len()),
+    };
+    Some(("inspect.measure", json!({ "bodies": bodies }), fallback))
+}
+
+/// The open Properties window follows the selection: selecting another placement, or other
+/// bodies, shows theirs, so two parts are compared without reopening it. A selection with
+/// nothing to measure leaves the window as it is.
+fn follow_selection(app: &mut SolveApp) {
+    let Some(seen) = &app.menu.props_follows else { return };
+    if *seen == app.session.selection {
+        return;
+    }
+    match selected_object(&app.session.selection) {
+        Some((command, params, fallback)) => open_object(app, command, &params, fallback),
+        None => app.menu.props_follows = Some(app.session.selection.clone()),
+    }
 }
 
 /// A Properties measurement running beside the window (#5203): the card's title when the reply
@@ -216,7 +250,11 @@ fn opened(app: &mut SolveApp, reply: Result<Value, String>, fallback: String) {
             let title = v["name"].as_str().map(str::to_string).unwrap_or(fallback);
             app.menu.props = Some((title, v));
         }
-        Err(e) => app.set_status(e, true),
+        Err(e) => {
+            // No window came up: there is nothing to follow the selection (#24463).
+            app.menu.props_follows = None;
+            app.set_status(e, true);
+        }
     }
 }
 
@@ -261,7 +299,10 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.menu.props_measuring.take() else { return };
     match m.rx.try_recv() {
         Ok(reply) => return opened(app, reply, std::mem::take(&mut m.fallback)),
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => return app.set_status(tr!(app, "ui.properties.measuring_failed").to_string(), true),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            app.menu.props_follows = None;
+            return app.set_status(tr!(app, "ui.properties.measuring_failed").to_string(), true);
+        }
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -282,7 +323,10 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::progress(ui, "properties_measuring", done as f32 / total as f32);
             }
         });
-    if !(closed || action == ui_kit::Action::Cancel) {
+    if closed || action == ui_kit::Action::Cancel {
+        // Closed while measuring: it stays closed at the next selection (#24463).
+        app.menu.props_follows = None;
+    } else {
         app.menu.props_measuring = Some(m);
     }
 }
@@ -406,6 +450,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 /// area, centre of mass, bounding box and counts; a component's first moments and moment of
 /// inertia; an occurrence's position and rotation), when it is open. Close dismisses it.
 pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
+    follow_selection(app);
     show_measuring(app, ctx);
     let Some((title, v)) = app.menu.props.clone() else { return };
     let number = |x: &Value, k: &str| x.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
@@ -897,6 +942,75 @@ mod tests {
         h.frames(2);
         let world_at = format!("({}) mm", [116.0, 115.0, 1492.0].map(|x| crate::prefs::show_mm_bare(&h.app, x)).join(", "));
         assert!(h.widget(&world_at).is_some(), "{world_at}");
+    }
+
+    /// The open window follows the selection: another placement or other bodies show theirs;
+    /// a face, or nothing, leaves it as it is; a closed window stays closed.
+    #[test]
+    fn the_open_window_follows_the_selection() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        let mut made = Vec::new();
+        for (name, at) in [("left", 100.0), ("right", 300.0)] {
+            let occurrence = h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": name})).unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence": occurrence, "matrix": [[1, 0, 0, at], [0, 1, 0, 0], [0, 0, 1, 0]]})).unwrap();
+            made.push(occurrence);
+        }
+        let shown_at = |h: &Harness| h.app.menu.props.as_ref().map(|(_, v)| v["placement"]["world"]["position"][0].as_f64());
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }];
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        assert_eq!(shown_at(&h), Some(Some(100.0)));
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[1]] }];
+        h.frames(2);
+        assert_eq!(shown_at(&h), Some(Some(300.0)), "the other placement's position");
+        // Nothing to measure: the window keeps what it shows.
+        h.app.session.selection.clear();
+        h.frames(2);
+        assert_eq!(shown_at(&h), Some(Some(300.0)));
+        // Bodies: their measurement, under the body's name.
+        h.app.session.selection = vec![Sel::Body { name: "left".into() }];
+        h.frames(2);
+        let (title, v) = h.app.menu.props.clone().unwrap();
+        assert_eq!(title, "left");
+        assert!(v.get("placement").is_none() && v["total"]["volume_mm3"].as_f64().is_some(), "{v}");
+        // Closed, it does not come back with the next selection.
+        super::close_object(&mut h.app);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }];
+        h.frames(2);
+        assert!(h.app.menu.props.is_none());
+    }
+
+    /// The card closed while it still measures stays closed: the next selection does not open
+    /// Properties again (#24463).
+    #[test]
+    fn a_card_closed_while_measuring_does_not_come_back_with_the_selection() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        let block = h.app.run("component.create", json!({"name": "Block"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "block"})).unwrap();
+        for i in 1..12 {
+            h.app.run("occurrence.copy", json!({"component": block, "translate": [20 * i, 0, 0]})).unwrap();
+        }
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        // Held for the whole test: the card is still measuring when it is closed.
+        let (_finish, gate) = std::sync::mpsc::channel::<()>();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let items = crate::context_menu::entries(&h.app, &crate::context_menu::Target::Component { id: 0 });
+        let item = items.iter().find(|i| i.label == "Properties").expect("Properties item");
+        crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        h.frames(2);
+        assert!(h.app.menu.props_measuring.is_some() && h.app.menu.props_follows.is_some());
+        let close = h.widget("Close").expect("the card's Close button");
+        h.step(&json!({"click": close})).unwrap();
+        h.frames(2);
+        assert!(h.app.menu.props_measuring.is_none(), "Close drops the measuring card");
+        assert!(h.app.menu.props_follows.is_none(), "and the window no longer follows the selection");
+        h.app.session.selection = vec![Sel::Body { name: "block".into() }];
+        h.frames(3);
+        assert!(h.app.menu.props.is_none() && h.app.menu.props_measuring.is_none(), "closed, it stays closed");
     }
 
     /// #8706: Properties of an assembly from the Browser's menu returns at once with the card

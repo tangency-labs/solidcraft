@@ -288,11 +288,7 @@ impl SelInput {
         }
         // A pick of something already in (or a chain fully in) takes it out.
         let places = self.places;
-        // Whether two picks are the same item of this input.
-        let same = |a: &Sel, b: &Sel| match (a, b) {
-            (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
-            _ => same_item(a, b),
-        };
+        let same = |a: &Sel, b: &Sel| same_pick(places, a, b);
         if picked.iter().all(|p| self.items.iter().any(|x| same(x, p))) {
             self.items.retain(|x| !picked.iter().any(|p| same(x, p)));
         } else {
@@ -302,6 +298,15 @@ impl SelInput {
                 }
             }
         }
+    }
+}
+
+/// Whether two picks are the same item of an input. Where face picks are `places` (see
+/// [`SelInput::places`]), two points on one face are two items (#24384).
+pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
+    match (a, b) {
+        (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
+        _ => same_item(a, b),
     }
 }
 
