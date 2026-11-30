@@ -762,3 +762,63 @@ fn a_relief_reaches_past_the_slot_end_by_its_style() {
     assert!(bad(10.0, dogbone::Style::Normal, 0.0));
     assert!(bad(0.0, dogbone::Style::Normal, 1.5));
 }
+
+// Relief design 6, 8 (K7): check_slot runs unchanged on relieved outlines, so a relief that
+// opens S's outline is at_edge and one that comes too near a hole is over_hole.
+
+#[test]
+fn a_relief_reaching_the_face_edge_is_at_edge() {
+    // The slot's clearance rectangle ends 1.0 below the face's top edge (w = 66): a dogbone
+    // reaches r (1 − 1/√2) = 0.44 past it across and is cut, a T-bone biting the 10.2 walls
+    // reaches r = 1.5 and opens the outline.
+    let face = bottom(Vec::new());
+    let slot = |style| {
+        relieved_slot_outline(20.0, 10.0, (58.9, 64.9), 0.1, 0.1, &relief(style, 1.5))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        check_slot(&slot(dogbone::Style::Normal), &face, MIN_LAND, TOL).unwrap(),
+        None
+    );
+    assert_eq!(
+        check_slot(&slot(TBONE_SHORTER), &face, MIN_LAND, TOL).unwrap(),
+        None
+    );
+    assert_eq!(
+        check_slot(&slot(TBONE_LONGER), &face, MIN_LAND, TOL).unwrap(),
+        Some(SlotSkip::AtEdge)
+    );
+}
+
+#[test]
+fn a_relief_crossing_into_a_hole_is_over_hole() {
+    // The Ø20 hole at (80, 33) starts at u = 70; the slot's clearance rectangle ends at u = 69,
+    // 1.0 before it, centred on the hole across (w 29.9 .. 36.1).
+    let face = bottom(vec![circle(80.0, 33.0, 10.0)]);
+    let slot = |style| {
+        relieved_slot_outline(58.9, 10.0, (30.0, 36.0), 0.1, 0.1, &relief(style, 1.5))
+            .unwrap()
+            .unwrap()
+    };
+    // T-bone shorter bites the end wall: its circles about (69, 31.4) and (69, 34.6) reach
+    // u = 70.5 and cross the hole, so the web is 0.
+    assert_eq!(
+        check_slot(&slot(TBONE_SHORTER), &face, MIN_LAND, TOL).unwrap(),
+        Some(SlotSkip::OverHole { web: 0.0 })
+    );
+    // A dogbone's circles about (69 − h, 29.9 + h) and (69 − h, 36.1 − h), h = r/√2, come
+    // within |(80, 33) − centre| − r − 10 = 0.73186 of the hole (nearer than the end wall's 1.0,
+    // more than MIN_LAND), so the slot is cut; T-bone longer reaches nothing along u.
+    let dogbone = slot(dogbone::Style::Normal);
+    let h = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let want = det::hypot(11.0 + h, 3.1 - h) - 11.5;
+    assert!((want - 0.73186).abs() < 5e-6, "{want}");
+    let web = dogbone.outer.nearest(&face.holes[0], TOL).unwrap();
+    assert!((web - want).abs() < 1e-9, "{web} vs {want}");
+    assert_eq!(check_slot(&dogbone, &face, MIN_LAND, TOL).unwrap(), None);
+    assert_eq!(
+        check_slot(&slot(TBONE_LONGER), &face, MIN_LAND, TOL).unwrap(),
+        None
+    );
+}
