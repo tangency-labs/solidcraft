@@ -1,0 +1,19 @@
+{
+  "en": {
+    "Point Clouds": "Point Clouds",
+    "move.cloud_no_parameters": "A point cloud is placed by numbers: type a value, not a parameter"
+  },
+  "de": {
+    "Point Clouds": "Punktwolken"
+  },
+  "es": {
+    "Point Clouds": "Nubes de puntos"
+  },
+  "fr": {
+    "Point Clouds": "Nuages de points"
+  },
+  "ja": {
+    "Point Clouds": "点群",
+    "move.cloud_no_parameters": "点群の位置は数値で決まります。パラメータではなく値を入力してください"
+  }
+}

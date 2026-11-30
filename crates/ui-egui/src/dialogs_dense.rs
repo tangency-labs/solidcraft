@@ -1347,6 +1347,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     let pasted = crate::dialogs_move::pasted(d);
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
+    // Point clouds are moved, never copied, and carry no axes: Move/Copy offers no options for them.
+    let moves_clouds = matches!(d.kind, Kind::Move { .. }) && !crate::dialogs_move::clouds(d).is_empty();
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
@@ -1719,7 +1721,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 if !revertible.is_empty() && ui_kit::button(ui, tr("Revert Position"), ui_kit::Button::Normal).clicked() {
                     let _ = app.run("component.revert_position", json!({ "occurrences": revertible }));
                 }
-            } else {
+            } else if !moves_clouds {
                 // Keep Axes With Body takes along axes that run through the moved bodies (a
                 // Center Pole); it shows on every move (not a copy) so it can be found before a
                 // pole is added.

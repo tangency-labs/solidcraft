@@ -23,7 +23,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{self, Change, Drag};
-use crate::selection::{AXIS_PICKS, BODIES, EDGES, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{AXIS_PICKS, BODIES, CLOUD_POINTS, EDGES, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
 
 pub const TYPES: [&str; 5] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position"];
 pub const FREE: usize = 0;
@@ -34,9 +34,12 @@ pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
-pub const OBJECTS: [&str; 2] = ["Components", "Bodies"];
+pub const OBJECTS: [&str; 3] = ["Components", "Bodies", "Point Clouds"];
 pub const OBJECT_COMPONENTS: usize = 0;
 pub const OBJECT_BODIES: usize = 1;
+/// Point clouds move by their placement (`pointcloud.edit`'s `matrix`, #8609). A cloud is picked
+/// by any of its points, and stands for the whole cloud; it is never copied.
+pub const OBJECT_CLOUDS: usize = 2;
 
 /// A fresh Move dialog of a type (all values zero).
 pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
@@ -120,6 +123,24 @@ pub(crate) fn object(d: &Dialog) -> usize {
 
 fn set_object(d: &mut Dialog, o: usize) {
     d.extra.insert("object".into(), json!(o));
+    // Selection takes a cloud's points only while point clouds move: otherwise a scan in front
+    // of a body would take the click meant for the body.
+    if let Some(input) = d.inputs.first_mut() {
+        input.accept = if o == OBJECT_CLOUDS { CLOUD_POINTS } else { BODIES };
+    }
+}
+
+/// The point clouds picked, by id, each once (a pick of any of its points stands for it).
+pub(crate) fn clouds(d: &Dialog) -> Vec<u64> {
+    let mut out = Vec::new();
+    for s in items(d, 0) {
+        if let Sel::PointCloudPoint { cloud, .. } = s
+            && !out.contains(cloud)
+        {
+            out.push(*cloud);
+        }
+    }
+    out
 }
 
 /// One kind moves at a time, and Object follows what is picked; with nothing picked yet it
@@ -132,6 +153,19 @@ fn one_kind(app: &SolveApp, d: &mut Dialog) {
     let picks = items(d, 0);
     let components = picks.iter().any(|s| matches!(s, Sel::Occurrence { .. }));
     let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. }));
+    let point_clouds = picks.iter().any(|s| matches!(s, Sel::PointCloudPoint { .. }));
+    // Point clouds move alone. Set again each time: a new move type's Selection starts on bodies
+    // (`inputs`).
+    if object(d) == OBJECT_CLOUDS || (point_clouds && !components && !bodies) {
+        if let Some(input) = d.inputs.first_mut() {
+            input.items.retain(|s| matches!(s, Sel::PointCloudPoint { .. }));
+        }
+        set_object(d, OBJECT_CLOUDS);
+        return;
+    }
+    if point_clouds && let Some(input) = d.inputs.first_mut() {
+        input.items.retain(|s| !matches!(s, Sel::PointCloudPoint { .. }));
+    }
     match (components, bodies) {
         (true, false) => set_object(d, OBJECT_COMPONENTS),
         (false, true) => set_object(d, OBJECT_BODIES),
@@ -157,6 +191,15 @@ fn one_kind(app: &SolveApp, d: &mut Dialog) {
 pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) -> Option<Sel> {
     if !matches!(d.kind, Kind::Move { .. }) || d.active != 0 || d.editing.is_some() {
         return Some(sel);
+    }
+    // A point cloud is picked once, by whichever of its points; it moves only beside other clouds.
+    let picked_clouds = clouds(d);
+    if let Sel::PointCloudPoint { cloud, .. } = &sel {
+        let other_kind = items(d, 0).iter().any(|p| !matches!(p, Sel::PointCloudPoint { .. }));
+        return (!other_kind && !picked_clouds.contains(cloud)).then_some(sel);
+    }
+    if object(d) == OBJECT_CLOUDS || !picked_clouds.is_empty() {
+        return None;
     }
     let picks = items(d, 0);
     if picks.is_empty() {
@@ -199,9 +242,15 @@ pub(crate) fn picked(app: &SolveApp, s: &Sel) -> bool {
 
 /// Object chosen in its row: the picks become that kind.
 fn switch_object(app: &SolveApp, d: &mut Dialog, o: usize) {
+    // Clouds and bodies don't stand for each other: switching to or from clouds starts empty.
+    if (o == OBJECT_CLOUDS) != (object(d) == OBJECT_CLOUDS)
+        && let Some(input) = d.inputs.first_mut()
+    {
+        input.items.clear();
+    }
     if o == OBJECT_COMPONENTS {
         to_components(&app.session, d);
-    } else {
+    } else if o == OBJECT_BODIES {
         to_bodies(app, d);
     }
     set_object(d, o);
@@ -347,7 +396,7 @@ fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
 
 /// Whether Create Copy is ticked. A move opened on a pasted component never copies it.
 fn copies(d: &Dialog) -> bool {
-    !pasted(d) && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
+    !pasted(d) && clouds(d).is_empty() && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Whether Move/Copy was opened to place a component just pasted: Create Copy is not offered.
@@ -415,7 +464,7 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
 /// Point to Point with more than one To point, which copies the selection to each (#22900). An
 /// edited Move feature is one move, and a pasted design is moved, not copied.
 pub(crate) fn several_destinations(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && items(d, 2).len() > 1
+    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && clouds(d).is_empty() && items(d, 2).len() > 1
 }
 
 fn captures(d: &Dialog) -> bool {
@@ -505,6 +554,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         }
         return Ok(out);
     }
+    if !clouds(d).is_empty() {
+        return cloud_commands(app, d);
+    }
     let places = placements(d);
     let (bodies, components) = targets(app, d);
     if !places.is_empty() || (bodies.is_empty() && !components.is_empty()) {
@@ -557,12 +609,50 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     Ok(out)
 }
 
+/// What OK runs for the point clouds picked: each is placed anew (`pointcloud.edit`'s `matrix`),
+/// moved by the whole move from where it stands. The placement is numbers, so a value that names
+/// a parameter is refused rather than kept as its value now. Nothing when the move moves nothing.
+fn cloud_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    check_no_inline_defs(d)?;
+    let p = params(app, d)?;
+    if ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref) {
+        return Err(solidcraft_ui_text::tr_by_id("move.cloud_no_parameters").to_string());
+    }
+    let m = transform(app, &p)?;
+    if is_identity(&m) {
+        return Ok(Vec::new());
+    }
+    Ok(clouds(d)
+        .into_iter()
+        .filter_map(|id| app.session.doc.point_clouds.iter().find(|c| c.id == id))
+        .map(|c| ("pointcloud.edit".to_string(), json!({ "cloud": c.id, "matrix": matrix_rows(&mat_mul(&m, &c.transform)), "tolerance": 1e-6 })))
+        .collect())
+}
+
+/// Where the open Move/Copy dialog shows point cloud `id` while it moves it: its placement moved
+/// by the move as it stands (the earlier types' and the current one's), or `None` when the dialog
+/// doesn't move it or the move doesn't evaluate. The view draws the cloud there (`point_clouds`).
+pub(crate) fn cloud_preview(app: &SolveApp, id: u64) -> Option<Mat> {
+    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
+    if !clouds(d).contains(&id) {
+        return None;
+    }
+    let m = transform(app, &params(app, d).ok()?).ok()?;
+    let c = app.session.doc.point_clouds.iter().find(|c| c.id == id)?;
+    Some(mat_mul(&m, &c.transform))
+}
+
 /// What the preview draws. The components that move by their placement are drawn as their
 /// bodies moved, which is where the placement move will put them: one solid.move of every moved
 /// body, which the fast move preview draws (`move_preview`) without evaluating the design. What
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    // Point clouds are drawn where the move puts them (`cloud_preview`); the design isn't changed.
+    if !clouds(d).is_empty() {
+        cmds.clear();
+        return;
+    }
     if !placements(d).is_empty() {
         let Some(m) = params(app, d).ok().and_then(|p| transform(app, &p).ok()) else { return };
         *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies_of(app, d) }), &m))];
@@ -619,6 +709,22 @@ pub(crate) fn open_on_occurrence(app: &mut SolveApp, path: Vec<u64>, pasted: boo
         d.extra.remove("copy");
     }
     set_object(&mut d, OBJECT_COMPONENTS);
+    let _ = app.session.execute("select.clear", &json!({}));
+    app.dialog = Some(d);
+}
+
+/// Move/Copy opened on point cloud `id` (from its Browser menu): Object is Point Clouds, and the
+/// cloud is picked by its first point.
+pub(crate) fn open_on_cloud(app: &mut SolveApp, id: u64) {
+    let Some(point) = app.session.doc.point_clouds.iter().find(|c| c.id == id).and_then(|c| c.world_point(0)) else { return };
+    crate::dialogs::cancel(app);
+    app.tool = None;
+    let Some(mut d) = crate::dialogs::Dialog::for_command(app, "solid.move") else { return };
+    set_object(&mut d, OBJECT_CLOUDS);
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = vec![Sel::PointCloudPoint { cloud: id, index: 0, point }];
+    }
+    d.active = 0;
     let _ = app.session.execute("select.clear", &json!({}));
     app.dialog = Some(d);
 }
@@ -737,10 +843,17 @@ fn items(d: &Dialog, i: usize) -> &[Sel] {
     crate::selection::items(&d.inputs, i)
 }
 
-/// The box around the picked bodies (see [`bodies_of`]) in the world, where they are before this move.
+/// The box around the picked bodies (see [`bodies_of`]), or the picked point clouds, in the world,
+/// where they are before this move.
 fn bodies_bounds(app: &SolveApp, d: &Dialog) -> Aabb3 {
     let names = bodies_of(app, d);
     let mut bb = Aabb3::EMPTY;
+    for id in clouds(d) {
+        let corners = app.session.doc.point_clouds.iter().find(|c| c.id == id).and_then(|c| c.world_corners());
+        for p in corners.into_iter().flatten() {
+            bb.add(p);
+        }
+    }
     let Some((id, _)) = d.editing else {
         let st = crate::open_meshing::session_world(&app.session);
         for b in names.iter().filter_map(|n| st.body(n)) {
@@ -1011,7 +1124,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
-    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() {
+    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && clouds(d).is_empty() {
         return Err("select bodies first".into());
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));

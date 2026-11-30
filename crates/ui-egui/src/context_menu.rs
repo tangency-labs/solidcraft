@@ -3149,6 +3149,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
+        "ui.movePointCloud" => {
+            if let Some(c) = id_of(&p, "cloud") {
+                crate::dialogs_move::open_on_cloud(app, c);
+            }
+        }
         "scan.align" if item.params.is_some() => {
             if let Some(c) = id_of(&p, "cloud") {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));

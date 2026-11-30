@@ -10,6 +10,7 @@ use egui::{Painter, Shape};
 use solidcraft_engine::doc::point_cloud::Keep;
 use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
+use solidcraft_engine::doc::{Mat, mat_inverse, mat_mul};
 use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
 
 use crate::SolveApp;
@@ -229,7 +230,22 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
-    CloudStyle { mode, range, filters, point_size: c.point_size as f32 }
+    CloudStyle { mode, range, filters, point_size: c.point_size as f32, motion: None }
+}
+
+/// The move from placement `from` to placement `to`, as the GPU applies it to points placed by
+/// `from` (column-major), or `None` when `from` can't be undone.
+fn motion(from: &Mat, to: &Mat) -> Option<[[f32; 4]; 4]> {
+    let m = mat_mul(to, &mat_inverse(from)?);
+    Some(m.map(|column| column.map(|v| v as f32)))
+}
+
+/// Where the view shows point cloud `c`: moved while a Move/Copy or an Align Scan window moves it.
+fn previewed(app: &SolveApp, c: &PointCloud) -> Option<PointCloud> {
+    let next = crate::dialogs_move::cloud_preview(app, c.id).or_else(|| crate::dialogs_scan_align::preview_cloud_transform(app, c.id))?;
+    let mut c = c.clone();
+    c.transform = next;
+    Some(c)
 }
 
 /// The shown point clouds as the GPU draws them.
@@ -261,7 +277,11 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id, version, dots, segments, triangles, style: style(ctx, c, playing) }
+                let mut style = style(ctx, c, playing);
+                // Moved by Move/Copy: the GPU draws the records moved, so a drag of the triad
+                // builds and uploads nothing (#8609).
+                style.motion = crate::dialogs_move::cloud_preview(app, c.id).and_then(|next| motion(&c.transform, &next));
+                GpuCloud { id: c.id, version, dots, segments, triangles, style }
             })
             .collect()
     })
@@ -280,12 +300,8 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
-            let mut c = raw_c.clone();
-            c.transform = next;
-            c
-        });
-        let c = previewed.as_ref().unwrap_or(raw_c);
+        let moved = previewed(app, raw_c);
+        let c = moved.as_ref().unwrap_or(raw_c);
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {

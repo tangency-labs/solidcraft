@@ -1556,6 +1556,7 @@ fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
 struct Cloud {
     style: vec4<f32>,               // x: colour (0 own, 1 ramp, 2 palette), y: dot size (px), z, w: ramp range
     filters: array<vec4<f32>, 4>,   // x: kind (0 off, 1 range y…z, 2 whole values y + i for the bits i of w)
+    motion: mat4x4<f32>,            // while a window moves the cloud: where it puts the records
 };
 @group(1) @binding(3) var<uniform> cloud: Cloud;
 
@@ -1602,8 +1603,20 @@ fn behind(c: vec4<f32>) -> bool {
     return near_z(c) < 0.0;
 }
 
+/// The record moved by the cloud's motion: its corners and its neighbours' points.
+fn placed(r: CIn) -> CIn {
+    var i = r;
+    i.a = (cloud.motion * vec4<f32>(r.a, 1.0)).xyz;
+    i.b = (cloud.motion * vec4<f32>(r.b, 1.0)).xyz;
+    i.c = (cloud.motion * vec4<f32>(r.c, 1.0)).xyz;
+    i.before = (cloud.motion * vec4<f32>(r.before, 1.0)).xyz;
+    i.after = (cloud.motion * vec4<f32>(r.after, 1.0)).xyz;
+    return i;
+}
+
 @vertex
-fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_dot(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
+    let i = placed(r);
     var xs = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
     var ys = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
     let at = vec2<f32>(xs[vi], ys[vi]);
@@ -1680,7 +1693,8 @@ fn in_front(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
 }
 
 @vertex
-fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_segment(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
+    let i = placed(r);
     // Corner `vi % 10` of the cross-section at the start (`vi < 10`) or the end; the index
     // buffer joins them into the bead's sides.
     let pa = u.vp * vec4<f32>(i.a, 1.0);
@@ -1735,7 +1749,8 @@ fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
 }
 
 @vertex
-fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, r: CIn) -> COut {
+    let i = placed(r);
     // Not `w[vi] = 1.0`: the Windows D3D12 shader compiler cannot write through a dynamic vector index.
     let w = vec3<f32>(f32(vi == 0u), f32(vi == 1u), f32(vi == 2u));
     let wp = i.a * w.x + i.b * w.y + i.c * w.z;

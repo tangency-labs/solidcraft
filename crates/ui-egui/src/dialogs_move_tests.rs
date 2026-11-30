@@ -3191,3 +3191,78 @@ fn point_to_point_copies_to_each_to_point() {
     one.extra.remove("copy");
     assert!(!several_destinations(&one));
 }
+
+/// A box, and a point cloud of two points (at the origin and 10 mm along X) beside it.
+fn box_and_cloud(name: &str) -> (crate::scenario::Harness, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let dir = std::env::temp_dir().join(format!("solidcraft-move-cloud-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("two.xyz");
+    std::fs::write(&path, "0 0 0 255 0 0\n10 0 0 0 255 0\n").unwrap();
+    let cloud = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    (h, cloud)
+}
+
+fn cloud_placement(h: &crate::scenario::Harness, cloud: u64) -> Mat {
+    h.app.session.doc.point_clouds.iter().find(|c| c.id == cloud).unwrap().transform
+}
+
+#[test]
+fn a_point_cloud_moves_by_its_placement_in_one_undo_step() {
+    let (mut h, cloud) = box_and_cloud("ok");
+    open_on_cloud(&mut h.app, cloud);
+    h.frames(2);
+    assert_eq!(object_of(&h), OBJECT_CLOUDS, "opened from the cloud's menu: Point Clouds");
+    assert_eq!(clouds(h.app.dialog.as_ref().unwrap()), vec![cloud]);
+    type_x(&mut h, "15 mm");
+    let shown = cloud_preview(&h.app, cloud).expect("the view draws the cloud moved");
+    assert!((shown[3][0] - 15.0).abs() < 1e-9, "{shown:?}");
+    assert!(is_identity(&cloud_placement(&h, cloud)), "the preview leaves the design as it is");
+    assert_eq!(command_ids(&h), ["pointcloud.edit"], "no Move feature and no copy");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let c = h.app.session.doc.point_clouds.iter().find(|c| c.id == cloud).unwrap();
+    let far = c.world_point(1).unwrap();
+    assert!((far - Vec3::new(25.0, 0.0, 0.0)).len() < 1e-6, "{far:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(is_identity(&cloud_placement(&h, cloud)), "one Undo puts it back");
+}
+
+#[test]
+fn point_clouds_move_alone_and_each_once() {
+    let (mut h, cloud) = box_and_cloud("alone");
+    open_on_cloud(&mut h.app, cloud);
+    h.frames(2);
+    let first = picks(&h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, CLOUD_POINTS, "a click in the view picks a scan point");
+    pick(&mut h, body("Body1"));
+    assert_eq!(picks(&h), first, "a body is refused while point clouds move");
+    pick(&mut h, Sel::PointCloudPoint { cloud, index: 1, point: Vec3::new(10.0, 0.0, 0.0) });
+    assert_eq!(picks(&h), first, "another point of a picked cloud is the same cloud");
+    // Choosing Bodies starts over, on bodies; then a cloud is refused.
+    let mut d = h.app.dialog.take().unwrap();
+    switch_object(&h.app, &mut d, OBJECT_BODIES);
+    assert!(d.inputs[0].items.is_empty() && d.inputs[0].accept == BODIES);
+    h.app.dialog = Some(d);
+    pick(&mut h, body("Body1"));
+    pick(&mut h, Sel::PointCloudPoint { cloud, index: 0, point: Vec3::ZERO });
+    assert_eq!((picks(&h), object_of(&h)), (vec![body("Body1")], OBJECT_BODIES));
+    assert!(!command_ids(&h).contains(&"pointcloud.edit".to_string()));
+}
+
+#[test]
+fn a_point_cloud_is_never_copied_and_takes_no_parameter() {
+    let (mut h, cloud) = box_and_cloud("copy");
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "4 mm"})).unwrap();
+    open_on_cloud(&mut h.app, cloud);
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("copy".into(), json!(true));
+    assert!(!copies(d), "Create Copy has no say over a cloud");
+    type_x(&mut h, "travel");
+    let refused = commands(&h.app, h.app.dialog.as_ref().unwrap());
+    assert!(refused.is_err(), "a placement of numbers can't follow a parameter: {refused:?}");
+    type_x(&mut h, "0 mm");
+    assert!(command_ids(&h).is_empty(), "a move of nothing runs nothing");
+}
