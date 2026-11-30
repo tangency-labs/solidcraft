@@ -5612,9 +5612,17 @@ fn collar_plate(s: &mut Session, past: f64) {
     run(s, "sheet.flange", json!({"sketch": "Base", "profiles": [0]}));
 }
 
+/// The kernel's shells in the session's one body.
+fn shells(s: &mut Session) -> u64 {
+    let m = run(s, "inspect.measure", json!({}));
+    m["bodies"][0]["kernel"]["shells"].as_u64().unwrap_or(0)
+}
+
 /// #11903's Fold route: with its slits running on past the bend lines, each of the four tabs
 /// round the opening folds up alone on its own line, the fixed point on the plate beside it, and
-/// the four make the collar while the plate stays flat.
+/// the four make the collar while the plate stays flat, in one piece after every fold: the
+/// corners of a bend's zone that lie past a slanted slit are the plate's own material, not
+/// pieces riding up with the tab (#24259).
 #[test]
 fn fold_raises_a_collar_round_an_opening_tab_by_tab() {
     let mut s = Session::default();
@@ -5627,6 +5635,7 @@ fn fold_raises_a_collar_round_an_opening_tab_by_tab() {
         json!([[50, -40, 0.8], [50, 40, 0.8]]),
     ] {
         run(&mut s, "sheet.fold", json!({"points": points, "angle": "90 deg", "fixed": [-80, 0, 0.8]}));
+        assert_eq!(shells(&mut s), 1, "after the fold on {points}");
     }
     // Each 90° bend holds π/4 ((R + T)² − R²) = 1.131 mm³ per mm of its length where the flat
     // strip it came from, (R + K T) π/2 long, held 1.071: 0.060 mm³ more per mm, over the four
@@ -5642,6 +5651,12 @@ fn fold_raises_a_collar_round_an_opening_tab_by_tab() {
     assert!(at(coord(&bb, "min", 1), -75.0) && at(coord(&bb, "max", 1), 75.0), "{bb}");
     assert!(coord(&bb, "max", 2) > 14.0 && coord(&bb, "max", 2) < 17.0, "{bb}");
     assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), 4);
+    // Unfolded, the collar is the plate as drawn. Before, Unfold was refused ("sew: ambiguous
+    // edge contact": the corners riding with the tabs lay over the plate in the flat), and where
+    // two tabs' bends cross at a corner, past the slit, the second fold's cut took a corner of the
+    // first one's bend, a notch beside each slit (#24259).
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "unfolded {} vs {before}", volume(&mut s));
 }
 
 /// The collar as #11903 draws it, each slit ending on the bend line: the slit's end lies in the
@@ -12473,6 +12488,21 @@ fn a_set_back_beside_a_wall_counts_from_the_end_of_the_flat_edge() {
     let got = s.execute("inspect.classify_points", &json!({"body": "Body1", "points": points})).unwrap_or_default();
     let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
     assert_eq!(classes, ["outside", "inside", "inside", "outside", "inside"], "{got}");
+}
+
+/// A negative set-back or extension is refused on a feature whose edges all meet at their ends,
+/// where none of them is used, as on one edge: it stays on the feature, and an edge it is later
+/// used on would take it.
+#[test]
+fn a_negative_set_back_is_refused_where_every_end_meets_another_edge() {
+    let ring = json!([[50, 0, 1.6002], [100, 30, 1.6002], [50, 60, 1.6002], [0, 30, 1.6002]]);
+    let mut s = Session::default();
+    assert!(a063_flanges(&mut s, ring.clone(), "inside", [0.0; 4]).is_ok());
+    for ends in [[-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0]] {
+        let mut s = Session::default();
+        let error = a063_flanges(&mut s, ring.clone(), "inside", ends).unwrap_err();
+        assert!(error.contains("zero or more"), "{ends:?}: {error}");
+    }
 }
 
 #[test]

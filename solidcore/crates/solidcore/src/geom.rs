@@ -13,6 +13,7 @@ pub mod attribute;
 pub mod axial_section;
 pub mod axis2_placement;
 pub mod board_drill;
+pub mod bore_copies;
 pub mod certified;
 pub mod check_memo;
 pub mod content;

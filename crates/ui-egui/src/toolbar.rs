@@ -663,7 +663,6 @@ impl FileAction {
             Self::Settings => crate::prefs::open_at(app, 0),
             Self::Shortcuts => {
                 app.keymap.open = true;
-                app.keymap.read_only = false;
             }
             Self::AgentChat => crate::agent_chat::toggle(app),
             Self::Quit => crate::documents::request_quit(app),
@@ -1080,7 +1079,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
     match result {
-        Ok(()) => app.set_status(format!("Downloaded {name}"), false),
+        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
         Err(e) => app.set_status(format!("Download design: {e}"), true),
     }
 }
@@ -1174,13 +1173,13 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     let shown = crate::display_user_path(path);
     let mut line = format!("Exported {shown}");
     if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {first}", warnings.len()));
+        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
     }
     let skipped = listed("skipped");
     if !skipped.is_empty() {
         line.push_str(&format!(" (skipped {})", skipped.join(", ")));
     }
-    app.set_status(line, false);
+    app.set_localized_status(line, false);
 }
 
 /// Commands opt into persistent presentation; the engine status list remains the only truth.
@@ -3221,6 +3220,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // removed key never falls into the other one.
                 Key::Z | Key::Y => {
                     let key = crate::keymap::key_name(k, mods);
+                    // As below: a bound chord doesn't type, so AltGr+Z's character goes nowhere.
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
                     if crate::keymap::commands_for(app, &key).contains(&"edit.undo") && crate::tools::undo_spline_point(app) {
                         continue;
                     }
@@ -3685,6 +3688,28 @@ mod header_report_tests {
 
         exported(&mut h.app, "part.step", &json!({"path": "part.step"}));
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
+    }
+
+    /// The export status names the file. A file named like an English engine sentence keeps its
+    /// name in German, with warnings and left-out bodies after it, and the first warning is still
+    /// translated.
+    #[cfg(unix)]
+    #[test]
+    fn german_export_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let path = format!("/work/{sentence}step");
+        exported(&mut h.app, &path, &json!({"path": path}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path}"));
+        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
@@ -6826,6 +6851,24 @@ mod app_bar_tests {
         let saved = solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved, *h.app.session.doc);
     }
+
+    /// Download design says which file it handed over. The name is the English stitch
+    /// diagnostic plus `.sc`, and German must not rewrite that name.
+    #[cfg(unix)]
+    #[test]
+    fn german_download_status_keeps_a_stitch_diagnostic_file_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        // `{doc.name}.{DESIGN_EXT}` is the stitch file name. The sentence's period is the dot before `sc`.
+        h.app.session.doc_mut().name = "Stitch result `A` remains open (boundary edges: 2)".into();
+        h.app.services.download_design = Some(Box::new(|_, _| Ok(())));
+        let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
+        download_design(&mut h.app);
+        let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert_eq!(status, format!("Downloaded {name}"));
+    }
 }
 
 #[cfg(test)]
@@ -7644,6 +7687,30 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line says which link was broken");
         assert_eq!(status, tr!("ui.break_link_done", name = "part"));
         assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The broken link's component name comes from its design file: shown as it is in German, a
+    /// name that reads like an engine sentence is not translated.
+    #[test]
+    fn german_break_link_status_keeps_a_stitch_diagnostic_component_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let (mut h, component, occurrence, folder) = with_a_linked_component("german");
+        h.app.preferences.language = "de".into();
+        for c in std::sync::Arc::make_mut(&mut h.app.session.doc).components.iter_mut().filter(|c| c.id == component) {
+            c.name = sentence.to_string();
+        }
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let status = h.app.status.clone().map(|s| s.0).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "ui.break_link_done", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
         let _ = std::fs::remove_dir_all(folder);
     }
 
