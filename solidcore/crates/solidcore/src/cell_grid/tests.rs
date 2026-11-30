@@ -3044,7 +3044,7 @@ fn voronoi_cells_at_full_irregularity_are_cut_by_the_first_rings_alone() {
 }
 
 #[test]
-fn voronoi_cells_with_rounded_corners_are_smaller_and_as_many() {
+fn voronoi_cells_with_rounded_corners_are_smaller_and_at_least_as_many() {
     let field = [rect(0.0, 0.0, 40.0, 30.0)];
     let sharp = run(&field, &voronoi(5, 0.6, Clip::Whole));
     let round = run(
@@ -3054,8 +3054,14 @@ fn voronoi_cells_with_rounded_corners_are_smaller_and_as_many() {
             ..voronoi(5, 0.6, Clip::Whole)
         },
     );
-    assert_eq!(sharp.cells.len(), round.cells.len());
-    for (s, r) in sharp.cells.iter().zip(&round.cells) {
+    // A cell whose straight corner alone crosses the outline is kept once rounded.
+    assert!(round.cells.len() >= sharp.cells.len());
+    for s in &sharp.cells {
+        let r = round
+            .cells
+            .iter()
+            .find(|r| (r.i, r.j) == (s.i, s.j))
+            .unwrap();
         assert!(r.area < s.area && r.area > 0.0, "{r:?}");
         assert!(r.loops[0]
             .segs
@@ -3085,6 +3091,52 @@ fn voronoi_cells_with_rounded_corners_are_smaller_and_as_many() {
     assert!(free.warnings.is_empty(), "{:?}", free.warnings);
     assert!(free.partial > 0);
     closed(&free);
+}
+
+#[test]
+fn a_whole_rounded_voronoi_cell_is_kept_when_only_its_sharp_corner_crosses_the_outline() {
+    let rounded = CellGridSpec {
+        corner_radius: 1.0,
+        ..voronoi(0, 0.0, Clip::Whole)
+    };
+    // The cell nearest the origin in a wide field: how far right its straight and rounded
+    // outlines reach.
+    let wide = run(&[rect(-30.0, -30.0, 30.0, 30.0)], &rounded);
+    let cell = wide
+        .cells
+        .iter()
+        .min_by(|a, b| a.center.length().total_cmp(&b.center.length()))
+        .unwrap();
+    let (c, ij) = (cell.center, (cell.i, cell.j));
+    let reach = |segs: &[Seg2]| {
+        segs.iter()
+            .map(|s| match s {
+                Seg2::Arc { center, radius, .. } => center.x + radius,
+                s => s.start().x,
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let round_x = reach(&cell.loops[0].segs);
+    let sharp = run(
+        &[rect(-30.0, -30.0, 30.0, 30.0)],
+        &voronoi(0, 0.0, Clip::Whole),
+    );
+    let sharp_cell = sharp.cells.iter().find(|s| (s.i, s.j) == ij).unwrap();
+    let sharp_x = reach(&sharp_cell.loops[0].segs);
+    assert!(round_x + 0.05 < sharp_x, "{round_x} {sharp_x}");
+    // The field's right edge between the two: the straight corner crosses it, the opening does not.
+    let edge = (round_x + sharp_x) / 2.0;
+    let field = [rect(c.x - 30.0, c.y - 30.0, edge, c.y + 30.0)];
+    assert!(run(&field, &voronoi(0, 0.0, Clip::Whole))
+        .cells
+        .iter()
+        .all(|s| (s.i, s.j) != ij));
+    let plan = run(&field, &rounded);
+    let kept = plan.cells.iter().find(|s| (s.i, s.j) == ij);
+    assert!(
+        kept.is_some_and(|s| s.kind == CellKind::Whole && (s.area - cell.area).abs() < 1e-9),
+        "{kept:?}"
+    );
 }
 
 #[test]

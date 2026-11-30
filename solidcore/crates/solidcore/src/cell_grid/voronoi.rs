@@ -646,6 +646,24 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                 hits.push(usize::MAX);
             }
         }
+        // The straight polygon reaches past its rounded corners: when the outline meets only
+        // those, the rounded cell is still whole (trimmed, it comes back as one loop of its own
+        // area).
+        if let (Some((core, r, prims, area)), None) = (&round, &exact) {
+            if !hits.is_empty() {
+                let cell = FreeCell::Rounded {
+                    core,
+                    r: *r,
+                    prims: prims.clone(),
+                };
+                let fits = free::clip_cell(&region, &cell).is_some_and(|p| {
+                    matches!(p.as_slice(), [(_, a)] if (a - area).abs() <= 1e-9 * area.max(1.0))
+                });
+                if fits {
+                    hits.clear();
+                }
+            }
+        }
         let whole = || match &round {
             Some((_, _, prims, area)) => (vec![prims.clone()], *area),
             None => (vec![points_to_prims(&convex.pts)], poly_area(&convex.pts)),
