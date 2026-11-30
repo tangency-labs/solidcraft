@@ -112,7 +112,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
-        | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _ }
+        | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
         FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, thin: _ } => {
@@ -349,9 +349,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         return false;
     }
     match &f.kind {
-        FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _ } | FeatureKind::MeshImport { file: _, meshes: _ } => {
-            no_attachments(f)
-        }
+        FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
+        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -924,15 +923,27 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                     })
             }
             (
-                FeatureKind::Import { file: a, step, components, skip, records },
-                FeatureKind::Import { file: b, step: other, components: other_components, skip: other_skip, records: other_records },
+                FeatureKind::Import { file: a, step, components, skip, records, body_index },
+                FeatureKind::Import {
+                    file: b,
+                    step: other,
+                    components: other_components,
+                    skip: other_skip,
+                    records: other_records,
+                    body_index: other_index,
+                },
             ) => {
                 let same_records = match (records, other_records) {
                     (Some(r), Some(o)) => crate::SharedRecords::ptr_eq(r, o),
                     (None, None) => true,
                     _ => false,
                 };
-                a == b && Arc::ptr_eq(step, other) && components == other_components && skip == other_skip && same_records
+                a == b
+                    && Arc::ptr_eq(step, other)
+                    && components == other_components
+                    && skip == other_skip
+                    && body_index == other_index
+                    && same_records
             }
             (a, b) => a == b,
         }
