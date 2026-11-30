@@ -579,9 +579,10 @@ fn law_up_to_body(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64,
     // The extension `length` long stopped at the body, or `None` where part of it never meets
     // the body (a shorter strip may still reach it before folding: the stop says which).
     let missed_by = |e: &KernelError| matches!(e, KernelError::Invalid(m) if m.contains("never meets the body"));
-    // The stop's own first refusal of a strip that was built (it runs on past a side of the
-    // body, or the body cuts the surface): the search takes any failure as a fold while it
-    // lengthens a strip again, and this says why instead.
+    // The stop's own refusal of a strip that was built (it runs on past a side of the body, or
+    // the body cuts the surface), the first internal failure over any other ([`kept_refusal`]):
+    // the search takes any failure as a fold while it lengthens a strip again, and this says
+    // why instead.
     let mut refused = None;
     let attempt = |length: f64| -> Result<Option<Body>> {
         let long = law(body, at, edges.len(), angle, length)?;
@@ -589,15 +590,23 @@ fn law_up_to_body(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64,
             Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
             Err(e) if missed_by(&e) => Ok(None),
             Err(e) => {
-                if refused.is_none() {
-                    refused = Some(e.clone());
-                }
+                refused = kept_refusal(refused.take(), &e);
                 Err(e)
             }
         }
     };
     let reach = solidcore_ops::ruled_strip::up_to_target(reach, attempt, folds)?;
     reached_body(reach, refused)
+}
+
+/// The stop's refusal kept of `saved` and a new one `e`: the first internal failure, else the
+/// first refusal ([`law_up_to_body`]).
+fn kept_refusal(saved: Option<KernelError>, e: &KernelError) -> Option<KernelError> {
+    match saved {
+        Some(s @ KernelError::Internal(_)) => Some(s),
+        Some(s) if !matches!(e, KernelError::Internal(_)) => Some(s),
+        _ => Some(e.clone()),
+    }
 }
 
 /// What a law extension up to a whole body comes to ([`law_up_to_body`]): the strip cut, a miss,
@@ -1132,7 +1141,16 @@ mod tests {
         // A probe the stop failed on internally, then a shorter strip that reached the body:
         // the failure is told, not hidden behind the cut.
         let internal = KernelError::Internal("a piece that comes from no face of the extension".into());
-        assert_eq!(reached_body(Reach::Cut(7), Some(internal.clone())), Err(internal));
+        assert_eq!(reached_body(Reach::Cut(7), Some(internal.clone())), Err(internal.clone()));
+        // An internal failure after an ordinary refusal is kept over it; the first of each kind
+        // is kept over a later one of the same kind.
+        let other = KernelError::Internal("a point inside that is on no piece".into());
+        assert_eq!(kept_refusal(Some(past()), &internal), Some(internal.clone()));
+        assert_eq!(kept_refusal(Some(internal.clone()), &past()), Some(internal.clone()));
+        assert_eq!(kept_refusal(Some(internal.clone()), &other), Some(internal.clone()));
+        assert_eq!(kept_refusal(None, &past()), Some(past()));
+        let first = KernelError::Invalid("the body already meets the surface".into());
+        assert_eq!(kept_refusal(Some(first.clone()), &past()), Some(first));
     }
 
     /// Up to a whole body (a box from x = 13 to 20 covering the edge's whole length, z −5 to 5):
