@@ -1156,6 +1156,56 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
     }
 }
 
+/// #21922: a value on the canvas is shown whole while it is edited, not slid left by a few
+/// pixels so its first digit is cut in half. The field is as wide as its text plus its own side
+/// margins and the cursor's room; a field too narrow for that slides its text left to keep the
+/// cursor at the end in view.
+#[test]
+fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
+    for case in ["canvas", "placement"] {
+        // Around the field's narrowest width, where the text first needs more than it, and a
+        // formula well past it.
+        for value in ["41.00 mm", "1234.5678 mm", "123456.789 mm", "Width / 2 + Wall"] {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique(("cut_off", case));
+            let mut text = value.to_owned();
+            let mut draw = |ui: &mut Ui| {
+                egui::Area::new(egui::Id::unique("cut_off_area")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                    match case {
+                        "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
+                        _ => placement_field(ui, id, &mut text, ""),
+                    };
+                });
+            };
+            let text_x = |output: &egui::FullOutput| {
+                let mut x = None;
+                for s in &output.shapes {
+                    each_shape(&s.shape, &mut |shape| {
+                        if let egui::Shape::Text(t) = shape
+                            && t.galley.text() == value
+                        {
+                            x = Some(t.pos.x);
+                        }
+                    });
+                }
+                x.unwrap_or_else(|| panic!("{case} {value:?}: the value is painted"))
+            };
+            // An area's first frame only measures it.
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let resting = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            ctx.memory_mut(|m| m.request_focus(id));
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            state.store(&ctx, id);
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let editing = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            assert!(ctx.memory(|m| m.has_focus(id)), "{case} {value:?}: the field is being edited");
+            assert!((editing - resting).abs() < 0.5, "{case} {value:?}: the text slid from x {resting} to {editing} while edited");
+        }
+    }
+}
+
 /// A canvas value field's hint is shown in the field while it is empty, and not beside a value.
 #[test]
 fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
