@@ -1394,6 +1394,11 @@ mod tests {
                 assert_eq!(reply.shape, Some(if primitive == "face" { params::CheckedShape::Surface } else { params::CheckedShape::Solid }));
                 assert_eq!(reply.conversion.status, params::CheckStatus::Passed);
                 assert!(reply.fit.as_ref().unwrap().sampled_deviation_mm.is_finite());
+                // The kernel measures every seam between two patches; a one-patch face has none.
+                let seams = reply.seams.as_ref().unwrap();
+                assert_eq!(seams.message, None, "{primitive}");
+                let measured: usize = seams.kinds.iter().map(|row| row.seams).sum();
+                assert_eq!(measured > 0, primitive != "face", "{primitive}: {seams:?}");
             } else {
                 // Unsupported fitted pole/atlas cases must report conversion
                 // failure, never silently become passed record/SMLib checks.

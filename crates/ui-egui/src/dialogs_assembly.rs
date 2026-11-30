@@ -33,8 +33,10 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
+pub use markers::{joint_frames_world, origins_world};
 pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
@@ -474,7 +476,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
-            let joint = picked_joint(app, true);
+            let joint = picked_drive_joint(app);
             (Asm::Drive { joint, values: current_values(s, joint), focus: true }, vec![])
         }
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
@@ -510,8 +512,16 @@ pub fn preset(s: &Session, k: &mut Asm, p: &Value) -> Result<(), String> {
             _ => return Err("`joint` must be an id or a name".into()),
         };
         let i = s.doc.assembly.joints.iter().position(|j| j.id.to_string() == key || j.name == key).ok_or_else(|| format!("no joint `{key}`"))?;
-        if !movable(s).contains(&i) {
+        let j = &s.doc.assembly.joints[i];
+        if j.kind == JointKind::Rigid {
             return Err(format!("joint `{key}` is rigid: it has nothing to drive"));
+        }
+        if !drivable(s).contains(&i) {
+            return Err(if j.suppressed {
+                format!("joint `{key}` is suppressed: it has nothing to drive")
+            } else {
+                format!("joint `{key}` is fully constrained: it has nothing to drive")
+            });
         }
         *joint = i;
         *values = current_values(s, i);
@@ -550,6 +560,48 @@ fn picked_joint(app: &SolveApp, rigid: bool) -> usize {
 /// Indices (into the design's joints) of joints that move (not rigid).
 fn movable(s: &Session) -> Vec<usize> {
     s.doc.assembly.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Rigid).map(|(i, _)| i).collect()
+}
+
+/// Indices (into the design's joints) of joints that can move in Drive Joints.
+fn drivable(s: &Session) -> Vec<usize> {
+    let ok = crate::joint_symbols::drivable(s);
+    s.doc.assembly.joints.iter().enumerate().filter(|(_, j)| ok.contains(&j.id)).map(|(i, _)| i).collect()
+}
+
+/// The joint Drive Joints opens on: a picked drivable joint, else any picked joint (so opening
+/// Drive Joints on a rigid, suppressed or 0-DOF joint explains why it cannot be driven), else
+/// the first drivable joint. When nothing is drivable and nothing is picked, returns `0` for
+/// empty / single-joint / all-rigid designs (#6981) or `joints.len()` when multiple joints are
+/// all constrained so no arbitrary joint is blamed.
+fn picked_drive_joint(app: &SolveApp) -> usize {
+    let s = &app.session;
+    let list = drivable(s);
+    let picked: Vec<usize> = app.tree.picked_joints.iter().filter_map(|id| s.doc.assembly.joints.iter().position(|j| j.id == *id)).collect();
+    picked.iter().copied().find(|i| list.contains(i)).or_else(|| picked.first().copied()).or_else(|| list.first().copied()).unwrap_or_else(|| {
+        if s.doc.assembly.joints.len() <= 1 || s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            0
+        } else {
+            s.doc.assembly.joints.len()
+        }
+    })
+}
+
+fn drive_empty_message(s: &Session) -> &'static str {
+    if s.doc.assembly.joints.iter().any(|j| j.kind != JointKind::Rigid && !j.suppressed) {
+        tr!("drive.all_constrained")
+    } else {
+        solidcraft_ui_text::tr_label("no joint that moves yet")
+    }
+}
+
+fn drive_blocked_message(j: &solidcraft_engine::doc::joints::Joint) -> String {
+    if j.kind == JointKind::Rigid {
+        tr!("drive.rigid", joint = j.name.as_str())
+    } else if j.suppressed {
+        tr!("drive.suppressed", joint = j.name.as_str())
+    } else {
+        tr!("drive.fully_constrained", joint = j.name.as_str())
+    }
 }
 
 /// A joint's values as the Drive dialog shows them (degrees, millimetres).
@@ -1889,21 +1941,30 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
         }
         Asm::Drive { joint, values, focus } => {
             let s = &app.session;
-            let list = movable(s);
-            // A rigid joint holds its parts still: say so, and offer Edit Joint to change its
-            // type (#6981). Nothing is driven (no preview, OK stays off) until one that moves is chosen.
-            let rigid = s.doc.assembly.joints.get(*joint).filter(|j| j.kind == JointKind::Rigid).map(|j| (j.id, j.name.clone()));
-            if let Some((id, name)) = &rigid {
+            let list = drivable(s);
+            // A rigid, suppressed, or fully constrained (0 DOF) joint cannot be driven: say why,
+            // and offer Edit Joint / Edit Constraint when applicable (#6981). Nothing is driven
+            // (no preview, OK stays off) until a drivable joint is chosen.
+            let blocked = s
+                .doc
+                .assembly
+                .joints
+                .get(*joint)
+                .filter(|_| !list.contains(joint))
+                .map(|j| (j.id, drive_blocked_message(j), j.suppressed, j.constraint.is_some()));
+            if let Some((id, why, suppressed, is_constraint)) = &blocked {
                 let mut edit = false;
                 ui.vertical(|ui| {
-                    let why = tr!("drive.rigid", joint = name.as_str());
-                    crate::ui_kit::status_line(ui, &why, crate::ui_kit::StatusTone::Warning);
-                    let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit Joint"), crate::ui_kit::Button::Normal);
-                    crate::scenario::publish_handle("drive:edit_joint", r.rect.center());
-                    edit = r.clicked();
+                    crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
+                    if !suppressed {
+                        let label = if *is_constraint { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
+                        let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+                        crate::scenario::publish_handle("drive:edit_joint", r.rect.center());
+                        edit = r.clicked();
+                    }
                 });
                 if edit
-                    && let Some(dialog) = edit_joint(app, *id)
+                    && let Some(dialog) = open_joint(app, *id)
                     && let Kind::Assembly(e) = dialog.kind
                 {
                     *k = e;
@@ -1913,16 +1974,16 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                 }
             }
             if list.is_empty() {
-                if rigid.is_none() {
+                if blocked.is_none() {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(solidcraft_ui_text::tr_label("no joint that moves yet")).color(t.text_dim));
+                        crate::ui_kit::status_line(ui, drive_empty_message(s), crate::ui_kit::StatusTone::Dim);
                     });
                 }
                 return false;
             }
             let labels: Vec<String> = list.iter().filter_map(|i| s.doc.assembly.joints.get(*i)).map(|j| joint_choice(&j.name, j.kind)).collect();
             let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            // On a rigid joint the box shows none of the joints that move until one is chosen.
+            // On a non-drivable joint the box shows none of the drivable joints until one is chosen.
             let mut pos = list.iter().position(|i| i == joint).unwrap_or(list.len());
             choice_row(ui, "Joint", "drv_joint", &mut pos, &refs);
             if let Some(&pick) = list.get(pos)
@@ -1931,7 +1992,10 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                 *joint = pick;
                 *values = current_values(s, pick);
             }
-            let Some(j) = s.doc.assembly.joints.get(*joint).filter(|j| j.kind != JointKind::Rigid).cloned() else { return false };
+            if !list.contains(joint) {
+                return false;
+            }
+            let Some(j) = s.doc.assembly.joints.get(*joint).cloned() else { return false };
             for (i, v) in values.iter_mut().enumerate() {
                 let angle = j.kind.is_angle(i);
                 let unit_kind = if angle { ValueKind::Angle } else { ValueKind::Length };
@@ -3226,10 +3290,11 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             cmd("joint.rigid_group", json!({ "occurrences": occs }))
         }
         Asm::Drive { joint, values, .. } => {
-            let j = s.doc.assembly.joints.get(*joint).ok_or("no joint that moves yet")?;
-            // A rigid joint has nothing to drive: the dialog says why and offers Edit Joint (#6981).
-            if j.kind == JointKind::Rigid {
-                return Err(tr!("drive.rigid", joint = &j.name));
+            let list = drivable(s);
+            let j = s.doc.assembly.joints.get(*joint).ok_or_else(|| drive_empty_message(s).to_string())?;
+            // A rigid, suppressed, or 0-DOF joint has nothing to drive: the dialog says why (#6981).
+            if !list.contains(joint) {
+                return Err(drive_blocked_message(j));
             }
             cmd("joint.drive", json!({"joint": j.id, "values": values}))
         }
@@ -4410,47 +4475,6 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
 #[path = "dialogs_assembly_tests.rs"]
 mod tests;
 
-thread_local! {
-    /// Named joint origins in the world, for the design state they were found in.
-    static ORIGINS: std::cell::RefCell<Option<(String, Vec<(String, solidcraft_engine::doc::Mat)>)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Where the view shows the occurrences moved from where the design has them (in their parents):
-/// moves not captured yet, and a joint drag's frame over them (#6325).
-fn shown_moves(s: &Session) -> std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat> {
-    let mut moves = s.pending_moves.clone();
-    moves.extend(s.drag_moves().iter().map(|(o, m)| (*o, *m)));
-    moves
-}
-
-/// Named joint origins in the world: on their occurrence's component, so they move with it
-/// (joint drives, free moves not captured yet, a joint drag's frame, Capture Position).
-pub fn origins_world(s: &Session) -> Vec<(String, solidcraft_engine::doc::Mat)> {
-    if s.doc.assembly.origins.is_empty() {
-        return Vec::new();
-    }
-    let moves = shown_moves(s);
-    let key = format!("{}:{:?}", s.revision, moves);
-    if let Some(v) = ORIGINS.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return v;
-    }
-    let doc: std::borrow::Cow<solidcraft_engine::doc::Document> = if moves.is_empty() {
-        std::borrow::Cow::Borrowed(&*s.doc)
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        std::borrow::Cow::Owned(d)
-    };
-    let st = s.model.state();
-    let v: Vec<_> = doc.assembly.origins.iter().filter_map(|o| doc.origin_world(&st, &o.origin).ok().map(|m| (o.name.clone(), m))).collect();
-    ORIGINS.with(|o| *o.borrow_mut() = Some((key, v.clone())));
-    v
-}
-
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
@@ -4485,46 +4509,6 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         painter.circle(c, 4.5, t.panel, Stroke::new(1.5, t.text));
     }
-}
-
-thread_local! {
-    /// Joint frames in the world (joint id → A's frame), for the design state they were found in.
-    static JOINT_FRAMES: std::cell::RefCell<Option<(String, Vec<(u64, solidcraft_engine::doc::Mat)>)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Each joint's frame in the world (where its glyph sits): the frame of its first origin, on
-/// its occurrence as placed (including moves not captured yet).
-pub fn joint_frames_world(s: &Session) -> Vec<(u64, solidcraft_engine::doc::Mat)> {
-    if s.doc.assembly.joints.is_empty() {
-        return Vec::new();
-    }
-    let moves = shown_moves(s);
-    let key = format!("{}:{:?}", s.revision, moves);
-    if let Some(v) = JOINT_FRAMES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return v;
-    }
-    let doc: std::borrow::Cow<solidcraft_engine::doc::Document> = if moves.is_empty() {
-        std::borrow::Cow::Borrowed(&*s.doc)
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        std::borrow::Cow::Owned(d)
-    };
-    let st = s.model.state();
-    let inactive = doc.inactive_pattern_occurrences();
-    let v: Vec<_> = doc
-        .assembly
-        .joints
-        .iter()
-        .filter(|j| !j.uses_any_occurrence(&inactive))
-        .filter_map(|j| doc.origin_world(&st, &j.a).ok().map(|m| (j.id, j.offset_frame_a(m))))
-        .collect();
-    JOINT_FRAMES.with(|o| *o.borrow_mut() = Some((key, v.clone())));
-    v
 }
 
 /// The joints whose glyph the viewport draws, and whether each is highlighted. A hidden joint

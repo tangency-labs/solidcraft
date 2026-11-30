@@ -24,6 +24,7 @@ assembly.bom.item.set             the bill of materials: its tests in crates/eng
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
+assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
@@ -38,6 +39,7 @@ browser.move                      the browser tree: order, groups and folding
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs tests
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
@@ -58,6 +60,7 @@ component.delete                  removes a component: no geometry built
 component.edit_in_place           component links
 component.finish_edit             component links
 component.hide_history            the History bar: which features it lists
+component.link_mode               component links
 component.links                   component links
 component.list                    a listing
 component.metadata                component metadata
@@ -211,6 +214,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/src/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
@@ -277,10 +281,12 @@ inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
+inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/src/cmd/hole_stacks_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/src/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
+inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
@@ -316,6 +322,7 @@ note.delete                       notes anchored to the model; crates/engine/src
 note.list                         notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 note.update                       notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 occurrence.bom_type               the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+occurrence.enable                 turns a placement off and on, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::disabling_a_placement_keeps_it_in_the_assembly_and_undoes
 panel.action                      controller actions; no geometry (crates/engine/src/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.activate                    application panel layout; no geometry (engine/UI/MCP tests)
 panel.close                       application panel layout; no geometry (engine/UI/MCP tests)
