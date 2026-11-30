@@ -823,7 +823,6 @@ crates/io/src/gltf_in.rs:split_rigid cross,dot,normalized
 crates/io/src/kicad_in.rs:Plate::add_mesh triangles
 crates/io/src/kicad_in.rs:Plate::into_meshes triangles
 crates/io/src/kicad_in.rs:Plate::is_empty triangles
-crates/io/src/kicad_in.rs:arc_points atan2
 crates/io/src/kicad_in.rs:clean_contour hypot
 crates/io/src/kicad_in.rs:clean_loop hypot
 crates/io/src/kicad_in.rs:extrude_regions triangles
