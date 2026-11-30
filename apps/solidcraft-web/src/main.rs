@@ -12,6 +12,8 @@
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
+#[cfg(target_arch = "wasm32")]
+mod compute_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod disk;
 #[cfg(target_arch = "wasm32")]
@@ -1864,6 +1866,11 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
+    // it answers the page's checks, previews and transforms, with no window, UI or GPU.
+    if compute_worker::start() {
+        return;
+    }
     web::start();
 }
 
