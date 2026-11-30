@@ -1793,9 +1793,7 @@ fn hole_wall(s: &Session, a: Vec3) -> Option<(HoleWall, Vec<u64>)> {
     let bodies: Vec<_> = world
         .bodies
         .iter()
-        .filter(|b| {
-            b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.record().tolerance).contains(a))
-        })
+        .filter(|b| b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.tolerance()).contains(a)))
         .map(|b| (b.body.keeping_meshes(), body_paths.get(&b.name).cloned().unwrap_or_default()))
         .collect();
     // Check `a` itself first so picks directly on a tilted or thin (<0.2 mm) cylindrical wall

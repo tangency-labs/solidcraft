@@ -606,7 +606,13 @@ fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Res
 /// `load_checked`, the features computed under `validation` (`diagnostics.validation`), which
 /// the session keeps.
 fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
-    let s = read_session(path, check, validation)?;
+    let mut s = read_session(path, check, validation)?;
+    // An import's SMLib check of its parts runs on beside the read, as a window wants: the CLI
+    // reports the design as checked, so the same file says the same every run (#5727).
+    for (_, checks) in s.model.running_import_checks() {
+        checks.wait();
+    }
+    s.settle_import_checks();
     // A newer SolidCraft's file opens all the same; stderr says so, stdout stays the caller's.
     for warning in s.doc.newer_file.iter().flat_map(|file| file.warnings()) {
         solidcraft_engine::note!("{path}: warning: {warning}");
@@ -1525,10 +1531,31 @@ fn cmd_gpu(args: &[String]) -> Result<(), String> {
 /// picture; under `auto` with no qualifying adapter (or `cpu`), the CPU rasterizer, and the
 /// picture says so. Under `hardware` or `software` with no such adapter a picture fails with an
 /// error that names the policy.
+struct CliSequence(solidcraft_viewport_gpu::capture::CaptureSequence);
+
+impl solidcraft_engine::capture::Sequence for CliSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.0.renderer();
+        let rgba = self.0.render(cam, motions).map_err(|e| e.to_string())?;
+        if !self.0.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
+            return Err("GPU picture was fully transparent".into());
+        }
+        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }
+}
+
 fn install_renderer() {
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(|scene, w, h| {
+        Ok(solidcraft_gpu::env::headless_sequence(scene, w, h)?
+            .map(|seq| Box::new(CliSequence(seq)) as Box<dyn solidcraft_engine::capture::Sequence>))
     }));
 }
 
@@ -2222,6 +2249,30 @@ mod tests {
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
+    }
+
+    /// A STEP file loads with SMLib's check of its parts ended, so `eval` reports what the check
+    /// found every run, not only when the check ended before the report was written (#5727).
+    #[test]
+    fn a_step_file_loads_with_its_import_check_ended() {
+        let path = Temp(std::env::temp_dir().join(format!("solidcraft-load-step-{}.step", std::process::id())));
+        // A cached import would come back checked: this read must make its own check.
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = Session::default();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
+        // The check is held open while the load runs on another thread.
+        let open = solidcraft_engine::kernel::ImportChecks::hold_open_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.0.to_string_lossy().into_owned();
+        let loading = std::thread::spawn(move || {
+            let s = super::load(&file).unwrap();
+            tx.send(s.model.checking_imports()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "the load waits for the import's check");
+        drop(open);
+        assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
+        loading.join().unwrap();
     }
 
     /// A body left out of an export is named on its own line, with why, and the line is the same

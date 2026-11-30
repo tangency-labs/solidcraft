@@ -33,8 +33,9 @@ pub enum EdgeEnd {
     NotEdge,
     /// The one face at the edge that can end the extrusion, by its index in the record.
     Face(usize),
-    /// An edge between flat faces at an angle that both can end it (a ridge or a valley): no
-    /// face to choose, so the pick's own level stands.
+    /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
+    /// valley or two cones of different slope): no face to choose, so the pick's own level
+    /// stands.
     Both,
 }
 
@@ -166,7 +167,7 @@ pub trait Points: Backend {
     fn stored_edge(&self, record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused>;
     /// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
     /// within `tolerance` of an edge of `record`: the one face at the edge that can end the
-    /// extrusion, both of two flat faces at an angle, or no edge pick.
+    /// extrusion, several that can and do not meet smoothly there, or no edge pick.
     fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused>;
     /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
     /// where either record doesn't convert or the kernel fails.
