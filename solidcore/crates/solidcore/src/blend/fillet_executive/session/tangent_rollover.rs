@@ -288,8 +288,8 @@ impl FilletSession<'_> {
                 rollovers
             } else if lone
                 && (self.executive.classify_only
-                    || (!sharp_far_edge(k, &mut *self.objects.target, inputs)?
-                        && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
+                    || (!edge_is_curved(k, &*self.objects.target, inputs.edge)?
+                        && !sharp_far_edge(k, &*self.objects.target, inputs)?))
             {
                 [None, None]
             } else {
@@ -775,11 +775,9 @@ fn rails_wholly_past(
     inputs: &Inputs,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
-    // the probe's solves and classifications set trace state and build edge uses' UV trims: it
-    // runs on a copy of the B-rep and leaves the solver as it was
-    let mut scratch = target.clone_standing_for_self()?;
+    // the section solves set the solver's trace state: it is put back after the probe
     let saved = solver.base().clone();
-    let probed = probe(sides_wholly_off(k, &mut scratch, solver, inputs));
+    let probed = probe(sides_wholly_off(k, target, solver, inputs));
     *solver.base_mut() = saved;
     let Some(Some(sides)) = probed? else {
         return Ok(none);
@@ -828,6 +826,17 @@ fn convex_far_edge(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<bool> {
     Ok(edge_bounds_material(target, e)? && !is_concave_edge(k, target, e)?)
 }
 
+/// `copy`, made from `target` at its first use.
+///
+/// # Errors
+/// Those of the geometry copies.
+fn copy_of<'c>(copy: &'c mut Option<Brep>, target: &Brep) -> Result<&'c mut Brep> {
+    match copy {
+        Some(b) => Ok(b),
+        slot @ None => Ok(slot.insert(target.clone_standing_for_self()?)),
+    }
+}
+
 /// Whether the round's own edge is concave on its material side; only then may it roll onto an edge.
 ///
 /// # Errors
@@ -842,7 +851,10 @@ fn own_edge_concave(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bo
 ///
 /// # Errors
 /// Those of the topology queries and the tangency and convexity tests.
-fn sharp_far_edge(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bool> {
+fn sharp_far_edge(k: &Kernel, target: &Brep, inputs: &Inputs) -> Result<bool> {
+    // its tests build edge uses' UV trims, which a round that does not roll leaves as they were
+    let mut copy = target.clone_standing_for_self()?;
+    let target = &mut copy;
     if !own_edge_concave(k, target, inputs)? {
         return Ok(false);
     }
@@ -888,7 +900,9 @@ fn sides_wholly_off(
     let ts: Vec<f64> = (0..=SAMPLES)
         .map(|i| ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))
         .collect();
-    let concave = own_edge_concave(k, target, inputs)?;
+    // the concavity tests build edge uses' UV trims: asked on a copy, made at the first
+    let mut copy: Option<Brep> = None;
+    let mut concave: Option<bool> = None;
     let mut candidates: [Vec<Rollover>; 2] = [Vec::new(), Vec::new()];
     for (found, &face) in candidates.iter_mut().zip(&inputs.faces) {
         for e in face_p4::edges(target, face, None, false, None)? {
@@ -908,7 +922,12 @@ fn sides_wholly_off(
                 continue;
             };
             if !tangent {
-                if !concave || !convex_far_edge(k, target, e)? {
+                let copy = copy_of(&mut copy, target)?;
+                let own = match concave {
+                    Some(c) => c,
+                    None => *concave.insert(own_edge_concave(k, copy, inputs)?),
+                };
+                if !own || !convex_far_edge(k, copy, e)? {
                     continue;
                 }
                 found.push(Rollover {
@@ -939,16 +958,21 @@ fn sides_wholly_off(
         return Ok(None);
     }
     let tolerance = target.tolerance();
+    // a side rolling onto an edge is classified on the copy, and the sections too where no side
+    // rolls over a smooth edge: the classifications build edge uses' UV trims
+    let onto = candidates.each_ref().map(|found| found.iter().any(|r| r.onto_edge));
+    let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
     let mut previous: Option<TsectPnt> = None;
     for &t in &ts {
         k.check_cancelled(OP)?;
+        let on: &mut Brep = if over_smooth { &mut *target } else { copy_of(&mut copy, target)? };
         // on the trace's domain, as in [`sections`]
         let Some(section) = ball_section_at(
             k,
-            target,
+            on,
             solver,
             &curve,
             t,
@@ -958,14 +982,15 @@ fn sides_wholly_off(
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, &inputs.offsets, &curve, t, &section)? {
+        if !is_ball_at(k, on, solver, &inputs.offsets, &curve, t, &section)? {
             return Ok(None);
         }
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
             if *off_face {
+                let on: &mut Brep = if onto[rail] { copy_of(&mut copy, target)? } else { &mut *target };
                 *off_face = off(classify(
                     k,
-                    target,
+                    on,
                     face,
                     section.uv_pos(side_of(rail)),
                     tolerance,
