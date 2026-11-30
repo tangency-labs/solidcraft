@@ -19,6 +19,72 @@ pub fn wall_frame(
     solidcore::surface::cylinder_wall::wall_frame(normal, w, axis, radius, convex, tol)
 }
 
+/// The height of `p` above `o` along the unit direction `axis` ([`solidcore::surface::cylinder_wall::height_along`]).
+#[must_use]
+pub fn height_along(p: [f64; 3], o: [f64; 3], axis: [f64; 3]) -> f64 {
+    solidcore::surface::cylinder_wall::height_along(p, o, axis)
+}
+
+/// The angle of `p` about the axis through `o`, from `radial` towards `tangent`
+/// ([`solidcore::surface::cylinder_wall::angle_about`]).
+#[must_use]
+pub fn angle_about(
+    p: [f64; 3],
+    o: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+) -> f64 {
+    solidcore::surface::cylinder_wall::angle_about(p, o, axis, radial, tangent)
+}
+
+/// Whether the line from `a` to `b` runs along `axis` ([`solidcore::surface::cylinder_wall::line_along_axis`]).
+#[must_use]
+pub fn line_along_axis(a: [f64; 3], b: [f64; 3], axis: [f64; 3], tol: f64) -> bool {
+    solidcore::surface::cylinder_wall::line_along_axis(a, b, axis, tol)
+}
+
+/// Whether a circle's frame lies round the axis on a wall of radius `r`
+/// ([`solidcore::surface::cylinder_wall::circle_round_axis`]).
+#[must_use]
+pub fn circle_round_axis(
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    o: [f64; 3],
+    axis: [f64; 3],
+    r: f64,
+) -> bool {
+    solidcore::surface::cylinder_wall::circle_round_axis(origin, x_axis, y_axis, o, axis, r)
+}
+
+/// The cosine `[zc, p, q]` an ellipse across a wall unrolls to, `None` if it is not a plane's cut
+/// across the wall ([`solidcore::surface::cylinder_wall::ellipse_on_wall`]).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn ellipse_on_wall(
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    radii: [f64; 2],
+    o: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+    r: f64,
+) -> Option<[f64; 3]> {
+    solidcore::surface::cylinder_wall::ellipse_on_wall(
+        origin, x_axis, y_axis, radii, o, axis, radial, tangent, r,
+    )
+}
+
+/// The box `[x_low, x_high, y_low, y_high]` round an unrolled cosine
+/// ([`solidcore::surface::cylinder_wall::wave_bounds`]).
+#[must_use]
+pub fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> [f64; 4] {
+    solidcore::surface::cylinder_wall::wave_bounds(xa, xb, r, zc, p, q)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
