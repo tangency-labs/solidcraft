@@ -1449,29 +1449,16 @@ fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
 
 /// Draws the body a conversion keeps as a see-through ghost in the body colour, with its edges,
 /// standing in for it while the dialog is open: the sheet made from it lies inside it, so drawn
-/// as itself the body hid the preview. Where the sheet lies on the body's surface (its outer
-/// faces) the sheet shows and the ghost is left off, as a combine's tool ghost is: two meshes of
-/// one surface cross by up to their chord error, past the ghost's depth bias, and the ghost would
-/// show through in slivers.
+/// as itself the body hid the preview.
 fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str, c: Colors) {
     let (Some(_), Some(kept)) = (before.body(name), after.body(name)) else { return };
     if b.replaced.iter().any(|r| r == name) {
         return;
     }
     let m = kept.mesh();
-    let made: Vec<SurfaceIndex> = after
-        .bodies
-        .iter()
-        .filter(|a| a.name != name && before.body(&a.name).is_none_or(|old| !same(&old.mesh(), &a.mesh())))
-        .filter_map(|a| SurfaceIndex::new(&a.mesh()))
-        .collect();
     let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
     let edge = b.scene.color(c.edge);
     for t in &m.triangles {
-        let Some(corners) = m.tri(t) else { continue };
-        if made.iter().any(|k| on_surface(k, corners)) {
-            continue;
-        }
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
