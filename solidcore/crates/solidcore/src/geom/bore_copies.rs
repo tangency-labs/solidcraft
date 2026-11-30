@@ -1,4 +1,4 @@
-//! Whether round bores of one feature are one hole or several (not upstream): the copies a
+//! Whether round bores of one feature are one hole or several: the copies a
 //! pattern or a mirror makes of a hole. A bore is the line along its axis, its radius and, when it
 //! is blind, the two ends of its stretch of the axis (the floor and where it starts). Two bores
 //! are the same hole when they share an axis and a stretch of it, run into each other when their
