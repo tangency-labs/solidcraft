@@ -404,10 +404,15 @@ pub fn check_unit(
         let line = match rust {
             Ok(out) => {
                 let mut line = encode(&case.name, &out);
-                line["input_hash"] = json!(format!(
-                    "{:016x}",
-                    crate::rng::fnv1a64(&crate::json::to_canonical_string(&case.inputs))
-                ));
+                if let Some(fields) = line.as_object_mut() {
+                    fields.insert(
+                        "input_hash".to_string(),
+                        json!(format!(
+                            "{:016x}",
+                            crate::rng::fnv1a64(&crate::json::to_canonical_string(&case.inputs))
+                        )),
+                    );
+                }
                 line
             }
             Err(e) => {
@@ -473,8 +478,8 @@ pub fn blessed(old: &Golden, res: &GoldenResult, filtered: bool) -> Golden {
         let mut kept = kept.clone();
         // Preserve the previous output (including its rounding) when only the
         // fingerprint is new. No old fingerprint is silently overwritten.
-        if let Some(hash) = line.get("input_hash") {
-            kept["input_hash"] = hash.clone();
+        if let (Some(hash), Some(fields)) = (line.get("input_hash"), kept.as_object_mut()) {
+            fields.insert("input_hash".to_string(), hash.clone());
         }
         out.insert(name.clone(), kept);
     }
