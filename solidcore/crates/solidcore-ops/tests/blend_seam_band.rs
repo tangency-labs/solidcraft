@@ -75,9 +75,33 @@ fn pin() -> Body {
     make_cylinder([0.0; 3], 3.0, 20.0).unwrap()
 }
 
+/// The index of the edge of `b` nearest `p`, which lies within 1e-6 of it: the opening is the
+/// two cylinders' intersection curve, which the edge holds within its tolerance.
+fn edge_near(b: &Body, p: [f64; 3]) -> usize {
+    let (k, brep) = kernel_copy(b);
+    let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+    let distances: Vec<f64> = brep
+        .edge_list()
+        .iter()
+        .map(|&e| {
+            solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+        })
+        .collect();
+    let (i, d) = distances
+        .iter()
+        .enumerate()
+        .min_by(|a, z| a.1.total_cmp(z.1))
+        .unwrap();
+    assert!(*d < 1e-6, "no edge through {p:?}: the nearest is {d} off");
+    i
+}
+
 /// `kind` of `size` on the edge of `b` through `at`: its volume and its face count.
 fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize), String> {
-    let e = edge_at(b, at);
+    let e = edge_near(b, at);
     blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
     b.check_solid().map_err(|e| format!("{e:?}"))?;
     if !b.check(CheckLevel::All).unwrap().is_valid() {
