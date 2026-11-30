@@ -5992,6 +5992,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if applied && d.editing.is_none() {
         remember(app, &d);
+        crate::hole_presets::remember_last(app, &d);
         if let Some(distance) = remembered_extrude_distance(app, &d) {
             app.preferences.extrude_last_distance = distance;
         }

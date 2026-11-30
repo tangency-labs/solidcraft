@@ -47,6 +47,11 @@ macro_rules! tools_preferences {
             /// hole moves the hole there (`hole_place`). Off by default: a second pick on its face takes
             /// the hole out, and a hole is moved by taking it out and picking again.
             hole_moves: bool = false, PAGE_TOOLS => check("Move holes by clicking or dragging");
+            /// A new Hole opens with the settings of the last new hole applied (`hole_last`): its type,
+            /// sizes, extent and thread or clearance, never its picks. Kept across restarts. Off by
+            /// default: a new Hole opens with the usual defaults (or the session's, with
+            /// `remember_dialog_values`).
+            hole_remember: bool = false, PAGE_TOOLS => check_id("prefs.design_tools.hole_remember");
             /// A face takes several Single holes: a pick elsewhere on a face that has a hole adds another,
             /// and a pick on a hole takes it out (`hole_place`). Off by default: a face takes one Single
             /// hole, and a second pick on it takes the hole out (or moves it, with `hole_moves`).

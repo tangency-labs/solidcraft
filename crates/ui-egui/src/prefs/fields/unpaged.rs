@@ -45,6 +45,9 @@ macro_rules! unpaged_preferences {
             /// The grid turns to the upright origin plane facing a side view (#1470). Off by default: the
             /// grid stays on the ground plane (XY) whatever the view.
             grid_follows_view: bool = false => check_id("ui.grid_follows_view");
+            /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
+            /// references, for the next new Hole. Set by the app; no page reset discards it.
+            hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
