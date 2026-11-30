@@ -2073,11 +2073,11 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
         }
         let delta = b - a;
         for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, false));
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, false));
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, true));
     }
     if rows.is_empty() {
         return;
@@ -2096,12 +2096,14 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                     let size = solidcraft_theme::Tokens::get().form_close_size;
                     let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report("measure_distance", false));
+                        let report = if key == "distance" { "measure_distance".to_owned() } else { format!("measure_value_{name}") };
+                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&report, false));
                         crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
                     });
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                    let copy = ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"));
-                    crate::scenario::publish_target("measure:copy:distance", copy.rect);
+                    // The button's id comes from its `Ui`: each row's own.
+                    let copy = ui.push_id(key, |ui| ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
+                    crate::scenario::publish_target(&format!("measure:copy:{key}"), copy.rect);
                     if copy.clicked() {
                         ui.ctx().copy_text(value.clone());
                     }
@@ -2130,8 +2132,8 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), cell.rect);
                 row.cell(|ui| {
                     if *copy {
-                        let button = ui_kit::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_label("Copy"));
-                        crate::scenario::publish_target("measure:copy:distance", button.rect);
+                        let button = ui.push_id(key, |ui| ui_kit::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
+                        crate::scenario::publish_target(&format!("measure:copy:{key}"), button.rect);
                         if button.clicked() {
                             ui.ctx().copy_text(value.clone());
                         }
@@ -2271,6 +2273,19 @@ mod tests {
                     |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
                 )
             );
+            // The offsets and the angle copy their own values.
+            let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
+            for _ in 0..3 {
+                draw(&mut shown, &angled, vec![]);
+            }
+            let length = |value| crate::prefs::show_measure(&h.app, value, 1, dual);
+            for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30.000°".to_owned())] {
+                let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
+                draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
+                let output = draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
+                let copied = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::CopyText(text) if *text == value);
+                assert!(output.platform_output.commands.iter().any(copied), "{key}: {:?}", output.platform_output.commands);
+            }
         }
         assert_eq!(h.app.session.undo.len(), undo, "report interactions do not edit the design");
     }
