@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh};
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh, HeldSurface};
 
 use crate::body::Body;
 
@@ -127,6 +127,17 @@ impl HeldBody for Loopback {
             operands: h.operands,
             faces: h.faces.iter().cloned().zip(0u64..).map(|(f, id)| (id, f)).collect(),
             edges: h.edges.iter().zip(0u64..).map(|(e, id)| (id, e.origins.clone())).collect(),
+        }))
+    }
+
+    fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        // Its ids are its record's indices (its topology is its record's).
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(match crate::surface_kind::face_surface(&self.body, face) {
+            Some(s) => crate::surface_kind::to_held(s),
+            None => crate::surface_kind::held_label(&self.body, face),
         }))
     }
 

@@ -1020,6 +1020,21 @@ impl Body {
         }
     }
 
+    /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
+    /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None` when no other
+    /// kernel holds it, its kernel gives no topology to find the face's id by or gives no answer,
+    /// or the answer is an error or a panic (logged): the caller reads the record then.
+    pub(crate) fn held_face_surface(&self, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        // A face past the body's faces lies on no surface: no record is read to say so.
+        let Some(id) = cell.numbering()?.face_id(face) else { return Some(solidcraft_kernel_api::HeldSurface::Other) };
+        let given = crate::guard("held face surface", || cell.body.face_surface(id).transpose().map_err(KernelError::from));
+        given.unwrap_or_else(|e| {
+            log::warn!("the body {} holds gives no surface for face {face} ({e}); its record answers", cell.body.backend());
+            None
+        })
+    }
+
     /// The body's topology, no geometry: faces, edges, vertices and how they bound each other,
     /// in the body's own order. A body solidcore holds borrows its record's (a lazily placed
     /// copy its part's, unmoved); a body another kernel holds gives its own, numbered into the

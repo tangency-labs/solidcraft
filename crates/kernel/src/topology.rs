@@ -55,12 +55,36 @@ pub struct TopoUse {
     pub position: u32,
 }
 
-/// The canonical index of each of a kernel's ids ([`canonical`]).
+/// The canonical index of each of a kernel's ids ([`canonical`]), and the kernel's id of each
+/// canonical index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Numbering {
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
     pub vertices: HashMap<u64, u32>,
+    /// Per canonical face index, the kernel's id of the face.
+    pub face_ids: Vec<u64>,
+    /// Per canonical edge index, the kernel's id of the edge.
+    pub edge_ids: Vec<u64>,
+    /// Per canonical vertex index, the kernel's id of the vertex.
+    pub vertex_ids: Vec<u64>,
+}
+
+impl Numbering {
+    /// The kernel's id of canonical face `face`; `None` past the body's faces.
+    pub fn face_id(&self, face: usize) -> Option<u64> {
+        self.face_ids.get(face).copied()
+    }
+
+    /// The kernel's id of canonical edge `edge`; `None` past the body's edges.
+    pub fn edge_id(&self, edge: usize) -> Option<u64> {
+        self.edge_ids.get(edge).copied()
+    }
+
+    /// The kernel's id of canonical vertex `vertex`; `None` past the body's vertices.
+    pub fn vertex_id(&self, vertex: usize) -> Option<u64> {
+        self.vertex_ids.get(vertex).copied()
+    }
 }
 
 /// Numbers in order of first appearance.
@@ -216,7 +240,17 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         }
         topology.faces.push(loops);
     }
-    Ok((topology, Numbering { faces: face_order.of, edges: edge_order.of, vertices: vertex_order.of }))
+    Ok((
+        topology,
+        Numbering {
+            faces: face_order.of,
+            edges: edge_order.of,
+            vertices: vertex_order.of,
+            face_ids: face_order.walked,
+            edge_ids: edge_order.walked,
+            vertex_ids: vertex_order.walked,
+        },
+    ))
 }
 
 /// A body's topology as naming reads it ([`crate::Body::topology`]): the record's, borrowed,
@@ -567,6 +601,55 @@ mod tests {
         }
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A kernel that gives a body's topology and the surface of each face in its own ids and
+    /// order, and the record only when it is read.
+    #[derive(Debug)]
+    struct Surfaced(crate::Body);
+
+    impl solidcraft_kernel_api::HeldBody for Surfaced {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("surfaced")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Ok(solidcraft_kernel_api::Exported { record: self.0.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
+            Some(Ok(scrambled(&of_record(self.0.record()))))
+        }
+        fn face_surface(
+            &self,
+            face: u64,
+        ) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
+            // the inverse of `scrambled`'s ids
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            Some(Ok(match crate::surface_kind::face_surface(&self.0, face) {
+                Some(s) => crate::surface_kind::to_held(s),
+                None => crate::surface_kind::held_label(&self.0, face),
+            }))
+        }
+    }
+
+    /// A held body's faces lie on the surfaces its kernel gives, found by their ids in its
+    /// topology, with no record read: the same surface and kind, face by face, as the record's.
+    #[test]
+    fn a_held_body_gives_its_face_surfaces_without_its_record() {
+        let mut all = bodies();
+        all.push(("torus", crate::torus(Vec3::new(0.0, 0.0, 0.0), 10.0, 2.0).unwrap()));
+        for (what, body) in all {
+            let held = crate::Body::held(std::sync::Arc::new(Surfaced(body.clone())));
+            for f in 0..=body.face_count() {
+                let want = crate::surface_kind::face_surface(&body, f);
+                assert_eq!(crate::surface_kind::face_surface(&held, f), want, "{what}: face {f}");
+                assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
+                assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
+            }
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
         }
     }
 
