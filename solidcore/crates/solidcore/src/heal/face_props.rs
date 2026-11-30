@@ -2379,7 +2379,7 @@ impl<O: LoopObject> FaceProps<O> {
         if loops.len() != self.loop_props.len() {
             return Ok(false);
         }
-        let mut closure = Vec::with_capacity(loops.len());
+        let mut closure = Vec::new();
         for (&id, lp) in loops.iter().zip(&self.loop_props) {
             if lp.loop_ != Some(id) {
                 return Ok(false);
