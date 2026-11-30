@@ -258,6 +258,10 @@ fn refuses(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], 
     let mut failed = Vec::new();
     for &seam in seams {
         let b = build(seam);
+        if turns(&b, at) != 0 {
+            failed.push(format!("{seam}: a seam turn"));
+            continue;
+        }
         let given = volume(&b);
         let e = edge_near(&b, at);
         match blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled) {

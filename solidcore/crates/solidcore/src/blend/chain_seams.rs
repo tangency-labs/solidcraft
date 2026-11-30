@@ -299,10 +299,19 @@ fn pcurve_u(k: &Kernel, pcurve: &Curve) -> Result<Option<(f64, f64)>> {
 }
 
 /// `arc`'s curve and its STEP interval on it, as [`BoundaryEdge`] takes them: an edge runs
-/// along its curve's parameter from its start vertex to its end vertex.
+/// along its curve's parameter from its start vertex to its end vertex. A closed edge (one
+/// vertex, [`edge::is_closed`]) is its own interval on the curve, wherever on the curve its
+/// vertex is: read from the vertex, a closed curve that is not periodic would have to be
+/// restarted there ([`edge_interval`] refuses it).
 fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
     let nul = || SolidError::invalid_input(OP, "a chain edge without curve or ends");
     let curve = edge::curve(b, arc)?.ok_or_else(nul)?.clone();
+    if edge::is_closed(b, arc)? {
+        let on = b.edge(arc)?.interval;
+        let lo = curve.convert_t_from_nurbs_to_step(k, on.min())?;
+        let hi = curve.convert_t_from_nurbs_to_step(k, on.max())?;
+        return Ok((curve, Extent1d::from_min_max(lo, hi)));
+    }
     let (Some(s), Some(z)) = edge::start_end_vertices(b, arc)? else {
         return Err(nul());
     };
