@@ -1390,7 +1390,14 @@ impl Dialog {
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: app.preferences.measure_dual_units, spacing: false, result: None, of: Vec::new(), show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: app.preferences.measure_dual_units,
+                    spacing: false,
+                    result: None,
+                    of: Vec::new(),
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
