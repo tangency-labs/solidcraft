@@ -416,6 +416,35 @@ const FILE_COMMANDS: &[&str] = &[
     "timeline.export_script",
 ];
 
+/// The linked designs plugins brought in (inserted, relinked, replaced with a link, or in a design
+/// a plugin opened; the app adds those a model that reaches files only through it brings in), by
+/// the file each link names, with the folders that plugin could read then: the app's own later
+/// reads of those links stay within them. Process wide; the newest entry for
+/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out: once it
+/// holds [`MAX_LINK_SCOPES`], plugins' file and design commands are refused instead.
+static LINK_SCOPES: std::sync::Mutex<Vec<(String, solidcraft_io::vfs::PathScope)>> = std::sync::Mutex::new(Vec::new());
+const MAX_LINK_SCOPES: usize = 4096;
+
+/// Remember that a plugin brought in a link to `file` (a link path as the design keeps it in
+/// memory) while it could read only within `scope`.
+pub fn remember_link_scope(file: &str, scope: solidcraft_io::vfs::PathScope) {
+    let Ok(mut scopes) = LINK_SCOPES.lock() else { return };
+    match scopes.iter_mut().find(|(f, _)| f == file) {
+        Some(entry) => entry.1 = scope,
+        None => scopes.push((file.to_string(), scope)),
+    }
+}
+
+/// Whether plugins have brought in as many links as are remembered ([`remember_link_scope`]).
+fn link_scopes_full() -> bool {
+    LINK_SCOPES.lock().map_or(true, |scopes| scopes.len() >= MAX_LINK_SCOPES)
+}
+
+/// The folders a plugin could read when it inserted the link to `file`, if one did.
+pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
+    LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
+}
+
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
 fn input_only_command(id: &str) -> bool {
@@ -1215,6 +1244,11 @@ impl PluginHost for SolidCraftHost {
             }
             _ => (Default::default(), None),
         };
+        // A file or design command may bring in links, and the folders of each are remembered.
+        let brings_links = matches!(group, Some("file" | "doc"));
+        if brings_links && link_scopes_full() {
+            return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
+        }
         let params = granted_params.as_ref().unwrap_or(params);
         let s = self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
         let finish_sequence = s.sketch_finish_sequence;
@@ -1223,11 +1257,22 @@ impl PluginHost for SolidCraftHost {
         let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
+        let link_scope = scope.clone();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
         let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
+        // A linked design the plugin brought in (any link its file or design command added or
+        // pointed elsewhere, those of a design it opened too) is read again later, by the app,
+        // within the folders the plugin could read then (`link_read_scope`).
+        if brings_links {
+            for (c, link) in &s.doc.links {
+                if before.links.get(c).is_none_or(|was| was.path != link.path) {
+                    remember_link_scope(&link.path, link_scope.clone());
+                }
+            }
+        }
         if let Some(failed) = s
             .model
             .results

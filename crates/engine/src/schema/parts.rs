@@ -9,7 +9,7 @@ use serde_json::Value;
 use solidcore_record::Vec3;
 
 use super::check::whole;
-use super::types::Point3;
+use super::types::{Direction3, Point3};
 use crate::params;
 
 /// List the standard part families, or one family's sizes with their dimensions (mm).
@@ -47,7 +47,7 @@ pub struct PartsInsertParams {
     pub point: Option<Point3>,
     /// With `point`: the direction the part's +Z turns to (default +Z), a non-zero `[x, y, z]`.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The component's name (default: the part's, such as `Socket Head Cap Screw M6x20`).
     #[serde(default)]
     pub name: Option<String>,

@@ -1472,6 +1472,19 @@ fn interference_box_sweep_matches_every_pair_check() {
     assert_eq!((pairs.len(), skipped), (10, every.len() - 10));
 }
 
+/// A pair `keep` rejects counts neither against the limit nor in what was left out.
+#[test]
+fn overlapping_pairs_where_applies_the_limit_after_keep() {
+    use solidcraft_geom::Aabb3;
+    let cube = |x: f64| Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) };
+    // Two pairs of overlapping boxes: (0, 1) and (2, 3).
+    let boxes = [cube(0.0), cube(0.5), cube(10.0), cube(10.5)];
+    assert_eq!(super::overlapping_pairs(&boxes, 1), (vec![(0, 1)], 1));
+    let (pairs, skipped) = super::overlapping_pairs_where(&boxes, 1, |i, _| i != 0);
+    assert_eq!((pairs, skipped), (vec![(2, 3)], 0));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
@@ -1690,7 +1703,7 @@ fn a_second_planar_joint_turns_its_part_a_half_turn_to_meet() {
             assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{label}: {r}");
             assert!(place(&s, "Red", Vec3::ZERO).dist(expected) < 1e-6, "{label}: {:?}", place(&s, "Red", Vec3::ZERO));
             assert_eq!(dof_of(&mut s, "Red"), 1, "{label}");
-            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"));
+            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"), &[]);
             assert!(axes.len() == 1 && !axes.iter().any(|a| a.angular), "{label}: {axes:?}");
         }
     }

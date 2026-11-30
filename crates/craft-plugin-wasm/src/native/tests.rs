@@ -660,7 +660,7 @@ fn hook_manifest() -> Manifest {
 }
 
 fn storage_hook_component(importer: bool, code: &str) -> Vec<u8> {
-    let template = if importer { include_str!("../importer_storage_fixture.wat") } else { include_str!("../user_storage_fixture.wat") };
+    let template = if importer { crate::IMPORTER_STORAGE_FIXTURE } else { include_str!("../user_storage_fixture.wat") };
     let hook = format!(
         r#"    (data (i32.const 4096) "{{}}")
     (func (export "update-fields") (param i32 i32 i32 i32) (result i32)
@@ -1952,7 +1952,7 @@ fn storage_importer_manifest() -> Manifest {
     manifest
 }
 fn storage_importer_component(code: &str) -> Vec<u8> {
-    wat::parse_str(include_str!("../importer_storage_fixture.wat").replace("__CODE__", code)).unwrap()
+    wat::parse_str(crate::IMPORTER_STORAGE_FIXTURE.replace("__CODE__", code)).unwrap()
 }
 fn import(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
     import_with(&importer_component(), manifest, path, input_folder)
@@ -2674,7 +2674,7 @@ fn storage_importer_dialog_component(code: &str) -> Vec<u8> {
       i32.const 0)
     (func (export "execute")"#
     );
-    let source = include_str!("../importer_storage_fixture.wat").replace("__CODE__", "").replace("    (func (export \"execute\")", &hook);
+    let source = crate::IMPORTER_STORAGE_FIXTURE.replace("__CODE__", "").replace("    (func (export \"execute\")", &hook);
     let (prefix, _) = source.rsplit_once(')').unwrap();
     wat::parse_str(format!(
         r#"{prefix}
