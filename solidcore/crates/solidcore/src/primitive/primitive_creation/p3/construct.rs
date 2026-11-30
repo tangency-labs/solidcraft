@@ -42,9 +42,11 @@
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`].
 //! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
-//! on themselves (the chord-length parameters follow sections that widen by a jump) gets
-//! knots across the sections (`refined_across_sections`), so the check accepts its net;
-//! the surface is unchanged, and a skin whose net does not turn back is built as before.
+//! on themselves (the chord-length parameters follow sections that widen by a jump), or
+//! whose interior control rows along the sections do (sections of crossing shapes, an
+//! upright ellipse beside a flat slot, tangency-labs/solidcore#3457), gets knots across the
+//! sections (`refined_across_sections`), so the check accepts its net; the surface is
+//! unchanged, and a skin whose net does not turn back is built as before.
 //! **Statuses pass on** (WR-662; SolidCraft change, tangency-labs/smlib c8f6a31): the
 //! statuses upstream drops here are returned (`SER`).
 
@@ -1689,13 +1691,16 @@ const REFINE_ACROSS_SECTIONS: usize = 3;
 
 /// `surface`, a layer's skin (its sections U isoparameters), with a knot at the middle of
 /// every span across the sections, up to [`REFINE_ACROSS_SECTIONS`] times, while one of its
-/// control lines across the sections turns back on itself ([`turns_back_across_sections`]);
-/// `None` where none does, or for a ruled skin, whose net is the skin. The chord-length
-/// parameters follow the sections' outer points: where the sections widen by a jump, a line
-/// of control points straight along the loft (a point every section has) can step past the
-/// next and back, though the skin runs on, and the check refuses the net (#11759). Knot
-/// insertion keeps the surface and brings the net to it, as the planar G1 skin refines its
-/// own along the sections.
+/// control lines across the sections or one of its interior control rows along them turns
+/// back on itself ([`net_turns_back`]); `None` where none does, or for a ruled skin, whose
+/// net is the skin. The chord-length parameters follow the sections' outer points: where the
+/// sections widen by a jump, a line of control points straight along the loft (a point every
+/// section has) can step past the next and back, though the skin runs on, and the check
+/// refuses the net (#11759). Between sections of crossing shapes (an upright ellipse, a flat
+/// slot, another upright ellipse) an interior row, which the interpolation makes of the
+/// sections with weights of both signs, can turn back where no section and no row of the
+/// surface does (tangency-labs/solidcore#3457). Knot insertion keeps the surface and brings
+/// the net to it, as the planar G1 skin refines its own along the sections.
 fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSurface>> {
     if surface.degree(SurfParamType::U) < 2 {
         return Ok(None);
@@ -1703,7 +1708,7 @@ fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSur
     let mut refined: Option<BSplineSurface> = None;
     for _ in 0..REFINE_ACROSS_SECTIONS {
         let current = refined.as_ref().unwrap_or(surface);
-        if !turns_back_across_sections(current)? {
+        if !net_turns_back(current)? {
             break;
         }
         let (knots, _) = current.knots(SurfParamType::U, None)?;
@@ -1722,18 +1727,29 @@ fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSur
     Ok(refined)
 }
 
-/// Whether a control line of `surface` across the sections (U, one for each V index) turns
-/// back on itself as test #5 of the check reads a net
+/// Whether a control line of `surface` across the sections (U, one for each V index), or an
+/// interior control row along them (V, one for each U index but the first and the last),
+/// turns back on itself as test #5 of the check reads a net
 /// ([`grid_has_non_monotonic_points_to_rounding`]): each line as both columns of a grid two
-/// points wide, whose rows do not move, so only the line's own turns count.
-fn turns_back_across_sections(surface: &BSplineSurface) -> Result<bool> {
+/// points wide, and each row as both rows of a grid two rows deep, whose other lines do not
+/// move, so only the line's own turns count. The first and last rows are the end sections'
+/// curves, which knots across the sections leave as they are.
+fn net_turns_back(surface: &BSplineSurface) -> Result<bool> {
     let net = surface.control_point_net()?;
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?);
     for v in 0..net.v_count {
         let line: Vec<Point3> = (0..net.u_count)
-            .filter_map(|u| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?))
+            .filter_map(|u| at(u, v))
             .flat_map(|&p| [p, p])
             .collect();
         if grid_has_non_monotonic_points_to_rounding(&line, 2, false, false)? {
+            return Ok(true);
+        }
+    }
+    for u in 1..net.u_count.saturating_sub(1) {
+        let row: Vec<Point3> = (0..net.v_count).filter_map(|v| at(u, v)).copied().collect();
+        let rows = [row.as_slice(), row.as_slice()].concat();
+        if grid_has_non_monotonic_points_to_rounding(&rows, net.v_count, false, false)? {
             return Ok(true);
         }
     }
