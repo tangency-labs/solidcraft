@@ -7,6 +7,7 @@
 //!   move into solidcore.
 //! - `tess`, the display-format exception: the display plan and meshes
 //!   (`docs/design/kernel-layer.md` §10 and §13, question 2).
+//! - `p21`, the bounded ISO 10303-21 text parser used by exchange readers.
 //! - `Error`, `face_pair`, `mid_joint` and `mid_sheet`: the midsurface feature's helpers, until a
 //!   Midsurface family takes them.
 //!
@@ -15,12 +16,38 @@
 //! and `cargo xtask layers` keeps the other crates off solidcore. Grouped as `solidcore-ops` groups
 //! them, under the same module names, so a call keeps its path below `services`.
 
+pub mod form_affine;
+
 pub use solidcore_ops::Error;
 pub use solidcore_ops::constraint;
 pub use solidcore_ops::face_pair;
+/// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.
+pub use solidcore_ops::faceted_exchange;
 pub use solidcore_ops::finger_joint;
+pub use solidcore_ops::form_guide_curves;
+pub use solidcore_ops::form_transform;
+pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
 pub use solidcore_ops::mid_sheet;
+pub use solidcore_ops::morph;
+pub use solidcore_ops::scan_align;
+pub use solidcore_record::step::p21;
+
+pub use solidcraft_kernel_services::form_cage;
+pub use solidcraft_kernel_services::form_curves;
+pub use solidcraft_kernel_services::form_fill;
+pub use solidcraft_kernel_services::form_match;
+pub use solidcraft_kernel_services::form_pipe;
+pub use solidcraft_kernel_services::form_subdivision;
+pub use solidcraft_kernel_services::forms_view_queries;
+pub use solidcraft_kernel_services::ordered_solve;
+pub use solidcraft_kernel_services::parameter_line;
+pub use solidcraft_kernel_services::rational_rim;
+pub use solidcraft_kernel_services::ray_spline;
+pub use solidcraft_kernel_services::ray_tensor;
+pub use solidcraft_kernel_services::spline_space;
+
+pub use crate::placement::Rigid;
 
 /// The display plan and meshes (`solidcore-tess`).
 pub mod tess {
