@@ -1104,7 +1104,7 @@ pub struct FaceSphere {
 
 /// The sphere face `face` of `target` is: its own surface when that is a sphere, else the sphere
 /// its exact surface lies within the body's tolerance of (a revolved arc fitted by a spline,
-/// #1578), read from points of the surface over its whole domain, at least four per span of
+/// say), read from points of the surface over its whole domain, at least four per span of
 /// its knots ([`solidcore_ops::facing_cup::fit_sphere`]): the most they stray from it is its
 /// [`FaceSphere::deviation`]. `None` for a face that is no sphere within the tolerance (or
 /// whose surface cannot be read).

@@ -20120,7 +20120,7 @@ fn end_check(operation: Operation, targets: &[crate::names::BodyName], to: &Mode
 /// along `travel`, the direction the extent runs (a negative offset: that far short of the face):
 /// each tool split by the face's offset sheet (`offset_sheet`), extended, keeping the piece(s)
 /// that touch the start (a plane face of the piece at `dist_to_start` 0). A sphere's offset (a
-/// face that is a sphere, or lies within the body's tolerance of one, #1578) is the sphere about
+/// face that is a sphere, or lies within the body's tolerance of one) is the sphere about
 /// its centre grown or shrunk by the offset on the crossing the pick is on
 /// ([`kernel::split_at_offset_sphere`], #23669), with no offset sheet; with `check`, the boolean
 /// the extrude makes of the target and each kept piece is built and its end measured on what it

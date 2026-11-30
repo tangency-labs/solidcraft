@@ -2218,7 +2218,7 @@ fn spline_ball_cut_to(n: usize, to: [f64; 3], d: f64) -> (Result<Value, String>,
 }
 
 /// A To offset from a ball whose face is a spline within the bodies' tolerance of a sphere ends
-/// on that sphere's offset, as from a Sphere (#1578, #23669): it was refused, with the false reason
+/// on that sphere's offset, as from a Sphere: it was refused, with the false reason
 /// that the profile reaches past the offset surface. The splines through 33 and 129 points of the
 /// half circle lie about 1e-6 and 1e-8 from it (their balls' volumes are 1.9e-6 and 7.5e-9 under
 /// the sphere's). Near side, offset 0.5: the shell between the spheres, `cap(R) - cap(R - 0.5)`;
