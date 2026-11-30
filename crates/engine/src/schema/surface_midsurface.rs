@@ -135,29 +135,31 @@ pub struct MidsurfacePair {
     /// `filled_over`) counted as the wall the two planes bound there. `thinnest` and
     /// `thickest` give its range over the same area.
     pub thickness: f64,
-    /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness` for a flat or round
-    /// wall. Where that area has a curved edge it is read through points on the edge at a sag s
-    /// of 1e-4 × the body's size (its bounding-box diagonal, mm), never under 1e-4 mm: on an arc
-    /// within s × 2 tan(draft / 2), under a micrometre for most parts. The points are a sample,
-    /// not a bound: on a spline edge with an S-bend the value can be off by more. The thickness
-    /// limits take a pair when its thinnest and thickest both lie within them.
+    /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness`
+    /// for a flat or round wall. Where that area has a curved edge it is read through points on
+    /// the edge at a sag s of 1e-4 × the body's size (its bounding-box diagonal, mm), never under
+    /// 1e-4 mm: on an arc within s × 2 tan(draft / 2), under a micrometre for most parts. The
+    /// points are a sample, not a bound: on a spline edge with an S-bend the value can be off by
+    /// more. The thickness limits take a pair when its thinnest and thickest both lie within
+    /// them (and the analysis's tolerance).
     pub thinnest: f64,
-    /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness` for a flat or round
-    /// wall. Read as `thinnest` is. `aspect` is read against it.
+    /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness`
+    /// for a flat or round wall. Read as `thinnest` is. `aspect` is read against it.
     pub thickest: f64,
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
     pub draft: f64,
     /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
-    /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point of its mid-plane, for
-    /// a round one a point of its axis. With `thickness_gradient` it gives the thickness anywhere
-    /// on the sheet.
+    /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point
+    /// of its mid-plane, for a round one a point of its axis. With `thickness_gradient` it gives
+    /// the thickness anywhere on the sheet.
     pub thickness_origin: [f64; 3],
     /// How the thickness changes across the sheet, mm per mm (a vector in world coordinates):
-    /// the wall at a point `p` of the sheet is `thickness + thickness_gradient · (p -
-    /// thickness_origin)` thick. `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies
-    /// in the sheet, square to the line where the two faces' planes meet, pointing away from it,
-    /// and is `2 tan(draft / 2)` long: it is linear across the sheet, so this is exact, and an FE
+    /// the wall at a point `p` of the sheet (on its plane, such as a mesh node of the
+    /// mid-surface) is `thickness + thickness_gradient · (p - thickness_origin)` thick.
+    /// `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies in the sheet, square to
+    /// the line where the two faces' planes meet, pointing the way the wall gets thicker (away
+    /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this is exact, and an FE
     /// shell model reads its element or node thicknesses from it (the mean alone is wrong for a
     /// taper). Both fields are the pair's own, over its sheet before the joints: where a joint
     /// moves the sheet's edge into a neighbouring wall (a leg into its base plate), the field
