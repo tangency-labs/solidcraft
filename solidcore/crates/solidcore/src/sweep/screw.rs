@@ -1005,7 +1005,7 @@ fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -
 fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -> Result<bool> {
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{gamma, CPoint};
-    let mut net = Vec::with_capacity(w.points.len());
+    let mut net = Vec::new();
     for (i, p) in w.points.iter().enumerate() {
         let wt = w.weights.get(i).copied().unwrap_or(1.0);
         if !(wt > 0.0) {
@@ -1059,8 +1059,8 @@ fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -
 /// those of its halves, each on `[0, 1]`.
 fn halve(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut row = c.to_vec();
-    let mut left = Vec::with_capacity(c.len());
-    let mut right = Vec::with_capacity(c.len());
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     while let Some(&head) = row.first() {
         left.push(head);
         if let Some(&tail) = row.last() {
