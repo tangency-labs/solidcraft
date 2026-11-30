@@ -2609,7 +2609,7 @@ impl SolveApp {
                     && let Some(path) = v.get("path").and_then(Value::as_str)
                 {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
+                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
                 }
                 if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
                     joint_conflict_status(self, language, v);
@@ -2685,7 +2685,7 @@ impl SolveApp {
                             None if earlier => tr!(self, "ui.design_saved_earlier_signature", path = shown),
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
-                        self.set_status(saved, false);
+                        self.set_localized_status(saved, false);
                     }
                 }
             }
@@ -2820,7 +2820,7 @@ impl SolveApp {
             }
             broken.push(name);
         }
-        self.set_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -2913,6 +2913,12 @@ impl SolveApp {
         }
         if id == "browser.opacity" {
             opacity_menu::ask_for_selection(self);
+            return;
+        }
+        // Started by its key or from command search, it shows the hidden body under the cursor
+        // (#24208): the ray the view casts there.
+        if id == "browser.show_hidden_at" {
+            viewport::show_hidden_under_cursor(self);
             return;
         }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
@@ -4340,7 +4346,15 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        let (text, at) = (i18n::tr_diagnostic(&s.into()), now_ms());
+        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+    }
+
+    /// Show text exactly as built. A status that carries a file path or a name the user chose
+    /// goes through here: [`i18n::tr_diagnostic`] looks for engine sentences anywhere in a text,
+    /// so a file named like one would be rewritten. Translate any engine error that is part of
+    /// the text with [`i18n::tr_diagnostic`] before building it.
+    pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
+        let at = now_ms();
         self.messages.push(&text, error, at);
         self.status = Some((text, at, error));
         self.status_is_tool_hint = false;
@@ -4350,7 +4364,13 @@ impl SolveApp {
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
     pub fn set_status_sticky(&mut self, s: impl Into<String>) {
-        self.set_status(s, true);
+        self.set_localized_status_sticky(i18n::tr_diagnostic(&s.into()));
+    }
+
+    /// [`Self::set_status_sticky`] for text that carries a file path or a name the user chose:
+    /// shown exactly as built, as [`Self::set_localized_status`] does.
+    pub(crate) fn set_localized_status_sticky(&mut self, text: String) {
+        self.set_localized_status(text, true);
         self.status_sticky_at = self.status.as_ref().map(|(_, at, _)| *at);
     }
 
@@ -6004,6 +6024,7 @@ mod test_support;
 const STARTED_WITH_VALUES: &[&str] = &[
     "body.print_face",
     "browser.opacity",
+    "browser.show_hidden_at",
     "browser.visibility",
     "component.move_features",
     "component.relink",
