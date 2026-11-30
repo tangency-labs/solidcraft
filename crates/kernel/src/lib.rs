@@ -105,6 +105,7 @@ pub mod loopback;
 mod matchsurf;
 mod measure;
 mod memory;
+mod mesh_cache;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
