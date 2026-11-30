@@ -399,6 +399,45 @@ mod tests {
         assert_ne!(released, Locale::new(&GERMAN_AS_RELEASED).label("Chain"), "the label differs, or this test proves nothing");
     }
 
+    /// A string id, as code written before `tr!` reads it (`tr("ui.x")`, `app.tr("ui.x")`), finds
+    /// the same text as the checked message, in the catalogs as a release embeds them: tables
+    /// only (German, Japanese), and the right-to-left ones with their JSON (Arabic, Hebrew).
+    #[test]
+    fn a_string_id_reads_as_its_checked_message_in_a_release_embedding() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        static JAPANESE_AS_RELEASED: Catalog = Catalog::numbered("ja", "日本語", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ja.tbl.z")));
+        install();
+        let released = [Locale::new(&GERMAN_AS_RELEASED), Locale::new(&JAPANESE_AS_RELEASED), Locale::for_language("ar"), Locale::for_language("he")];
+        for locale in released {
+            for (msg, id) in
+                [(msg!("ui.cancel"), "ui.cancel"), (msg!("ui.preferences"), "ui.preferences"), (msg!("recovery.just_now"), "recovery.just_now")]
+            {
+                assert_eq!(Key::read(id, locale), locale.tr(msg), "{}: {id}", locale.name());
+                assert_eq!(Key::read(&id.to_string(), locale), locale.tr(msg), "{}: {id}", locale.name());
+            }
+            assert_eq!(Key::read("ui.cancel", locale), tr!(locale, "ui.cancel"));
+            assert_ne!(Key::read("ui.cancel", locale), "Cancel", "{}: not translated, so this test proves nothing", locale.name());
+            assert_eq!(Key::read("ui.no_such_message", locale), "ui.no_such_message", "an unknown id still reads as itself");
+        }
+        // The id in a variable, so `cargo xtask ui-text-ids` does not count these as new calls.
+        let (id, owned) = ("ui.cancel", String::from("ui.cancel"));
+        let _scope = scope("ja");
+        assert_eq!(tr(id), tr!("ui.cancel"));
+        assert_eq!(tr(owned.as_str()), tr!("ui.cancel"));
+        assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
+    }
+
+    #[test]
+    fn keymap_caption_uses_the_current_packed_catalog_and_uk_fallback() {
+        install();
+        let source: BTreeMap<String, String> = serde_json::from_str(include_str!("../../../assets/locales/en.json")).unwrap();
+        let id = "prefs.shortcuts_not_assigned";
+        assert_eq!(source.get(id).map(String::as_str), Some("Add Shortcut"));
+        for language in ["en", "en-GB"] {
+            assert_eq!(Locale::for_language(language).text(id), source[id], "{language}: the packed runtime catalog must match this worktree");
+        }
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {
@@ -1399,15 +1438,19 @@ mod tests {
     }
 
     /// The mouse mapping picker shows its preset's help through `tr_label`, which the guard above
-    /// can't see: the text sits in a struct field, not in a call. Each one must be the English text
-    /// of its preset's catalog message, or it stays English in every locale.
+    /// can't see: the text sits in a struct field, not in a call. The picker also needs a
+    /// translated label for each preset.
     #[test]
     fn navigation_preset_help_reaches_the_catalog() {
         install();
         let english = Locale::for_language("en");
+        let mut labels = std::collections::BTreeSet::new();
         for preset in crate::prefs::NAV_PRESETS {
             let id = format!("nav.{}.help", preset.id);
             assert_eq!(english.text(&id), preset.help, "{id}");
+            let label = english.text(preset.label_id);
+            assert_ne!(label, preset.label_id, "missing label for {}", preset.id);
+            assert!(labels.insert(label), "duplicate preset label: {label}");
         }
     }
 

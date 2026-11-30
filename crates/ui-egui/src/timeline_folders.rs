@@ -91,11 +91,16 @@ impl Folders {
     /// The deepest folder whose run holds the slot between features `slot - 1` and `slot`, as a
     /// dropped feature joins it. A slot at a folder's edge is outside it, except the first slot
     /// of a folder in `past` (open, dropped on its chip or after it), so a folder of one feature
-    /// takes drops too (#18471).
-    pub(crate) fn at_slot(&self, slot: usize, past: &[u64]) -> Option<u64> {
+    /// takes drops too (#18471), and the last slot of a folder in `within` (open, dropped in its
+    /// tray right of its last feature), so a feature can go last in a folder (#24332).
+    pub(crate) fn at_slot(&self, slot: usize, past: &[u64], within: &[u64]) -> Option<u64> {
         let mut level = &self.spans;
         let mut found = None;
-        while let Some(span) = level.iter().find(|s| slot < s.end && (s.start < slot || (s.start == slot && past.contains(&s.id)))) {
+        let holds = |s: &&Span| {
+            (slot < s.end && (s.start < slot || (s.start == slot && past.contains(&s.id))))
+                || (s.start < slot && slot == s.end && within.contains(&s.id))
+        };
+        while let Some(span) = level.iter().find(holds) {
             found = Some(span.id);
             level = &span.children;
         }
@@ -343,9 +348,19 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
 /// folders), so a feature dropped between an open folder's features joins it.
 /// `active`: the drop lands before the history marker, which sits at `marker_slot`; crossing it
 /// rolls the feature back or forward in the same step. `past`: the open folders whose chip the
-/// drop is on or right of.
-pub(crate) fn drop_feature(app: &mut SolveApp, folders: &Folders, id: u64, slot: usize, active: bool, marker_slot: usize, past: &[u64]) {
-    let target = folders.at_slot(slot, past);
+/// drop is on or right of; `within`: those whose tray's right edge the drop is left of.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_feature(
+    app: &mut SolveApp,
+    folders: &Folders,
+    id: u64,
+    slot: usize,
+    active: bool,
+    marker_slot: usize,
+    past: &[u64],
+    within: &[u64],
+) {
+    let target = folders.at_slot(slot, past, within);
     let from = app.session.doc.feature_index(id).unwrap_or(0);
     let home = app.session.doc.timeline_groups.iter().find(|g| g.features.contains(&id)).map(|g| g.id);
     if home == target {

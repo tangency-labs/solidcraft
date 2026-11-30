@@ -34,6 +34,9 @@ const MAX_PART: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
 /// Most vertices or triangles in one file.
 const MAX_ELEMENTS: usize = 20_000_000;
+/// A placement can require an object definition, a component reference and a
+/// build item. Bound the model records across all parts before flattening.
+const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
 const MAX_COMPONENT_DEPTH: usize = 16;
 const MAX_XML_DEPTH: usize = 256;
 
@@ -802,7 +805,7 @@ fn part_name(a: &HashMap<String, String>) -> Option<PartName> {
 
 /// Model part `xml`. Only the `root` model's build items are read: the spec has readers ignore
 /// the build sections of the other parts (slicers leave them empty or point them anywhere).
-fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
+fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut rd = Reader::from_reader(xml);
     rd.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -847,6 +850,15 @@ fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
         elements += 1;
         if elements > MAX_ELEMENTS * 2 {
             return bad("model too large");
+        }
+        // These records allocate even when they carry no triangles. Count
+        // repeated IDs too, and ignore build items of non-root parts as before.
+        let tag = e.local_name();
+        if matches!(tag.as_ref(), b"object" | b"component") || (root && tag.as_ref() == b"item") {
+            *records = records.saturating_add(1);
+            if *records > MAX_MODEL_RECORDS {
+                return bad("too many object definitions, components or build items in model parts");
+            }
         }
         let a = attrs(&e);
         let num = |k: &str| a.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -1126,7 +1138,8 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let xml = read_part(&mut zip, &root)?.ok_or_else(|| IoError::Invalid(format!("3MF: no model part `{root}`")))?;
     let root_name = root;
     let root = part_key(&root_name);
-    let model = parse_model(&xml, true)?;
+    let mut model_records = 0;
+    let model = parse_model(&xml, true, &mut model_records)?;
     // All model parts together may expand to 1 GB; only one is held as XML at a time.
     let mut model_bytes = xml.len() as u64;
     drop(xml);
@@ -1151,12 +1164,15 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         let read = match read_entry(&mut zip, idx, &name, MAX_PART.saturating_sub(model_bytes)) {
             Ok(Some(xml)) => {
                 model_bytes = model_bytes.saturating_add(xml.len() as u64);
-                parse_model(&xml, false)
+                parse_model(&xml, false, &mut model_records)
             }
             // The package-wide caps refuse the whole package, not just this part.
             Ok(None) => return bad("model parts expand to more than 1 GB"),
             Err(e) => Err(e),
         };
+        if model_records > MAX_MODEL_RECORDS {
+            return bad("too many object definitions, components or build items in model parts");
+        }
         match read {
             Ok(m) => {
                 queue_parts(&m, &mut names, &mut pending)?;
@@ -1408,6 +1424,34 @@ pub(crate) mod tests {
         let xs = |o: &MeshObject| o.positions.iter().map(|p| p.x).fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert_eq!(xs(&objs[0]), (5.0, 15.0));
         assert_eq!(xs(&objs[1]), (0.0, 20.0));
+    }
+
+    #[test]
+    fn model_records_share_one_budget_across_parts() {
+        let root = br#"<model><resources><object id="1"><components><component objectid="2"/></components></object></resources><build><item objectid="1"/></build></model>"#;
+        let part = br#"<model><resources><object id="2"/></resources><build><item objectid="2"/></build></model>"#;
+        let mut records = MAX_MODEL_RECORDS - 4;
+        let model = parse_model(root, true, &mut records).unwrap();
+        assert_eq!(model.objects.len(), 1);
+        assert_eq!(model.build.len(), 1);
+        assert_eq!(records, MAX_MODEL_RECORDS - 1);
+        let model = parse_model(part, false, &mut records).unwrap();
+        assert_eq!(model.objects.len(), 1);
+        assert!(model.build.is_empty());
+        assert_eq!(records, MAX_MODEL_RECORDS);
+        let error = parse_model(part, false, &mut records).err().unwrap();
+        assert!(error.to_string().contains("too many object definitions"));
+        assert_eq!(records, MAX_MODEL_RECORDS + 1);
+    }
+
+    #[test]
+    fn model_record_budget_counts_repeated_object_ids_and_empty_build_items() {
+        let mut records = MAX_MODEL_RECORDS - 1;
+        let repeated = br#"<model><resources><object id="1"/><object id="1"/></resources></model>"#;
+        assert!(parse_model(repeated, true, &mut records).is_err());
+        let mut records = MAX_MODEL_RECORDS - 1;
+        let items = br#"<model><build><item objectid="1"/><item objectid="1"/></build></model>"#;
+        assert!(parse_model(items, true, &mut records).is_err());
     }
 
     #[test]

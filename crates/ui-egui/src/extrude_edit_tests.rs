@@ -76,6 +76,43 @@ fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     assert!(extent.from.is_none());
 }
 
+/// The Offset field keeps the keyboard while a value is typed into it key by key, with the
+/// preview rebuilding between the keys (#24287): its keys never reach the shortcuts.
+#[test]
+fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
+    // The profile starts on the 10 mm block, so the automatic operation changes (Join while the
+    // offset keeps it in the block, New past it) as the value is typed.
+    let mut h = make(json!({}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(8);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Offset"})).unwrap();
+    h.frames_after_preview(4);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
+        "the profile starts in the block: Join or Cut"
+    );
+    let mut typed = String::new();
+    for c in "12.5 mm".chars() {
+        typed.push(c);
+        h.step(&json!({"text": c.to_string()})).unwrap();
+        h.frames_after_preview(4);
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { start, .. }, .. }) = h.app.dialog.as_ref() else {
+            panic!("the Extrude dialog closed after {typed:?}");
+        };
+        assert_eq!(start, &typed, "every key goes into the Offset field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the Offset field keeps the keyboard after {typed:?}");
+    }
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
+}
+
 #[test]
 fn undoing_the_edited_feature_closes_its_editor_and_preserves_redo() {
     let mut h = make(json!({}));
@@ -2131,4 +2168,33 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     key(&mut h, "U");
     assert_eq!(taper(&h).as_deref(), Some("0 deg"));
     assert_eq!(h.app.session.undo.len(), depth);
+}
+
+/// #16088: other feature edit dialogs can rename their feature without
+/// passing a UI-only field to its geometry command.
+#[test]
+fn editing_a_revolve_can_rename_it_with_the_edit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[4,3]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.revolve", json!({"sketch":"Base","axis":"Y","angle":"360 deg","name":"Turned"})).unwrap();
+    let id = feature_id(&h, "Turned");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:Name").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Turned")));
+    d.extra.insert("feature_edit_name".into(), json!("Base"));
+    assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("another feature"));
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("  Collar "));
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds.last().unwrap().0, "timeline.rename");
+    assert_eq!(cmds.last().unwrap().1["name"], "Collar");
+    assert!(cmds[0].1["params"].get("feature_edit_name").is_none());
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(h.app.session.doc.find_feature("Collar").is_some());
+    assert!(h.app.session.doc.find_feature("Turned").is_none());
 }

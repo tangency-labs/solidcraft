@@ -583,6 +583,16 @@ pub(crate) fn hovered_face(app: &SolveApp) -> Option<(&str, usize)> {
     }
 }
 
+/// The sketch profile to show through the model while the user considers its row (#24280): a
+/// profile behind a body is listed, and lit where the body hides it, as a face row is.
+pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
+    let popup = active_popup(app)?;
+    match &popup.rows.get(popup.hovered?)?.sel {
+        Sel::Profile { sketch, index } => Some((*sketch, *index)),
+        _ => None,
+    }
+}
+
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };

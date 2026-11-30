@@ -104,6 +104,18 @@ fn world_picks_map_into_the_component() {
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
 }
 
+/// (b) A loft's face sections picked on a moved component, in the world (#21216): the block's
+/// top (z = 10) to the bottom of a block above it (z = 30), both 30 x 20, a prism 20 high.
+#[test]
+fn loft_face_sections_map_into_the_component() {
+    let mut s = moved_part();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [50, 0, 30], "operation": "new", "body_name": "Lid"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [65, 10, 10]}, {"face": [65, 10, 30], "body": "Lid"}], "body_name": "Neck"}));
+    let (lo, hi) = world_bbox(&s, "Neck");
+    assert!(near(lo, Vec3::new(50.0, 0.0, 10.0)) && near(hi, Vec3::new(80.0, 20.0, 30.0)), "{lo:?} {hi:?}");
+    assert!((volume(&mut s) - 2.0 * 6000.0 - 12000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
 /// (b) A pasted instance's pick fillets the component (every instance).
 #[test]
 fn picks_on_an_instance_map_through_its_placement() {
@@ -853,6 +865,71 @@ fn a_combine_tool_stays_where_it_is_placed() {
     assert!((volume(&mut s) - 17000.0).abs() < 1e-6, "{}", volume(&mut s));
 }
 
+/// #22426: with a component turned a quarter turn about X active (as a STEP part stood up), a
+/// box's corner and sizes and a cylinder's base and `[x, y, z]` axis are all read along the world
+/// axes. Edit Feature gives back what the box saved, in the component's frame, and keeps it. An
+/// axis named X, Y or Z is read the same way (#21098).
+#[test]
+fn primitives_in_a_turned_active_component_take_world_axes() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (lo, hi) = world_bbox(&s, "Plate");
+    assert!(near(lo, Vec3::new(0.0, -5.0, 0.0)) && near(hi, Vec3::new(20.0, 0.0, 10.0)), "{lo:?} {hi:?}");
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let boxes = [
+        (json!({"corner": [0, 0, 10], "length": 4, "width": 2, "height": 1}), Vec3::new(0.0, 0.0, 10.0), Vec3::new(4.0, 2.0, 11.0)),
+        (
+            json!({"corner": ["2 mm", 0, "5 mm + 5 mm"], "length": "4 mm", "width": 2, "height": "1 mm"}),
+            Vec3::new(2.0, 0.0, 10.0),
+            Vec3::new(6.0, 2.0, 11.0),
+        ),
+        (json!({"center": [2, 1, 10.5], "length": 4, "width": 2, "height": 1}), Vec3::new(0.0, 0.0, 10.0), Vec3::new(4.0, 2.0, 11.0)),
+    ];
+    for (k, (params, want_lo, want_hi)) in boxes.into_iter().enumerate() {
+        let name = format!("Key{k}");
+        let mut p = params.clone();
+        p["operation"] = json!("new");
+        p["name"] = json!(name);
+        p["body_name"] = json!(name);
+        run(&mut s, "solid.box", p);
+        let (lo, hi) = world_bbox(&s, &name);
+        assert!(near(lo, want_lo) && near(hi, want_hi), "box {params}: {lo:?} {hi:?}");
+        let d = run(&mut s, "timeline.inspect", json!({"feature": name}))["definition"].clone();
+        let placement = if d["centred"] == json!(true) { "center" } else { "corner" };
+        let edited = json!({placement: d["corner"], "length": d["length"], "width": d["width"], "height": d["height"], "operation": "new"});
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": "solid.box", "params": edited}));
+        let (lo, hi) = world_bbox(&s, &name);
+        assert!(near(lo, want_lo) && near(hi, want_hi), "box {params} after Edit Feature: {lo:?} {hi:?}");
+    }
+    // Sizes that define parameters: the corner keeps following them.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 10], "length": "kl = 4", "width": "kw = 2", "height": "kh = 1", "operation": "new", "name": "Defined", "body_name": "Defined"}),
+    );
+    let (lo, hi) = world_bbox(&s, "Defined");
+    assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(4.0, 2.0, 11.0)), "defined sizes: {lo:?} {hi:?}");
+    for (name, value) in [("kl", "8 mm"), ("kw", "6 mm"), ("kh", "3 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    let (lo, hi) = world_bbox(&s, "Defined");
+    assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(8.0, 6.0, 13.0)), "changed parameters: {lo:?} {hi:?}");
+    for (k, axis) in [json!([0, 0, 1]), json!(["0", "0", "1"])].into_iter().enumerate() {
+        let name = format!("Pin{k}");
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 1, "height": 3, "base": [10, 0, 10], "axis": axis, "operation": "new", "name": name, "body_name": name}),
+        );
+        let (lo, hi) = world_bbox(&s, &name);
+        assert!(lo.dist(Vec3::new(9.0, -1.0, 10.0)) < 1e-3 && hi.dist(Vec3::new(11.0, 1.0, 13.0)) < 1e-3, "cylinder along {axis}: {lo:?} {hi:?}");
+    }
+}
+
 /// The volume of one body in its own frame (a component's body once, however often it is placed).
 fn body_volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).measure().unwrap().volume
@@ -1155,6 +1232,20 @@ fn coincident_round_edges_of_two_parts_are_refused() {
         assert_eq!(blend_body(&s).as_deref(), Some("A rod"), "{pick:?}");
         let (v, b) = (body_volume(&s, "A rod"), body_volume(&s, "B disc"));
         assert!((v - rounded).abs() < 2e-4 * rounded && (b - disc(10.2)).abs() < 1e-6 * b, "{pick:?}: {v} vs {rounded}, {b}");
+    }
+}
+
+/// #21216: a loft's face sections on two parts placed apart, picked in the world without `body`.
+/// Base's top (z = 10) to Cap's bottom (z = 50), and to Cap's top (z = 60), which is the same
+/// point as Base's top in its part's frame: each section is the face under its own pick.
+#[test]
+fn loft_face_sections_on_two_parts_are_each_the_face_under_its_pick() {
+    for top in [50.0, 60.0] {
+        let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+        run(&mut s, "solid.loft", json!({"sections": [{"face": [20, 15, 10]}, {"face": [20, 15, top]}], "body_name": "Neck"}));
+        let (lo, hi) = world_bbox(&s, "Neck");
+        assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(40.0, 30.0, top)), "{top}: {lo:?} {hi:?}");
+        assert!((body_volume(&s, "Neck") - 1200.0 * (top - 10.0)).abs() < 1e-6, "{top}: {}", body_volume(&s, "Neck"));
     }
 }
 
