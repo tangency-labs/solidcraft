@@ -1129,7 +1129,7 @@ fn numbered_piece_in(body: &Body, n: u32) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let regions = body.record().material_regions().len();
+    let regions = body.material_region_count();
     let Ok(n) = usize::try_from(n) else { return false };
     (1..regions).contains(&n)
 }
@@ -9904,7 +9904,7 @@ fn tools_clearly_apart(bodies: &[Body]) -> bool {
     match kernel::union_all(&group) {
         // One union of all of them: it comes out with a piece for each of them when no two of
         // them meet or touch.
-        Ok(one) => one.record().material_regions().len() == group.len() && one.region_contacts().is_ok_and(|c| c.is_empty()),
+        Ok(one) => one.material_region_count() == group.len() && one.region_contacts().is_ok_and(|c| c.is_empty()),
         // The union of all of them failed: each pair is tried on its own, as before.
         Err(_) => close.iter().all(|&(i, j)| matches!((bodies.get(i), bodies.get(j)), (Some(a), Some(b)) if apart_by_union(a, b))),
     }
@@ -9918,7 +9918,7 @@ fn apart_by_union(a: &Body, b: &Body) -> bool {
     #[cfg(test)]
     cost_tests::count(|c| c.apart_unions += 1);
     match kernel::boolean(a, b, BoolOp::Union) {
-        Ok(Some(u)) => u.record().material_regions().len() == 2 && u.region_contacts().is_ok_and(|c| c.is_empty()),
+        Ok(Some(u)) => u.material_region_count() == 2 && u.region_contacts().is_ok_and(|c| c.is_empty()),
         _ => false,
     }
 }
@@ -10346,7 +10346,7 @@ fn apply_traced_with(
                 match outcome? {
                     CutOutcome::Replace(b) => {
                         if let Some(mb) = state.bodies.get_mut(ti) {
-                            let had = if mb.body.is_mesh() { 1 } else { mb.body.record().material_regions().len().max(1) };
+                            let had = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
                             affected.insert(mb.name.clone(), had);
                             *mb = mb.remade(*b);
                         }
@@ -10388,7 +10388,7 @@ fn apply_traced_with(
                     split.push(mb);
                     continue;
                 };
-                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.record().material_regions().len().max(1) };
+                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
                 if region_count <= had {
                     split.push(mb);
                     continue;
@@ -10447,7 +10447,7 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
             if try_apart && let Some(acc) = union_all_apart(&operands) {
                 // When every operand is a single material region and their grown exact boxes are
                 // mutually disjoint, no two lumps in the result can touch.
-                let all_apart = operands.iter().all(|o| o.body.record().material_regions().len() <= 1);
+                let all_apart = operands.iter().all(|o| o.body.material_region_count() <= 1);
                 return Ok((acc, all_apart));
             }
             // The kernel's union pairs the tools with each other before the target. Fins whose
@@ -10479,11 +10479,11 @@ struct PendingJoin {
 fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Option<solidcraft_geom::Aabb3>>, batch: &PendingJoin) -> Result<bool> {
     let tb = *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body));
     let tool_size = tool.body.size();
-    let tool_tol = tool.body.record().tolerance;
+    let tool_tol = tool.body.tolerance();
     for (queued, qb) in &batch.tools {
         if let (Some(tb), Some(qb)) = (tb, *qb) {
             let reach = target_size.max(tool_size).max(queued.body.size());
-            let margin = (reach * 1e-3).max(1e-4) + 2.0 * (tool_tol + queued.body.record().tolerance);
+            let margin = (reach * 1e-3).max(1e-4) + 2.0 * (tool_tol + queued.body.tolerance());
             if margin.is_finite() && !tb.inflated(margin).meets(&qb) {
                 continue;
             }
@@ -10596,7 +10596,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             let apart = match (placed_box, mb_box) {
                 (Some(tb), Some(bb)) => {
                     let reach = mb.body.size().max(placed_body.size());
-                    let margin = (reach * 1e-3).max(1e-4) + 2.0 * (mb.body.record().tolerance + placed_body.record().tolerance);
+                    let margin = (reach * 1e-3).max(1e-4) + 2.0 * (mb.body.tolerance() + placed_body.tolerance());
                     margin.is_finite() && !tb.inflated(margin).meets(&bb)
                 }
                 _ => false,
@@ -10699,7 +10699,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
-    let n = mb.body.record().material_regions().len();
+    let n = mb.body.material_region_count();
     if n < 2 {
         return Ok(None);
     }
@@ -10831,7 +10831,7 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
         if !sa.bounds().meets(&sb.bounds()) {
             continue;
         }
-        let tol = pa.record().tolerance.max(pb.record().tolerance);
+        let tol = pa.tolerance().max(pb.tolerance());
         if kernel::body_distance(sa, sb, tol)?.is_some_and(|d| d.exact && d.distance <= tol) {
             out.push([a, b]);
         }
@@ -11042,7 +11042,7 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         // The ray runs along the line through `p`: a body whose exact box that line misses has
         // nothing for it to meet (in an assembly of hundreds of parts, most of them).
-        let pad = (eps * 8.0).max(b.body.record().tolerance * 4.0);
+        let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
         if b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad))) {
             continue;
         }
@@ -11080,7 +11080,7 @@ fn snap_on_boundary(b: &ModelBody, p: Vec3, dir: Vec3) -> Vec3 {
     if b.body.is_mesh() {
         return p;
     }
-    let tol = b.body.record().tolerance * 2.0;
+    let tol = b.body.tolerance() * 2.0;
     if !(tol.is_finite() && tol > 0.0) {
         return p;
     }
@@ -13120,7 +13120,7 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
     let mut lowest = f64::INFINITY;
     let mut near = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        let slack = 2.0 * b.body.record().tolerance + 1e-6;
+        let slack = 2.0 * b.body.tolerance() + 1e-6;
         // The body's exact box (grown by its tolerance), when the kernel gives one: clear of the
         // column, or wholly at or below the face, it has nothing in the run-on's way.
         let bb = more::exact_box(&b.body);
@@ -17887,7 +17887,7 @@ fn copies_cut_by_history(
     // Each copy's exact box over its tools, grown by twice the tolerance of the bodies it cuts
     // (the tools' own is in [`more::exact_box`]): two copies closer than that may have the sliver
     // between them taken by the kernel as one. None where a box can't be worked out.
-    let grow = 2.0 * before.iter().map(|b| b.body.record().tolerance).fold(0.0, f64::max);
+    let grow = 2.0 * before.iter().map(|b| b.body.tolerance()).fold(0.0, f64::max);
     let boxes: Vec<Option<solidcraft_geom::Aabb3>> = instances
         .iter()
         .map(|range| {
@@ -18532,7 +18532,7 @@ fn tool_cut_box(body: &Body, extra_tol: f64) -> Option<solidcraft_geom::Aabb3> {
         return None;
     }
     let b = body.exact_bounds().ok()?;
-    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.record().tolerance + extra_tol + 1e-6))
+    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.tolerance() + extra_tol + 1e-6))
 }
 
 /// Whether no two boxes in `boxes` meet, swept along x.
@@ -19459,7 +19459,7 @@ fn replay(
             can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
-            2.0 * miss_scope(st, scoped, targets).map(|b| b.body.record().tolerance).fold(0.0, f64::max)
+            2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
         };
         let mut extra_tol = if can_batch { target_tol(st, &scoped, &targets) } else { 0.0 };
         let mut built = build_replay_copies(

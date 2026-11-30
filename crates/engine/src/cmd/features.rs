@@ -742,7 +742,7 @@ fn inside_box(body: &solidcraft_kernel::Body) -> Option<solidcraft_geom::Aabb3> 
     if body.is_mesh() || body.held_body().is_some() {
         return None;
     }
-    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.record().tolerance);
+    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.tolerance());
     // A box with a coordinate that is not a number would hold no point: classify every one instead.
     [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z].iter().all(|c| !c.is_nan()).then_some(bx)
 }
@@ -4473,7 +4473,7 @@ impl Session {
                     (bb.min.z, bb.max.z)
                 }
             };
-            let tol = 2.0 * b.body.record().tolerance;
+            let tol = 2.0 * b.body.tolerance();
             if low <= level + tol && high >= level - tol {
                 return Ok(Some(true));
             }
