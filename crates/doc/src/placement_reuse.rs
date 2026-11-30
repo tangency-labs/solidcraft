@@ -610,8 +610,17 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            profile,
+        } => {
+            // A flange from a profile sketch (#3516) is reused only with its own sketch.
+            no_face_attachments(f)
+                && profile.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
+                && match body {
+                    Some(name) => body_owned_by(doc, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, before, after, f.component, true),
+                }
         }
-        | FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
+        FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, before, &name.0, f.component),

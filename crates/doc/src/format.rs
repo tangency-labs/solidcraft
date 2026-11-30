@@ -2216,6 +2216,7 @@ mod tests {
             corner_relief_shape: shape.map(Into::into),
             corner_relief: size.map(Into::into),
             height_from: None,
+            profile: None,
             bend_relief_shape: None,
             corners: Vec::new(),
             offset: None,

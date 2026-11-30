@@ -243,6 +243,22 @@ pub enum ContourRefusal {
     ArcTooShort,
 }
 
+/// The frame a flange's profile sketch is drawn in, in the chart of the flange's panel
+/// ([`Develop::profile_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProfileFrame {
+    /// The sketch's origin: where the bend starts on its outer virtual sharp.
+    pub origin: Vec2,
+    /// The sketch's x: along the bend.
+    pub x: Vec2,
+    /// The sketch's y: out along the flange, away from the bend.
+    pub y: Vec2,
+    /// How deep in the panel's material the face the sketch is drawn on lies.
+    pub depth: f64,
+    /// How far out along y the panel's outline reaches from the origin: the flange's height.
+    pub height: f64,
+}
+
 /// Why a perforation field's holes have no masses ([`Develop::hole_masses`],
 /// [`Develop::flat_hole_masses`]): an application words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +410,22 @@ pub trait Develop: Backend {
     /// `at`, that panel laid in the flat by `place`. `None` when the zone's end has no way or no
     /// corner reaches past `from`.
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]>;
+    /// How far out along a flange its bend's anchor lies from the bend's outer virtual sharp: none
+    /// where the bend turns toward the material, else `T·tan(θ/2)`.
+    fn anchor_past_outer_sharp(&self, toward_material: bool, angle: f64, thickness: f64) -> f64;
+    /// Where a profile sketch for a flange is drawn, in the chart of the flange's panel: `anchor`
+    /// is the bend's anchor on that panel, the bend turns `angle` toward the material or away from
+    /// it, and `outline` is the panel's outline.
+    fn profile_frame(&self, anchor: &Anchor, toward_material: bool, angle: f64, thickness: f64, outline: &Loop2) -> ProfileFrame;
+    /// How far a sketch's plane (unit normal `normal`) tilts from a panel (unit normal `panel`):
+    /// the sine of the angle between them, 0 where they are parallel.
+    fn profile_tilt(&self, normal: Vec3, panel: Vec3) -> f64;
+    /// Where the points `along` the line of `anchor` land on the straight edge from `a` to `b`: each
+    /// as the fraction of the edge from its end `b`, clamped to `[0, 1]`. `None` when the edge has
+    /// no length.
+    fn edge_fractions(&self, a: Vec2, b: Vec2, anchor: &Anchor, along: [f64; 2]) -> Option<[f64; 2]>;
+    /// How far along the line of `from` the origin of `to` lies from `from`'s origin.
+    fn shift_along(&self, from: &Anchor, to: &Anchor) -> f64;
     /// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
     /// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
     fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal>;

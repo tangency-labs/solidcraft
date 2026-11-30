@@ -60,6 +60,10 @@
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
+//! A profile flange's frame and where its profile lands on its edge ([`profile_frame`],
+//! [`edge_fractions`] and the rest of `flange_profile`) are `crates/doc`'s
+//! `sheet_surface_profile`, moved here too.
+//!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
 //! stacks with fixed budgets. Work limits: [`MAX_PANELS`], [`MAX_JOINTS`].
@@ -71,6 +75,7 @@ mod bead;
 mod chart;
 mod contour;
 mod corner_tail;
+mod flange_profile;
 mod flat;
 mod fold;
 pub mod hermite;
@@ -95,6 +100,9 @@ pub use contour::{offset_closed_contour, offset_contour, ContourRefusal};
 pub use corner_tail::{
     retarget_corner_tail, retarget_corner_tail_with_history, set_back_past,
     set_back_past_with_history, CornerTailParent, CornerTailWithHistory,
+};
+pub use flange_profile::{
+    anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along, ProfileFrame,
 };
 pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};

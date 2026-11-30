@@ -421,6 +421,12 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
     }
+    // A flange's profile sketch (#3516), so the walks see that reference as well.
+    if name == "sheet_flange"
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("profile".into(), json!(2));
+    }
     v
 }
 

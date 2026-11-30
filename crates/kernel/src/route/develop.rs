@@ -13,7 +13,7 @@ use solidcraft_kernel_api::develop::Develop;
 
 pub use solidcraft_kernel_api::develop::{
     BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
-    Refusal, RuleRefusal,
+    ProfileFrame, Refusal, RuleRefusal,
 };
 
 use super::{Which, which};
@@ -126,6 +126,42 @@ pub fn set_back_past_with_history(
 #[must_use]
 pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
     kernel().tear_slit(from, to, depth, ends, at, outline, place)
+}
+
+/// How far out along a flange its bend's anchor lies from the bend's outer virtual sharp: none
+/// where the bend turns toward the material, else `T·tan(θ/2)`.
+#[must_use]
+pub fn anchor_past_outer_sharp(toward_material: bool, angle: f64, thickness: f64) -> f64 {
+    kernel().anchor_past_outer_sharp(toward_material, angle, thickness)
+}
+
+/// Where a profile sketch for a flange is drawn, in the chart of the flange's panel: `anchor` is
+/// the bend's anchor on that panel, the bend turns `angle` toward the material or away from it,
+/// and `outline` is the panel's outline.
+#[must_use]
+pub fn profile_frame(anchor: &Anchor, toward_material: bool, angle: f64, thickness: f64, outline: &Loop2) -> ProfileFrame {
+    kernel().profile_frame(anchor, toward_material, angle, thickness, outline)
+}
+
+/// How far a sketch's plane (unit normal `normal`) tilts from a panel (unit normal `panel`): the
+/// sine of the angle between them, 0 where they are parallel.
+#[must_use]
+pub fn profile_tilt(normal: Vec3, panel: Vec3) -> f64 {
+    kernel().profile_tilt(normal, panel)
+}
+
+/// Where the points `along` the line of `anchor` land on the straight edge from `a` to `b`: each as
+/// the fraction of the edge from its end `b`, clamped to `[0, 1]`. `None` when the edge has no
+/// length.
+#[must_use]
+pub fn edge_fractions(a: Vec2, b: Vec2, anchor: &Anchor, along: [f64; 2]) -> Option<[f64; 2]> {
+    kernel().edge_fractions(a, b, anchor, along)
+}
+
+/// How far along the line of `from` the origin of `to` lies from `from`'s origin.
+#[must_use]
+pub fn shift_along(from: &Anchor, to: &Anchor) -> f64 {
+    kernel().shift_along(from, to)
 }
 
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
