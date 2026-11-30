@@ -1,0 +1,17 @@
+{"barrel":false,"contact":false,"pen":1,"phase":"Enter","pos":[300.0,240.0],"pressure":null,"side":false,"tilt":null,"time":5.008,"tool":"Tip","twist":null}
+{"count":4,"pen":1,"phase":"Hover"}
+{"barrel":false,"contact":true,"pen":1,"phase":"Down","pos":[312.0,246.0],"pressure":0.31,"side":false,"tilt":[0.3142,-0.4189],"time":5.04,"tool":"Tip","twist":0.6981}
+{"barrel":false,"contact":false,"pen":1,"phase":"Up","pos":[312.5,246.0],"pressure":null,"side":false,"tilt":[0.3142,-0.4363],"time":5.104,"tool":"Tip","twist":0.6981}
+{"count":4,"pen":1,"phase":"Hover"}
+{"barrel":true,"contact":true,"pen":1,"phase":"Down","pos":[330.0,257.0],"pressure":0.22,"side":false,"tilt":[0.3665,-0.4712],"time":5.144,"tool":"Tip","twist":0.733}
+{"count":4,"pen":1,"phase":"Move"}
+{"barrel":true,"contact":false,"pen":1,"phase":"Up","pos":[366.0,274.0],"pressure":null,"side":false,"tilt":[0.4363,-0.4887],"time":5.184,"tool":"Tip","twist":0.8727}
+{"count":3,"pen":1,"phase":"Hover"}
+{"barrel":false,"contact":false,"pen":1,"phase":"Leave","pos":[375.0,276.0],"pressure":null,"side":false,"tilt":null,"time":5.36,"tool":"Tip","twist":null}
+{"barrel":false,"contact":false,"pen":2,"phase":"Enter","pos":[420.0,300.0],"pressure":null,"side":false,"tilt":null,"time":6.268,"tool":"Tip","twist":null}
+{"count":3,"pen":2,"phase":"Hover"}
+{"barrel":false,"contact":true,"pen":2,"phase":"Down","pos":[414.0,304.0],"pressure":0.52,"side":false,"tilt":[-0.1396,0.6109],"time":6.292,"tool":"Eraser","twist":3.8397}
+{"count":3,"pen":2,"phase":"Move"}
+{"barrel":false,"contact":false,"pen":2,"phase":"Up","pos":[394.0,310.0],"pressure":null,"side":false,"tilt":[-0.1571,0.6283],"time":6.324,"tool":"Eraser","twist":3.8921}
+{"count":2,"pen":2,"phase":"Hover"}
+{"barrel":false,"contact":false,"pen":2,"phase":"Leave","pos":[389.0,304.0],"pressure":null,"side":false,"tilt":null,"time":6.49,"tool":"Tip","twist":null}

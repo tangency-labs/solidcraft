@@ -12,15 +12,16 @@
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
 //!   ([`finger_double_tap`]).
 //!
-//! The platform says what a contact is: the web app's pointer listeners see `pointerType`
-//! before eframe does ([`PlatformTaps`]). eframe runs a frame on `pointerdown`, before the
-//! browser's touch events arrive, so a finger is known from `finger_down` in that frame and from
-//! its touch events after it.
+//! The platform says what a contact is, through the pen model ([`PenFrame`]): the web app's
+//! pointer listeners see `pointerType` before eframe does. eframe runs a frame on `pointerdown`,
+//! before the browser's touch events arrive, so a finger is known from `finger_down` in that
+//! frame and from its touch events after it.
 
 use egui::{Event, PointerButton, Pos2, RawInput, TouchPhase};
 use serde_json::json;
 
 use crate::SolveApp;
+use crate::pen::PenFrame;
 use crate::viewport::{Hit, Proj};
 use solidcraft_engine::Sel;
 
@@ -47,22 +48,6 @@ pub const PEN_RELEASE_SLOP: f32 = 12.0;
 /// Whether the release at `at` is the pen tip's lifted at `pen`.
 pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
     pen.is_some_and(|pen| pen.is_finite() && at.is_finite() && pen.distance(at) <= PEN_RELEASE_SLOP)
-}
-
-/// What the platform knows about this frame's contacts and egui doesn't.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlatformTaps {
-    /// Where a pen tip was pressed in this frame.
-    pub pen_press: Option<Pos2>,
-    /// Where a pen tip was lifted: the primary release at this point is a pen tap.
-    pub pen_release: Option<Pos2>,
-    /// Where a finger went down on the app's canvas since the last frame.
-    pub finger_down: Option<Pos2>,
-    /// A pen tip is on the screen now.
-    pub pen_down: bool,
-    /// Touches the platform names a stylus's since the last frame. Safari sends touch events for
-    /// an Apple Pencil as well as pen pointer events, and eframe hands them on as egui touches.
-    pub stylus: Vec<egui::TouchId>,
 }
 
 /// One finger on the screen.
@@ -111,8 +96,8 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
 /// Does nothing with Pencil mode off.
-pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
-    let finger_down = taps.finger_down;
+pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, pen: &PenFrame) {
+    let finger_down = pen.finger_down;
     if !app.preferences.pencil_mode {
         app.viewport.fingers = Fingers::default();
         return;
@@ -138,7 +123,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     let mut pen_touches = Vec::new();
     for (device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
-        let pen = if phase == TouchPhase::Start { taps.stylus.contains(&id) } else { fingers.pens.contains(&id) };
+        let pen = if phase == TouchPhase::Start { pen.pen_touches.contains(&id) } else { fingers.pens.contains(&id) };
         if pen {
             match phase {
                 TouchPhase::Start if fingers.pens.len() < MAX_PENS && !fingers.pens.contains(&id) => fingers.pens.push(id),
@@ -212,10 +197,11 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     // A touch's press is also where egui learns the finger is (eframe sends no move before it):
     // the press becomes a move there, so the view still knows the finger is over it and
     // touchscreen navigation can take the gesture, but nothing is clicked.
+    let pen_press = pen.tip_press();
     for e in &mut raw.events {
         if let Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } = *e {
-            let pen = if pressed { taps.pen_press } else { taps.pen_release };
-            if !is_pen_release(pen, pos) {
+            let tip = if pressed { pen_press } else { pen.pen_release };
+            if !is_pen_release(tip, pos) {
                 *e = Event::PointerMoved(pos);
             }
         }

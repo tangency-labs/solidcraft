@@ -4,7 +4,8 @@
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
-//! host page (no application bar or start page; nothing kept in the browser; #8517).
+//! host page (no application bar or start page; nothing kept in the browser; #8517),
+//! `?pen-record` writes a pen's raw events to the console, to record a test fixture (`pen`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -27,6 +28,8 @@ mod keep;
 mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
@@ -544,6 +547,8 @@ mod web {
         wheel_samples: Rc<std::cell::RefCell<Vec<solidcraft_ui_egui::wheel_hint::WheelSample>>>,
         /// The mouse buttons the browser holds, which egui's are kept to (`mouse_buttons`).
         mouse_buttons: Rc<std::cell::RefCell<crate::mouse_buttons::Tracker>>,
+        /// What the browser's pen and fingers did since the last frame (`pen`).
+        pen: Rc<std::cell::RefCell<crate::pen::Backend>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
         prefs_warning: Option<String>,
@@ -1516,8 +1521,10 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-            // First, so everything after sees the buttons the browser holds.
-            let taps = crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            // First, so the pen's release is found among eframe's own events and everything after
+            // sees the buttons the browser holds.
+            let pen = self.pen.borrow_mut().take(&raw.events);
+            crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
@@ -1534,7 +1541,7 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            self.app.raw_input_hook_with_taps(ctx, raw, taps);
+            self.app.raw_input_hook_with_pen(ctx, raw, pen);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
@@ -1786,6 +1793,7 @@ mod web {
                             }
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        let pen = crate::pen::install(&window, &mouse_canvas, &cc.egui_ctx, crate::query_flag(&query(), "pen-record"));
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
@@ -1822,6 +1830,7 @@ mod web {
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
                             wheel_samples,
                             mouse_buttons,
+                            pen,
                             prefs_writer: crate::PrefsWriter::default(),
                             prefs_warning: None,
                             other_tab_prefs,

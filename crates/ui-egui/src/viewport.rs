@@ -9917,7 +9917,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(p) = hover.filter(|_| inside) {
         let pen_select =
-            app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
+            app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen.pen_release, p);
         if app.tool.is_some() && !freehand {
             crate::tools::on_hover(app, &proj, p, mods.shift);
         }
@@ -13049,7 +13049,7 @@ mod tests {
         let tap = |h: &mut crate::scenario::Harness, pos, pen: bool, modifiers| {
             let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
             h.frame_with(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos), button(true)]);
-            h.frame_with_pen(vec![button(false)], pen.then_some(pos));
+            h.frame_with_pen(vec![button(false)], crate::pen::PenFrame { pen_release: pen.then_some(pos), ..Default::default() });
             // Out of the double-tap window: a quick second tap is a double-tap.
             h.frames(30);
         };
@@ -13102,18 +13102,17 @@ mod tests {
         let id = egui::TouchId(NEXT.fetch_add(1, Ordering::Relaxed));
         let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: Some(0.5) };
-        let pen_down = crate::pencil::PlatformTaps { pen_down: true, ..Default::default() };
-        h.frame_with_taps(vec![egui::Event::PointerMoved(pos), button(true)], pen_down.clone());
-        h.frame_with_taps(vec![button(true), touch(egui::TouchPhase::Start)], crate::pencil::PlatformTaps { stylus: vec![id], ..pen_down });
+        h.frame_with(vec![egui::Event::PointerMoved(pos), button(true)]);
+        h.frame_with_pen(vec![button(true), touch(egui::TouchPhase::Start)], crate::pen::PenFrame { pen_touches: vec![id], ..Default::default() });
         // `pointerup` and `touchend` report the lift a few points apart (3.2 points on an iPad),
         // and their two releases come in one frame.
         let end = pos + egui::vec2(2.5, 2.0);
         let release =
             |at| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
         let touch_end = egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase: egui::TouchPhase::End, pos: end, force: Some(0.0) };
-        h.frame_with_taps(
+        h.frame_with_pen(
             vec![button(false), release(end), egui::Event::PointerGone, touch_end],
-            crate::pencil::PlatformTaps { pen_release: Some(pos), ..Default::default() },
+            crate::pen::PenFrame { pen_release: Some(pos), ..Default::default() },
         );
     }
 
@@ -13123,10 +13122,7 @@ mod tests {
     fn finger_tap(h: &mut crate::scenario::Harness, pos: Pos2, id: u64) {
         let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
-        h.frame_with_taps(
-            vec![egui::Event::PointerMoved(pos), button(true)],
-            crate::pencil::PlatformTaps { finger_down: Some(pos), ..Default::default() },
-        );
+        h.frame_with_pen(vec![egui::Event::PointerMoved(pos), button(true)], crate::pen::PenFrame { finger_down: Some(pos), ..Default::default() });
         h.frame_with(vec![button(true), touch(egui::TouchPhase::Start)]);
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
     }
@@ -13222,7 +13218,7 @@ mod tests {
         let button =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
-        h.frame_with_taps(vec![button(start, true)], crate::pencil::PlatformTaps { finger_down: Some(start), ..Default::default() });
+        h.frame_with_pen(vec![button(start, true)], crate::pen::PenFrame { finger_down: Some(start), ..Default::default() });
         h.frame_with(vec![button(start, true), touch(egui::TouchPhase::Start, start)]);
         let mut at = start;
         for _ in 0..12 {
@@ -13247,24 +13243,24 @@ mod tests {
 
         let ribbon = pos2(5.0, 5.0);
         let mut raw = frame(vec![press(ribbon)]);
-        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pencil::PlatformTaps { finger_down: Some(ribbon), ..Default::default() });
+        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pen::PenFrame { finger_down: Some(ribbon), ..Default::default() });
         assert_eq!(presses(&raw), 1, "a finger on the ribbon clicks it");
 
         let top = screen(&mut h, [5.0, 5.0, 10.0]);
         let mut raw = frame(vec![press(top)]);
-        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pencil::PlatformTaps { finger_down: Some(top), ..Default::default() });
+        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pen::PenFrame { finger_down: Some(top), ..Default::default() });
         assert_eq!(presses(&raw), 0, "a finger on the view does not");
         // Its touch events never came: presses are the pointer's again after a while.
         let mut raw = egui::RawInput { time: Some(102.0), events: vec![press(top)], ..Default::default() };
-        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pencil::PlatformTaps::default());
+        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pen::PenFrame::default());
         let mut raw = egui::RawInput { time: Some(102.1), events: vec![press(top)], ..Default::default() };
-        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pencil::PlatformTaps::default());
+        crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pen::PenFrame::default());
         assert_eq!(presses(&raw), 1);
 
         for bad in [pos2(f32::NAN, 0.0), pos2(f32::INFINITY, f32::NEG_INFINITY)] {
             let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(9), phase, pos: bad, force: None };
             let mut raw = frame(vec![press(bad), touch(egui::TouchPhase::Start), touch(egui::TouchPhase::Move), touch(egui::TouchPhase::End)]);
-            crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pencil::PlatformTaps { finger_down: Some(bad), ..Default::default() });
+            crate::pencil::filter(&mut h.app, &ctx, &mut raw, &crate::pen::PenFrame { finger_down: Some(bad), ..Default::default() });
         }
     }
 
@@ -13279,12 +13275,7 @@ mod tests {
         let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: finger_pos, force: None };
         let mut start =
             egui::RawInput { time: Some(1.0), events: vec![button(finger_pos, true), touch(egui::TouchPhase::Start)], ..Default::default() };
-        crate::pencil::filter(
-            &mut h.app,
-            &ctx,
-            &mut start,
-            &crate::pencil::PlatformTaps { finger_down: Some(finger_pos), pen_down: true, ..Default::default() },
-        );
+        crate::pencil::filter(&mut h.app, &ctx, &mut start, &crate::pen::PenFrame { finger_down: Some(finger_pos), ..Default::default() });
         assert!(
             start.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. })),
             "a finger starting while the pen is down remains a finger"
@@ -13292,9 +13283,12 @@ mod tests {
         assert!(!start.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })));
         for pressed in [true, false] {
             let taps = if pressed {
-                crate::pencil::PlatformTaps { pen_press: Some(pen_pos), pen_down: true, ..Default::default() }
+                crate::pen::PenFrame {
+                    samples: vec![crate::pen::PenSample::new(crate::pen::PenId(1), crate::pen::PenPhase::Down, pen_pos, 1.1)],
+                    ..Default::default()
+                }
             } else {
-                crate::pencil::PlatformTaps { pen_release: Some(pen_pos), ..Default::default() }
+                crate::pen::PenFrame { pen_release: Some(pen_pos), ..Default::default() }
             };
             let mut raw = egui::RawInput { time: Some(1.1), events: vec![button(pen_pos, pressed)], ..Default::default() };
             crate::pencil::filter(&mut h.app, &ctx, &mut raw, &taps);
@@ -13312,10 +13306,10 @@ mod tests {
             let mut raw = egui::RawInput { time: Some(time), events, ..Default::default() };
             crate::pencil::filter(&mut h.app, &ctx, &mut raw, &taps);
         };
-        filter(1.0, vec![touch(1, egui::TouchPhase::Start, at)], crate::pencil::PlatformTaps { finger_down: Some(at), ..Default::default() });
+        filter(1.0, vec![touch(1, egui::TouchPhase::Start, at)], crate::pen::PenFrame { finger_down: Some(at), ..Default::default() });
         filter(1.1, vec![touch(1, egui::TouchPhase::Move, at + egui::vec2(30.0, 0.0))], Default::default());
         filter(1.2, vec![touch(1, egui::TouchPhase::End, at)], Default::default());
-        filter(1.25, vec![touch(2, egui::TouchPhase::Start, at)], crate::pencil::PlatformTaps { finger_down: Some(at), ..Default::default() });
+        filter(1.25, vec![touch(2, egui::TouchPhase::Start, at)], crate::pen::PenFrame { finger_down: Some(at), ..Default::default() });
         filter(1.3, vec![touch(2, egui::TouchPhase::End, at)], Default::default());
         assert!(h.app.viewport.fingers.double_tap.is_none(), "a drag followed by one tap is not a double-tap");
     }

@@ -295,6 +295,7 @@ pub mod panel_runtime;
 pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
+pub mod pen;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1181,9 +1182,12 @@ pub struct SolveApp {
     /// A click that came in the same frame as typing before it, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
-    /// Pen-tip release positions from the platform, for this frame and for a held click.
-    pen_release: Option<egui::Pos2>,
+    /// What the platform said about the pen in this frame (`pen`).
+    pub(crate) pen: pen::PenFrame,
+    /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
+    /// What the app was last used with ([`SolveApp::last_input`]).
+    last_input: pen::InputKind,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1505,8 +1509,9 @@ impl SolveApp {
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
-            pen_release: None,
+            pen: pen::PenFrame::default(),
             held_pen_release: None,
+            last_input: pen::InputKind::default(),
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5220,19 +5225,25 @@ impl SolveApp {
     /// The frame's input before the app reads it: synthetic events, then what is typed while a
     /// capture hides the report waits for it (the control channel's typing too).
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
-        self.raw_input_hook_with_pen(raw, None);
+        self.input_hook(raw, pen::PenFrame::default());
     }
 
-    /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
-    /// down): Pencil mode first keeps a finger in the view from clicking there.
-    pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
-        pencil::filter(self, ctx, raw, &taps);
-        self.raw_input_hook_with_pen(raw, taps.pen_release);
+    /// Process a frame with what the platform's pen backend says about it (`pen`): Pencil mode
+    /// first keeps a finger in the view from clicking there.
+    pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut pen: pen::PenFrame) {
+        pen.sanitize();
+        pencil::filter(self, ctx, raw, &pen);
+        self.input_hook(raw, pen);
     }
 
-    /// Process a frame with a platform-identified pen-tip release in egui coordinates.
-    pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
-        self.pen_release = pen_release;
+    /// What the app was last used with: a mouse, a pen or a finger.
+    pub fn last_input(&self) -> pen::InputKind {
+        self.last_input
+    }
+
+    fn input_hook(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame) {
+        self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
+        self.pen = pen;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
         finite_input(raw);
@@ -5254,14 +5265,14 @@ impl SolveApp {
             let mut events = std::mem::take(&mut self.held_click);
             events.append(&mut raw.events);
             raw.events = events;
-            self.pen_release = self.pen_release.or(self.held_pen_release.take());
+            self.pen.pen_release = self.pen.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button
             && raw.events[..i].iter().any(issue_report::typing)
         {
             self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+            self.held_pen_release = self.pen.pen_release.take();
         }
     }
 
