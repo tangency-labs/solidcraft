@@ -12475,6 +12475,21 @@ fn a_set_back_beside_a_wall_counts_from_the_end_of_the_flat_edge() {
     assert_eq!(classes, ["outside", "inside", "inside", "outside", "inside"], "{got}");
 }
 
+/// A negative set-back or extension is refused on a feature whose edges all meet at their ends,
+/// where none of them is used, as on one edge: it stays on the feature, and an edge it is later
+/// used on would take it.
+#[test]
+fn a_negative_set_back_is_refused_where_every_end_meets_another_edge() {
+    let ring = json!([[50, 0, 1.6002], [100, 30, 1.6002], [50, 60, 1.6002], [0, 30, 1.6002]]);
+    let mut s = Session::default();
+    assert!(a063_flanges(&mut s, ring.clone(), "inside", [0.0; 4]).is_ok());
+    for ends in [[-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0]] {
+        let mut s = Session::default();
+        let error = a063_flanges(&mut s, ring.clone(), "inside", ends).unwrap_err();
+        assert!(error.contains("zero or more"), "{ends:?}: {error}");
+    }
+}
+
 #[test]
 fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
     let mut s = Session::default();

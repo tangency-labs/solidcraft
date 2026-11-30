@@ -8,7 +8,7 @@ use cadmpeg_core::decode::DecodeDepth;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_registry::{Format, build_encoder};
 
-use super::{ACCEPTED, decode_at, hide_body_members};
+use super::{ACCEPTED, decode_at, hide_body_members, restate_swept_surfaces};
 
 /// Restate a FreeCAD or Rhino file (`file` is its name) as STEP text, with the losses
 /// and warnings cadmpeg reported. Panics inside cadmpeg become errors.
@@ -51,6 +51,7 @@ fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
     let (format, decoded) = decode_at(name, &ext, bytes, &ACCEPTED, DecodeDepth::Full)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
     hide_body_members(&mut ir);
+    restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
     }

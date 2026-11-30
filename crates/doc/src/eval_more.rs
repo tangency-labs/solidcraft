@@ -1465,6 +1465,9 @@ pub(super) fn sheet_eval(
             let order = doc.feature_index(f.id).unwrap_or(usize::MAX);
             let mut made = Vec::with_capacity(picks.len());
             let mut square = Vec::with_capacity(picks.len());
+            // The feature's own values are checked before any end drops them: a value no end uses
+            // now stays on the feature, for an edge a later edit frees.
+            ends.check()?;
             // At a corner where its edge meets another edge of the feature, a flange neither stops
             // short nor runs on: the feature closes that corner as it would without them. The
             // start of an edge is its `b`, its end its `a` (see `SurfaceSheet::flanges_on`).
