@@ -4036,6 +4036,36 @@ mod drafts {
         assert_eq!(c.to_smb(false).unwrap(), before);
     }
 
+    /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused
+    /// with what is wrong about it, whether the plane holds the axis (c = 0) or misses it (c = 10),
+    /// in the words SolidCraft's draft has given (its `draft_a_cylinder_about_a_plane_*` cases),
+    /// and the body is left as it came in.
+    #[test]
+    fn a_cylinder_whose_axis_runs_along_the_neutral_plane_is_refused_saying_so() {
+        all_fixes();
+        let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let o = order(&c);
+        let before = c.to_smb(false).unwrap();
+        for at in [0.0, 10.0] {
+            assert_eq!(
+                draft(
+                    &c,
+                    &o,
+                    &[curved(&c, &o)],
+                    [at, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    Z,
+                    0.1
+                ),
+                Err(Error::Unsupported(
+                    "a drafted cone or cylinder's axis is parallel to the neutral plane"
+                )),
+                "x = {at}"
+            );
+        }
+        assert_eq!(c.to_smb(false).unwrap(), before);
+    }
+
     /// Refused before the kernel or by its draft, the body as it came in: no neutral normal, no
     /// angle, a right angle, an origin not finite or past 1e9, no faces, an index past the faces
     /// or twice, the pull in the neutral plane (Argument); the top across the pull (Unsupported).
