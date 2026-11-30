@@ -983,17 +983,17 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
     rect(&mut h, "4", "20", "2", "10");
     h.settle();
-    let first = crate::scenario::handle_at("dialog:Spacing").unwrap();
-    let second = crate::scenario::handle_at("dialog:Spacing 2").unwrap();
+    let first = crate::scenario::handle_at("dialog:ui.spacing").unwrap();
+    let second = crate::scenario::handle_at("dialog:ui.spacing_2").unwrap();
     assert!((second.x - first.x).abs() < 2.0, "the dense direction sections share the same control column: {first:?}, {second:?}");
     assert!(second.y > first.y, "the independent spacing fields belong to successive direction sections");
-    for label in ["Alignment", "Alignment 2"] {
+    for label in ["pattern.alignment", "pattern.alignment_2"] {
         let left = crate::scenario::handle_at(&format!("dialog:{label}:Flip direction")).unwrap();
         let right = crate::scenario::handle_at(&format!("dialog:{label}:Center")).unwrap();
         assert!((left.y - right.y).abs() < 2.0, "alignment choices should fit on a single line: {left:?}, {right:?}");
     }
-    h.step(&json!({"click":{"handle":"dialog:Alignment:Center"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Alignment 2:Flip direction"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment:Center"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment_2:Flip direction"}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     let commands = apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].1["alignment"], "center");
@@ -1013,8 +1013,8 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     rect(&mut h, "4", "20", "3", "10");
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_ok());
     h.settle();
-    h.step(&json!({"click":{"handle":"dialog:Alignment:Flip direction"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Alignment 2:Center"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment:Flip direction"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment_2:Center"}})).unwrap();
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["alignment"], "center");
     assert_eq!(commands[0].1["reversed"], true);
@@ -1158,7 +1158,7 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
     h.settle();
     let shown = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).is_some();
     assert!(shown("ui.pattern_distance_type") && shown("ui.pattern_distance_type_2"), "each direction has its Distance Type");
-    assert!(shown("Spacing") && !shown("ui.pattern_extent"), "Quantity and Spacing is the default");
+    assert!(shown("ui.spacing") && !shown("ui.pattern_extent"), "Quantity and Spacing is the default");
     let plain = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     for key in ["distance1", "distance2", "extent1", "extent2", "copy_at_end1", "spacing_list1"] {
         assert!(plain[0].1.get(key).is_none(), "a pattern by Quantity and Spacing is sent as before: {}", plain[0].1);
@@ -1174,8 +1174,8 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
         }
     });
     h.settle();
-    assert!(shown("ui.pattern_extent") && shown("Quantity") && !shown("Spacing"), "Extent takes Spacing's place");
-    assert!(shown("Spacing 2") && !shown("ui.pattern_extent_2"), "the second direction keeps its own type");
+    assert!(shown("ui.pattern_extent") && shown("ui.quantity") && !shown("ui.spacing"), "Extent takes Spacing's place");
+    assert!(shown("ui.spacing_2") && !shown("ui.pattern_extent_2"), "the second direction keeps its own type");
     let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
     assert_eq!((&p["distance1"], &p["count"], &p["extent1"]), (&json!("count_extent"), &json!("5"), &json!("80 mm")), "{p}");
     assert!(p.get("spacing").is_none() && p.get("distance2").is_none(), "only what each type uses: {p}");
@@ -1229,7 +1229,7 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
         }
     });
     h.settle();
-    assert!(shown("ui.pattern_spacing_list_2") && !shown("Spacing 2"), "a spacing list takes Spacing 2's place");
+    assert!(shown("ui.pattern_spacing_list_2") && !shown("ui.spacing_2"), "a spacing list takes Spacing 2's place");
     let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
     assert_eq!(
         (&p["distance1"], &p["distance2"], &p["spacing_list2"]),
