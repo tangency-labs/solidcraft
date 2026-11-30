@@ -27,7 +27,9 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::{Point2, Point3, Vec3};
-use solidcore::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+use solidcore::nurbs::b_spline_curve::{
+    BSplineCurve, BSplineCurveForm, CanonicalData, KnotType, NurbCircleParam,
+};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::query::curve_surface_gap::{
@@ -38,8 +40,8 @@ use solidcore::surface::procedural_sweep::{ProceduralSweep, MAX_HALF_ANGLE};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::screw::MAX_STATIONS;
 use solidcore::sweep::screw::{
-    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_walls,
-    screw_sweep_with, Walls,
+    holds_axis, screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body,
+    screw_sweep_walls, screw_sweep_with, Walls,
 };
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep::{p1, p2};
@@ -356,6 +358,118 @@ fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
             "{what}: volume {v}, expected {expected}"
         );
     }
+}
+
+/// #23808: a section on a plane through the axis that crosses it is refused with the reason,
+/// by the sweep and by `holds_axis` (the test SolidCraft routes a coil by). Each side of the axis
+/// sweeps a coil reaching the axis, the two half a turn apart. A point of the axis inside the
+/// section at the start has been carried only a little way round when the motion lifts the
+/// section past it, so square to the axis there the two coils are two thin wedges on opposite
+/// sides of it, meeting at the axis alone: the sweep is pinched to a line along the axis, which
+/// no closed manifold solid holds, at any pitch, turns or section. The issue's 4 x 2 rectangle
+/// across the axis (pitch 8 and -8, 3 turns; its two sides never meet off the axis), the same at
+/// pitch 1.5 (its sides overlap) and for an eighth of a turn, a triangle and a circle (one curve)
+/// across it and a rectangle 5e-4 past it are refused. A section that only comes near the axis
+/// is not: an arc bulging towards it, whose middle control point lies 2 past it while the arc
+/// keeps 1/7 off it, builds its coil.
+#[test]
+fn a_section_across_the_axis_is_refused_with_the_reason() {
+    let mut k = Kernel::default();
+    let rectangle = Meridian::Polygon(vec![(-2.0, -1.0), (2.0, -1.0), (2.0, 1.0), (-2.0, 1.0)]);
+    let triangle = Meridian::Polygon(vec![(-1.0, -1.0), (3.0, 0.0), (-1.0, 1.0)]);
+    let circle = Meridian::Circle {
+        r: 0.5,
+        z: 0.0,
+        radius: 1.0,
+    };
+    let a = 5e-4;
+    let past = Meridian::Polygon(vec![(-a, -1.0), (4.0, -1.0), (4.0, 1.0), (-a, 1.0)]);
+    let cases: [(&Meridian, f64, f64); 7] = [
+        (&rectangle, 8.0, 3.0),
+        (&rectangle, -8.0, 3.0),
+        (&rectangle, 1.5, 3.0),
+        (&rectangle, 8.0, 0.125),
+        (&triangle, 8.0, 3.0),
+        (&circle, 8.0, 3.0),
+        (&past, 8.0, 3.0),
+    ];
+    for (section, pitch, turns) in cases {
+        let what = match section {
+            Meridian::Polygon(rz) => format!("{rz:?}, pitch {pitch}, {turns} turns"),
+            Meridian::Circle { .. } => format!("the circle, pitch {pitch}, {turns} turns"),
+        };
+        let curves = section.curves();
+        let tol = pitch.abs() * 1e-4;
+        let err = screw_sweep(&mut k, &curves, O, Z, pitch, turns, tol).err();
+        let text = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("crosses the axis"), "{what}: {text}");
+        let held = holds_axis(&k, &curves, O, Z).err();
+        let text = held.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("crosses the axis"), "{what}: {text}");
+    }
+    // The bulge: lines (1, -1) to (3, -1) to (3, 1) to (1, 1), then back to (1, -1) along the
+    // rational quadratic through the control point (-2, 0) of weight 0.4, whose distance from
+    // the axis is (1 - 3.6 t + 3.6 t^2) / (1 - 1.2 t + 1.2 t^2), at least 0.1 / 0.7 at t = 1/2.
+    let mut bulge =
+        Meridian::Polygon(vec![(1.0, -1.0), (3.0, -1.0), (3.0, 1.0), (1.0, 1.0)]).curves();
+    bulge.pop();
+    let control = [
+        Point3::new(1.0, 0.0, 1.0),
+        Point3::new(-2.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, -1.0),
+    ];
+    let arc = BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: 2,
+        control_points: &control,
+        form: BSplineCurveForm::default(),
+        knot_multiplicities: &[3, 3],
+        knots: &[0.0, 1.0],
+        knot_type: KnotType::default(),
+        weights: Some(&[1.0, 0.4, 1.0]),
+        trim: None,
+    })
+    .unwrap();
+    bulge.push(Curve::from(arc));
+    assert!(!holds_axis(&k, &bulge, O, Z).unwrap());
+    let mut b = screw_sweep(&mut k, &bulge, O, Z, 8.0, 3.0, 8e-4).unwrap();
+    assert!(p2::is_manifold_solid(&b).unwrap());
+    for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
+        let checked = check_brep(&mut k, &mut b, level).unwrap();
+        assert!(checked.is_valid(), "{level:?}: {:?}", checked.lines());
+    }
+    // Pappus: 2 pi * 3 turns * the integral of r over the section, by Green's theorem the
+    // integral of r^2 / 2 dz anticlockwise round it: 9 up the line r = 3, less the arc's from
+    // (1, -1) up to (1, 1) (Simpson's rule, 2000 steps, far below the bound).
+    let along = |t: f64| {
+        let w = 1.0 - 1.2 * t + 1.2 * t * t;
+        let r = (1.0 - 3.6 * t + 3.6 * t * t) / w;
+        let z = ((1.0 - t) * (1.0 - t) - t * t) / w;
+        (r, z)
+    };
+    let n = 2000u32;
+    let mut arc_integral = 0.0;
+    for i in 0..n {
+        let (t0, t1) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+        let f = |t: f64| {
+            let h = 1e-6;
+            let dz = (along(t + h).1 - along(t - h).1) / (2.0 * h);
+            along(t).0 * along(t).0 / 2.0 * dz
+        };
+        arc_integral += (t1 - t0) / 6.0 * (f(t0) + 4.0 * f(0.5 * (t0 + t1)) + f(t1));
+    }
+    // the arc runs from (1, 1) at t = 0 down to (1, -1): up it is the negative
+    let expected = TAU * 3.0 * (9.0 + arc_integral);
+    // Every wall within 8e-4 of its screw surface, under 600 mm^2 of them: per turn a point r
+    // from the axis moves sqrt(r^2 + c^2) per radian, c = 8 / 2 pi < 1.28, so the top and bottom
+    // helicoids are each under 3 x 2 pi (9/2 + 3 c), the cylinder 3 x 2 pi x 3 x 2, the arc's
+    // wall (under 2.8 long, within 1 of the axis) under 3 x 2 pi x sqrt(1 + c^2) x 2.8, 513 in
+    // all: within 0.48 mm^3.
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - expected).abs() <= 0.48,
+        "volume {v}, expected {expected}"
+    );
 }
 
 #[test]

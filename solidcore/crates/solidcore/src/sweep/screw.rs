@@ -63,6 +63,10 @@
 //!   axis, no face: its wall is left out (the port built it, a surface degenerate to a line,
 //!   and failed), and the stitch joins the walls and caps beside it along the axis, splitting
 //!   their edges where each ends.
+//! - **A profile across the axis (#23808, not the fork's).** A profile on a plane through the
+//!   axis that crosses it is refused (`refuse_crossing`): its two sides' coils meet along the
+//!   axis alone near the ends, which no solid holds. The port built the walls, a body whose
+//!   volume could not be measured.
 
 // The fork's range tests are NaN-safe negations (`!(x > y)`); kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -928,15 +932,73 @@ fn axis_reach(walls: &[Nurbs], o: Point3, k: Vec3) -> (f64, Vec3) {
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for an axis without a usable length, a curve the sweep cannot
-/// read, or a profile on the axis.
-pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
-    let k = unit_axis(axis)?;
+/// read, a profile on the axis, or one that crosses the axis on a plane through it (the sweep
+/// refuses it: its two sides' coils meet along the axis alone, #23808).
+pub fn holds_axis(k: &Kernel, profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
+    let dir = unit_axis(axis)?;
     let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
-    let (reach, farthest) = axis_reach(&walls, origin, k);
+    let (reach, farthest) = axis_reach(&walls, origin, dir);
     if !(reach > 1e-6) {
         return Err(bad("the profile lies on the axis"));
     }
-    Ok(plane_nearest(&walls, origin, k, farthest * (1.0 / reach), reach).is_some())
+    let e = farthest * (1.0 / reach);
+    refuse_crossing(k, profile, &walls, origin, dir, e, reach)?;
+    Ok(plane_nearest(&walls, origin, dir, e, reach).is_some())
+}
+
+/// The steps [`refuse_crossing`] takes along a profile curve for each of its knot spans.
+const CROSSING_SAMPLES: usize = 32;
+
+/// Refuses a profile that crosses the axis on a plane through it (#23808, not the fork's): every
+/// control point within [`holds_axis`]' bound, `1e-9 (1 + reach)`, of the plane through the axis
+/// (`o`, unit `dir`) along `e`, and points of the curves beyond that bound on both sides of the
+/// axis. Each side sweeps a coil that reaches the axis, the two half a turn apart. A point of
+/// the axis inside the section at the start has been carried only a little way round when the
+/// section has risen past it, so square to the axis there the two coils are thin wedges on
+/// opposite sides of it that meet at the axis alone: the sweep is pinched to a line along the
+/// axis, which no closed manifold solid holds, at any pitch, turns or section. The port built
+/// the walls regardless, a body whose volume could not be measured.
+///
+/// The points looked at are each curve's ends and the points between, evenly over its
+/// parameter in [`CROSSING_SAMPLES`] steps for each knot span: two of them on opposite sides
+/// prove the section crosses the axis (it is connected), so a section whose control points cross
+/// it while its curves keep clear (an arc bulging towards the axis) is never refused. A crossing
+/// that every point looked at misses is swept as before.
+fn refuse_crossing(
+    k: &Kernel,
+    profile: &[Curve],
+    walls: &[Nurbs],
+    o: Point3,
+    dir: Vec3,
+    e: Vec3,
+    reach: f64,
+) -> Result<()> {
+    let bound = 1e-9 * (1.0 + reach);
+    let n = dir.cross(e);
+    if walls
+        .iter()
+        .flat_map(|w| &w.points)
+        .any(|&p| !((p - o).dot(n).abs() <= bound))
+    {
+        return Ok(());
+    }
+    let (mut near, mut far) = (false, false);
+    for (curve, wall) in profile.iter().zip(walls) {
+        let interval = curve.natural_interval();
+        let count = CROSSING_SAMPLES * wall.unique.len().saturating_sub(1).max(1);
+        for i in 0..=count {
+            let t = interval.evaluate(i as f64 / count as f64);
+            let along = (curve.evaluate_point(k, t)? - o).dot(e);
+            near |= along < -bound;
+            far |= along > bound;
+        }
+    }
+    if near && far {
+        return Err(bad(
+            "the profile crosses the axis on a plane through it: each side of the axis sweeps a coil reaching the axis, and where the sweep starts and ends the two meet along the axis alone, so the result would not be a solid; keep the profile to one side of the axis (an edge on the axis is fine)",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the wall `w` lies on the axis: every control point's distance from it no more than
@@ -1326,6 +1388,15 @@ fn sweep(
     if !(reach > 1e-6) {
         return Err(bad("the profile lies on the axis"));
     }
+    refuse_crossing(
+        k,
+        profile,
+        &walls,
+        m.o,
+        m.k,
+        farthest * (1.0 / reach),
+        reach,
+    )?;
     // An offset moves the profile within its half-plane: every control point must lie
     // in the one the farthest of them spans with the axis, and stay off the axis moved.
     if !m.offsets.is_empty() {

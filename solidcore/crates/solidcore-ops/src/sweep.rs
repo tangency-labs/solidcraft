@@ -2564,7 +2564,8 @@ pub fn screw_sweep_faces_with(
 ///
 /// # Errors
 /// [`Error::Argument`] for a non-finite origin, or an axis without a usable length; [`Error::Refused`]
-/// for a profile the sweep refuses (on the axis, or a curve it cannot read); [`Error::Empty`] for an
+/// for a profile the sweep refuses (on the axis, across it on a plane through it, or a curve it
+/// cannot read); [`Error::Empty`] for an
 /// empty profile.
 pub fn screw_section_holds_axis(
     profile: &[Curve],
@@ -2576,7 +2577,7 @@ pub fn screw_section_holds_axis(
     }
     run("screw_section_holds_axis", |k| {
         let made = parsed!(parse(k, profile));
-        match screw::holds_axis(&made.curves, v3(origin), v3(axis)) {
+        match screw::holds_axis(k, &made.curves, v3(origin), v3(axis)) {
             Ok(holds) => Ok(Ok(holds)),
             Err(e) => Ok(Err(status(e))),
         }
