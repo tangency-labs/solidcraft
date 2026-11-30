@@ -13,6 +13,7 @@
 //! - [`thicken`]: a sheet thickened, or moved back by half first.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
+//! - [`offset_solid`]: a closed solid grown or shrunk, its convex edges extended or rounded.
 //! - [`certified_offset_net`]: the certified B-spline that stands in for an implicit offset
 //!   surface where the offset cannot be kept (an export).
 //! - [`draft`]: the faces named turned about their line or circle on a neutral plane
@@ -38,7 +39,7 @@ use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceM
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, Body, Expect};
+use crate::body::{finish, finish_closed, Body, Expect};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body};
@@ -462,6 +463,18 @@ fn replace(
     Ok(finish(k, made, expect)?.map(|r| *b = r))
 }
 
+/// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
+/// ([`finish_closed`]: the topology test alone), for a result the volume's sign may not be
+/// decided for (an offset surface with no NURBS form).
+fn replace_closed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    made: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<()>> {
+    Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
+}
+
 /// The faces of `body` with record indices `open` (through `order`, its record's [`Order`])
 /// opened, the rest offset by `thickness` (negative: inward) into a wall; none opened gives a
 /// closed hollow body. A solid gives a solid.
@@ -634,11 +647,13 @@ pub fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 }
 
 /// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) moved back by
-/// half first: a closed solid ([`Expect::SOLID`], [`Error::NotSolidBecause`] if not).
+/// half first: a closed manifold solid ([`Expect::SOLID`] under the plain call's contract,
+/// [`finish_closed`]; [`Error::NotSolid`] if not). Its walls are offset surfaces, often with no
+/// NURBS form, so no proof of the volume's sign is asked for.
 ///
 /// # Errors
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is a
-/// manifold solid; the kernel's refusals; those of [`finish`].
+/// manifold solid; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -661,7 +676,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => replace(k, b, made, expect),
+            Ok(made) => replace_closed(k, b, made, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
@@ -682,6 +697,35 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
         let expect = Expect::of(k, b)?;
         match offset_brep_simple(k, b, offset_options(distance)) {
             Ok(made) => replace(k, b, made, expect),
+            Err(e) => Ok(Err(status(e, &in_list(b)))),
+        }
+    })?
+}
+
+/// The closed solid `body` grown by `distance` along its faces' outward normals (negative:
+/// shrunk): the convex edges extended until the moved faces meet, or (`round`) rounded with
+/// `distance` as the radius, so every point of the result's surface is `distance` from the
+/// body's (`SmApiOffsetBrepFull` with the results merged). A solid gives a closed manifold solid
+/// (the plain call's contract, [`finish_closed`]: its faces are offset surfaces, as
+/// [`thicken`]'s are).
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
+/// closed manifold solid; the kernel's refusals; those of [`finish_closed`].
+pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    with_body("SmApiOffsetBrepFull", body, |k, b| {
+        if !is_manifold_solid(b)? {
+            return Ok(Err(Error::Argument));
+        }
+        let options = OffsetOptions {
+            extend_convex_edges: !round,
+            ..offset_options(distance)
+        };
+        match offset_brep_simple(k, b, options) {
+            Ok(made) => replace_closed(k, b, made, Expect::SOLID),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
@@ -764,7 +808,7 @@ pub fn draft_refused(r: DraftRefusal) -> Error {
             Error::Unsupported("a drafted cone or cylinder's axis is not along the pull")
         }
         DraftRefusal::AxisInNeutralPlane => {
-            Error::Unsupported("a drafted cone or cylinder's axis lies in the neutral plane")
+            Error::Unsupported("a drafted cone or cylinder's axis is parallel to the neutral plane")
         }
         DraftRefusal::SenseNotProved => Error::Unsupported(
             "whether a drafted cone or cylinder faces away from its axis is not proved",
@@ -806,9 +850,9 @@ pub fn draft_refused(r: DraftRefusal) -> Error {
 /// would close within the face: [`OffsetRefusal::DraftConeCloses`]; a neutral plane at or past a
 /// cone's apex: [`OffsetRefusal::DraftNeutralPlanePastApex`]; a drafted cone that would reach a
 /// cavity's wall: [`OffsetRefusal::DraftClosesWall`], the largest angle that keeps the wall);
-/// [`Error::DraftCutsThrough`] for a draft the kernel refuses without a reason of its own whose
-/// drafted face would cut through a face it does not meet ([`drafted_through`]); the kernel's
-/// other errors, its typed refusals passed on as they are;
+/// [`Error::DraftCutsThrough`] for a draft the kernel refuses whose drafted face would cut
+/// through a face it does not meet ([`drafted_through`]), whatever stage of the local operation
+/// then refuses; the kernel's other errors, its typed refusals passed on as they are;
 /// those of [`finish`].
 pub fn draft(
     body: &Body,
@@ -867,14 +911,16 @@ pub fn draft(
             if let Some(refused) = faces_move_refused(&exec) {
                 return Ok(Err(refused));
             }
-            // the cut through is named only where the kernel gives no reason of its own (a bare
-            // status): any refusal it words or types is its answer, passed on as it is
+            // a drafted face that would cut through a face it does not meet is why the local
+            // operation fails, whatever stage of it then refuses (an edge of the offset closing
+            // to nothing, a bare status): that face is named; a cancelled call stays cancelled
             return Ok(Err(match (status(e, &in_order(order)), through) {
-                (Error::Status(_) | Error::Exception, Some(t)) => Error::DraftCutsThrough {
+                (Error::Cancelled, _) => Error::Cancelled,
+                (_, Some(t)) => Error::DraftCutsThrough {
                     at: [t.at.x, t.at.y, t.at.z],
                     depth: t.depth,
                 },
-                (refused, _) => refused,
+                (refused, None) => refused,
             }));
         }
         if !moved_faces(b)? {

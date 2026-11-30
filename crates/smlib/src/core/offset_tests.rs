@@ -16,7 +16,7 @@ use solidcore::geom::vector3d::Vec3;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_linear_sweep;
 
-use super::offset::{draft, mark_moved, moved_faces, offset_faces, offset_sheet, offset_solid, refused, shell, thicken};
+use super::offset::{draft, offset_faces, offset_sheet, offset_solid, refused, shell, thicken};
 use super::{Body, area, bounds, counts, make_box, make_cylinder, make_sphere, run, to_arrays, volume};
 use crate::export::native;
 use crate::{BooleanOp, Error};
@@ -647,19 +647,20 @@ fn faces_are_picked_on_the_box_and_on_its_working_copy() {
     use solidcore::query::brep::{BrepIdentity, BrepQuery};
     let p = Vec3::new(15.0, 10.0, 20.0);
     let on_top = [[15.0, 10.0, 10.0]];
+    // the pick every operation here makes (solidcore-ops' `pick::faces`), on a body and its copy
+    let body = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let copy = body.copy().unwrap();
+    let faces: Vec<_> = [&body, &copy].map(|x| solidcore_ops::pick::faces(x, &on_top, TOL).unwrap().ok()).into();
+    assert!(faces[0].as_ref().is_some_and(|f| f.len() == 1), "the body: {faces:?}");
+    assert_eq!(faces[0], faces[1], "the body and its copy pick the same face");
     run("pick", |k| {
         let mut b = solidcore::primitive::api_primitives::create_box(k, Vec3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0)?;
         let mut w = solidcore::topology::brep::p3::brep_copy(k, &b)?;
-        let mut faces = Vec::new();
         for (what, x) in [("the body", &mut b), ("its copy", &mut w)] {
             let query = BrepQuery::of_brep(x);
             let identity = query.effective_identity();
             box_face_distances_are_exact(what, &face_distances(k, x, &identity, p)?);
-            let picked = super::offset::pick_faces(k, x, &on_top, TOL)?;
-            faces.push(picked.ok());
         }
-        assert!(faces[0].as_ref().is_some_and(|f| f.len() == 1), "the body: {faces:?}");
-        assert_eq!(faces[0], faces[1], "the body and its copy pick the same face");
         // `BrepIdentity::of_brep` honours a copy's owner keys since solidcore#1445: the body
         // and its copy both resolve.
         for (what, x) in [("of_brep on the body", &mut b), ("of_brep on its copy", &mut w)] {
@@ -686,39 +687,6 @@ fn a_solidcore_error_in_a_pick_is_an_error() {
     assert!(matches!(other, Err(SolidError::InvalidInput { .. })), "{other:?}");
     let unported = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::unported("Sm::X", "u")) } else { Ok(0.5) }));
     assert!(matches!(unported, Err(SolidError::Unported { .. })), "{unported:?}");
-}
-
-/// The capi's `moved_faces` reading: no mark, no move (SMLIB_ERR_NO_EFFECT); a mark is read once,
-/// and gone.
-#[test]
-fn a_draft_with_no_marked_face_left_has_no_effect() {
-    let body = make_box([0.0; 3], [10.0; 3]).unwrap();
-    super::with_body("marks", &body, |_, w| {
-        assert!(!moved_faces(w)?, "no face marked");
-        let f = w.face_list()[0];
-        mark_moved(w, &[f])?;
-        assert!(moved_faces(w)?, "a face marked");
-        assert!(!moved_faces(w)?, "the mark removed");
-        Ok(())
-    })
-    .unwrap();
-}
-
-/// A draft leaves no mark of its own on what it returns, on a plane or on a cylinder turned cone.
-#[test]
-fn a_draft_leaves_no_mark() {
-    let z = [0.0, 0.0, 1.0];
-    let bx = make_box([0.0; 3], [20.0, 30.0, 10.0]).unwrap();
-    let plane = draft(&bx, &[[10.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
-    let cyl = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
-    let cone = draft(&cyl, &[[5.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
-    for b in [plane, cone] {
-        super::with_body("marks", &b, |_, w| {
-            assert!(!moved_faces(w)?);
-            Ok(())
-        })
-        .unwrap();
-    }
 }
 
 /// A stepped block, 40 x 30 x 10 with its half x < 20 raised to 20 (rig case

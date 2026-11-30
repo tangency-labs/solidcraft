@@ -8,7 +8,7 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
-use super::{offset_faces, offset_sheet, shell, thicken, transform_face};
+use super::{offset_faces, offset_sheet, offset_solid, shell, thicken, transform_face};
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
 use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
@@ -2278,6 +2278,51 @@ fn a_plate_thickens_and_offsets() {
     assert_eq!(p.counts().unwrap()[0], 6);
 }
 
+/// The 30 x 20 x 10 block grown and shrunk by 1 as a solid. Sharp, its convex edges extended:
+/// the block (a + 2d)(b + 2d)(c + 2d), six faces, twelve edges, eight vertices. Rounded, every
+/// point within 1 of the block (Steiner's formula for a box): abc + 2(ab + bc + ca) d +
+/// pi (a + b + c) d^2 + (4/3) pi d^3, its six faces moved out, a quarter cylinder along each of
+/// the twelve edges and an eighth of the ball at each of the eight corners: 26 faces, 48 edges
+/// (each moved face's 4 and each cylinder's 2 ends), 24 vertices (each corner's three). A sheet
+/// and the capi's bad distances are arguments, refused with the body as it came in.
+#[test]
+fn a_block_offsets_as_a_solid_sharp_or_rounded() {
+    all_fixes();
+    let (a, b, c) = (30.0, 20.0, 10.0);
+    for (d, round, v, n) in [
+        (1.0, false, 32.0 * 22.0 * 12.0, [6, 12, 8]),
+        (-1.0, false, 28.0 * 18.0 * 8.0, [6, 12, 8]),
+        (
+            1.0,
+            true,
+            ABC + 2.0 * (a * b + b * c + c * a) + PI * (a + b + c) + 4.0 / 3.0 * PI,
+            [26, 48, 24],
+        ),
+    ] {
+        let x = block();
+        offset_solid(&x, d, round).unwrap();
+        assert!(
+            rel(volume(&x), v) < 1e-9,
+            "d {d} round {round}: {} vs {v}",
+            volume(&x)
+        );
+        assert_eq!(x.counts().unwrap(), n, "d {d} round {round}");
+    }
+    let x = block();
+    for d in [0.0, f64::NAN, 2e6] {
+        assert_eq!(offset_solid(&x, d, false), Err(Error::Argument), "{d}");
+    }
+    assert_eq!(volume(&x), ABC, "refused before the kernel, the body is as it was");
+    let p = plate();
+    let before = p.to_smb(false).unwrap();
+    assert_eq!(
+        offset_solid(&p, 1.0, true),
+        Err(Error::Argument),
+        "a sheet is not a solid"
+    );
+    assert_eq!(p.to_smb(false).unwrap(), before);
+}
+
 /// The `l` x `h` plate in y = 0 (x across, z up) with its two corners on x = 0 rounded at
 /// `r`: four lines and two quarter circles, each tangent to the lines beside it.
 fn plate_with_round_corners(l: f64, h: f64, r: f64) -> Body {
@@ -2363,8 +2408,8 @@ fn a_ball_offsets_as_a_sheet() {
 }
 
 /// A Y of three walls meeting along one edge (a sheet, not manifold there): thickened, its
-/// result is no closed solid. Refused as `NotSolidBecause(NotManifold)` (with the input's
-/// contract it passed, the input being a sheet), the sheet as it came in.
+/// result is no closed manifold solid. Refused by the plain call's topology test as `NotSolid`,
+/// the sheet as it came in.
 #[test]
 fn a_thickened_sheet_that_is_no_solid_is_refused() {
     all_fixes();
@@ -2396,7 +2441,7 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     let before = y.to_smb(false).unwrap();
     assert_eq!(
         thicken(&y, 1.0, false),
-        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold))
+        Err(Error::NotSolid)
     );
     assert_eq!(y.to_smb(false).unwrap(), before);
 }

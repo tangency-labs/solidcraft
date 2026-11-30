@@ -630,7 +630,8 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
-    let shelled = Body::from_kernel(super::run("shell_brep", |k| super::offset::shell_brep_full(k, &fin.kernel(), -0.2, &[])).unwrap());
+    // hollowed with no face opened: the shell every Shell runs (solidcore-ops' `offset::shell`)
+    let shelled = super::offset::shell(&fin, &[], 1e-3, -0.2).unwrap();
     let mut written = Vec::new();
     for (name, body, faces) in [("thickened", &fin, [6, 12, 8]), ("shelled", &shelled, [12, 24, 16])] {
         assert_eq!(counts(body).unwrap(), faces, "{name}");
