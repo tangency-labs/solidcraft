@@ -361,11 +361,12 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
 #[cfg(target_os = "windows")]
 fn named_setback_on_search_grid(comment: &str) -> f64 {
     // the last "a setback of": the message opens with the one asked
-    let named = comment
+    let Some((_, named)) = comment
         .strip_suffix(" builds it")
         .and_then(|head| head.rsplit_once(": a setback of "))
-        .map(|(_, number)| number)
-        .unwrap_or_else(|| panic!("no setback named: {comment}"));
+    else {
+        panic!("no setback named: {comment}");
+    };
     let on_grid = (1001..=2000).any(|k: u32| {
         let units = 35 * k;
         let decimal = format!("{}.{:04}", units / 10000, units % 10000);
