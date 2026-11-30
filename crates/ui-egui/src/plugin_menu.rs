@@ -1392,6 +1392,9 @@ pub(crate) struct EntryDialog {
     revalidated: bool,
     /// Field keys in the current viewport picker, independent of changes to raw inputs.
     picker_fields: Vec<String>,
+    /// Per selection field, whether it was shown and enabled last frame: one that becomes so is
+    /// set up as at opening ([`take_up_shown_fields`]). `None` before the first frame.
+    usable: Option<Vec<bool>>,
     prefill_extra: Option<Value>,
     validation: std::sync::Mutex<Validation>,
     #[cfg(test)]
@@ -1758,6 +1761,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         changed: false,
         revalidated: false,
         picker_fields: Vec::new(),
+        usable: None,
         prefill_extra: None,
         validation: Default::default(),
         #[cfg(test)]
@@ -2927,6 +2931,48 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     sync_picks(app);
+    take_up_shown_fields(app);
+}
+
+/// Set up a selection field that became visible and enabled while its dialog is open as opening
+/// does: while no selection field of the dialog holds anything, it takes what is selected, as far
+/// as it accepts it; and it takes the viewport's picks unless a tool, a dialog or another field
+/// has them.
+fn take_up_shown_fields(app: &mut SolveApp) {
+    let session = app.session.uid;
+    let picker = picking(app);
+    let mut claim = None;
+    for dialog in &mut app.plugin_menu.dialogs {
+        if dialog.session != session || dialog.running.is_some() {
+            continue;
+        }
+        let now: Vec<bool> = (dialog.fields.iter().flatten())
+            .filter(|(_, input)| matches!(input, Input::Selection(_)))
+            .map(|(field, _)| field.visible && field.enabled)
+            .collect();
+        let Some(before) = dialog.usable.replace(now.clone()) else { continue };
+        let Some(shown) = now.iter().zip(&before).position(|(now, before)| *now && !*before) else { continue };
+        // A form opened with stored parameters never takes the viewport's selection.
+        let empty = dialog.form_guard.is_none() && dialog.selection_picks_mut().all(|picks| picks.is_empty());
+        // The viewport's own picker holds the dialog's picks until they are copied back.
+        if empty
+            && picker != Some(dialog.id)
+            && let Some((Field { kind: Kind::Selection { accept, max, .. }, .. }, Input::Selection(picks))) =
+                (dialog.fields.iter_mut().flatten()).filter(|(_, input)| matches!(input, Input::Selection(_))).nth(shown)
+        {
+            picks.extend(app.session.selection.iter().filter(|s| crate::dialogs::fits(*accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
+            if !picks.is_empty() {
+                dialog.picked_on = Some(app.session.doc.clone());
+            }
+        }
+        claim = Some((dialog.id, shown));
+    }
+    if let Some((id, field)) = claim
+        && app.tool.is_none()
+        && app.dialog.is_none()
+    {
+        start_picking(app, id, field);
+    }
 }
 
 /// A selection field clicked while another one has the viewport: its index among the dialog's

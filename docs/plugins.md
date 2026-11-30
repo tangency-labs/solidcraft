@@ -1096,7 +1096,10 @@ key is the argument the plugin receives. The design follows the
   faces and bodies as references. Any other array still leaves Run off.
 - **Picking.** The first selection field takes the viewport's picks when the dialog opens, and
   starts with what is selected that it takes. The other fields start empty, so one selection never
-  fills two fields. Clicking a field makes it the one that picks; its clear button, its list of
+  fills two fields. A selection field that becomes visible and enabled while the dialog is open
+  starts picking if no native tool, dialog or other field has the viewport; if no field of its
+  dialog is picking or holds anything, it also starts with what is selected that it takes (a form
+  opened with stored values never takes the selection). Clicking a field makes it the one that picks; its clear button, its list of
   picks and the hover highlight work as in the native tools. One tool picks at a time: while a
   native tool is open, clicking a plugin field says to finish or cancel it first (a sketch tool too).
   Escape and Cancel close the dialog and stop the picking.

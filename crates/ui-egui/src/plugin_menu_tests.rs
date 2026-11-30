@@ -1988,6 +1988,60 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
     assert!(!start_picking(&mut h.app, id, 1), "disabled field cannot pick");
 }
 
+/// A selection field that appears after the dialog opened takes the selection and the viewport's
+/// picks, as it would have at opening.
+#[test]
+fn a_selection_field_shown_later_takes_the_selection_and_picks() {
+    let mut schema = pick_schema();
+    schema["properties"]["pick"] = json!({"type":"boolean","default":false});
+    for key in ["edges", "body"] {
+        schema["properties"][key]["x-solidcraft-visible-when"] = json!({"field":"pick","eq":true});
+    }
+    let mut command = entry("pick", "edit", json!([{"kind":"menu","name":"Picks"}]));
+    command.input_schema = schema;
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("picks", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    let picked = Sel::Body { name: "Part".into() };
+    h.app.session.selection.push(picked.clone());
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    let id = h.app.plugin_menu.dialogs.last().unwrap().id;
+    h.frames(2);
+    assert_eq!(picking(&h.app), None, "both fields are hidden");
+    set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "pick", Input::Boolean(true));
+    h.frames(3);
+    assert_eq!(picking(&h.app), Some(id));
+    // The first field shown takes edges only, so the selected body stays out of it, and of the
+    // second: one selection is offered to one field.
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    for key in ["edges", "body"] {
+        let input = &fields.iter().find(|(field, _)| field.key == key).unwrap().1;
+        assert_eq!(input, &Input::Selection(Vec::new()), "{key}");
+    }
+
+    // With the body's field the one shown, it takes the selected body.
+    let mut command = entry("late", "edit", json!([{"kind":"menu","name":"Late"}]));
+    let mut schema = pick_schema();
+    schema["properties"]["pick"] = json!({"type":"boolean","default":false});
+    schema["properties"]["body"]["x-solidcraft-visible-when"] = json!({"field":"pick","eq":true});
+    schema["properties"]["edges"]["x-solidcraft-visible-when"] = json!({"field":"pick","eq":false});
+    command.input_schema = schema;
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("late", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.session.selection.push(picked.clone());
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(2);
+    set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "pick", Input::Boolean(true));
+    h.frames(3);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let body = &dialog.fields.as_ref().unwrap().iter().find(|(field, _)| field.key == "body").unwrap().1;
+    assert_eq!(body, &Input::Selection(vec![picked]));
+    assert_eq!(picking(&h.app), Some(dialog.id));
+}
+
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
     use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
