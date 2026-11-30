@@ -439,14 +439,14 @@ pub fn check_scale(gap: f64, tolerance: f64) -> Option<f64> {
 ///
 /// Mass properties are exact, by the divergence theorem on the closed boundary, apart from
 /// rounding, so a missed shell disagrees by the whole change (a relative gap near 1) and is
-/// rejected. Accepted is only `|built - want| ≤ 1e-6 |want - before| + 1e-12 (|before| + |built|
-/// + |want|)`. The absolute term is about `4.5e3` ulps of each volume (`1e-12 / f64::EPSILON`,
-/// `ε ≈ 2.22e-16`). With three volumes each about `V`, a missed shell fails once
-/// `|want - before|` exceeds about `3e-12` of `V`. A linear error of one intersection tolerance
-/// on a part of size `size` moves a volume by about `3 * tolerance / size` relatively. The
-/// relative `1e-6` is wider than that for a part larger than `3 * 2e-5 / 1e-6 = 60` mm at the
-/// kernel's intersection tolerance `2e-5` mm, and tighter on a smaller part. `false` for a value
-/// that is not finite.
+/// rejected. Accepted is only a difference of at most `1e-6` of the intended change, plus
+/// `1e-12` times the sum of the three volumes. The absolute term is about `4.5e3` ulps of each
+/// volume (`1e-12` divided by `f64::EPSILON`, about `2.22e-16`). With three volumes each about
+/// `V`, a missed shell fails once the change exceeds about `3e-12` of `V`. A linear error of
+/// one intersection tolerance on a part of size `size` moves a volume by about
+/// `3 * tolerance / size` relatively. The relative `1e-6` is wider than that for a part larger
+/// than 60 mm (`3 * 2e-5 / 1e-6`) at the kernel's intersection tolerance of `2e-5` mm, and
+/// tighter on a smaller part. Returns false for a value that is not finite.
 #[must_use]
 pub fn volumes_agree(before: f64, built: f64, want: f64) -> bool {
     let (got, must) = (built - before, want - before);
