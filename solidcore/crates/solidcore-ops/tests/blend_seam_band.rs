@@ -225,7 +225,7 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
 #[test]
 fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body() {
     all_fixes();
-    let dx = 0.5;
+    let dx: f64 = 0.5;
     let sides = (((dx + 1.0) / 3.0).acos() + ((dx - 1.0) / 3.0).acos()).to_degrees();
     let twin = 0.5 * sides - 180.0;
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
