@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{EdgeOnFace, KernelError, Result, SideEdges, guard};
+use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
@@ -219,7 +219,7 @@ pub struct Body {
     pub(crate) smlib: std::sync::Arc<FormCell<solidcraft_smlib::Brep, Refusal>>,
     /// The record as solidcore-ops' body, for the kernel's answers about its faces
     /// ([`Body::flat_spline_face`]): made on first use, shared by clones as `smlib` is.
-    pub(crate) ops: std::sync::Arc<FormCell<(solidcore_ops::Body, solidcore_ops::Order), ()>>,
+    pub(crate) ops: std::sync::Arc<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
     /// The record prepared for its outline ([`Body::outline_prepared`]): made on first use,
     /// shared by clones as `smlib` is.
     pub(crate) outline: std::sync::Arc<OutlinePrep>,
@@ -285,12 +285,33 @@ pub struct KernelFormMask {
     ops: bool,
 }
 
+/// Why `solidcore_ops::Body::from_record` refused a B-rep body's record.
+#[derive(Clone, Debug)]
+pub(crate) struct OpsRefusal {
+    pub(crate) why: String,
+    pub(crate) internal: bool,
+}
+
+impl OpsRefusal {
+    fn of(e: &solidcore_ops::Error) -> Self {
+        Self { why: e.to_string(), internal: matches!(e, solidcore_ops::Error::Internal(_)) }
+    }
+
+    fn error(&self, what: &str) -> KernelError {
+        if self.internal {
+            KernelError::Internal(format!("{what}: solidcore: {}", self.why))
+        } else {
+            KernelError::Failed(format!("{what}: solidcore: {}", self.why))
+        }
+    }
+}
+
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
 pub struct KernelForms {
     smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
-    ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), ()>>,
+    ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
 }
 
 impl KernelForms {
@@ -677,6 +698,50 @@ pub struct Refusal {
     pub why: String,
     /// The reason is a panic the wrapper caught, not a refusal ([`KernelError::Internal`]).
     pub internal: bool,
+}
+
+/// The largest normal angle and curvature jump along one seam ([`Body::seam_extremes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamExtreme {
+    /// The edge, by its index in the record.
+    pub edge: usize,
+    /// G1: the largest angle between the two faces' outward normals, degrees.
+    pub normal_angle_deg: f64,
+    /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
+    pub curvature_jump_per_mm: f64,
+    /// Whether every station is within the angle and curvature tolerances. The gap is not
+    /// judged: a fit sewn within its own tolerance may leave one past Inspect Continuity's.
+    pub smooth_at_stations: bool,
+    /// Whether the kernel proves the normals part by more than the angle tolerance somewhere.
+    pub kink_proved: bool,
+}
+
+/// Every seam between two faces of a body, each with its extremes ([`Body::seam_extremes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeamExtremes {
+    /// The seams measured, in record order.
+    pub seams: Vec<SeamExtreme>,
+    /// Seams between two faces of which no station measured, in record indices.
+    pub unmeasured: Vec<usize>,
+}
+
+/// One seam's extremes from solidcore's report, judged at `tolerances` as solidcore judges the
+/// stations (each largest value at most its tolerance), for the angle and the curvature only;
+/// `None` when no station measured them.
+pub(crate) fn seam_extreme(
+    seam: &solidcore_ops::continuity::SeamReport,
+    tolerances: &solidcore_ops::continuity::ContinuityTolerances,
+) -> Option<SeamExtreme> {
+    let worst = |order: usize| seam.worst.get(order).and_then(|&i| seam.stations.get(i));
+    let (angle, jump) = (worst(1)?, worst(2)?);
+    Some(SeamExtreme {
+        edge: seam.edge,
+        normal_angle_deg: angle.normal_angle_deg,
+        curvature_jump_per_mm: jump.curvature_jump_per_mm,
+        // a value that is not a number fails, as it fails solidcore's order
+        smooth_at_stations: angle.normal_angle_rad <= tolerances.angle_rad && jump.curvature_jump_per_mm <= tolerances.curvature_per_mm,
+        kink_proved: seam.g1_all_along == solidcore_ops::continuity::G1AllAlong::NotTangent,
+    })
 }
 
 /// Where a ray first meets a body ([`Body::fire_ray`]).
@@ -1323,11 +1388,21 @@ impl Body {
     /// callback ([`solidcore_ops::Error::Reentered`]), a cancelled one, or one that ran out of
     /// the fuel its caller gave it. None for a mesh body.
     pub(crate) fn ops_body(&self) -> Option<OpsForm> {
-        if self.is_mesh() || self.ops.refusal().is_some() {
-            return None;
+        self.ops_body_result("", || KernelError::Invalid(String::new())).ok()
+    }
+
+    /// [`Body::ops_body`], keeping the kernel's refusal reason when a B-rep body's record cannot
+    /// be converted into `solidcore-ops`, instead of conflating a conversion failure with a mesh
+    /// body.
+    pub(crate) fn ops_body_result(&self, what: &str, mesh_err: impl FnOnce() -> KernelError) -> Result<OpsForm> {
+        if self.is_mesh() {
+            return Err(mesh_err());
+        }
+        if let Some(refused) = self.ops.refusal() {
+            return Err(refused.error(what));
         }
         if let Some(form) = self.ops.get() {
-            return Some(form);
+            return Ok(form);
         }
         let releases = self.ops.releases();
         // solidcore-ops' calls on this body run with the kernel's fix set.
@@ -1335,13 +1410,34 @@ impl Body {
         // Converted outside the cell, and without taking the turn to make it: a failure callback
         // that asked about this body again would otherwise wait for the form it is part of making.
         match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record(&self.record, true)) {
-            Err(solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. }) => None,
-            Err(_) => {
-                self.ops.refuse(());
-                None
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+                Err(ops_failure(what, e))
             }
-            Ok(made) => Some(self.ops.keep(made, releases)),
+            Err(e) => {
+                let refused = OpsRefusal::of(&e);
+                self.ops.refuse(refused.clone());
+                Err(refused.error(what))
+            }
+            Ok(made) => Ok(self.ops.keep(made, releases)),
         }
+    }
+
+    /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
+    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
+        if self.is_mesh() {
+            return Vec::new();
+        }
+        let chord = (self.size() * 1e-3).max(1e-4);
+        self.record
+            .edges
+            .iter()
+            .map(|e| {
+                // Each face once: a seam bounds its one face from both sides.
+                let fs: Vec<u32> = crate::history::faces_of(e).into_iter().map(|f| f as u32).collect();
+                let pts = edge_points(e, chord).unwrap_or_default();
+                (fs, pts)
+            })
+            .collect()
     }
 
     /// The first face of `self` met by the ray from `origin` along `dir`, as `(distance, face_index)`.
@@ -1453,7 +1549,7 @@ impl Body {
     /// across the rim ([`solidcore_ops::Body::outline_cuts`]). `Err` for a mesh body and for each
     /// refusal, by its cause.
     pub fn outline_cuts(&self, faces: &[usize], outline: &Curve, interval: [f64; 2], point: Vec3, normal: Vec3) -> Result<Vec<f64>> {
-        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("outline cuts need an exact body".into()))?;
+        let form = self.ops_body_result("outline cuts", || KernelError::Invalid("outline cuts need an exact body".into()))?;
         let (body, order) = &*form;
         body.outline_cuts(order, faces, outline, interval, point.into(), normal.into()).map_err(|e| match e {
             solidcore_ops::Error::Argument => KernelError::Invalid(
@@ -2655,7 +2751,7 @@ impl Body {
         face: Option<crate::points::PointNormalFace>,
     ) -> Result<Vec<crate::points::ClassifiedPoint>> {
         use crate::points::{ClassifiedPoint, PointNormalFace, UnitNormal};
-        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("point classification needs an exact body".into()))?;
+        let form = self.ops_body_result("point classification", || KernelError::Invalid("point classification needs an exact body".into()))?;
         let (body, order) = &*form;
         let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
         let face = face.map(|f| match f {
@@ -2734,9 +2830,7 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        let Some(form) = self.ops_body() else {
-            return Err(KernelError::Failed("line meets face: exact face form unavailable".into()));
-        };
+        let form = self.ops_body_result("line meets face", || KernelError::Failed("line meets face: exact face form unavailable".into()))?;
         let (body, order) = &*form;
         let tie = (self.size() * 1e-9).max(1e-9);
         match body.face_line_nearest(order, face_index, through_a, direction_a, tie) {
@@ -2770,10 +2864,30 @@ impl Body {
         }
     }
 
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
+    /// and face `face_index`'s outward normal at every point of the face
+    /// ([`solidcore_ops::Body::face_normal_angle_interval`]; planes, cylinders, cones, spheres and
+    /// ring tori for now). An upper end below a quarter turn makes the face's projection along
+    /// `direction` a local diffeomorphism, not a one-to-one one. `None` where nothing is proved,
+    /// for a mesh body, an index out of range or a direction that is zero or not finite; `Err`
+    /// for the kernel's failure (a face with material on both sides).
+    pub fn face_normal_angle_interval(&self, face_index: usize, direction: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_normal_angle_interval(order, face_index, [direction.x, direction.y, direction.z]) {
+            Ok(interval) => Ok(interval),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
+        }
+    }
+
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have
     /// none of.
     fn exact_form(&self, what: &str) -> Result<OpsForm> {
-        self.ops_body().ok_or_else(|| KernelError::Failed(format!("{what}: exact face form unavailable")))
+        self.ops_body_result(what, || KernelError::Failed(format!("{what}: exact face form unavailable")))
     }
 
     /// Every point where the ray from `origin` along `direction` meets a face, nearest first, a
@@ -2873,6 +2987,45 @@ impl Body {
         body.edge_inward(order, edge, face).map_err(|e| ops_failure("direction into a face", e))
     }
 
+    /// The largest normal angle and curvature jump along each seam between two faces, at
+    /// `stations` even steps of its curve's parameter, its ends included, as solidcore measures
+    /// them ([`solidcore_ops::Body::continuity_report`] on every such edge, between the faces'
+    /// outward uses), with its verdicts at [`crate::ContinuityTolerances::default`]: whether the
+    /// stations are within the angle and curvature ([`SeamExtreme::smooth_at_stations`]), and
+    /// whether the kernel proves the normals part by more than the angle somewhere along the seam. Seams with no station measured are listed apart, in record
+    /// indices.
+    ///
+    /// # Errors
+    /// [`KernelError::TooLarge`] for a body with more edges than Inspect Continuity measures;
+    /// [`KernelError::Failed`] for a mesh body, a station count outside
+    /// [`solidcore_ops::continuity::MIN_STATIONS`]..=[`solidcore_ops::continuity::MAX_STATIONS`],
+    /// a face with material on both sides and the kernel's failure.
+    pub fn seam_extremes(&self, stations: usize) -> Result<SeamExtremes> {
+        const WHAT: &str = "seam continuity";
+        if self.record.edges.len() > crate::continuity::MAX_EDGES {
+            return Err(KernelError::TooLarge(format!("{WHAT}: the body has more than {} edges", crate::continuity::MAX_EDGES)));
+        }
+        let form = self.exact_form(WHAT)?;
+        let (body, order) = &*form;
+        let defaults = crate::ContinuityTolerances::default();
+        let tolerances = solidcore_ops::continuity::ContinuityTolerances {
+            gap_mm: defaults.gap_mm,
+            angle_rad: defaults.angle_deg.to_radians(),
+            curvature_per_mm: defaults.curvature_per_mm,
+            curvature_change_per_mm2: defaults.curvature_change_per_mm2,
+            curvature_change_rate_per_mm3: defaults.curvature_change_rate_per_mm3,
+        };
+        let report = body.continuity_report(order, &[], stations, tolerances).map_err(|e| ops_failure(WHAT, e))?;
+        let mut out = SeamExtremes { seams: Vec::with_capacity(report.seams.len()), unmeasured: report.unmeasured };
+        for seam in &report.seams {
+            match seam_extreme(seam, &tolerances) {
+                Some(extreme) => out.seams.push(extreme),
+                None => out.unmeasured.push(seam.edge),
+            }
+        }
+        Ok(out)
+    }
+
     /// The body's straight edges with exactly two planar faces, in record indices, for
     /// [`Body::edges_on_faces`] on another body and for [`crate::flush_edges`]
     /// ([`solidcore_ops::Body::side_edges`]). The body is only read.
@@ -2897,6 +3050,20 @@ impl Body {
         let form = self.exact_form("edges on faces")?;
         let (body, order) = &*form;
         body.edges_on_faces(order, edges, reach, tol).map_err(|e| ops_failure("edges on faces", e))
+    }
+
+    /// The stretches of another body's contact `run` (from [`Body::edges_on_faces`] or
+    /// [`crate::flush_edges`]) that this body leaves open beside it, `air` that contact's own
+    /// ([`solidcore_ops::Body::open_stretches`]): where this body does not stand on it. This body
+    /// is only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate that
+    /// is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn open_stretches(&self, run: [[f64; 3]; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+        let form = self.exact_form("open stretches")?;
+        let (body, _) = &*form;
+        body.open_stretches(run, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
@@ -2992,7 +3159,7 @@ impl Body {
                 depth: t,
             }));
         }
-        let form = self.ops_body().ok_or_else(|| KernelError::Failed("ray: the body has no solidcore form".into()))?;
+        let form = self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into()))?;
         let (ops, order) = &*form;
         let hit = ops.fire_ray(order, [origin.x, origin.y, origin.z], [d.x, d.y, d.z]).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
         let Some(hit) = hit else { return Ok(None) };

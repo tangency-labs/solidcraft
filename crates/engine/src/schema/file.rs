@@ -1042,6 +1042,16 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "linked_bodies_schema")]
     pub linked_bodies: Option<String>,
+    /// For a STEP file (`.step` / `.stp`): write each leaf product and assembly node as its
+    /// own `.sc` under `split_folder`, then open the top assembly. Default: false.
+    #[serde(default)]
+    pub split_to_files: Option<bool>,
+    /// With `split_to_files`: folder for the written `.sc` files. Default: the STEP file's directory.
+    #[serde(default)]
+    pub split_folder: Option<String>,
+    /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. Default: true.
     #[serde(default)]
@@ -1138,7 +1148,11 @@ pub struct OpenedDesign {
     /// version can't read is named here and kept by saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer_file: Option<NewerFileReport>,
-    /// Only with `newer_file`: its notice, then a line for each part this version didn't read.
+    /// With `newer_file`: its notice, then a line for each part this version didn't read. Also
+    /// what reading a linked design said, and, when a lock file left by an app that is gone
+    /// (its process ended, its process id now belongs to another program, or it was not
+    /// refreshed for three minutes) stood beside the design, a line saying so and whether it
+    /// was removed (it is left in place when the design opens read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
     /// With `verify: true`, when the file carries a signature: what verification found.
