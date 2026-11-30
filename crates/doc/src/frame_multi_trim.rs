@@ -267,7 +267,7 @@ fn fitted(
     let clip = Traced::made(clip, Some(roles));
     let mut fitted: Option<Traced> = None;
     // Where each tool lies along the member from its end (out of it).
-    let mut spans: Vec<[f64; 2]> = Vec::new();
+    let mut spans: Vec<(&Traced, [f64; 2])> = Vec::new();
     for &(tool, _) in &reach {
         // ponytail: every tool is clipped, even one wholly inside the zone; skip those if the boolean shows.
         let Some(part) = kernel::boolean(&tool.body, &clip.body, BoolOp::Intersect)? else { continue };
@@ -277,25 +277,36 @@ fn fitted(
         let Some(cut) = kernel::boolean(&from.body, &part.body, BoolOp::Cut)? else { return Ok(None) };
         // Only a tool that cuts the member is one it ends at (one beside it may lie in the zone too).
         if !cut.same_shape(&from.body) {
-            spans.push(span);
+            spans.push((tool, span));
         }
         fitted = Some(Traced::step(cut, &[from, &part]));
     }
     let Some(fitted) = fitted else { return Ok(Some(member.clone())) };
     // Nothing is kept past the far side of the tools it ends at (those reaching back to its end, else the nearest
     // past it): a member deeper than a tube it ends at (a 120 mm tube on a 100 mm beam) isn't cut through by it, and
-    // is notched over it rather than run on past it, through what lies beyond.
-    let at_end = spans.iter().filter(|[lo, _]| *lo <= 1e-6).map(|[_, hi]| *hi).fold(f64::NEG_INFINITY, f64::max);
-    let nearest = spans.iter().min_by(|a, b| a[0].total_cmp(&b[0])).map_or(f64::NEG_INFINITY, |[_, hi]| *hi);
-    // The tools stand `gap` off the tubes: the tubes' own far side is `gap` nearer.
-    let beyond = if at_end.is_finite() { at_end } else { nearest } - gap;
-    let fitted = match Plane::from_normal(end_point + toward * beyond, toward) {
-        Some(far_side) if beyond.is_finite() && kernel::half_space(&fitted.body, &far_side, true)?.0.is_some() => {
-            let (kept, tool) = kernel::half_space(&fitted.body, &far_side, false)?;
-            let Some(kept) = kept else { return Ok(None) };
-            Traced::step(kept, &[&fitted, &numbered_tool(tool)])
+    // is notched over it rather than run on past it, through what lies beyond. What lies past every one of them goes.
+    let mut at_end: Vec<_> = spans.iter().filter(|(_, [lo, _])| *lo <= 1e-6).collect();
+    if at_end.is_empty() {
+        at_end.extend(spans.iter().min_by(|a, b| a.1[0].total_cmp(&b.1[0])));
+    }
+    let mut past = (!at_end.is_empty()).then(|| fitted.body.clone());
+    for (tool, [_, hi]) in at_end {
+        // The tools stand `gap` off the tubes: the tubes' own far side is `gap` nearer.
+        let Some(side) = far_face(&tool.body, toward, gap).or_else(|| Plane::from_normal(end_point + toward * (hi - gap), toward)) else {
+            past = None;
+            break;
+        };
+        past = match past {
+            Some(b) => kernel::half_space(&b, &side, true)?.0,
+            None => None,
+        };
+    }
+    let fitted = match past {
+        Some(past) => {
+            let Some(kept) = kernel::boolean(&fitted.body, &past, BoolOp::Cut)? else { return Ok(None) };
+            Traced::step(kept, &[&fitted, &numbered_tool(past)])
         }
-        _ => fitted,
+        None => fitted,
     };
     let lumps = fitted.body.lumps()?;
     let lineages = Lineage::lumps(&fitted.body, fitted.lineage.as_ref(), &lumps);
@@ -337,6 +348,25 @@ fn fitted(
         rest = kernel::boolean(&b, &tool.body, BoolOp::Cut)?;
     }
     Ok(rest.map(|_| piece))
+}
+
+/// The far side of `tool` (grown by `gap`) for a member running into it along unit `toward`: the plane of its flat
+/// face facing most nearly along `toward` (the farthest of those), `gap` back to the tube's own face, its normal out
+/// of the tube; `None` when no flat face faces within 60° of it (a round tube across the member).
+fn far_face(tool: &kernel::Body, toward: Vec3, gap: f64) -> Option<Plane> {
+    let mut best: Option<(f64, f64, Plane)> = None;
+    for k in 0..tool.face_count() {
+        let Some(face) = tool.planar_face(k) else { continue };
+        let n = face.normal();
+        let (facing, along) = (n.dot(toward), face.origin.dot(toward));
+        if facing < 0.5 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(f, a, _)| facing > f + 1e-9 || (facing > f - 1e-9 && along > *a)) {
+            best = Some((facing, along, face));
+        }
+    }
+    best.and_then(|(_, _, face)| Plane::from_normal(face.origin - face.normal() * gap, face.normal()))
 }
 
 /// Whether `tool` cuts `member` short of its end (`end`, its normal out of the member): a piece of what is left,

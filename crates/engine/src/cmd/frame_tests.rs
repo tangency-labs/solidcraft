@@ -10744,3 +10744,24 @@ fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
         assert!(t.2[0] > -30.0 - 1e-6 && t.3[0] < 580.0 + 1e-6, "{} runs past the frame: {bs:?}", t.0);
     }
 }
+
+/// A channel leg (Auto, Fit Ends) coming down at a slant from (-300, 0, 1180) onto the corner at the
+/// origin of a 600 x 400 channel frame: it is notched over the corner and ends flush with the
+/// frame's underside (z = -50), nothing of it below.
+#[test]
+fn a_slanted_leg_fitted_onto_a_frame_corner_ends_flush_with_its_underside() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    // On XZ a sketch's y is -Z: (-300, -1180) is x = -300, z = 1180.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Leg"}));
+    run(&mut s, "sketch.line", json!({"points": [[-300, -1180], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Leg", "profile": channel, "corner": "auto", "fit_ends": true, "body_name": "Leg"}));
+    let bs = bodies(&mut s);
+    let leg: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Leg")).collect();
+    assert!(!leg.is_empty(), "{bs:?}");
+    let low = leg.iter().map(|b| b.2[2]).fold(f64::INFINITY, f64::min);
+    assert!((low + 50.0).abs() < 1e-6, "the leg reaches z = {low}: {bs:?}");
+}
