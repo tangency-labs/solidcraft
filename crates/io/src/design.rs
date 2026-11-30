@@ -1140,6 +1140,45 @@ pub fn read_container_bytes(path: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The file each component link of a design names, as the design stores it (relative to its own
+/// folder once saved), read from `document.json` alone: no geometry, blob, cache or preview is
+/// read or evaluated, so scanning a folder of designs for what they link costs one small part
+/// each. A link to a design that came from the session names no file and is left out. A drawing
+/// names no component links. The file is read as opening one reads it: inside the folders this
+/// process may use, a regular file, within the design size limit.
+pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
+    use serde::Deserialize;
+    /// The part of a design's JSON that names its links' files.
+    #[derive(Deserialize)]
+    struct Links {
+        #[serde(default)]
+        links: BTreeMap<String, Link>,
+    }
+    #[derive(Deserialize)]
+    struct Link {
+        #[serde(default)]
+        path: String,
+    }
+    let mut source = open_regular_file(path)?;
+    let links: Links = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Ok(Vec::new());
+        }
+        // Read where the reader keeps it: the document's bytes are not copied again.
+        let document = reader.document(max_design())?;
+        serde_json::from_slice(&document).map_err(invalid)?
+    } else {
+        let mut bytes = Vec::new();
+        source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+        if bytes.len() > max_design() {
+            return Err(invalid("design too large"));
+        }
+        serde_json::from_slice(&bytes).map_err(invalid)?
+    };
+    Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
+}
+
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
@@ -2926,6 +2965,12 @@ mod tests {
         assert_ne!(edited, with_file, "editing target_x.rs changes the digest");
         std::fs::remove_file(dir.0.join("crates/doc/src/target_x.rs")).unwrap();
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
+
+        // A vendored package has no source workspace: neither digest path may trust it.
+        let missing = dir.0.join("vendored-io");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert_eq!(build_script::evaluation_source(&missing), None);
+        assert_eq!(build_script::evaluation_source_from_disk(&missing, false), None);
 
         // Missing required inputs fail closed (`None` -> `"unknown"`).
         std::fs::remove_file(dir.0.join("Cargo.lock")).unwrap();
@@ -5703,7 +5748,7 @@ mod tests {
         for _ in 0..8 {
             hdr.extend_from_slice(&[128, 64, 32, 129]);
         }
-        let texture = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let texture = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let provenance = TextureProvenance {
             author: "Original SolidCraft test".into(),
             source: "original bundled diagnostic".into(),
@@ -5741,7 +5786,7 @@ mod tests {
             render_surface::{EmbeddedSurfaceKind, EmbeddedSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceSource},
             render_texture_resources::{TextureProvenance, TextureResource},
         };
-        let source = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let source = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let resource = TextureResource::new(
             source.clone(),
             TextureProvenance {

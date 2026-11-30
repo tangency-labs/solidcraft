@@ -1453,6 +1453,34 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
     }
 }
 
+/// The text menu names its four keys the way the platform names them, like every other menu:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn the_text_menu_names_its_keys_as_the_platform_names_them() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("text_menu_chord_labels");
+    let value = RefCell::new("12 mm".to_owned());
+    let rect = Cell::new(egui::Rect::NOTHING);
+    let mut draw = |ui: &mut Ui| {
+        rect.set(cell_editor(ui, id, &mut value.borrow_mut(), "", false).rect);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    right_click(&ctx, rect.get().center(), &mut draw);
+    let output = menu_frame(&ctx, vec![], &mut draw);
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
+        let named = chord_label(chord);
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
+    }
+}
+
 #[test]
 fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     let ctx = crate::test_support::context();

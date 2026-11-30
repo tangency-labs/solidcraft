@@ -468,14 +468,18 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
         match insert(app, &d.0, at) {
-            Ok(()) => {
-                let name = d.0.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
-                app.set_status(tr!("parts_library.inserted", name = &name), false);
-            }
+            Ok(()) => say_inserted(app, &d.0),
             Err(e) => app.set_status(e, true),
         }
     }
     proj.to_screen(at)
+}
+
+/// The status after a part is dropped on the view. The part's file name is shown as it is: the
+/// status translator would rewrite a name that holds an English engine sentence.
+fn say_inserted(app: &mut SolveApp, part: &Path) {
+    let name = part.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+    app.set_localized_status(tr!("parts_library.inserted", name = &name), false);
 }
 
 /// The mark where a dragged part will land.
@@ -1120,6 +1124,24 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A part dropped on the view says which part went in. A file named like an English engine
+    /// sentence (the stem ends in its full stop) keeps its name in German.
+    #[cfg(unix)]
+    #[test]
+    fn german_insert_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        say_inserted(&mut h.app, &h.dir.join(format!("{sentence}.step")));
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(status, tr!("parts_library.inserted", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
     }
 
     /// Frames until a file being opened has opened (or a minute has passed).

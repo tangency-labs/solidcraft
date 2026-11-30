@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use super::*;
 use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, onto_form, onto_knots, onto_seam, seams};
 use crate::p21;
+use crate::write::{GeomWriter, Writer};
 use solidcore::math::det;
 use solidcore_ops::pcurve::TrimFace;
 use solidcore_record::brep::{Curve2, EdgeUseRef, Face, Loop, Region, Shell};
@@ -537,6 +538,59 @@ fn a_cylinder_has_a_seam_used_twice_by_its_side() {
         "{:?}",
         f.domain
     );
+}
+
+/// A disc of radius 30 from z -5 to 20 with a flat at y = 19.719 (solidcore#3256): its side is
+/// a trimmed cylindrical face whose arcs run from the flat's corners round through -y. The
+/// tight box of the body read from the file is the disc's: x and z from the arcs and the caps,
+/// y from -30 (the arcs at -y) to the flat. It took the whole cylinder's (y max 30); it is held
+/// to the file's own uncertainty (1e-7 mm).
+#[test]
+fn a_disc_with_a_flat_has_the_tight_box_of_the_disc_not_its_cylinder() {
+    let (r, c, z) = (30.0_f64, 19.719, [-5.0, 20.0]);
+    let x = (r * r - c * c).sqrt();
+    let mut w = W::default();
+    // a: the flat's corner at +x, b: at -x; 0 bottom, 1 top.
+    let (a0, b0) = ([x, c, z[0]], [-x, c, z[0]]);
+    let (a1, b1) = ([x, c, z[1]], [-x, c, z[1]]);
+    let (va0, vb0, va1, vb1) = (w.vertex(a0), w.vertex(b0), w.vertex(a1), w.vertex(b1));
+    // The arcs run counterclockwise about +z from b to a, through -y.
+    let arc0 = arc_about_z(&mut w, (vb0, va0), r, z[0]);
+    let arc1 = arc_about_z(&mut w, (vb1, va1), r, z[1]);
+    let flat0 = w.line_edge((va0, a0), (vb0, b0), true, 1.0);
+    let flat1 = w.line_edge((va1, a1), (vb1, b1), true, 1.0);
+    let up_a = w.line_edge((va0, a0), (va1, a1), true, 1.0);
+    let up_b = w.line_edge((vb0, b0), (vb1, b1), true, 1.0);
+    // Each loop runs counterclockwise about its face's outward normal.
+    let uses = [w.oe(flat0, false), w.oe(arc0, false)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0, 0.0, z[0]], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let bottom = w.face(&[bound], plane, true);
+    let uses = [w.oe(arc1, true), w.oe(flat1, true)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0, 0.0, z[1]], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = w.face(&[bound], plane, true);
+    let uses = [w.oe(flat0, true), w.oe(up_b, true), w.oe(flat1, false), w.oe(up_a, false)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0, c, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    let flat = w.face(&[bound], plane, true);
+    let uses = [w.oe(arc0, true), w.oe(up_a, true), w.oe(arc1, false), w.oe(up_b, false)];
+    let bound = w.bound(&uses, true, true);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let wall = w.face(&[bound], cyl, true);
+    let shell = closed_shell(&mut w, &[bottom, top, flat, wall]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('disc',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    faces_away(&s.brep, 0, |p| [0.0, 0.0, p[2].clamp(0.0, 15.0)]);
+    let mut k = solidcore::kernel::Kernel::default();
+    let body = solidcore_convert::brep::to_kernel_body(&mut k, &s.brep, true).unwrap();
+    let options = solidcore::query::brep::BoundingBoxOptions { approx: false, tight: true, expand_by_zone_tol_3d: false };
+    let bx = solidcore::query::brep::calculate_bounding_box(&k, &body, options).unwrap();
+    let (lo, hi) = (bx.min(), bx.max());
+    let got = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+    let want = [-r, -r, z[0], r, c, z[1]];
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-7), "{got:?}, {want:?} expected");
 }
 
 #[test]
@@ -1123,6 +1177,37 @@ fn a_long_wound_rational_edge_with_coarse_accuracy_is_split_for_its_pcurve_fit()
     assert_eq!(pcurves, s.brep.edges.len(), "every split edge keeps its pcurve");
 }
 
+/// A ball screw's crest: a cylinder strip of radius 8 between two rational-quadratic helices of
+/// lead 5 mm, 1 mm apart, over 150 turns (750 mm), in a file of 1e-5 mm uncertainty. Its form
+/// runs 600 quarters along the axis angle, within the record's 4096 control points along a
+/// direction, and each helix's pcurve about 37 000 pieces before it is split into edges whose
+/// pcurves fit in a spline. It was refused at 64 turns ("past the 64 a form takes"), and then
+/// for its pieces.
+#[test]
+fn a_cylinder_face_that_winds_150_turns_is_read() {
+    let mut w = W::default();
+    let (radius, rise, pieces) = (8.0, 5.0 / 4.0, 600);
+    let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, 0.0, 0.0, rise, pieces);
+    let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, 0.0, 1.0, rise, pieces);
+    let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+    let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+    let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+    let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+    let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+    let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+    // one_solid asserts that import has no refusals and validates the complete record.
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
+}
+
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
 /// z = 8, less the thread's groove, 1 high, which starts at a wall along the axis from z = 2 to 3
 /// and winds a turn and a half up (4 a turn) to run out through the rim. The face's second loop
@@ -1385,6 +1470,24 @@ fn torus_spike(c: V, major: f64, minor: f64) -> (Solid, V) {
     let floor = c[2] - minor;
     faces_away(&s.brep, 0, |p| if p[2] > floor + 1e-8 * minor { [p[0], p[1], floor] } else { [p[0], p[1], floor + 1e-8 * minor] });
     (s, pole)
+}
+
+#[test]
+fn writing_a_cone_as_its_form_keeps_the_nurbs_surface() {
+    let body = solidcore_ops::make_cone([137.3, 23.7, 17.9], 1.3, 0.0, 1.3).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    assert!(record.faces.iter().any(|face| matches!(face.surface, BSurface::Cone { .. }) && face.nurbs.is_some()));
+
+    let mut analytic = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut analytic), &record, "cone").unwrap();
+    assert!(analytic.data().contains("CONICAL_SURFACE("));
+
+    let mut form = Writer::new();
+    crate::write::topology::brep_with_forms(&mut GeomWriter::new(&mut form), &record, "cone", |surface| matches!(surface, BSurface::Cone { .. }))
+        .unwrap();
+    let data = form.data();
+    assert!(!data.contains("CONICAL_SURFACE("));
+    assert!(data.contains("B_SPLINE_SURFACE_WITH_KNOTS("));
 }
 
 /// The end of the form of [`torus_spike`]'s face that lies nearer `pole`: its parameter along
