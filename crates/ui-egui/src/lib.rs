@@ -2915,6 +2915,12 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        // Started by its key or from command search, it shows the hidden body under the cursor
+        // (#24208): the ray the view casts there.
+        if id == "browser.show_hidden_at" {
+            viewport::show_hidden_under_cursor(self);
+            return;
+        }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
         if id == "ui.dialog_ok" {
             dialogs::confirm(self);
@@ -6018,6 +6024,7 @@ mod test_support;
 const STARTED_WITH_VALUES: &[&str] = &[
     "body.print_face",
     "browser.opacity",
+    "browser.show_hidden_at",
     "browser.visibility",
     "component.move_features",
     "component.relink",
