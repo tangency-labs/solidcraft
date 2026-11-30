@@ -1433,7 +1433,7 @@ impl Dialog {
             ),
             "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0 }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-                vec![SelInput::new("Profiles", PROFILES | selection::POINTS, true), rail, rail2]
+                vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
             }),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
@@ -3096,8 +3096,9 @@ fn is_wire_point(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Does an input take face places that snap to sketch points on the face (the Single hole's)?
+/// Not one that takes profiles: a loft's faces and sketch points are sections, each as picked.
 pub(crate) fn snaps_to_points(accept: Accept) -> bool {
-    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0
+    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0 && accept & PROFILES == 0
 }
 
 /// Which of a sketch's points a face place snaps to (the Single hole's): the points of geometry
@@ -4784,7 +4785,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let setback_in_field = d.extra.get("setbacks").is_none();
             let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
+            let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
+                let names = crate::refused_part::operands(app, &c, &d.items());
+                crate::refused_part::needs_repair_among(&app.session.model, names.iter().map(String::as_str))
+            });
             let mut apply_fit: Option<String> = None;
+            let mut run_repair: Option<String> = None;
             let rect = ui
                 .vertical(|ui| {
                     match &plain {
@@ -4824,6 +4830,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         if matches!(plain, Some(FilletRefusal::InField)) {
                             return;
                         }
+                        if let Some(body_name) = &repair_operand {
+                            let ready = solidcraft_engine::find_command(crate::refused_part::REPAIR).map(|c| c.info(&app.session));
+                            let enabled = ready.as_ref().is_some_and(|i| i.enabled);
+                            let repair = crate::ui_kit::button(ui, tr!("refused.repair"), crate::ui_kit::Button::Enabled(enabled));
+                            crate::scenario::publish_handle("dialog:repair_part", repair.rect.center());
+                            if repair.clicked() {
+                                run_repair = Some(body_name.clone());
+                            }
+                        }
                         let response = crate::ui_kit::button(ui, "Create Issue…", crate::ui_kit::Button::Normal);
                         crate::scenario::publish_handle("dialog:create_issue", response.rect.center());
                         if response.clicked() {
@@ -4833,6 +4848,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 })
                 .response
                 .rect;
+            if let Some(body_name) = run_repair {
+                crate::refused_part::repair(app, &body_name);
+                return;
+            }
             if let Some(fit_text) = apply_fit {
                 if let Kind::Fillet { radius, .. } = &mut d.kind {
                     *radius = fit_text;
@@ -7950,13 +7969,13 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit } => {
-            need(0, "profiles of two or more sketches")?;
+            need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
             // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
             // point is a section of its own, an apex the loft closes to (#4830).
             let mut sections: Vec<Value> = Vec::new();
-            let (mut profile_sketches, mut apexes) = (Vec::new(), 0);
+            let (mut profile_sketches, mut apexes, mut faces) = (Vec::new(), 0, 0);
             for x in sels(d, 0) {
                 match x {
                     Sel::Profile { sketch, index } => {
@@ -7978,13 +7997,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                             apexes += 1;
                         }
                     }
+                    // A planar body face is a section of its own, as in Extrude (#21216).
+                    Sel::Face { body, point, .. } => {
+                        sections.push(json!({"face": pt(*point), "body": body}));
+                        faces += 1;
+                    }
                     _ => {}
                 }
             }
             profile_sketches.sort_unstable();
             profile_sketches.dedup();
-            if profile_sketches.len() + apexes < 2 {
-                return Err("pick profiles in two or more sketches, or a profile and a sketch point".into());
+            if profile_sketches.len() + apexes + faces < 2 {
+                return Err("pick profiles in two or more sketches or flat faces of bodies, or a profile and a sketch point".into());
             }
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();

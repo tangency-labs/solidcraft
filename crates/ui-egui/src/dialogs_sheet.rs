@@ -1565,7 +1565,7 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
             match app.run(command, params) {
                 Ok(_) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_status(format!("Exported {shown}"), false);
+                    app.set_localized_status(format!("Exported {shown}"), false);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,

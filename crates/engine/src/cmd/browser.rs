@@ -23,8 +23,9 @@ use crate::schema::browser::{
     BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams,
     FindResult, FlipAxis, FrameFaceParam, Isolated, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
     PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams,
-    ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
+    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
+    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
+    VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -40,6 +41,7 @@ const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedCont
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
+const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
@@ -169,6 +171,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ORDER_CONTRACT)
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
+    CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .icon("eye")
+        .contract(&SHOW_HIDDEN_AT_CONTRACT)
+        .output(output_schema_for::<ShownHiddenBody>)
+        .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
@@ -866,6 +873,37 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     s.refresh_display();
     let visibility = VisibilityState::from(&s.visibility);
     reply(cmd, BrowserVisibilityResult { visible: true, changed: None, isolated: None, visibility, param_warnings: Vec::new() })
+}
+
+/// Show the nearest hidden body along a ray (#24208), picked on its exact faces, never its mesh.
+/// A mesh body has no exact faces and is passed over. Only a body hidden itself is a candidate:
+/// one hidden through its occurrence or folder would stay hidden.
+fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.show_hidden_at";
+    let point = |k: &str| p.get(k).and_then(crate::params::vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")));
+    let (origin, direction) = (point("origin")?, point("direction")?);
+    if direction.x == 0.0 && direction.y == 0.0 && direction.z == 0.0 {
+        return Err(bad(cmd, "`direction` must not be zero"));
+    }
+    if s.visibility.hidden_bodies.is_empty() {
+        return Err(bad(cmd, "no body is hidden"));
+    }
+    // The exact pick `view.pick` uses on shown bodies, here on the hidden ones.
+    let world = s.world_state()?;
+    let mut nearest: Option<(f64, String, [f64; 3])> = None;
+    for b in world.bodies.iter().filter(|b| s.visibility.hidden_bodies.contains(&b.name)) {
+        if !b.body.ray_meets_exact_bounds(origin, direction) {
+            continue;
+        }
+        let Ok(Some(hit)) = b.body.fire_ray(origin, direction) else { continue };
+        if nearest.as_ref().is_none_or(|(depth, ..)| hit.depth < *depth) {
+            nearest = Some((hit.depth, b.name.clone(), [hit.point.x, hit.point.y, hit.point.z]));
+        }
+    }
+    let (_, body, point) = nearest.ok_or_else(|| bad(cmd, "no hidden body under this point"))?;
+    s.visibility.hidden_bodies.retain(|n| *n != body);
+    s.refresh_display();
+    serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1936,6 +1974,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         modelling: report.modelling,
         volume,
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
+        gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -2510,6 +2549,38 @@ mod tests {
         s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
     }
 
+    /// #24208: Show Hidden Body Under Cursor shows the nearest hidden body along the ray, found
+    /// on its exact faces, then the next one behind it; a shown body in front doesn't stop it,
+    /// and undo hides the body again.
+    #[test]
+    fn show_hidden_at_shows_the_nearest_hidden_body_on_the_ray_then_the_next() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 20], "body_name": "High"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 40], "body_name": "Cover"}));
+        run(&mut s, "browser.visibility", json!({"visible": false, "items": ["Low", "High"]}));
+        let down = json!({"origin": [5, 5, 100], "direction": [0, 0, -1]});
+        let r = run(&mut s, "browser.show_hidden_at", down.clone());
+        assert_eq!(r["body"], "High", "the shown Cover is passed over: {r}");
+        assert!((r["point"][2].as_f64().unwrap_or_default() - 30.0).abs() < 1e-6, "{r}");
+        assert_eq!(s.visibility.hidden_bodies, ["Low"]);
+        assert_eq!(run(&mut s, "browser.show_hidden_at", down.clone())["body"], "Low");
+        assert!(s.visibility.hidden_bodies.is_empty());
+        let e = s.execute("browser.show_hidden_at", &down).unwrap_err().to_string();
+        assert!(e.contains("no body is hidden"), "{e}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Low"], "one undo step a press");
+        // Off to the side, or behind the ray's start, nothing is shown.
+        let e = s.execute("browser.show_hidden_at", &json!({"origin": [50, 50, 100], "direction": [0, 0, -1]})).unwrap_err().to_string();
+        assert!(e.contains("no hidden body under this point"), "{e}");
+        assert!(s.execute("browser.show_hidden_at", &json!({"origin": [5, 5, 100], "direction": [0, 0, 1]})).is_err());
+        // Hostile rays are refused before anything changes.
+        for bad in [json!({"origin": [5, 5, 100], "direction": [0, 0, 0]}), json!({"origin": [5, 5], "direction": [0, 0, -1]}), json!({})] {
+            assert!(s.execute("browser.show_hidden_at", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.visibility.hidden_bodies, ["Low"]);
+    }
+
     /// #10017: a pasted placement's body is listed by its placed name (`KB (K:2)`), and Rename
     /// sends that name. It renames the body that placement shows, so both placements show the new
     /// name; a name that is neither a body's nor a placed copy's is still refused.
@@ -2596,6 +2667,46 @@ mod tests {
         let err = s.execute("body.repair", &json!({"body": "Bloco"})).unwrap_err().to_string();
         assert!(err.contains("SMLib's check fails the part") && !err.contains("nothing to repair"), "{err}");
         assert_eq!(s.doc.features.len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
+        let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-badgap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_lifted.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(r["created_bodies"], json!(["Bloco"]), "{r}");
+        let id = r["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|f| f.import_report.clone()).expect("import check").settled().expect("check ends");
+        s.model.settle_import_checks();
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("needs repair"), "{warning}");
+
+        let rep = run(&mut s, "body.repair", json!({"body": "Bloco"}));
+        let done = &rep["repair"];
+        assert!(done["gap_repaired"].as_str().is_some_and(|m| m.contains("fails 0 tests")), "{rep}");
+        assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)));
+
+        let joined =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
+        assert!(joined.is_ok(), "boolean join should succeed after gap repair: {joined:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
