@@ -150,11 +150,14 @@ pub fn difference(a: f64, b: f64) -> Bounded {
     }
 }
 
-/// `v` made unit by [`Vec3::unitize`], or `None` for a vector not finite or one it refuses
-/// (shorter than `1e-12`): each component within [`unit_error`] of `v / |v|`.
+/// `v` made unit by [`Vec3::unitize`], or `None` for a non-finite vector,
+/// an overflowing squared length, or one it refuses (shorter than `1e-12`):
+/// each returned component is within [`unit_error`] of `v / |v|`.
 #[must_use]
 pub fn unit(v: Vec3) -> Option<Vec3> {
-    if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+    if !v.length_squared().is_finite() {
+        // An infinite divisor would silently turn a finite direction into zero.
+        // Refuse certification until the scaled path has a proved rounding bound.
         return None;
     }
     v.unitize().ok()
@@ -371,31 +374,22 @@ mod tests {
     }
 
     #[test]
-    fn certified_unit_of_large_finite_vectors() {
-        let scale = 2.0_f64.powi(600);
-        let diagonal = 1.0 / 3.0_f64.sqrt();
-        for (v, expected) in [
-            (Vec3::new(1e155, 0.0, 0.0), Vec3::X),
-            (
-                Vec3::new(scale, scale, scale),
-                Vec3::new(diagonal, diagonal, diagonal),
-            ),
-            (
-                Vec3::new(3.0 * scale, -4.0 * scale, 0.0),
-                Vec3::new(0.6, -0.8, 0.0),
-            ),
-            (Vec3::new(f64::MAX, 0.0, 0.0), Vec3::X),
-            (
-                Vec3::new(f64::MAX, f64::from_bits(1), -f64::MIN_POSITIVE),
-                Vec3::X,
-            ),
+    fn overflowing_squared_length_is_not_certified_as_a_unit_vector() {
+        for v in [
+            Vec3::new(1e155, 0.0, 0.0),
+            Vec3::new(1e154, 1e154, 1e154),
+            Vec3::new(3e200, -4e200, 0.0),
+            Vec3::new(f64::MAX, 0.0, 0.0),
         ] {
             assert!(v.length_squared().is_infinite());
-            let actual = unit(v).unwrap();
-            assert!((actual.x - expected.x).abs() <= unit_error());
-            assert!((actual.y - expected.y).abs() <= unit_error());
-            assert!((actual.z - expected.z).abs() <= unit_error());
+            assert_eq!(unit(v), None);
         }
+        // Large inputs that do not overflow keep the existing certified result.
+        let v = Vec3::new(3e100, -4e100, 0.0);
+        assert_eq!(unit(v), v.unitize().ok());
+        let u = unit(v).unwrap();
+        assert!((u.x - 0.6).abs() <= unit_error());
+        assert!((u.y + 0.8).abs() <= unit_error());
     }
 
     #[test]

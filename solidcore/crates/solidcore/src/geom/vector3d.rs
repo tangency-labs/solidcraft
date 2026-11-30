@@ -291,16 +291,10 @@ impl Vec3 {
         (self.x * self.x) + (self.y * self.y) + (self.z * self.z)
     }
 
-    /// Euclidean length (`Length`). Scale finite components if their squares overflow.
+    /// Euclidean length (`Length`).
     #[must_use]
     pub fn length(self) -> f64 {
-        let len_sq = self.length_squared();
-        if len_sq.is_infinite() {
-            if let Some((length, _)) = self.length_and_unit() {
-                return length;
-            }
-        }
-        sqrt(len_sq)
+        sqrt(self.length_squared())
     }
 
     /// Dot product, `(x*o.x) + (y*o.y) + (z*o.z)` (`Dot`).
@@ -375,13 +369,6 @@ impl Vec3 {
     }
 
     fn unitize_nonzero(self, len_sq: f64) -> Self {
-        // For finite components, the scaled squared length lies in [1, 3].
-        // The ordinary path and its rounding are unchanged.
-        if len_sq.is_infinite() {
-            if let Some((_, unit)) = self.length_and_unit() {
-                return unit;
-            }
-        }
         if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
             let len = sqrt(len_sq);
             Self::new(self.x / len, self.y / len, self.z / len)
@@ -735,30 +722,8 @@ impl Vec3 {
         if let Some(y_ref) = y_reference {
             let z_axis = x_axis.cross(y_ref);
             let len_sq = z_axis.length_squared();
-            let normal = if len_sq.is_finite()
-                || (z_axis.x.is_finite() && z_axis.y.is_finite() && z_axis.z.is_finite())
-            {
-                (len_sq > EFF_ZERO_SQ).then(|| z_axis.unitize_or_z())
-            } else if y_ref.x.is_finite() && y_ref.y.is_finite() && y_ref.z.is_finite() {
-                // The cross product itself overflowed, not just its squared
-                // length. Scale the reference only on this path, and compare
-                // the reconstructed length with the original absolute threshold.
-                let scale = y_ref.max_dimension();
-                if scale > 0.0 {
-                    x_axis
-                        .cross(y_ref / scale)
-                        .length_and_unit()
-                        .and_then(|(length, unit)| {
-                            let length = length * scale;
-                            (length * length > EFF_ZERO_SQ).then_some(unit)
-                        })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(z_axis) = normal {
+            if len_sq > EFF_ZERO_SQ {
+                let z_axis = z_axis.unitize_or_z();
                 let y_axis = z_axis.cross(x_axis).unitize_or_z();
                 return Ok([x_axis, y_axis, z_axis]);
             }
@@ -769,7 +734,8 @@ impl Vec3 {
         if len_sq < EFF_ZERO_SQ {
             z_axis = x_axis.cross(Self::new(0.0, 0.0, 1.0));
             if z_axis.length_squared() < EFF_ZERO_SQ {
-                // No usable perpendicular was found.
+                // reached when `self` overflows: unitizing a vector whose squared
+                // length is infinite gives a zero vector
                 return Err(SolidError::geom(
                     "geom::vector3d::Vec3::make_unit_ortho_vectors",
                     GeomFailure::NoPerpendicular,
@@ -785,8 +751,8 @@ impl Vec3 {
     /// (when [`Vec3::make_unit_ortho_vectors`] returns an error), as `[x, y, z]`
     /// with `None` for an out-param left unchanged: only `x` (`Unitize`'s
     /// `(0, 0, 1)`) for a zero-length `self`; otherwise the unit `x` and
-    /// `z = x × (0, 0, 1)`, written before `SER(SM_ERR)` if no perpendicular
-    /// was found. Callers that pass
+    /// `z = x × (0, 0, 1)`, written before `SER(SM_ERR)` (reached when the unit
+    /// vector underflows to zero because `|self|^2` overflows). Callers that pass
     /// their own members as out-params use this to keep upstream's partial state.
     #[must_use]
     pub fn unit_ortho_vectors_on_failure(self) -> [Option<Self>; 3] {
@@ -1271,58 +1237,22 @@ mod tests {
         );
     }
 
-    /// A finite direction remains usable even when its squared length overflows.
+    /// Fuzz regression: when `|v|^2` overflows, the unit vector underflows to
+    /// zero and upstream fails after writing the x and z out-params.
     #[test]
     fn ortho_vectors_on_overflow() {
         let v = Vec3::new(1.0, -1.0, -1e300);
-        assert!(v.length_squared().is_infinite());
-        let [x, y, z] = v.make_unit_ortho_vectors(None).unwrap();
-        assert!((x.x / 1e-300 - 1.0).abs() < 1e-15);
-        assert!((x.y / 1e-300 + 1.0).abs() < 1e-15);
-        assert_eq!(x.z, -1.0);
-        for axis in [x, y, z] {
-            assert!((axis.length() - 1.0).abs() < 1e-15);
-        }
-        assert!(x.dot(y).abs() < 1e-15);
-        assert!(y.dot(z).abs() < 1e-15);
-        assert!(z.dot(x).abs() < 1e-15);
-        assert!((x.cross(y) - z).length() < 1e-15);
+        assert!(v.make_unit_ortho_vectors(None).is_err());
+        let [x, y, z] = v.unit_ortho_vectors_on_failure();
+        let x = x.unwrap();
+        assert_eq!(x.length_squared(), 0.0);
+        assert!(y.is_none());
+        assert_eq!(z, Some(x.cross(Vec3::new(0.0, 0.0, 1.0))));
         assert_eq!(
             Vec3::ZERO.unit_ortho_vectors_on_failure(),
             [Some(Vec3::Z), None, None]
         );
     }
-    #[test]
-    fn ortho_vectors_with_overflowing_reference_cross_product() {
-        let half = core::f64::consts::FRAC_1_SQRT_2;
-        let v = Vec3::new(1e300, 1e300, 0.0);
-        let reference = Vec3::new(-f64::MAX, f64::MAX, 0.0);
-        assert!(v.unitize().unwrap().cross(reference).z.is_infinite());
-
-        let [x, y, z] = v.make_unit_ortho_vectors(Some(reference)).unwrap();
-        for (axis, expected) in [
-            (x, Vec3::new(half, half, 0.0)),
-            (y, Vec3::new(-half, half, 0.0)),
-            (z, Vec3::Z),
-        ] {
-            assert!(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite());
-            assert!((axis - expected).length() < 1e-15);
-            assert!((axis.length() - 1.0).abs() < 1e-15);
-        }
-        assert!(x.dot(y).abs() < 1e-15);
-        assert!(y.dot(z).abs() < 1e-15);
-        assert!(z.dot(x).abs() < 1e-15);
-        assert!((x.cross(y) - z).length() < 1e-15);
-
-        // A tiny reference must not bypass the original absolute threshold.
-        let small = Vec3::new(1e-13, 0.0, 0.0);
-        assert!(small.length_squared() < EFF_ZERO_SQ);
-        assert_eq!(
-            Vec3::Y.make_unit_ortho_vectors(Some(small)).unwrap(),
-            Vec3::Y.make_unit_ortho_vectors(None).unwrap()
-        );
-    }
-
     use crate::math::EFF_ZERO_DEG;
 
     fn close(a: f64, b: f64) -> bool {
@@ -1473,22 +1403,6 @@ mod tests {
             Vec3::new(3.0, 0.0, 4.0).unitize().unwrap(),
             Vec3::new(0.6, 0.0, 0.8)
         );
-    }
-
-    #[test]
-    fn finite_vectors_keep_length_and_direction_when_squares_overflow() {
-        let expected = Vec3::new(2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0);
-        for scale in [1e155, 1e300] {
-            let v = Vec3::new(2.0 * scale, -3.0 * scale, 6.0 * scale);
-            assert!(v.length_squared().is_infinite());
-            assert!((v.length() / scale - 7.0).abs() < 1e-12);
-            assert!((v.unitize().unwrap() - expected).length() < 1e-15);
-            assert!((v.unitize_or_z() - expected).length() < 1e-15);
-        }
-        let v = Vec3::new(f64::MAX, f64::MAX, 0.0);
-        assert_eq!(v.length(), f64::INFINITY);
-        let half = core::f64::consts::FRAC_1_SQRT_2;
-        assert!((v.unitize().unwrap() - Vec3::new(half, half, 0.0)).length() < 1e-15);
     }
 
     #[test]

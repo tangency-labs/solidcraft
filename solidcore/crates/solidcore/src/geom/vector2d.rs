@@ -130,16 +130,10 @@ impl Vec2 {
         (self.x * self.x) + (self.y * self.y)
     }
 
-    /// Euclidean length (`Length`). Scale finite components if their squares overflow.
+    /// Euclidean length (`Length`).
     #[must_use]
     pub fn length(self) -> f64 {
-        let len_sq = self.length_squared();
-        if len_sq.is_infinite() {
-            if let Some((length, _)) = Vec3::new(self.x, self.y, 0.0).length_and_unit() {
-                return length;
-            }
-        }
-        sm_sqrt(len_sq)
+        sm_sqrt((self.x * self.x) + (self.y * self.y))
     }
 
     /// Dot product, `(x*o.x) + (y*o.y)` (`Dot`).
@@ -159,12 +153,6 @@ impl Vec2 {
                 operation: "geom::vector2d::Vec2::unitize",
                 reason: "zero-length vector",
             });
-        }
-        // Keep the usual calculation unless squaring finite components overflows.
-        if len_sq.is_infinite() {
-            if let Some((_, unit)) = Vec3::new(self.x, self.y, 0.0).length_and_unit() {
-                return Ok(Self::from_xy(unit));
-            }
         }
         if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
             let len = sm_sqrt(len_sq);
@@ -465,20 +453,6 @@ mod tests {
             Vec2::new(0.0, -7.0).unitize().unwrap(),
             Vec2::new(0.0, -1.0)
         );
-    }
-
-    #[test]
-    fn finite_vectors_keep_length_and_direction_when_squares_overflow() {
-        for scale in [1e155, 1e300] {
-            let v = Vec2::new(3.0 * scale, -4.0 * scale);
-            assert!(v.length_squared().is_infinite());
-            assert!((v.length() / scale - 5.0).abs() < 1e-12);
-            assert!((v.unitize().unwrap() - Vec2::new(0.6, -0.8)).length() < 1e-15);
-        }
-        let v = Vec2::new(f64::MAX, -f64::MAX);
-        assert_eq!(v.length(), f64::INFINITY);
-        let half = core::f64::consts::FRAC_1_SQRT_2;
-        assert!((v.unitize().unwrap() - Vec2::new(half, -half)).length() < 1e-15);
     }
 
     #[test]
