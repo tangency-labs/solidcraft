@@ -801,6 +801,39 @@ fn long_press_picks_hidden_profiles_behind_a_body_without_revealing_them() {
     assert!(h.app.session.selection.is_empty());
 }
 
+/// #24208: Show Hidden Body Under Cursor has no key until one is given. Bound, its key shows the
+/// hidden body under the cursor, though a shown body covers it; away from it, the status bar
+/// says there is none and nothing changes.
+#[test]
+fn a_key_shows_the_hidden_body_under_the_cursor() {
+    const ID: &str = "browser.show_hidden_at";
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    assert_eq!(crate::keymap::effective(&h.app, ID), None, "unbound by default");
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Hidden"})).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":10,"corner":[-10,-10,20],"body_name":"Cover"})).unwrap();
+    h.app.run("browser.visibility", json!({"visible": false, "items": ["Hidden"]})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let r = h.call("ui.shortcut", json!({"command": ID, "key": "Shift+H"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // Beside the hidden box, over the cover only: nothing to show.
+    h.step(&json!({"move": {"world": [15, 15, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
+    assert!(
+        h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Show Hidden Body Under Cursor: no hidden body")),
+        "{:?}",
+        h.app.status
+    );
+    // Over it: shown, one undo step.
+    h.step(&json!({"move": {"world": [5, 5, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    h.call("ui.key", json!({"key":"Z", "cmd":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
+}
+
 /// #24280: a sketch profile behind a body, hovered in the list, is drawn over the body (an x-ray
 /// fill, as a hovered face behind it is), so the user sees what the row would pick.
 #[test]

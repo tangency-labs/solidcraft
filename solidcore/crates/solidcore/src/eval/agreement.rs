@@ -467,7 +467,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
 }
 
 /// Signed area of a closed polygon in (u, v): positive counter-clockwise.
-fn signed_area(ring: &[[f64; 2]]) -> f64 {
+pub fn signed_area(ring: &[[f64; 2]]) -> f64 {
     0.5 * ring
         .iter()
         .zip(ring.iter().cycle().skip(1))

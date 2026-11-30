@@ -3419,12 +3419,12 @@ fn remove_history_saves_and_reopens_the_same_body() {
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     let parts: Vec<String> = archive.file_names().map(|name| name.unwrap().to_string()).collect();
-    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".step")), "{parts:?}");
+    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".records")), "{parts:?}");
     let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
     reopened.refresh();
     same_body_shape(before, body_shape(&reopened, "Block"));
     assert_eq!(feature_names(&reopened), feature_names(&s));
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
 /// A design saved in an older format still opens, and Remove History works on it.
@@ -3509,6 +3509,128 @@ fn remove_history_keeps_what_a_sketch_on_the_body_needs() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()));
     same_body_shape(block, body_shape(&s, "Block"));
     same_body_shape(peg, body_shape(&s, "Peg"));
+}
+
+#[test]
+fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 10]], "radius": 1}));
+    let before = body_shape(&s, "Block");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    let base_id = out["feature"].as_u64().unwrap();
+    let base = s.doc.feature(base_id).unwrap();
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &base.kind else {
+        panic!("expected Import base feature, got {:?}", base.kind);
+    };
+    assert!(step.is_empty(), "native records base should not carry STEP text");
+    let rec = records.as_ref().expect("native records payload");
+    assert!(rec.native, "frozen valid body must set native: true");
+    let st = s.model.state();
+    let mb = st.body("Block").unwrap();
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let parts: Vec<String> = archive.file_names().map(|name| name.unwrap().to_string()).collect();
+    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".records")), "{parts:?}");
+
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(before, body_shape(&reopened, "Block"));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+}
+
+#[test]
+fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-step-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("box.step");
+    let box_body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let step_text = solidcraft_kernel::step_export(&[&box_body], "box").unwrap();
+    std::fs::write(&step_path, step_text).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let comp_id = ins["component"].as_u64().unwrap();
+    let body_name = ins["created_bodies"][0].as_str().unwrap().to_string();
+    assert!(s.doc.links.contains_key(&comp_id));
+    let fillet = run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 10]], "radius": 1, "body": body_name, "name": "Round"}));
+    let fillet_id = fillet["feature"].as_u64().unwrap();
+    let before = body_shape(&s, &body_name);
+
+    // While linked, Remove History keeps the linked Import feature fixed.
+    let linked_out = run(&mut s, "body.remove_history", json!({"body": body_name}));
+    assert!(linked_out["remove"].is_string(), "linked import stays with a Remove feature: {linked_out}");
+    assert!(!linked_out["kept"].as_array().unwrap().is_empty(), "{linked_out}");
+
+    // Undo, break link, and run Remove History: the unlinked Import is updated in place.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+    let out = run(&mut s, "body.remove_history", json!({"body": body_name}));
+    assert_eq!(out["feature"], import_id, "{out}");
+    assert_eq!(out["kept"], json!([]), "{out}");
+    assert!(out.get("remove").is_none(), "{out}");
+    assert_eq!(out["removed"], json!(["Round"]), "{out}");
+    assert!(s.doc.feature(fillet_id).is_none());
+
+    let updated = s.doc.feature(import_id).unwrap();
+    assert_eq!(updated.component, comp_id);
+    assert!(updated.inserted);
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &updated.kind else {
+        panic!("expected Import feature");
+    };
+    assert!(step.is_empty());
+    assert!(records.as_ref().is_some_and(|r| r.native));
+    same_body_shape(before, body_shape(&s, &body_name));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(before, body_shape(&reopened, &body_name));
+    assert_eq!(reopened.doc.model_body_component(reopened.model.state().body(&body_name).unwrap()), comp_id);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.feature(fillet_id).is_some(), "undo restores the fillet and original STEP import");
+    let solidcraft_doc::FeatureKind::Import { step: restored_step, records: restored_records, .. } = &s.doc.feature(import_id).unwrap().kind else {
+        panic!("expected Import feature");
+    };
+    assert!(!restored_step.is_empty());
+    assert!(restored_records.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("block.step");
+    std::fs::write(&step_path, include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let comp_id = ins["component"].as_u64().unwrap();
+    s.model.result(import_id).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    s.model.settle_import_checks();
+
+    run(&mut s, "solid.move", json!({"bodies": ["Bloco"], "translate": [10, 0, 0]}));
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Bloco"}));
+    assert_eq!(out["feature"], import_id, "{out}");
+
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &s.doc.feature(import_id).unwrap().kind else {
+        panic!("expected Import feature");
+    };
+    assert!(records.is_none(), "failing SMLib check must not freeze into native records");
+    assert!(!step.is_empty(), "failing SMLib check must keep STEP fallback");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A design file holds at most `MAX_FEATURES` timeline folders, so `timeline.group` stops there

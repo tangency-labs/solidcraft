@@ -310,14 +310,16 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     state.assembly_scroll_x = state.assembly_scroll_x.clamp(0.0, a_max_scroll_x);
 
     // 5. Handle mouse wheel scrolling and rubberband overscroll
+    // A mouse wheel reports lines and a touchpad points: both pan by points, as egui's scroll
+    // areas do.
+    let line_speed = ui.ctx().options(|o| o.input_options.line_scroll_speed);
     let scroll_delta = ui.input(|i| {
-        i.events
-            .iter()
-            .find_map(|e| match e {
-                egui::Event::MouseWheel { delta, .. } => Some(*delta),
-                _ => None,
-            })
-            .unwrap_or_default()
+        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => sum + *delta,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => sum + *delta * line_speed,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => sum + *delta * total_rect.height(),
+            _ => sum,
+        })
     });
     let pointer_in_asm = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| assembly_rect.is_some_and(|r| r.contains(pos))));
 
@@ -732,17 +734,9 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "group" => {
                                         let ordered_selected: Vec<u64> =
                                             dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
-                                        let group_name = format!("Group {}", app.session.doc.timeline_groups.len() + 1);
-                                        if let Ok(val) = app.run_heavy(
-                                            "timeline.group",
-                                            serde_json::json!({
-                                                "name": group_name,
-                                                "features": ordered_selected,
-                                            }),
-                                        ) && let Some(gid) = val.get("group").and_then(|v| v.as_u64())
-                                        {
+                                        // As the 1D timeline groups: folded, with its name to type.
+                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
                                             state.folded_groups.insert(gid);
-                                            app.tree.collapsed.insert(format!("timeline_group:{gid}"));
                                         }
                                     }
                                     "rename" => {

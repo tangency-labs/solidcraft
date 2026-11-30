@@ -484,7 +484,7 @@ fn shaded(
     failed: &std::cell::Cell<bool>,
 ) -> Option<bool> {
     let (q, n) = sight?;
-    if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT) {
+    if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT, f64::INFINITY) {
         Some(!hits.is_empty())
     } else {
         failed.set(true);

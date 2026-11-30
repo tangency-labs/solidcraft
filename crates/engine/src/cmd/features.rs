@@ -135,7 +135,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?, touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
-        "sections: [{sketch, profiles?} | {sketch, point: id} (an apex)] (2…50, in order; matching hole counts, no holes at an apex); ",
+        "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
@@ -6324,7 +6324,40 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "a loft needs 2…50 sections"));
     }
     let mut sections = Vec::new();
+    let mut face_points: Vec<Vec3> = Vec::new();
     for sec in list {
+        // A planar body face is a section, as it is Extrude's profile: its boundary is projected
+        // into a sketch on it, which follows the face (#21216).
+        if let Some(face) = sec.get("face").filter(|v| !v.is_null()) {
+            if sec.get("sketch").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "a section takes `sketch` or `face`, not both"));
+            }
+            let at = vec3(face).ok_or_else(|| bad(cmd, "`sections[].face` must be a point [x, y, z] on a planar face"))?;
+            let body = match sec.get("body") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name.as_str()),
+                Some(_) => return Err(bad(cmd, "`sections[].body` must be the name of the face's body")),
+            };
+            // A later section seen at the same point as an earlier one (parts placed apart) is the
+            // face under its own pick.
+            let nth = face_points.iter().filter(|q| **q == at).count();
+            face_points.push(at);
+            let under = if body.is_none() && nth > 0 { super::face::body_under_pick(s, at, nth) } else { None };
+            let body = body.or(under.as_deref());
+            // The face's refusals name Extrude's `face_body`, which a section calls `body`.
+            let (sketch, inside, _) = super::face::sketch_of_face(s, at, cmd, body, false).map_err(|e| match e {
+                EngineError::BadParams { cmd, msg } => EngineError::BadParams { cmd, msg: msg.replace("`face_body`", "the section's `body`") },
+                e => e,
+            })?;
+            s.active_sketch = None;
+            s.sketching_view = None;
+            sections.push(solidcraft_doc::LoftSection {
+                sketch: SketchId(sketch),
+                profiles: ProfileSel::Points { points: vec![inside] },
+                point: None,
+            });
+            continue;
+        }
         let sketch = sketch_id(s, sec.get("sketch"), cmd, "sections[].sketch")?;
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
