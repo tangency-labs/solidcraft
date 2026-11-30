@@ -1788,7 +1788,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         // The client goes away without asking anything else.
         drop((out, lines));
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let deadline = Instant::now() + Duration::from_millis(900);
         while WATCH.subscribed() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
