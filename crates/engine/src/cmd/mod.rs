@@ -893,6 +893,47 @@ pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcr
     })
 }
 
+/// A rectangular sketch pattern direction's distance type under `key` (#23878), the words a solid
+/// Rectangular Pattern takes. Left out or `null`: count and spacing.
+pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternDistance> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(solidcraft_sketch::PatternDistance::default()),
+        Some(value) => value
+            .as_str()
+            .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
+    }
+}
+
+/// A sketch pattern length under `key` as the expression the pattern keeps: a number is in mm.
+/// Left out or `null`: none.
+pub(super) fn pattern_length_param(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    pattern_length(p.get(key)).map_err(|()| crate::params::bad(cmd, format!("`{key}` must be a finite number or a length expression")))
+}
+
+fn pattern_length(value: Option<&Value>) -> std::result::Result<Option<String>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).map(|v| Some(format!("{v} mm"))).ok_or(()),
+        Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= 4096 => Ok(Some(text.trim().to_string())),
+        Some(_) => Err(()),
+    }
+}
+
+/// A sketch pattern's spacing list under `key`: numbers (mm) and length expressions. Left out or
+/// `null`: empty.
+pub(super) fn pattern_spacing_list_param(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> {
+    let malformed =
+        || crate::params::bad(cmd, format!("`{key}` must be a list of at most 500 spacings, each a finite number or a length expression"));
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 500 => {
+            items.iter().map(|item| pattern_length(Some(item)).ok().flatten().ok_or_else(malformed)).collect()
+        }
+        Some(_) => Err(malformed()),
+    }
+}
+
 pub(super) fn reversed_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {
     p.get(key).map_or(Ok(false), |value| {
         serde_json::from_value(value.clone()).map_err(|_| crate::params::bad(cmd, format!("`{key}` must be true or false")))

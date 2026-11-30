@@ -17014,6 +17014,59 @@ pub fn pattern_row(
     }
 }
 
+/// Work out the directions of a rectangular sketch pattern that are not set by count and
+/// spacing (#23878), with [`pattern_row`] as a solid Rectangular Pattern's are, so both place
+/// their copies alike: the direction's `count` and `spacing` become what the row comes to, and
+/// its `offsets` the slots' places when the gaps differ (a spacing list, a copy at the end).
+/// `expressions` are the pattern's count and spacing expressions; a value without one is read
+/// from `kind` (a spacing in mm). A direction set by count and spacing is left as it is.
+pub fn resolve_sketch_pattern_rows(
+    vals: &BTreeMap<String, Value>,
+    kind: &mut solidcraft_sketch::SketchPatternKind,
+    expressions: &BTreeMap<String, String>,
+) -> Result<()> {
+    let solidcraft_sketch::SketchPatternKind::Rectangular {
+        count,
+        count2,
+        spacing,
+        spacing2,
+        alignment,
+        alignment2,
+        reversed,
+        reversed2,
+        row,
+        row2,
+        ..
+    } = kind
+    else {
+        return Ok(());
+    };
+    for (count_key, spacing_key, count, spacing, alignment, reversed, row) in
+        [("count", "spacing", count, spacing, *alignment, *reversed, row), ("count2", "spacing2", count2, spacing2, *alignment2, *reversed2, row2)]
+    {
+        if row.distance.is_default() {
+            row.offsets.clear();
+            continue;
+        }
+        let count_text = expressions.get(count_key).cloned().unwrap_or_else(|| count.to_string());
+        let spacing_text = expressions.get(spacing_key).cloned().unwrap_or_else(|| format!("{spacing} mm"));
+        let list: Vec<crate::Expr> = row.spacing_list.iter().map(|e| crate::Expr::new(e.as_str())).collect();
+        let given = PatternRowValues {
+            distance: row.distance,
+            count: Some(&count_text),
+            spacing: Some(&spacing_text),
+            extent: row.extent.as_deref(),
+            spacing_list: &list,
+            copy_at_end: row.copy_at_end,
+        };
+        let worked = pattern_row(vals, given, alignment)?;
+        *count = worked.count;
+        *spacing = worked.step;
+        row.offsets = if worked.end.is_some() || !worked.gaps.is_empty() { worked.offsets(alignment, reversed) } else { Vec::new() };
+    }
+    Ok(())
+}
+
 /// Keep each Pattern of components' occurrences in step with its count and spacing (#12116):
 /// add or remove copies when the count changes, update transforms when the source or spacing
 /// moves, and retain copies of a suppressed or rolled-back Pattern for later reactivation.

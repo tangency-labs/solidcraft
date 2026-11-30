@@ -4477,63 +4477,7 @@ pub enum PatternKind {
     },
 }
 
-/// What a rectangular pattern direction is given, the rest worked out (#8523).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PatternDistance {
-    /// The count and the spacing between neighbours.
-    #[default]
-    CountSpacing,
-    /// The count and the extent from the first copy to the last: the spacing is the extent
-    /// divided by one less than the count.
-    CountExtent,
-    /// The spacing and the extent: as many evenly spaced copies as fit in the extent.
-    SpacingExtent,
-    /// The count and a list of spacings, used in turn and from the start again.
-    CountList,
-}
-
-impl PatternDistance {
-    pub fn is_default(&self) -> bool {
-        *self == Self::CountSpacing
-    }
-
-    /// The word the command and the design file use.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CountSpacing => "count_spacing",
-            Self::CountExtent => "count_extent",
-            Self::SpacingExtent => "spacing_extent",
-            Self::CountList => "count_list",
-        }
-    }
-
-    /// Read [`PatternDistance::as_str`]'s word.
-    pub fn from_word(word: &str) -> Option<Self> {
-        [Self::CountSpacing, Self::CountExtent, Self::SpacingExtent, Self::CountList].into_iter().find(|d| d.as_str() == word)
-    }
-
-    /// Whether the count is given (else worked out from the spacing and the extent).
-    pub fn uses_count(self) -> bool {
-        self != Self::SpacingExtent
-    }
-
-    /// Whether one spacing is given (else worked out from the count and the extent, or the
-    /// list's first).
-    pub fn uses_spacing(self) -> bool {
-        matches!(self, Self::CountSpacing | Self::SpacingExtent)
-    }
-
-    /// Whether an extent is given.
-    pub fn uses_extent(self) -> bool {
-        matches!(self, Self::CountExtent | Self::SpacingExtent)
-    }
-
-    /// Whether a list of spacings is given.
-    pub fn uses_list(self) -> bool {
-        self == Self::CountList
-    }
-}
+pub use solidcraft_sketch::PatternDistance;
 
 fn default_pattern_alignment(alignment: &solidcraft_sketch::PatternAlignment) -> bool {
     *alignment == solidcraft_sketch::PatternAlignment::Right
@@ -7499,6 +7443,8 @@ impl Document {
                     _ => return Err(DocError::Invalid(format!("invalid sketch pattern input `{key}`"))),
                 }
             }
+            crate::eval::resolve_sketch_pattern_rows(vals, &mut kind, &pattern.expressions)
+                .map_err(|e| DocError::Invalid(format!("pattern {}: {e}", pattern.id)))?;
             if kind != pattern.kind {
                 sk.update_pattern(index, kind)?;
             }

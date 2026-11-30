@@ -1145,6 +1145,99 @@ fn the_spacing_gets_a_canvas_arrow_along_the_pattern_direction() {
     assert_eq!(dir, Some(solidcore_record::Vec3::Y));
 }
 
+/// #23878: the sketch Rectangular Pattern window has the solid pattern's Distance Type for each
+/// direction. Quantity and Extent shows Extent in Spacing's place, sends it, drags it with the
+/// arrow, and is the type the pattern opens with again; a new pattern by Quantity and Spacing is
+/// sent as it always was.
+#[test]
+fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing() {
+    use solidcraft_engine::sketch::{PatternDistance, SketchPatternKind};
+    let (mut h, id) = open("sketch.pattern.rectangular");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
+    rect(&mut h, "5", "20", "1", "10");
+    h.settle();
+    let shown = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).is_some();
+    assert!(shown("ui.pattern_distance_type") && shown("ui.pattern_distance_type_2"), "each direction has its Distance Type");
+    assert!(shown("Spacing") && !shown("ui.pattern_extent"), "Quantity and Spacing is the default");
+    let plain = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    for key in ["distance1", "distance2", "extent1", "extent2", "copy_at_end1", "spacing_list1"] {
+        assert!(plain[0].1.get(key).is_none(), "a pattern by Quantity and Spacing is sent as before: {}", plain[0].1);
+    }
+    let set = |h: &mut crate::scenario::Harness, f: &dyn Fn(&mut Mod)| {
+        let Some(Kind::SketchModify(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the pattern window") };
+        f(k);
+    };
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance, extent, .. } = k {
+            *distance = PatternDistance::CountExtent;
+            *extent = "80 mm".into();
+        }
+    });
+    h.settle();
+    assert!(shown("ui.pattern_extent") && shown("Quantity") && !shown("Spacing"), "Extent takes Spacing's place");
+    assert!(shown("Spacing 2") && !shown("ui.pattern_extent_2"), "the second direction keeps its own type");
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!((&p["distance1"], &p["count"], &p["extent1"]), (&json!("count_extent"), &json!("5"), &json!("80 mm")), "{p}");
+    assert!(p.get("spacing").is_none() && p.get("distance2").is_none(), "only what each type uses: {p}");
+    // The drag arrow sets the length that is shown: the extent.
+    h.step(&json!({"camera": {"yaw": 0.4, "pitch": 1.2}})).unwrap();
+    h.frames(5);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    let to = at + dir.expect("a direction") * 60.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    let Some(Kind::SketchModify(Mod::PatternRect { extent, spacing, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("the pattern window")
+    };
+    let dragged = h.app.session.doc.eval(extent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((dragged - 60.0).abs() < 0.5 && spacing == "20", "the arrow dragged to 60 mm gave an extent of {dragged} and a spacing of {spacing}");
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { extent, .. } = k {
+            *extent = "80 mm".into();
+        }
+    });
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let sid = h.app.session.active_sketch.unwrap();
+    let pattern = h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.patterns[0].clone();
+    let SketchPatternKind::Rectangular { count, spacing, row, .. } = &pattern.kind else { panic!("a rectangular pattern") };
+    assert_eq!((*count, *spacing, row.distance, row.extent.as_deref()), (5, 20.0, PatternDistance::CountExtent, Some("80 mm")));
+    // Opened again: the same type and extent. Back to Quantity and Spacing, the edit says so.
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern.id));
+    assert!(matches!(
+        &h.app.dialog.as_ref().unwrap().kind,
+        Kind::SketchModify(Mod::PatternRect { distance: PatternDistance::CountExtent, distance2: PatternDistance::CountSpacing, extent, .. }) if extent == "80 mm"
+    ));
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance, distance2, count2, list2, .. } = k {
+            *distance = PatternDistance::CountSpacing;
+            *distance2 = PatternDistance::CountList;
+            *count2 = "3".into();
+            *list2 = "5 mm; 10 mm;".into();
+        }
+    });
+    h.settle();
+    assert!(shown("ui.pattern_spacing_list_2") && !shown("Spacing 2"), "a spacing list takes Spacing 2's place");
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!(
+        (&p["distance1"], &p["distance2"], &p["spacing_list2"]),
+        (&json!("count_spacing"), &json!("count_list"), &json!(["5 mm", "10 mm"])),
+        "{p}"
+    );
+    assert!(p.get("extent1").is_none() && p.get("spacing2").is_none() && p["spacing"].is_string(), "{p}");
+    set(&mut h, &|k| {
+        assert!(k.pattern_length2().is_none(), "a spacing list has no one length for the second arrow");
+        if let Mod::PatternRect { distance2, copy_at_end2, .. } = k {
+            *distance2 = PatternDistance::SpacingExtent;
+            *copy_at_end2 = true;
+        }
+    });
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!((&p["distance2"], &p["copy_at_end2"], &p["copy_at_end1"]), (&json!("spacing_extent"), &json!(true), &json!(false)), "{p}");
+    assert!(p.get("count2").is_none() && p["spacing2"].is_string() && p["extent2"].is_string(), "{p}");
+}
+
 /// Dragging a spacing arrow past its start flips the direction, as typing a negative spacing does
 /// (#5497): the first direction's arrow and the second's both read a negative value.
 #[test]

@@ -33,7 +33,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{PatternAlignment, VariableUnit};
+use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
 use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
@@ -131,6 +131,9 @@ pub enum Mod {
     Transform { x: String, y: String, factor: String, angle: String, frame: Option<([f64; 2], [f64; 2])> },
     /// `sketch.pattern.rectangular`: how many instances along the picked direction and how far
     /// apart, then the same along a second picked direction (perpendicular by default).
+    /// Each direction's distance type says which of its Quantity, Spacing, Extent and Spacing
+    /// List it is set by, as a solid Rectangular Pattern's does (#23878); the values a type
+    /// doesn't use stay in the window, so switching back finds them.
     PatternRect {
         count: String,
         spacing: String,
@@ -140,6 +143,15 @@ pub enum Mod {
         alignment2: PatternAlignment,
         reversed: bool,
         reversed2: bool,
+        distance: PatternDistance,
+        distance2: PatternDistance,
+        extent: String,
+        extent2: String,
+        /// The spacing list as typed, its gaps separated by semicolons.
+        list: String,
+        list2: String,
+        copy_at_end: bool,
+        copy_at_end2: bool,
     },
     /// `sketch.pattern.circular`: how many instances around the picked centre, and the total
     /// angle they span.
@@ -175,6 +187,17 @@ impl Mod {
         )
     }
 
+    /// The length a rectangular pattern's second drag arrow sets (#2462): what
+    /// [`Mod::primary`] gives for the first direction, for the second.
+    pub fn pattern_length2(&mut self) -> Option<&mut String> {
+        match self {
+            Mod::PatternRect { distance2: PatternDistance::CountExtent, extent2, .. } => Some(extent2),
+            Mod::PatternRect { distance2: PatternDistance::CountList, .. } => None,
+            Mod::PatternRect { spacing2, .. } => Some(spacing2),
+            _ => None,
+        }
+    }
+
     pub fn title(&self) -> &'static str {
         match self {
             Mod::Scale { .. } => "SKETCH SCALE",
@@ -206,6 +229,10 @@ impl Mod {
             // The handles in the viewport are its manipulator; the window has the numbers.
             Mod::Transform { .. } => None,
             Mod::Mirror => None,
+            // The length the first direction's distance type shows: its Extent when that alone
+            // sets the gaps, else its Spacing. A spacing list has no one length to drag.
+            Mod::PatternRect { distance: PatternDistance::CountExtent, extent, .. } => Some(("ui.pattern_extent", ValueKind::Length, extent)),
+            Mod::PatternRect { distance: PatternDistance::CountList, .. } => None,
             Mod::PatternRect { spacing, .. } => Some(("Spacing", ValueKind::Length, spacing)),
             Mod::PatternCirc { angle, .. } => Some(("Angle", ValueKind::Angle, angle)),
             Mod::Corner { chamfer: false, size, .. } => Some(("Radius", ValueKind::Length, size)),
@@ -299,6 +326,14 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             alignment2: PatternAlignment::Right,
             reversed: false,
             reversed2: false,
+            distance: PatternDistance::default(),
+            distance2: PatternDistance::default(),
+            extent: crate::dialogs::length_default(&app.session, "40"),
+            extent2: crate::dialogs::length_default(&app.session, "40"),
+            list: String::new(),
+            list2: String::new(),
+            copy_at_end: false,
+            copy_at_end2: false,
         },
         "sketch.pattern.circular" => {
             Mod::PatternCirc { count: "6".into(), angle: "360 deg".into(), alignment: PatternAlignment::Right, reversed: false }
@@ -459,16 +494,26 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
             alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
             reversed: *reversed ^ (*alignment == PatternAlignment::Left),
         },
-        SketchPatternKind::Rectangular { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2, .. } => Mod::PatternRect {
-            count: input("count", count.to_string()),
-            spacing: input("spacing", format!("{spacing} mm")),
-            count2: input("count2", count2.to_string()),
-            spacing2: input("spacing2", format!("{spacing2} mm")),
-            alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
-            alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
-            reversed: *reversed ^ (*alignment == PatternAlignment::Left),
-            reversed2: *reversed2 ^ (*alignment2 == PatternAlignment::Left),
-        },
+        SketchPatternKind::Rectangular { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2, row, row2, .. } => {
+            Mod::PatternRect {
+                distance: row.distance,
+                distance2: row2.distance,
+                extent: row.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                extent2: row2.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                list: row.spacing_list.join("; "),
+                list2: row2.spacing_list.join("; "),
+                copy_at_end: row.copy_at_end,
+                copy_at_end2: row2.copy_at_end,
+                count: input("count", count.to_string()),
+                spacing: input("spacing", format!("{spacing} mm")),
+                count2: input("count2", count2.to_string()),
+                spacing2: input("spacing2", format!("{spacing2} mm")),
+                alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
+                alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
+                reversed: *reversed ^ (*alignment == PatternAlignment::Left),
+                reversed2: *reversed2 ^ (*alignment2 == PatternAlignment::Left),
+            }
+        }
     };
     let mut dialog = Dialog::new(Kind::SketchModify(kind.clone()), inputs(&kind));
     if let Some(input) = dialog.inputs.first_mut() {
@@ -656,6 +701,66 @@ fn alignment(ui: &mut egui::Ui, label: &str, alignment: &mut PatternAlignment, r
     });
 }
 
+/// One direction's group in the sketch Rectangular Pattern window: its labels (Quantity, Spacing,
+/// Alignment, Distance Type, Extent, Spacing List, Copy at the end) and how many copies the other
+/// direction leaves it.
+struct PatternRowUi {
+    key: &'static str,
+    title: &'static str,
+    labels: [&'static str; 7],
+    type_key: &'static str,
+    left: i64,
+}
+
+/// The values of one direction of the sketch Rectangular Pattern window.
+struct PatternRowFields<'a> {
+    distance: &'a mut PatternDistance,
+    count: &'a mut String,
+    spacing: &'a mut String,
+    extent: &'a mut String,
+    list: &'a mut String,
+    copy_at_end: &'a mut bool,
+    alignment: &'a mut PatternAlignment,
+    reversed: &'a mut bool,
+}
+
+impl PatternRowUi {
+    /// The direction's Distance Type, then the values that type takes, in the order the solid
+    /// Rectangular Pattern shows them (#23878), then its Alignment. True when a field accepts
+    /// Enter.
+    fn show(&self, ui: &mut egui::Ui, doc: &Document, fields: PatternRowFields<'_>) -> bool {
+        let PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: align, reversed } = fields;
+        let [quantity_label, spacing_label, align_label, type_label, extent_label, list_label, end_label] = self.labels;
+        ui_kit::section(ui, self.key, self.title, true, |ui| {
+            let mut enter = false;
+            let types = crate::dialogs::PATTERN_DISTANCES;
+            let mut chosen = types.iter().position(|(kind, _)| kind == distance).unwrap_or(0);
+            ui_kit::choice_row(ui, type_label, self.type_key, &mut chosen, &types.map(|(_, label)| label));
+            *distance = types.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+            if distance.uses_count() {
+                enter |= quantity(ui, doc, quantity_label, count, 1, self.left);
+            }
+            if distance.uses_spacing() {
+                enter |= number(ui, spacing_label, spacing);
+            }
+            if distance.uses_extent() {
+                enter |= number(ui, extent_label, extent);
+            }
+            if distance.uses_list() {
+                let row = ui.scope(|ui| ui_kit::row(ui, list_label, |ui| ui_kit::hint_field(ui, list, "10 mm; 20 mm; 30 mm")));
+                row.response.on_hover_text(solidcraft_ui_text::tr_by_id("ui.pattern_spacing_list_tip"));
+                enter |= row.inner;
+            }
+            if *distance == PatternDistance::SpacingExtent {
+                ui_kit::checkbox_grid(ui, &mut [(end_label, copy_at_end)], 1);
+            }
+            alignment(ui, align_label, align, reversed);
+            enter
+        })
+        .unwrap_or(false)
+    }
+}
+
 fn pattern_hint(ui: &mut egui::Ui) {
     ui_kit::text(
         ui,
@@ -732,18 +837,72 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             enter |= number(ui, "Scale", factor);
             enter |= number(ui, "Angle", angle);
         }
-        Mod::PatternRect { count, spacing, count2, spacing2, alignment: a, alignment2, reversed, reversed2 } => {
-            let (left1, left2) = (copies_left(doc, count2), copies_left(doc, count));
-            for (key, title, count, spacing, align, reverse, label, distance, align_label, left) in [
-                ("direction1", "Direction 1", count, spacing, a, reversed, "Quantity", "Spacing", "Alignment", left1),
-                ("direction2", "Direction 2", count2, spacing2, alignment2, reversed2, "Quantity 2", "Spacing 2", "Alignment 2", left2),
-            ] {
-                ui_kit::section(ui, key, title, true, |ui| {
-                    enter |= quantity(ui, doc, label, count, 1, left);
-                    enter |= number(ui, distance, spacing);
-                    alignment(ui, align_label, align, reverse);
-                });
-            }
+        Mod::PatternRect {
+            count,
+            spacing,
+            count2,
+            spacing2,
+            alignment: a,
+            alignment2,
+            reversed,
+            reversed2,
+            distance,
+            distance2,
+            extent,
+            extent2,
+            list,
+            list2,
+            copy_at_end,
+            copy_at_end2,
+        } => {
+            // A direction that works its count out leaves the other all the copies.
+            let left = |uses_count: bool, other: &str| if uses_count { copies_left(doc, other) } else { MAX_COPIES as i64 };
+            let (left1, left2) = (left(distance2.uses_count(), count2), left(distance.uses_count(), count));
+            let first = PatternRowUi {
+                key: "direction1",
+                title: "Direction 1",
+                labels: [
+                    "Quantity",
+                    "Spacing",
+                    "Alignment",
+                    "ui.pattern_distance_type",
+                    "ui.pattern_extent",
+                    "ui.pattern_spacing_list",
+                    "ui.pattern_copy_at_end",
+                ],
+                type_key: "sketch_pattern_distance1",
+                left: left1,
+            };
+            let second = PatternRowUi {
+                key: "direction2",
+                title: "Direction 2",
+                labels: [
+                    "Quantity 2",
+                    "Spacing 2",
+                    "Alignment 2",
+                    "ui.pattern_distance_type_2",
+                    "ui.pattern_extent_2",
+                    "ui.pattern_spacing_list_2",
+                    "ui.pattern_copy_at_end_2",
+                ],
+                type_key: "sketch_pattern_distance2",
+                left: left2,
+            };
+            enter |= first.show(ui, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
+            enter |= second.show(
+                ui,
+                doc,
+                PatternRowFields {
+                    distance: distance2,
+                    count: count2,
+                    spacing: spacing2,
+                    extent: extent2,
+                    list: list2,
+                    copy_at_end: copy_at_end2,
+                    alignment: alignment2,
+                    reversed: reversed2,
+                },
+            );
             pattern_hint(ui);
         }
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
@@ -1201,25 +1360,78 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             ("sketch.move", p)
         }
-        Mod::PatternRect { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2 } => {
+        Mod::PatternRect {
+            count,
+            spacing,
+            count2,
+            spacing2,
+            alignment,
+            alignment2,
+            reversed,
+            reversed2,
+            distance,
+            distance2,
+            extent,
+            extent2,
+            list,
+            list2,
+            copy_at_end,
+            copy_at_end2,
+        } => {
             let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to pattern first".into());
             }
-            let n1 = whole(app, "Quantity", count)?;
-            let s1 = length(app, "Spacing", spacing)?;
-            let n2 = whole(app, "Quantity 2", count2)?;
-            let s2 = length(app, "Spacing 2", spacing2)?;
-            if n1 > 1 && s1.abs() <= 1e-9 {
-                return Err("Spacing must be a non-zero number".into());
+            // Only the values a direction's distance type shows are checked here; the command
+            // checks the rest (an extent above zero, a spacing that fits it) and says why.
+            let n1 = if distance.uses_count() { whole(app, "Quantity", count)? } else { 1 };
+            let n2 = if distance2.uses_count() { whole(app, "Quantity 2", count2)? } else { 1 };
+            for (distance, n, text, label, zero) in [
+                (distance, n1, spacing, "Spacing", "Spacing must be a non-zero number"),
+                (distance2, n2, spacing2, "Spacing 2", "Spacing 2 must be a non-zero number"),
+            ] {
+                if distance.uses_spacing() && (n > 1 || !distance.uses_count()) && length(app, label, text)?.abs() <= 1e-9 {
+                    return Err(zero.into());
+                }
             }
-            if n2 > 1 && s2.abs() <= 1e-9 {
-                return Err("Spacing 2 must be a non-zero number".into());
+            for (distance, text, label) in [(distance, extent, "Extent"), (distance2, extent2, "Extent 2")] {
+                if distance.uses_extent() {
+                    length(app, label, text)?;
+                }
             }
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
             let mut p = json!({"entities": entities, "count": count, "spacing": spacing, "count2": count2, "spacing2": spacing2, "alignment": alignment, "alignment2": alignment2, "reversed": reversed, "reversed2": reversed2});
+            // The distance types go with the pattern only when one is chosen, or when an edited
+            // pattern has to learn it is back to Quantity and Spacing (a key left out keeps its
+            // value): a new pattern by Quantity and Spacing is sent as it always was.
+            let editing = extra.contains_key("pattern");
+            for (k, distance, extent, list, copy_at_end, count_key, spacing_key) in
+                [("1", distance, extent, list, copy_at_end, "count", "spacing"), ("2", distance2, extent2, list2, copy_at_end2, "count2", "spacing2")]
+            {
+                if distance.is_default() && !editing {
+                    continue;
+                }
+                // Only the values the type uses, as the solid pattern's window sends them.
+                if let Some(sent) = p.as_object_mut() {
+                    if !distance.uses_count() {
+                        sent.remove(count_key);
+                    }
+                    if !distance.uses_spacing() {
+                        sent.remove(spacing_key);
+                    }
+                }
+                p[format!("distance{k}")] = json!(distance.as_str());
+                if distance.uses_extent() {
+                    p[format!("extent{k}")] = json!(extent.trim());
+                }
+                if distance.uses_list() {
+                    let gaps: Vec<&str> = list.split(';').map(str::trim).filter(|gap| !gap.is_empty()).collect();
+                    p[format!("spacing_list{k}")] = json!(gaps);
+                }
+                p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
+            }
             // A picked direction that has no component in the sketch plane is reported rather
             // than quietly replaced by the default.
             for (index, vector_key, line_key) in [(1, "dir", "direction"), (2, "dir2", "direction2")] {

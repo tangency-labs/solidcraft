@@ -1055,7 +1055,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let solid_pattern = matches!(d.kind, Kind::PatternRect { .. });
         let spacing2 = match &mut d.kind {
             Kind::PatternRect { spacing2, .. } if distance2.uses_spacing() => Some(spacing2),
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::PatternRect { spacing2, .. }) => Some(spacing2),
+            // A sketch pattern's second arrow sets the length its distance type shows (#23878).
+            Kind::SketchModify(k) => k.pattern_length2(),
             _ => None,
         };
         if let Some(spacing2) = spacing2 {

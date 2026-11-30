@@ -366,15 +366,6 @@ fn finger_joint_count_row(ui: &mut egui::Ui, app: &SolveApp, value: &mut String)
     enter
 }
 
-/// The distance types a rectangular pattern direction offers, in the order of
-/// [`PatternDistance`]'s words.
-const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
-    (PatternDistance::CountSpacing, "ui.pattern_count_spacing"),
-    (PatternDistance::CountExtent, "ui.pattern_count_extent"),
-    (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
-    (PatternDistance::CountList, "ui.pattern_count_list"),
-];
-
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
 /// pick, its Distance Type, the values that type takes (Quantity, Spacing, Extent, Spacing List,
 /// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's

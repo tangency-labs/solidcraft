@@ -20,6 +20,15 @@ them to its **Entities** input. Each tool previews the result before **OK**;
   Negative spacing reverses the chosen direction. With no direction selected, the first uses sketch X
   and the second is perpendicular to the first. A second quantity of 1 makes
   a single row. Picked sketch lines remain live references as they change.
+  Each direction also has a **Distance Type**, the same four a 3D Rectangular Pattern
+  has: **Quantity and Spacing** (the default), **Quantity and Extent** (the quantity is
+  spread evenly from the first copy to the last: 5 over 80 mm stand 20 mm apart),
+  **Spacing and Extent** (as many copies as fit in the extent, with **Copy at the end**
+  for one more exactly at its end) and **Quantity and List** (a list of gaps separated
+  by semicolons, used in turn and from the start again). The fields follow the type,
+  each takes an expression, and the drag arrow sets the length that is shown. In a
+  command these are `distance1`, `extent1`, `spacing_list1` and `copy_at_end1`, and
+  the same with `2` for the second direction.
 - **Circular Pattern:** pick a **Center** point (or click empty sketch space),
   then set **Quantity** and **Total angle**. A full turn distributes instances
   evenly without duplicating the first; a partial turn includes both endpoints.
