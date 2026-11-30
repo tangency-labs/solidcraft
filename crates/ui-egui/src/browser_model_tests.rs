@@ -638,6 +638,65 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
+/// A part placed twice lists its features under each placement, and each row is keyed by its
+/// own placement (`o:<id>/f:<feature>`): the eye, a click and a double-click on the second
+/// placement's feature row act on the second placement, not the first. The rows shared one key
+/// `f:<feature>` before, so the second placement's clicks landed on the first's row.
+#[test]
+fn a_part_placed_twice_feature_rows_act_on_the_placement_clicked() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    let plate = h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[60,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.ui.show_browser = true;
+    for occurrence in [first, second] {
+        let scope = super::occurrence_key(&[occurrence]);
+        super::open_path(&mut h.app, &[occurrence]);
+        h.app.tree.open_row(&scope);
+        h.app.tree.expanded.insert(format!("{scope}/features"));
+    }
+    h.frames(2);
+    let scope = super::occurrence_key(&[second]);
+    let bodies_of = |h: &Harness, occurrence: u64| h.app.session.feature_bodies(&[plate], Some((component, &[occurrence])));
+    let hidden = |h: &Harness, occurrence: u64| {
+        let names = bodies_of(h, occurrence);
+        assert!(!names.is_empty(), "placement {occurrence} has the plate");
+        names.iter().all(|name| h.app.session.visibility.hidden_bodies.contains(name))
+    };
+    assert_ne!(bodies_of(&h, first), bodies_of(&h, second), "each placement has its own plate");
+
+    // The eye on the second placement's row hides the second plate only.
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(hidden(&h, second), "the second placement's plate is hidden");
+    assert!(!hidden(&h, first), "the first placement's plate stays shown");
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(!hidden(&h, second), "a second eye click shows it again");
+
+    // A click selects the feature from the second placement's row.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: plate }]);
+    assert_eq!(h.app.session.active_component, 0, "a plain click only selects");
+
+    // A double-click edits the feature in the second placement.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == plate)), "the editor opened");
+    assert_eq!(h.app.session.active_component, component);
+    assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([second].as_slice()), "the placement clicked, not the first");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+
+    // Row keys: a placement's row is `<placement>/f:<id>` and still names the feature.
+    assert_eq!(super::sel_of_key(&format!("{scope}/f:{plate}")), Some(Sel::Feature { id: plate }));
+    assert_eq!(super::sel_of_key(&format!("f:{plate}")), Some(Sel::Feature { id: plate }));
+}
+
 #[test]
 fn feature_editor_browser_rows_follow_the_marker_and_return_after_cancel() {
     let mut h = crate::scenario::Harness::new();

@@ -14,9 +14,6 @@
     "wr614_strip_measured_union_d1.5e-05": "tangency-labs/solidcore#1794: box A [-2,2]x[16,20]x[0,4] and a 4 mm cube B turned atan(0.1) whose face lies 1.5e-5 off A's face at its corner edge, past the 1e-5 tolerance, so neither the strip rule (WR-614) nor the speck skip (WR-619) applies; the union has no solid region (12 faces, not manifold, volume 0) where the exact union is 128 - 20.2 d^2 = 127.999999995455",
     "wr614_strip_union_d1.5e-05": "tangency-labs/solidcore#1794: box A [-2,2]x[16,20]x[0,4] and a 4 mm cube B turned atan(0.1) whose face lies 1.5e-5 off A's face at its corner edge, past the 1e-5 tolerance, so neither the strip rule (WR-614) nor the speck skip (WR-619) applies; the union has no solid region (12 faces, not manifold, volume 0) where the exact union is 128 - 20.2 d^2 = 127.999999995455"
   },
-  "curve.curve_p3": {
-    "gen0607": "tangency-labs/solidcraft#14238: LocalCurveSolve promotes OutOfBounds to a false ProjectedMinimize answer; at u=1.3597372198696087, the returned v=0.0332576668152633 gives distance 37.30470092694143, while feasible v=0.03 gives 37.24417446150419; the free derivative is positive"
-  },
   "offset.offset_executive_p1": {
     "gen0004": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
     "gen0008": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.932 of the margin and is reported built; the second surface's rational extension reaches 0.989 of the margin and is reported built",
