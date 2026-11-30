@@ -4468,3 +4468,27 @@ fn a_round_wider_than_a_counterbore_floor_rolls_on_the_hole_s_sharp_rim() {
     let v = b.volume(1e-10).unwrap();
     assert!((v - expected).abs() < 1e-9, "volume {v}, expected {expected}");
 }
+
+/// A concave round (r 3) wider than the strip beside its wall rolls on the strip's sharp rim
+/// (w 1.5) onto the cliff: the volume is the L step's plus the closed-form fill.
+#[test]
+fn a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim() {
+    fixes();
+    let w = 1.5;
+    let r = 3.0;
+    let b = step(w);
+    let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+
+    // The fill's section: x in 0..w under the ball's lower arc, centre (r, c), c^2 = r^2 - (r - w)^2.
+    let c = (r * r - (r - w) * (r - w)).sqrt();
+    let area = w * c - (4.5 * PI / 3.0 - 0.75 * c);
+    let expected = 1575.0 + LENGTH * area;
+    assert!(
+        (b.volume(1e-10).unwrap() - expected).abs() < 1e-9,
+        "volume {}, expected {expected}",
+        b.volume(1e-10).unwrap()
+    );
+}
