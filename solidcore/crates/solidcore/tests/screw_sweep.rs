@@ -27,9 +27,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::{Point2, Point3, Vec3};
-use solidcore::nurbs::b_spline_curve::{
-    BSplineCurve, BSplineCurveForm, CanonicalData, KnotType, NurbCircleParam,
-};
+use solidcore::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::query::curve_surface_gap::{
@@ -40,8 +38,8 @@ use solidcore::surface::procedural_sweep::{ProceduralSweep, MAX_HALF_ANGLE};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::screw::MAX_STATIONS;
 use solidcore::sweep::screw::{
-    holds_axis, screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body,
-    screw_sweep_walls, screw_sweep_with, Walls,
+    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_walls,
+    screw_sweep_with, Walls,
 };
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep::{p1, p2};
@@ -374,6 +372,8 @@ fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
 /// keeps 1/7 off it, builds its coil.
 #[test]
 fn a_section_across_the_axis_is_refused_with_the_reason() {
+    use solidcore::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+    use solidcore::sweep::screw::holds_axis;
     let mut k = Kernel::default();
     let rectangle = Meridian::Polygon(vec![(-2.0, -1.0), (2.0, -1.0), (2.0, 1.0), (-2.0, 1.0)]);
     let triangle = Meridian::Polygon(vec![(-1.0, -1.0), (3.0, 0.0), (-1.0, 1.0)]);
