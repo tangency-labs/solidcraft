@@ -600,11 +600,22 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    read_session(path, check, solidcraft_engine::kernel::Validation::default())
+    load_with(path, check, solidcraft_engine::kernel::Validation::default())
 }
 
 /// `load_checked`, the features computed under `validation` (`diagnostics.validation`), which
 /// the session keeps.
+fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
+    let mut s = read_session(path, check, validation)?;
+    // An import's SMLib check of its parts runs on beside the read, as a window wants: the CLI
+    // reports the design as checked, so the same file says the same every run (#5727).
+    for (_, checks) in s.model.running_import_checks() {
+        checks.wait();
+    }
+    s.settle_import_checks();
+    Ok(s)
+}
+
 fn read_session(
     path: &str,
     check: solidcraft_engine::schema::ParamCheck,
@@ -870,7 +881,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             // A command script as `--in` runs as it loads, before any override could be set.
             Some(b) if !overrides.is_empty() && is_script(b) => return Err(overrides_need_design("run")),
             Some(b) => {
-                let mut s = read_session(b, check, validation)?;
+                let mut s = load_with(b, check, validation)?;
                 let rest = apply_known_overrides("run", &mut s, &overrides)?;
                 (s, rest)
             }
@@ -1050,7 +1061,7 @@ fn open_overriding(
     overrides: &[(String, String)],
     lost: &mut Vec<String>,
 ) -> Result<Session, String> {
-    let load = |p: &str| read_session(p, check, validation);
+    let load = |p: &str| load_with(p, check, validation);
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
@@ -2223,6 +2234,30 @@ mod tests {
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
+    }
+
+    /// A STEP file loads with SMLib's check of its parts ended, so `eval` reports what the check
+    /// found every run, not only when the check ended before the report was written (#5727).
+    #[test]
+    fn a_step_file_loads_with_its_import_check_ended() {
+        let path = Temp(std::env::temp_dir().join(format!("solidcraft-load-step-{}.step", std::process::id())));
+        // A cached import would come back checked: this read must make its own check.
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = Session::default();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
+        // The check is held open while the load runs on another thread.
+        let open = solidcraft_engine::kernel::ImportChecks::hold_open_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.0.to_string_lossy().into_owned();
+        let loading = std::thread::spawn(move || {
+            let s = super::load(&file).unwrap();
+            tx.send(s.model.checking_imports()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "the load waits for the import's check");
+        drop(open);
+        assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
+        loading.join().unwrap();
     }
 
     /// A body left out of an export is named on its own line, with why, and the line is the same

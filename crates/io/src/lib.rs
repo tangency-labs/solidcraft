@@ -474,7 +474,7 @@ fn placeholder_name(n: &str) -> bool {
 /// not made unique here: the Import feature numbers repeats, as for any import.
 pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -> Vec<String> {
     // One root product is the import itself (its component); several are parts of it.
-    let below_root = usize::from(imp.tree.len() == 1);
+    let below_root = usize::from(imp.report.single_root);
     imp.bodies
         .iter()
         .enumerate()
@@ -531,7 +531,7 @@ const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 ///   string that the legacy encoding cannot read shows that the file mixes encodings. Without
 ///   one, every string reads in the legacy encoding, as before. With one, a string stays UTF-8
 ///   when it has a three-byte character, as CJK text in UTF-8 has and chance UTF-8 seldom has.
-fn step_text(bytes: &[u8]) -> String {
+pub fn step_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
@@ -658,6 +658,11 @@ pub enum StepReader {
 }
 
 impl StepReader {
+    /// Whether this reader can select one body occurrence from this kind of file.
+    pub fn supports_body_selection(self, file: &str) -> bool {
+        self == Self::SolidCraft && is_step_path(file) && !is_iges_path(file) && !is_native_cad_path(file)
+    }
+
     /// `solidcraft` or `cadmpeg` (any case); `None` for anything else.
     pub fn parse(s: &str) -> Option<StepReader> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -675,6 +680,22 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
+    step_import_feature_selection(bytes, file, names, reader, None)
+}
+
+/// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
+/// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
+/// SolidCraft's own reader can be selected from.
+pub fn step_import_feature_selection(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    reader: StepReader,
+    body_index: Option<usize>,
+) -> Result<StepFeature> {
+    if body_index.is_some() && !reader.supports_body_selection(file) {
+        return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
+    }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
     if reader == StepReader::Cadmpeg && is_iges_path(file) {
@@ -699,7 +720,7 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_shared(&text)?;
+    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -714,6 +735,7 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // The root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+        _ if body_index.is_some() && !imp.report.single_root => stem,
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
         (_, [only]) if !generic_name(only) => only.clone(),
         _ => stem,
@@ -723,7 +745,14 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
         name,
         body_names,
         invisible,
-        kind: solidcraft_doc::FeatureKind::Import { file: file_name, step: text.into(), components: imp.tree.clone(), skip, records: None },
+        kind: solidcraft_doc::FeatureKind::Import {
+            file: file_name,
+            step: text.into(),
+            components: imp.tree.clone(),
+            skip,
+            records: None,
+            body_index,
+        },
         warnings: iges_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
     })
@@ -813,6 +842,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             components: imp.tree.clone(),
             skip,
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
+            body_index: None,
         },
         warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
@@ -852,6 +882,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             components: imp.tree.clone(),
             skip: Vec::new(),
             records: Some(records),
+            body_index: None,
         },
         warnings: Vec::new(),
         import: imp,

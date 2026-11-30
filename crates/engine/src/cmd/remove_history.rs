@@ -336,7 +336,7 @@ fn trial(
             FeatureKind::Import { file, .. } => file.clone(),
             _ => name.to_string(),
         };
-        f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records };
+        f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
         (orig_id, None)
@@ -345,8 +345,10 @@ fn trial(
         let creator = s.model.state().body(name).map(|b| b.feature);
         let needs_remove = creator.is_some_and(|c| !gone.contains(&c));
         let base_name = free(&doc, format!("{name} Base"));
-        let base = doc
-            .add_feature(FeatureKind::Import { file: name.to_string(), step, components: Vec::new(), skip: Vec::new(), records }, Some(&base_name))?;
+        let base = doc.add_feature(
+            FeatureKind::Import { file: name.to_string(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+            Some(&base_name),
+        )?;
         if let Some(f) = doc.feature_mut(base) {
             f.component = frozen.component;
             f.body_names = vec![name.to_string()];
