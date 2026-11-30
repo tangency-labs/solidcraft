@@ -3739,6 +3739,7 @@ impl SolveApp {
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
+            sketch3d::tool_started(self);
             return;
         }
         if let Some(mut d) = dialogs::Dialog::for_command(self, id) {

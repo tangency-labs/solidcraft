@@ -4,6 +4,9 @@
 //! are ordinary sketch lines and arcs. The 3D Line, Arc, Spline, Control Point Spline and Point
 //! commands have their own tools: every point they take is a world point, with no on-plane
 //! downgrade.
+//! A click of the 3D Line tool that snaps to nothing lands on its drawing plane: the plane
+//! through the last point taken (the sketch origin before the first) that Tab steps through XY,
+//! YZ and ZX. Until Tab is pressed it is parallel to the sketch plane.
 //! A drawn 3D point drags parallel to the sketch plane, as other sketch points do; moving along
 //! X, Y or Z is Move/Copy's job (its triad, `sketch.move` with `z`). A control point spline drawn
 //! in 3D shows its control polygon, dashed: its inner control points lie off the curve.
@@ -14,7 +17,7 @@
 //! The Older sketch move handles preference gives a clicked drawn point arrows of its own instead.
 
 use solidcraft_engine::geom::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
@@ -34,6 +37,126 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     /// Where the cursor would put a point (for the rubber band), and its snap label.
     static HOVER: RefCell<Option<(Vec3, &'static str)>> = const { RefCell::new(None) };
+    /// Where the pointer was when [`HOVER`] was worked out, and whether Tab has changed the
+    /// drawing plane since: the rubber band then follows without waiting for the pointer to move.
+    static HOVER_AT: Cell<(Option<Pos2>, bool)> = const { Cell::new((None, false)) };
+    /// The drawing plane Tab chose for the 3D Line tool; none until Tab is pressed.
+    static PLANE: Cell<Option<DrawPlane>> = const { Cell::new(None) };
+}
+
+/// The 3D Line command: its tool draws in a plane that Tab steps through.
+const LINE3D: &str = "sketch.line3d";
+
+/// A plane the 3D Line tool draws in: parallel to two of the X, Y and Z axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawPlane {
+    Xy,
+    Yz,
+    Zx,
+}
+
+impl DrawPlane {
+    /// Its name, as shown: axis letters, the same in every language.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Xy => "XY",
+            Self::Yz => "YZ",
+            Self::Zx => "ZX",
+        }
+    }
+
+    /// The plane Tab goes to from this one.
+    fn next(self) -> Self {
+        match self {
+            Self::Xy => Self::Yz,
+            Self::Yz => Self::Zx,
+            Self::Zx => Self::Xy,
+        }
+    }
+
+    /// The two axes it is parallel to.
+    fn axes(self) -> (Vec3, Vec3) {
+        match self {
+            Self::Xy => (Vec3::X, Vec3::Y),
+            Self::Yz => (Vec3::Y, Vec3::Z),
+            Self::Zx => (Vec3::Z, Vec3::X),
+        }
+    }
+
+    /// The one a plane with unit normal `n` is parallel to, if it is parallel to any.
+    fn parallel_to(n: Vec3) -> Option<Self> {
+        let zero = |a: f64, b: f64| a.abs() < 1e-9 && b.abs() < 1e-9;
+        if zero(n.x, n.y) {
+            Some(Self::Xy)
+        } else if zero(n.y, n.z) {
+            Some(Self::Yz)
+        } else if zero(n.z, n.x) {
+            Some(Self::Zx)
+        } else {
+            None
+        }
+    }
+}
+
+/// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
+/// choice, or else the one the sketch plane is parallel to. None for every tool but 3D Line, and
+/// for a tilted sketch plane until Tab is pressed: clicks then land parallel to the sketch plane.
+fn plane_choice(cmd: &str, normal: Vec3) -> Option<DrawPlane> {
+    (cmd == LINE3D).then(|| PLANE.get().or_else(|| DrawPlane::parallel_to(normal))).flatten()
+}
+
+/// The drawing plane the 3D Line tool shows, while that tool is active in a 3D sketch.
+pub(crate) fn draw_plane(app: &SolveApp) -> Option<DrawPlane> {
+    draw_plane_of(app, app.tool.as_ref().map(|t| t.cmd)?)
+}
+
+/// [`draw_plane`] for the tool of `cmd`.
+fn draw_plane_of(app: &SolveApp, cmd: &str) -> Option<DrawPlane> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| st.sketch(s)).filter(|ss| ss.sketch.view.three_d)?;
+    plane_choice(cmd, ss.plane.normal())
+}
+
+/// What the status bar says of the 3D Line tool's drawing plane.
+fn plane_hint(app: &SolveApp) -> String {
+    match draw_plane(app) {
+        Some(plane) => tr!(app, "sketch.hint.line3d_plane", plane = plane.name()),
+        None => tr!(app, "sketch.hint.line3d_sketch_plane").into(),
+    }
+}
+
+/// A tool was started: 3D Line begins parallel to the sketch plane, and says which plane that is.
+pub(crate) fn tool_started(app: &mut SolveApp) {
+    PLANE.set(None);
+    if app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D) && active(app) {
+        let hint = plane_hint(app);
+        app.set_tool_hint(hint);
+    }
+}
+
+/// Tab while the 3D Line tool is active in a 3D sketch, with the keyboard in no box: the next
+/// drawing plane (true: the key was taken). Everywhere else Tab is left as it is.
+pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    if !app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D)
+        || app.dialog.is_some()
+        || !active(app)
+        || ctx.memory(|memory| memory.focused().is_some())
+        || crate::ui_kit::input_blocked()
+        || crate::ui_kit::Container::modal_input_blocked(ctx)
+    {
+        return false;
+    }
+    if !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+        return false;
+    }
+    // egui would otherwise move the keyboard into the first panel control.
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    PLANE.set(Some(draw_plane(app).map_or(DrawPlane::Xy, DrawPlane::next)));
+    HOVER_AT.set((HOVER_AT.get().0, true));
+    let hint = plane_hint(app);
+    app.set_tool_hint(hint);
+    ctx.request_repaint();
+    true
 }
 
 /// A clicked drawn point's arrow length (screen px), under the Older sketch move handles preference.
@@ -123,6 +246,29 @@ fn seg_ray_closest(a: Vec3, b: Vec3, o: Vec3, d: Vec3) -> Vec3 {
     a + u * s
 }
 
+/// The point the tool of `cmd` takes under the cursor: [`point_at`], but where that snaps to
+/// nothing the 3D Line tool takes the point of its drawing plane, which passes through the last
+/// point taken (the sketch origin before the first).
+fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
+    let snapped = point_at(app, proj, pos);
+    if cmd != LINE3D || snapped.is_some_and(|(_, label)| label != "Plane") {
+        return snapped;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
+    let last = CHAIN.with(|c| {
+        let c = c.borrow();
+        c.1.last().copied().filter(|_| c.0 == Some(LINE3D))
+    });
+    let mut plane = ss.plane;
+    plane.origin = last.unwrap_or(plane.origin);
+    if let Some(choice) = plane_choice(LINE3D, ss.plane.normal()) {
+        (plane.x, plane.y) = choice.axes();
+    }
+    let (o, d) = proj.ray(pos);
+    plane.intersect_ray(o, d).map(|w| (w, "Plane"))
+}
+
 /// The 3D point under the cursor and what it snapped to: a drawn 3D point, a model vertex, a
 /// point on a model edge or face, a sketch point, or the sketch plane.
 pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
@@ -179,8 +325,9 @@ fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
 
 /// The pointer moved: remember where a click would put the point.
 pub fn on_hover(app: &SolveApp, proj: &Proj, pos: Pos2) {
-    let h = if app.tool.as_ref().is_some_and(|t| takes(t.cmd) || lifts(t.cmd)) && active(app) { point_at(app, proj, pos) } else { None };
+    let h = app.tool.as_ref().filter(|t| (takes(t.cmd) || lifts(t.cmd)) && active(app)).and_then(|t| tool_point(app, t.cmd, proj, pos));
     HOVER.with(|x| *x.borrow_mut() = h);
+    HOVER_AT.set((Some(pos), false));
 }
 
 /// A click while a drawing tool is active in a 3D sketch (true: handled here).
@@ -188,7 +335,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     if lifts(tool.cmd) && active(app) {
         // On the plane the planar tool takes the click, as in any sketch. The first click off
         // the plane lifts the curve: the points taken so far go with it.
-        let Some((p, _)) = point_at(app, proj, pos) else { return false };
+        let Some((p, _)) = tool_point(app, tool.cmd, proj, pos) else { return false };
         let mut c = if lifted(tool.cmd) {
             chain()
         } else if on_plane(app, p).is_some() {
@@ -209,7 +356,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     if !takes(tool.cmd) || !active(app) {
         return false;
     }
-    let Some((p, _)) = point_at(app, proj, pos) else { return true };
+    let Some((p, _)) = tool_point(app, tool.cmd, proj, pos) else { return true };
     if CHAIN.with(|c| c.borrow().0) != Some(tool.cmd) {
         set_chain(Some(tool.cmd), Vec::new());
     }
@@ -325,6 +472,14 @@ pub fn finish(app: &mut SolveApp) -> bool {
 
 /// Rubber band and snap marker of the curve being drawn in 3D (true: drawn here).
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -> bool {
+    if let (Some(pos), true) = HOVER_AT.get() {
+        // Tab changed the drawing plane under a resting pointer: the point it is over moved.
+        HOVER_AT.set((Some(pos), false));
+        if t.cmd == LINE3D && active(app) {
+            let h = tool_point(app, t.cmd, proj, pos);
+            HOVER.with(|x| *x.borrow_mut() = h);
+        }
+    }
     let hover = HOVER.with(|h| *h.borrow());
     // The planar Control Point Spline tool draws its own preview until its curve has left the
     // plane, or the cursor is where a click would lift it.
@@ -350,7 +505,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             all.push(s);
         }
         painter.circle_stroke(s, if label == "Plane" { 3.0 } else { 6.0 }, stroke);
-        if label != "Plane" {
+        // Beside the cursor: what the point snapped to, or the plane 3D Line is drawing in.
+        let plane = (label == "Plane").then(|| draw_plane_of(app, t.cmd)).flatten().map(DrawPlane::name);
+        if let Some(label) = plane.or((label != "Plane").then_some(label)) {
             painter.text(
                 s + vec2(10.0, -14.0),
                 egui::Align2::LEFT_BOTTOM,
