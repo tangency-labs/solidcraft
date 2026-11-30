@@ -607,6 +607,25 @@ pub(crate) fn prepare_with_metadata(
     } else {
         None
     };
+    let mut warnings = Vec::new();
+    if input.integrator == Integrator::Raytrace
+        && environment.is_none()
+        && settings.stage.is_empty()
+        && input.raytrace.as_ref().is_none_or(|options| {
+            options.environment.is_none()
+                && options.preset.is_none()
+                && options.lights.as_ref().is_none_or(Vec::is_empty)
+                && options.punctual_lights.as_ref().is_none_or(Vec::is_empty)
+                && options.area_lights.as_ref().is_none_or(Vec::is_empty)
+                && options.emissions.as_ref().is_none_or(Vec::is_empty)
+                && options.sun.is_none()
+                && options.sky.is_none()
+        })
+        && scene.has_fully_metallic_surface()
+    {
+        warnings
+            .push("Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.");
+    }
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         environment: None,
@@ -682,6 +701,7 @@ pub(crate) fn prepare_with_metadata(
     };
     let reply = RenderChecked::Runtime(RuntimeChecked {
         checked,
+        warnings,
         ignored_controls: ignored,
         stage_transport,
         cpu_budget: retyped(command, &budget)?,
