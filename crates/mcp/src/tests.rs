@@ -1747,6 +1747,41 @@ fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// #24349: a step this server does not know may switch the app to another design (a newer app,
+/// step by step with `rollback: false`), so feature ids before and after say nothing about each
+/// other. Feature 1 of the design it switches to fails; the batch names nothing.
+#[test]
+fn a_batch_with_a_command_this_server_does_not_know_names_nothing_failing() {
+    struct OtherDesign {
+        switched: bool,
+    }
+    impl crate::backend::Backend for OtherDesign {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            match (method, params["command"].as_str()) {
+                ("engine.batch", _) => Err("unknown method `engine.batch`".into()),
+                ("engine.execute", Some("newer.open_other_design")) => {
+                    self.switched = true;
+                    Ok(json!({}))
+                }
+                ("document.inspect", _) if self.switched => Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]})),
+                ("document.inspect", _) => Ok(json!({"timeline": [{"id": 1, "name": "Box", "type": "BoxFeature"}]})),
+                (other, _) => Err(format!("unknown method `{other}`")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a newer app".into()
+        }
+    }
+    let mut b = OtherDesign { switched: false };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"rollback": false, "commands": [{"command": "newer.open_other_design"}]}));
+    assert!(b.switched, "{r}");
+    assert_ne!(r["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+}
+
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
 /// later one with it, so the id an `edit.checkpoint` step returned was gone when the reply came.
 #[test]
