@@ -2536,6 +2536,30 @@ fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_bou
 }
 
 #[test]
+fn reentering_a_sketch_on_a_worker_keeps_the_original_failure_baseline_and_marker() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit);
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let mut worker = s.scratch();
+        run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        assert_eq!(worker.doc.marker, s.doc.marker);
+
+        let mut cancelled = worker.scratch();
+        run(&mut cancelled, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        run(&mut cancelled, "sketch.cancel", json!({}));
+        assert_eq!(cancelled.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the deletion made before the worker entered");
+        assert_eq!(cancelled.doc.marker, None);
+
+        s.accept_computed(worker).unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.doc.marker, None);
+        assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    }
+}
+
+#[test]
 fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design() {
     let (mut s, id) = sketch_below_a_solid();
     for i in 0..crate::MAX_UNDO {

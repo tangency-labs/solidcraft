@@ -1644,24 +1644,25 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = component;
         s.active_occurrence_path = (!path.is_empty()).then_some(path);
     }
-    // An entry copied from a longer history than this session has (a worker's scratch copy starts with
-    // none) can never lead back, so opening the sketch again takes a fresh one, as a scratch session did
-    // before it copied the entry: Cancel Sketch then works after a plugin's or agent's Edit Sketch.
-    let outlives_history = s.sketch_entry.as_ref().is_some_and(|entry| entry.sketch == id && entry.undo_len > s.undo.len());
-    if s.active_sketch != Some(id) || outlives_history || s.sketch_entry.as_ref().is_none_or(|entry| entry.sketch != id) {
-        let restore_marker = match requested {
-            Some(crate::schema::sketch::EditMarker::Restore(marker)) => Some(marker),
-            Some(crate::schema::sketch::EditMarker::InPlace) => None,
+    // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
+    // boundary in that history, while Finish still compares against the model before the edit.
+    let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+        let restore_marker = match (requested, continuing) {
+            (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
+            (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
+            (None, Some(entry)) => entry.restore_marker,
             // Left out: features the timeline evaluates after the sketch would be rebuilt by
             // every sketch command (their fingerprints chain through it, #14010). Roll to the
             // sketch for the edit and come back on Finish or Cancel, as the app's Edit Sketch
             // does, so they are rebuilt once.
-            None => {
+            (None, None) => {
                 let end = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
                 s.doc.feature_index(id).filter(|&index| index + 1 < end).map(|_| s.doc.marker)
             }
         };
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, super::working_features(s)) });
+        let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
