@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
-use crate::params::{bad, bool_, expr, expr_problem, num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -962,7 +962,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let direction = match (mode, p.get("direction").filter(|v| !v.is_null())) {
         (RuledMode::Angle | RuledMode::Direction, Some(v)) => {
-            let d = vec3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
+            let d = direction3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
             Some(d)
         }
         (RuledMode::Direction, None) => return Err(bad(cmd, "`direction` is required with mode direction")),
@@ -1268,7 +1268,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Value::String(d)) if d.trim() == "normal" => (None, false),
                 Some(Value::String(d)) if d.trim() == "face_normal" => (None, true),
                 Some(v) => {
-                    let d = vec3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
+                    let d = direction3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
                     if !(d.len() > 1e-12) {
                         return Err(bad(cmd, "`curves.direction` must not be zero"));
                     }

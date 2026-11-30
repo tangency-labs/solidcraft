@@ -4,7 +4,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
-use crate::params::{bad, num, req_vec2, req_vec3, vec3};
+use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
@@ -655,7 +655,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut fit = framed;
     if let Some(value) = p.get("direction") {
-        let dir = vec3(value)
+        let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
             .and_then(|v| v.normalized())
             .ok_or_else(|| bad(cmd, "direction must be a finite nonzero vector of length at most 2"))?;

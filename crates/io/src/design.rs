@@ -20,7 +20,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_refusal};
+pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -490,6 +490,7 @@ fn write_container(
         return Err(cancelled());
     }
     native_cache::take_last_cache_refusal();
+    native_cache::take_last_cache_partial();
     let cache = match geometry {
         Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
             Ok(cache) => Some(cache),
@@ -2892,6 +2893,11 @@ mod tests {
         put("vendor/README.md", "updated notes\n");
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
 
+        // An edit to a Rust file's comments alone keeps the digest (#23132).
+        put("crates/doc/src/lib.rs", "/// The crate's name.\npub const CRATE: &str = \"doc\"; // noted\n");
+        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()), "a comment computes no model");
+        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\n");
+
         // Every model-computing input invalidates the digest when changed.
         for (rel, altered, original) in [
             ("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc_v2\";\n".to_string(), "pub const CRATE: &str = \"doc\";\n".to_string()),
@@ -2920,6 +2926,12 @@ mod tests {
         assert_ne!(edited, with_file, "editing target_x.rs changes the digest");
         std::fs::remove_file(dir.0.join("crates/doc/src/target_x.rs")).unwrap();
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
+
+        // A vendored package has no source workspace: neither digest path may trust it.
+        let missing = dir.0.join("vendored-io");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert_eq!(build_script::evaluation_source(&missing), None);
+        assert_eq!(build_script::evaluation_source_from_disk(&missing, false), None);
 
         // Missing required inputs fail closed (`None` -> `"unknown"`).
         std::fs::remove_file(dir.0.join("Cargo.lock")).unwrap();
@@ -3019,6 +3031,59 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
         }
 
+        /// An edit to comments alone, committed or not, keeps the digest: the model it computes is
+        /// the same, so every saved cache stays valid after an update (#23132). An edit to code,
+        /// a string literal that looks like a comment included, moves it.
+        #[test]
+        fn comments_alone_keep_the_digest() {
+            let root = repo("comments");
+            let clean = build_script::evaluation_source(&root).expect("a clean digest");
+            let documented = "//! The kernel.\n\n/// Does nothing.\npub fn x() {} // yet\n/* a /* nested */ note */\n";
+            write(&root, "crates/kernel/src/lib.rs", documented);
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "an uncommitted comment");
+            commit(&root, "comments");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a committed comment");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "/// The kernel.\npub fn kernel() {}\n");
+            commit(&root, "kernel comment");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a comment in the kernel");
+            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// yet\"; }\n");
+            let literal = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(literal, clean, "a string literal is code, though it reads as a comment");
+            commit(&root, "literal");
+            let literal = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(literal, clean, "and so is the commit of it");
+            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// now\"; }\n");
+            commit(&root, "literal edited");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(literal.as_str()), "an edit to the literal");
+            write(&root, "crates/kernel/Cargo.toml", "# a comment in TOML is hashed as it is\n");
+            commit(&root, "manifest");
+            let manifest = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/Cargo.toml", "# edited\n");
+            commit(&root, "manifest edited");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(manifest.as_str()), "only Rust files are read without comments");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// What the digest reads of a Rust file: comments and spacing go, literals stay as written.
+        #[test]
+        fn rust_code_drops_comments_and_keeps_literals() {
+            let code = build_script::rust_code;
+            assert_eq!(code("/// Doc.\nfn f() {} // end\n"), "fn f() {}");
+            assert_eq!(code("//! Crate.\n/** Block doc. */ fn f() {}"), "fn f() {}");
+            assert_eq!(code("a /* one /* two */ still */ b"), "a b");
+            assert_eq!(code("a/*x*/b"), "a b", "a comment between tokens still separates them");
+            assert_eq!(code("let  s =\n\t\"a  // b\";"), "let s = \"a  // b\";");
+            assert_eq!(code("let s = \"a \\\" /* b */\";"), "let s = \"a \\\" /* b */\";", "an escaped quote");
+            assert_eq!(code("let s = r#\"a \" // b\"#; // c"), "let s = r#\"a \" // b\"#;");
+            assert_eq!(code("let s = br\"/* x */\";"), "let s = br\"/* x */\";");
+            assert_eq!(code("let r#type = 1; // c"), "let r#type = 1;", "a raw identifier");
+            assert_eq!(code("let c = '\"'; // c\nlet d = '/';"), "let c = '\"'; let d = '/';");
+            assert_eq!(code("let q = '\\''; // c"), "let q = '\\'';");
+            assert_eq!(code("fn f<'a>(x: &'a str) {} // c"), "fn f<'a>(x: &'a str) {}", "a lifetime is not a character");
+            assert_eq!(code("let e = '\u{e9}'; let u = \"\u{2014}\"; // c"), "let e = '\u{e9}'; let u = \"\u{2014}\";");
+            assert_ne!(code("fn f() { 1 }"), code("fn f() { 2 }"));
+        }
+
         /// A working tree with uncommitted changes has a digest of its own, and the committed one comes
         /// back when they are reverted: a build from a changed tree cannot write a cache a clean build
         /// of the same commit trusts. Two different changes have different digests, so a build with
@@ -3052,6 +3117,28 @@ mod tests {
                 Some(clean.as_str()),
                 "the interface, notes, tests and goldens compute no model"
             );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// Each working-tree record names its file and length, so the bytes of one changed file can
+        /// never read as the next record: two working trees whose records run together into the same
+        /// bytes still have two digests, and so do a deleted file and one that holds `deleted`.
+        #[test]
+        fn working_tree_records_never_run_together() {
+            let root = repo("records");
+            write(&root, "crates/kernel/a.bin", "a");
+            write(&root, "crates/kernel/b.bin", "b");
+            commit(&root, "data");
+            write(&root, "crates/kernel/a.bin", "xworking crates/kernel/b.bin\ny");
+            let one = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "x");
+            write(&root, "crates/kernel/b.bin", "y");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(one.as_str()), "one file's bytes are not the next record");
+            write(&root, "crates/kernel/b.bin", "b");
+            fs::remove_file(root.join("crates/kernel/a.bin")).unwrap();
+            let deleted = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "deleted\n");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(deleted.as_str()), "a deleted file is not one that says so");
             let _ = fs::remove_dir_all(&root);
         }
 
@@ -3467,6 +3554,113 @@ mod tests {
         assert!(!DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
         let refusal = take_last_cache_refusal().ok_or_else(|| invalid("refusal captured after write_design_container"))?;
         assert!(refusal.contains("CoolingFin") && refusal.contains("GPU Cooler Import"), "write_design_container captured refusal: {refusal}");
+        Ok(())
+    }
+
+    /// A box the cache cannot store exactly (a paint on a face it does not have).
+    fn unencodable_box() -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.)).unwrap().with_paint(Some(
+            solidcraft_kernel::Paint {
+                opacity: 1.0,
+                faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+                name: None,
+                layer: None,
+            },
+        ))
+    }
+
+    /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
+    /// body `k` is made by feature `k + 1` (named `Body{k}`).
+    fn held_timeline_model(bodies: Vec<solidcraft_kernel::Body>, held: &[usize]) -> solidcraft_doc::SavedModel {
+        let mut model = saved_model(bodies);
+        for k in 0..held.iter().copied().max().unwrap_or(0) {
+            model.records["model_bodies"][k]["feature"] = json!(k + 1);
+        }
+        let state = |n: usize| {
+            json!({
+                "bodies": [[0, n]], "sketches": [], "body_counter": 7, "sheets": [], "construct": [], "threads": [],
+                "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": [],
+            })
+        };
+        model.records["states"] = json!(held.iter().map(|n| state(*n)).collect::<Vec<_>>());
+        model.records["features"] = json!(
+            (0..held.len())
+                .map(|i| json!({"id": i + 1, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": i}))
+                .collect::<Vec<_>>()
+        );
+        model
+    }
+
+    /// #21610: one body that fails the round-trip does not cost the whole cache. The states that
+    /// hold it are left out (a state lists all of its bodies), the others are kept and read back,
+    /// and the note names the body, its feature and why, never the design file budget.
+    #[test]
+    fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
+        let healthy = || solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.));
+        // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
+        // it away: the final state is healthy, the state of feature 2 is not.
+        let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata =
+            serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}, {"id": 3, "name": "Merge"}]}))
+                .map_err(invalid)?;
+        take_last_cache_refusal();
+        take_last_cache_partial();
+        let (manifest, _) = native_cache::encode_model(&model, &metadata, usize::MAX)?;
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        let features = manifest["model"]["features"].as_array().ok_or_else(|| invalid("features"))?;
+        let kept: Vec<bool> = features.iter().map(|f| f.get("state").is_some()).collect();
+        assert_eq!(kept, [true, false, true], "only the feature whose state holds the failing body is left out");
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(1), "the failing body is not stored");
+        let note = take_last_cache_partial().ok_or_else(|| invalid("a note of what was left out"))?;
+        assert!(note.contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{note}");
+        assert!(note.contains("1 feature left without a cached state"), "{note}");
+        assert!(!note.contains("design file budget"), "{note}");
+        assert!(take_last_cache_refusal().is_none(), "a partial cache is not a refusal");
+
+        // Written to a file and read back: the cache is there and sound, the final state is the
+        // healthy one, and the body that failed is not in it.
+        let mut doc = document();
+        assert_eq!(doc.features.len(), 3);
+        for ((feature, id), name) in doc.features.iter_mut().zip(1..).zip(["Base", "Fin Import", "Merge"]) {
+            feature.id = id;
+            feature.name = name.into();
+        }
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model))?;
+        assert!(DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
+        let back = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the partial cache reads back"))?;
+        assert_eq!(back.bodies.len(), 1);
+        assert_eq!(back.final_state()?.bodies.len(), 1);
+        assert!(take_last_cache_partial().is_some());
+        Ok(())
+    }
+
+    /// When the final state holds the body that fails, nothing sound is left to keep: no cache,
+    /// and the refusal names the body and the reason, not the design file budget (#21610).
+    #[test]
+    fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
+        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.))?;
+        let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
+        take_last_cache_partial();
+        let err = native_cache::encode_model(&model, &metadata, usize::MAX).err().ok_or_else(|| invalid("expected a refusal"))?;
+        assert!(err.to_string().contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{err}");
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a refusal reason"))?;
+        assert!(refusal.contains("CoolingFin") && refusal.contains("Fin Import") && !refusal.contains("design file budget"), "{refusal}");
+        assert!(take_last_cache_partial().is_none());
+        Ok(())
+    }
+
+    /// A model that is too big for the file is still refused for its size, and says so, not as a
+    /// body that could not be stored.
+    #[test]
+    fn a_real_size_overflow_is_still_reported_as_one() -> Result<()> {
+        let model = native_geometry();
+        take_last_cache_refusal();
+        assert!(native_cache::encode_model(&model, b"{}", 16).is_err());
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a size refusal"))?;
+        assert!(refusal.contains("room in the file") && !refusal.contains("could not be stored exactly"), "{refusal}");
         Ok(())
     }
 
@@ -5515,7 +5709,7 @@ mod tests {
         for _ in 0..8 {
             hdr.extend_from_slice(&[128, 64, 32, 129]);
         }
-        let texture = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let texture = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let provenance = TextureProvenance {
             author: "Original SolidCraft test".into(),
             source: "original bundled diagnostic".into(),
@@ -5553,7 +5747,7 @@ mod tests {
             render_surface::{EmbeddedSurfaceKind, EmbeddedSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceSource},
             render_texture_resources::{TextureProvenance, TextureResource},
         };
-        let source = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let source = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let resource = TextureResource::new(
             source.clone(),
             TextureProvenance {

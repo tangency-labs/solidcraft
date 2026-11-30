@@ -1134,7 +1134,9 @@ fn a_corner_relief_is_centered_where_the_bends_cross() {
 
 /// A bend relief: where the base runs on past the bend's end at x = 80, a slot 2 wide past it,
 /// from 1 inside the base's tangent line (y = 4) out through the base's edge. At the end at
-/// x = 20 the base runs on less far than a slot 30 wide, and none is cut.
+/// x = 20 the base runs on less far than a slot 30 wide: no slot is cut, and the base's band
+/// goes from its tangent line out, past its edge at x = 0, so nothing of it lies against the
+/// zone's end.
 #[test]
 fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let mut b = bend(FRAC_PI_2, Datum::Sharp, (20.0, 80.0));
@@ -1153,6 +1155,15 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let [slot] = cuts.as_slice() else {
         panic!("one relief: {:?}", dev.trims)
     };
+    let band = dev
+        .trims
+        .iter()
+        .find(|t| t.panel == 0)
+        .map(|t| bounds(&t.region));
+    assert!(
+        band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9),
+        "{band:?}"
+    );
     let sb = bounds(slot);
     assert!(
         (sb.min.x - 80.0).abs() < 1e-9
