@@ -90,7 +90,7 @@ pub fn chain_off_short_seam_pieces(
         return Ok(None);
     }
     // each chain edge's faces and its middle, for the edge that takes its place
-    let mut marks = Vec::with_capacity(edges.len());
+    let mut marks = Vec::new();
     for &e in edges {
         let mut on = edge::faces(b, e, None)?;
         on.sort();
@@ -119,7 +119,7 @@ pub fn chain_off_short_seam_pieces(
         return Ok(None);
     }
     let now = b.edge_list().to_vec();
-    let mut left: Vec<(usize, EdgeId)> = Vec::with_capacity(edges.len());
+    let mut left: Vec<(usize, EdgeId)> = Vec::new();
     let mut gone = Vec::new();
     for (i, &e) in edges.iter().enumerate() {
         if now.contains(&e) {
