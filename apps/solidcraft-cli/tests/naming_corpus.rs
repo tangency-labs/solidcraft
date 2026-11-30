@@ -352,8 +352,9 @@ fn saves_alike(s: &Session) -> Result<(), String> {
 /// face's and edge's name with where it is, and what each stored name finds, one per line in the
 /// corpus's order. Two runs (say on solidcore and with `SOLIDCRAFT_KERNEL=loopback`) compare
 /// with `diff`.
-fn dump(results: &[(String, Result<(Build, Build), String>)]) {
-    let Some(path) = std::env::var_os("NAMING_CORPUS_DUMP") else { return };
+/// An error that says where the dump could not be written.
+fn dump(results: &[(String, Result<(Build, Build), String>)]) -> Result<(), String> {
+    let Some(path) = std::env::var_os("NAMING_CORPUS_DUMP") else { return Ok(()) };
     let mut out = String::new();
     for (name, got) in results {
         match got {
@@ -368,24 +369,24 @@ fn dump(results: &[(String, Result<(Build, Build), String>)]) {
             Err(e) => out.push_str(&format!("{name}\tdoes not load\t{e}\n")),
         }
     }
-    if let Err(e) = std::fs::write(&path, out) {
-        eprintln!("NAMING_CORPUS_DUMP: could not write {}: {e}", Path::new(&path).display());
-    }
+    std::fs::write(&path, out).map_err(|e| format!("NAMING_CORPUS_DUMP: could not write {}: {e}", Path::new(&path).display()))
 }
 
 /// When another kernel held bodies in this run (`SOLIDCRAFT_KERNEL=loopback`, say), where their
-/// records were still read: the lines that make the record of a held body, most first.
-fn report_record_reads() {
+/// records were still read: the lines that make the record of a held body, most first. `None`
+/// when no record of a held body was read.
+fn record_reads_report() -> Option<String> {
     let reads = solidcraft_kernel::record_reads();
     if reads.reads == 0 {
-        return;
+        return None;
     }
     let mut sites = reads.sites;
     sites.sort_by(|a, b| b.conversions.cmp(&a.conversions).then(b.reads.cmp(&a.reads)));
-    eprintln!("records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
+    let mut out = format!("records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
     for s in sites.iter().take(60) {
-        eprintln!("  {:>8} made {:>10} reads  {}:{}", s.conversions, s.reads, s.file, s.line);
+        out.push_str(&format!("\n  {:>8} made {:>10} reads  {}:{}", s.conversions, s.reads, s.file, s.line));
     }
+    Some(out)
 }
 
 fn build(s: &Session) -> Build {
@@ -504,8 +505,12 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         })
         .collect();
     results.sort_by(|a, b| a.0.cmp(&b.0));
-    dump(&results);
-    report_record_reads();
+    if let Err(e) = dump(&results) {
+        eprintln!("{e}");
+    }
+    if let Some(report) = record_reads_report() {
+        eprintln!("{report}");
+    }
     let mut problems = Vec::new();
     for (name, got) in &results {
         let (first, second) = match got {
