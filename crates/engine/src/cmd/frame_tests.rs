@@ -10717,3 +10717,30 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
     let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
     assert!(reach > 500.0 && reach < 550.0, "{bs:?}");
 }
+
+/// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
+/// they can't cut through it, so it is notched over them, and nothing of it is left past their far
+/// sides (the left channel's outer face, x = -25, and the post's, x = 575; 5 mm off each).
+#[test]
+fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 120, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert!(!tubes.is_empty(), "{bs:?}");
+    for t in &tubes {
+        assert!(t.2[0] > -30.0 - 1e-6 && t.3[0] < 580.0 + 1e-6, "{} runs past the frame: {bs:?}", t.0);
+    }
+}

@@ -258,15 +258,32 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     let roles = (0..clip.face_count()).map(|k| vec![format!("fit_zone:{k}")]).collect();
     let clip = Traced::made(clip, Some(roles));
     let mut fitted: Option<Traced> = None;
+    // Where each tool lies along the member from its end (out of it).
+    let mut spans: Vec<[f64; 2]> = Vec::new();
     for &(tool, _) in &reach {
         // ponytail: every tool is clipped, even one wholly inside the zone; skip those if the boolean shows.
         let Some(part) = kernel::boolean(&tool.body, &clip.body, BoolOp::Intersect)? else { continue };
+        spans.push(kernel::levels_along(&part, &end)?);
         let part = Traced::step(part, &[tool, &clip]);
         let from = fitted.as_ref().unwrap_or(member);
         let Some(cut) = kernel::boolean(&from.body, &part.body, BoolOp::Cut)? else { return Ok(None) };
         fitted = Some(Traced::step(cut, &[from, &part]));
     }
     let Some(fitted) = fitted else { return Ok(Some(member.clone())) };
+    // Nothing is kept past the far side of the tools it ends at (those reaching back to its end, else the nearest
+    // past it): a member deeper than a tube it ends at (a 120 mm tube on a 100 mm beam) isn't cut through by it, and
+    // is notched over it rather than run on past it, through what lies beyond.
+    let at_end = spans.iter().filter(|[lo, _]| *lo <= 1e-6).map(|[_, hi]| *hi).fold(f64::NEG_INFINITY, f64::max);
+    let nearest = spans.iter().min_by(|a, b| a[0].total_cmp(&b[0])).map_or(f64::NEG_INFINITY, |[_, hi]| *hi);
+    let beyond = if at_end.is_finite() { at_end } else { nearest };
+    let fitted = match Plane::from_normal(end_point + toward * beyond, toward) {
+        Some(far_side) if beyond.is_finite() && kernel::half_space(&fitted.body, &far_side, true)?.0.is_some() => {
+            let (kept, tool) = kernel::half_space(&fitted.body, &far_side, false)?;
+            let Some(kept) = kept else { return Ok(None) };
+            Traced::step(kept, &[&fitted, &numbered_tool(tool)])
+        }
+        _ => fitted,
+    };
     let lumps = fitted.body.lumps()?;
     let lineages = Lineage::lumps(&fitted.body, fitted.lineage.as_ref(), &lumps);
     let mut pieces: Vec<Traced> = lumps.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe: None }).collect();
