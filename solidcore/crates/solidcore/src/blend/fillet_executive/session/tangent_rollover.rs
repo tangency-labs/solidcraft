@@ -57,7 +57,8 @@ use crate::surface::surface::Surface;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use crate::query::api_queries::face_normal_at_uv;
+use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::tangent_rollover";
 
@@ -1046,6 +1047,26 @@ fn onto_edge_roll(
     )))
 }
 
+/// The use of `face` whose side is a void region (the side its outward normal points to).
+///
+/// # Errors
+/// Those of the topology queries.
+fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
+    let (first, mate) = crate::topology::face::p2::faceuses(target, face)?;
+    for faceuse in [first, mate].into_iter().flatten() {
+        let Some(shell) = target.faceuse(faceuse)?.shell else {
+            continue;
+        };
+        let Some(region) = crate::topology::shell::shell_region(target, shell)? else {
+            continue;
+        };
+        if target.region(region)?.is_void() != 0 {
+            return Ok(Some(faceuse));
+        }
+    }
+    Ok(None)
+}
+
 /// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
 /// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
 /// (`None` where a face has no surface or the drop fails), with those normals.
@@ -1077,7 +1098,10 @@ fn edge_pipe_support(
         if !dropped.success {
             return Ok(None);
         }
-        *normal = surface.evaluate_normal(k, dropped.result_uv, KnotSide::Left, KnotSide::Left)?;
+        let Some(away) = void_faceuse(target, face)? else {
+            return Ok(None);
+        };
+        *normal = face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value;
     }
     let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
         return Ok(None);
