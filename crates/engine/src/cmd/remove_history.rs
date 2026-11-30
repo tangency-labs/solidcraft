@@ -108,7 +108,7 @@ struct Trial {
     notes: Vec<String>,
 }
 
-/// A body's shape as the checks compare it: faces, edges, vertices, shells and volume.
+/// A body's shape as the checks compare it: faces, edges, vertices, shells, volume, centroid, and bounds.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     faces: usize,
@@ -116,6 +116,9 @@ struct Shape {
     vertices: usize,
     shells: usize,
     volume: f64,
+    centroid: [f64; 3],
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
 }
 
 fn shape(body: &ModelBody) -> Result<Shape> {
@@ -126,13 +129,41 @@ fn shape(body: &ModelBody) -> Result<Shape> {
         vertices: body.body.vertex_count(),
         shells: body.body.shell_count(),
         volume: m.volume,
+        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
+        bbox_min: [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z],
+        bbox_max: [m.bbox.max.x, m.bbox.max.y, m.bbox.max.z],
     })
 }
 
-/// The same topology and, within the kernel's measuring accuracy, the same volume.
+fn shape_scale(s: Shape) -> f64 {
+    let extent = [0, 1, 2]
+        .into_iter()
+        .filter_map(|i| {
+            let (lo, hi) = (s.bbox_min[i], s.bbox_max[i]);
+            (lo.is_finite() && hi.is_finite()).then(|| (hi - lo).abs())
+        })
+        .fold(0.0_f64, f64::max);
+    let coords = s.centroid.into_iter().chain(s.bbox_min).chain(s.bbox_max).filter(|v| v.is_finite()).map(f64::abs).fold(0.0_f64, f64::max);
+    extent.max(coords)
+}
+
+fn same_coords(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
+    a.into_iter().zip(b).all(|(x, y)| match (x.is_finite(), y.is_finite()) {
+        (false, false) => true,
+        (true, true) => (x - y).abs() <= tolerance,
+        _ => false,
+    })
+}
+
+/// The same topology and, within the kernel's measuring accuracy, the same volume, centroid, and bounds.
 fn same_shape(a: Shape, b: Shape) -> bool {
-    let tolerance = 1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0);
-    (a.faces, a.edges, a.vertices, a.shells) == (b.faces, b.edges, b.vertices, b.shells) && (a.volume - b.volume).abs() <= tolerance
+    let vol_tol = 1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0);
+    let len_tol = 1e-4 * shape_scale(a).max(shape_scale(b)).max(1.0);
+    (a.faces, a.edges, a.vertices, a.shells) == (b.faces, b.edges, b.vertices, b.shells)
+        && (a.volume - b.volume).abs() <= vol_tol
+        && same_coords(a.centroid, b.centroid, len_tol)
+        && same_coords(a.bbox_min, b.bbox_min, len_tol)
+        && same_coords(a.bbox_max, b.bbox_max, len_tol)
 }
 
 /// Each string in `v` that `f` rewrites, rewritten; whether any was.
@@ -160,6 +191,24 @@ fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename
     Ok(())
 }
 
+fn value_mentions_import(v: &Value, fid_prefix: &str, body_prefix: &str, body_name: &str) -> bool {
+    match v {
+        Value::String(text) => text == body_name || text.contains(fid_prefix) || text.contains(body_prefix),
+        Value::Array(items) => items.iter().any(|i| value_mentions_import(i, fid_prefix, body_prefix, body_name)),
+        Value::Object(map) => map.values().any(|i| value_mentions_import(i, fid_prefix, body_prefix, body_name)),
+        _ => false,
+    }
+}
+
+fn feature_reads_import_topology(f: &solidcraft_doc::Feature, import_id: u64, body_name: &str) -> bool {
+    if matches!(&f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+        return false;
+    }
+    let fid_prefix = format!("F{import_id}:");
+    let body_prefix = format!("{body_name}:");
+    serde_json::to_value(f).map_or(true, |v| value_mentions_import(&v, &fid_prefix, &body_prefix, body_name))
+}
+
 fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let asked = str_(p, "body").map(str::trim).filter(|b| !b.is_empty()).ok_or_else(|| bad(CMD, "`body` must name the body"))?;
     // A placed copy's name means the body it shows.
@@ -176,8 +225,11 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let built = all.get(&name).cloned().unwrap_or_default();
     let order: HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
     let shared: BTreeSet<u64> = all.iter().filter(|(body, _)| **body != name).flat_map(|(_, list)| list.iter().copied()).collect();
+    let place = |id: &u64| order.get(id).copied().unwrap_or(usize::MAX);
+    let last_built = built.iter().map(place).max();
     // An unlinked single-body import (owning no child subcomponents) can be updated in place so
-    // its component, occurrences and joints keep their identity without leaving an old import row.
+    // its component, occurrences and joints keep their identity without leaving an old import row,
+    // provided no intermediate feature of another body reads its topology before its last builder.
     let can_replace_in_place = |id: u64| {
         !shared.contains(&id)
             && !s.doc.links.values().any(|l| l.feature == id)
@@ -186,6 +238,12 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
                     && !s.doc.components.iter().any(|c| c.parent == f.component && c.id != f.component)
             })
             && s.model.result(id).is_some_and(|r| r.state.bodies.iter().filter(|b| b.feature == id).count() == 1)
+            && !s.doc.features.iter().any(|f| {
+                !built.contains(&f.id)
+                    && place(&id) < place(&f.id)
+                    && last_built.is_some_and(|end| place(&f.id) < end)
+                    && feature_reads_import_topology(f, id, &name)
+            })
     };
     // A linked design's or multi-body inserted file's import keeps its component and its link.
     let fixed = |id: u64| {
@@ -195,7 +253,6 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
                 || ((f.inserted || s.doc.feature_owns_component(f)) && !can_replace_in_place(id))
         })
     };
-    let place = |id: &u64| order.get(id).copied().unwrap_or(usize::MAX);
     if let [only] = built.as_slice()
         && s.doc.feature(*only).is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. }))
     {
