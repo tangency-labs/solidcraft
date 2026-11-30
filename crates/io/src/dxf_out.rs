@@ -478,7 +478,6 @@ pub(crate) fn clamped_spline(
     ctrl: &[Vec2],
     weights: Option<&[f64]>,
 ) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
-    use solidcore_record::Vec3;
     use solidcraft_geom::bspline::{self, HPoint};
     let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(ctrl.len())) else {
         return Err(IoError::Invalid("invalid DXF spline knot count".into()));
@@ -486,11 +485,8 @@ pub(crate) fn clamped_spline(
     if weights.is_some_and(|w| w.len() != ctrl.len()) {
         return Err(IoError::Invalid("invalid DXF spline weight count".into()));
     }
-    let homogeneous: Vec<HPoint> = ctrl
-        .iter()
-        .enumerate()
-        .map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), weights.and_then(|w| w.get(i)).copied().unwrap_or(1.0)))
-        .collect();
+    let homogeneous: Vec<HPoint> =
+        ctrl.iter().enumerate().map(|(i, q)| HPoint::weighted(q.extend(0.0), weights.and_then(|w| w.get(i)).copied().unwrap_or(1.0))).collect();
     let (knots, points) =
         bspline::segment(degree, knots, &homogeneous, lo, hi).map_err(|e| IoError::Invalid(format!("unclamped DXF spline: {e}")))?;
     let mut out = Vec::new();
