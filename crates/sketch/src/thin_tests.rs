@@ -672,3 +672,60 @@ fn a_honeycomb_is_one_region_with_a_hole_per_cell() {
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].holes.len(), 16);
 }
+
+#[test]
+fn walls_come_in_the_order_the_union_alone_gives_them() {
+    // One sketch with walls that meet (a circle with a bar across it: the union builds those)
+    // and walls that stand alone (built from their own sides). The bodies of one extrude are
+    // named in this order, so it must not depend on how each wall was built: here the circle
+    // with the bar, listed first, is first.
+    let ring = |c: [f64; 2], r: f64| solidcore_record::Loop2::circle(v(c), r).segs;
+    let rect = |x: f64| {
+        vec![line([x, -5.0], [x + 20.0, -5.0]), line([x + 20.0, -5.0], [x + 20.0, 5.0]), line([x + 20.0, 5.0], [x, 5.0]), line([x, 5.0], [x, -5.0])]
+    };
+    let mut curves = vec![ring([0.0, 0.0], 20.0), line([-20.0, 0.0], [20.0, 0.0]), ring([60.0, 0.0], 5.0)];
+    curves.extend(rect(-60.0));
+    let regions = thin_wall_regions(&curves, 0.5, 0.5).unwrap();
+    assert_eq!(regions.iter().map(|r| r.holes.len()).collect::<Vec<_>>(), [2, 1, 1]);
+    close(regions[1].area(), PI * (5.5f64.powi(2) - 4.5f64.powi(2)));
+    close(regions[2].area(), 60.0);
+    // The same and other mixes, however the curves are listed: region for region what the
+    // union alone gives (compared by area and by a point inside).
+    let bar = line([-20.0, 0.0], [20.0, 0.0]);
+    let cross = line([100.0, -8.0], [100.0, 8.0]);
+    let mixes: Vec<Vec<Vec<Seg2>>> = vec![
+        curves.clone(),
+        curves.iter().rev().cloned().collect(),
+        // Alone, together, alone.
+        [vec![ring([60.0, 0.0], 5.0)], vec![ring([0.0, 0.0], 20.0), bar.clone()], rect(-60.0)].concat(),
+        // The bar listed before everything, its circle after everything.
+        [vec![bar.clone(), ring([60.0, 0.0], 5.0)], rect(-60.0), vec![ring([0.0, 0.0], 20.0)]].concat(),
+        // Two groups for the union with a wall alone between and after them, and an open wall.
+        [
+            vec![ring([0.0, 0.0], 20.0), bar.clone()],
+            rect(-60.0),
+            vec![ring([100.0, 0.0], 6.0), cross.clone(), ring([60.0, 0.0], 5.0), line([-60.0, 20.0], [-40.0, 25.0])],
+        ]
+        .concat(),
+        // Rings whose walls overlap (the union's) round a ring alone, and one outside.
+        vec![ring([0.0, 0.0], 3.0), ring([0.0, 0.0], 10.0), ring([60.0, 0.0], 5.0), ring([0.0, 0.0], 10.6)],
+    ];
+    // A curve in the lens of two overlapping rings, whose outside walls it touches: it is
+    // walked before every ring (open chains first), but no part of it is on the outline of the
+    // region the three make, so that region stands where its rings do: after the ring alone.
+    let lens = Seg2::Cubic { p0: v([40.36, 4.28]), p1: v([41.88, 2.98]), p2: v([43.40, 1.90]), p3: v([44.93, 3.30]) };
+    let in_lens = vec![ring([41.44, 32.99], 8.15), vec![lens], ring([32.59, 4.01], 9.96), ring([48.09, 1.92], 7.53)];
+    let regions = thin_wall_regions(&in_lens, 0.0, 0.561).unwrap();
+    assert_eq!(regions.len(), 2);
+    assert!(regions[0].contains(v([41.44, 32.99 + 8.4])), "the ring alone is first");
+    let mixes: Vec<(Vec<Vec<Seg2>>, f64, f64)> = mixes.into_iter().map(|curves| (curves, 0.5, 0.5)).chain([(in_lens, 0.0, 0.561)]).collect();
+    for (k, (curves, inside, outside)) in mixes.iter().enumerate() {
+        let regions = thin_wall_regions(curves, *inside, *outside).unwrap();
+        let union = crate::thin::union_only_regions(curves, *inside, *outside).unwrap();
+        assert_eq!(regions.len(), union.len(), "mix {k}");
+        assert!(regions.len() >= 2, "mix {k}");
+        for (at, (mine, theirs)) in regions.iter().zip(&union).enumerate() {
+            assert!((mine.area() - theirs.area()).abs() < 1e-6 && mine.contains(theirs.interior_point()), "mix {k}: region {at} is another wall");
+        }
+    }
+}

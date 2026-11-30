@@ -111,23 +111,57 @@ pub fn thin_wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Res
     let mut direct: Vec<Option<Region2>> =
         chains.iter().zip(&offsets).map(|(chain, [left, right])| chain_wall(chain, left, right, inside, outside)).collect();
     keep_walls_apart(&chains, &mut direct, inside.max(outside));
-    let rest: Vec<&Chain> = chains.iter().zip(&direct).filter(|(_, d)| d.is_none()).map(|(c, _)| c).collect();
-    let mut regions: Vec<Region2> = direct.into_iter().flatten().collect();
+    // The regions in the order the union alone gives them (see [`union_wall`]): by the first
+    // chain on each one's outline, in the order the chains were walked. A chain built from its
+    // own sides is one region; the union says which chain each of its regions stands at.
+    let rest: Vec<(usize, &Chain)> = chains.iter().enumerate().zip(&direct).filter(|(_, d)| d.is_none()).map(|(c, _)| c).collect();
+    let mut regions: Vec<(usize, Region2)> = direct.into_iter().enumerate().filter_map(|(k, d)| Some((k, d?))).collect();
     if !rest.is_empty() {
-        regions.extend(union_wall(&rest, inside, outside)?);
+        let alone = regions.is_empty();
+        let built = union_wall(&rest, inside, outside, !alone)?;
+        if alone {
+            return Ok(built.into_iter().map(|(_, region)| region).collect());
+        }
+        // The union's regions keep their own order.
+        let mut after = 0;
+        regions.extend(built.into_iter().map(|(first, region)| {
+            after = after.max(first);
+            (after, region)
+        }));
+        // No two share a chain (a stable sort): the union's chains are not built directly.
+        regions.sort_by_key(|(first, _)| *first);
     }
-    Ok(regions)
+    Ok(regions.into_iter().map(|(_, region)| region).collect())
+}
+
+/// The wall as the union alone builds it, no chain from its own sides: what the order of
+/// [`thin_wall_regions`]' regions is tested against.
+#[cfg(test)]
+pub(crate) fn union_only_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Result<Vec<Region2>> {
+    let segs: Vec<(usize, Seg2)> = curves.iter().enumerate().flat_map(|(k, curve)| curve.iter().map(move |s| (k, *s))).collect();
+    let chains = chains(&segs)?;
+    let all: Vec<(usize, &Chain)> = chains.iter().enumerate().collect();
+    Ok(union_wall(&all, inside, outside, false)?.into_iter().map(|(_, region)| region).collect())
 }
 
 /// The wall along `chains` as the union of a band along every segment and a mitred piece at
 /// every corner (see the module docs): for chains whose walls meet, cross or fold onto
-/// themselves.
-fn union_wall(chains: &[&Chain], inside: f64, outside: f64) -> Result<Vec<Region2>> {
+/// themselves. Each chain comes with its place among all the wall's chains, and (when `placed`)
+/// each region with the place of the chain that decides where it stands among the regions.
+///
+/// The regions' order is the one the profile search and the merge give. The faces come in the
+/// order of the first outline curve around each (the outlines are laid out chain by chain and
+/// segment by segment, the corner cuts and mitres after them), and each merged region where
+/// the first face with a side on its outline is. So a region comes before another when a
+/// chain on its outline was walked before every chain on the other's.
+fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: bool) -> Result<Vec<(usize, Region2)>> {
     let (mut bands, mut boundary) = (Vec::new(), Vec::new());
+    // The chain each outline segment was laid out for.
+    let mut owners: Vec<usize> = Vec::new();
     // Each vertex's segment ends: (vertex, end point, direction away from it, thickness to the
     // left of that direction, to its right, the band's index, whether it is the band's start).
     let mut ends: Vec<(usize, Vec2, Vec2, f64, f64, usize, bool)> = Vec::new();
-    for chain in chains {
+    for &(place, chain) in chains {
         for (k, s) in chain.segs.iter().enumerate() {
             let (start_v, end_v) = chain.vertices.get(k).copied().ok_or_else(|| bad("wall chain"))?;
             for side in [inside, -outside] {
@@ -136,6 +170,7 @@ fn union_wall(chains: &[&Chain], inside: f64, outside: f64) -> Result<Vec<Region
             for (p, n) in [(s.start(), s.start_tangent().perp()), (s.end(), s.end_tangent().perp())] {
                 boundary.push(Seg2::Line { a: p + n * inside, b: p - n * outside });
             }
+            owners.resize(boundary.len(), place);
             ends.push((start_v, s.start(), s.start_tangent(), inside, outside, bands.len(), true));
             ends.push((end_v, s.end(), -s.end_tangent(), outside, inside, bands.len(), false));
             bands.push(Band { seg: *s, left: inside, right: outside, cuts: Vec::new() });
@@ -236,12 +271,48 @@ fn union_wall(chains: &[&Chain], inside: f64, outside: f64) -> Result<Vec<Region
     }
     let inside_wall = |q: Vec2| bands.iter().any(|b| b.contains(q)) || fills.iter().any(|f| f.contains(q));
     // Lay the outlines out as a sketch, read its regions, and keep the ones in the wall.
-    let sketch = outline_sketch(&boundary)?;
-    let kept: Vec<Region2> = find_profiles(&sketch).into_iter().map(|p| p.region).filter(|r| inside_wall(r.interior_point())).collect();
+    let (sketch, laid) = outline_sketch(&boundary)?;
+    // Each face in the wall with the chain of the first outline curve around it (a face with
+    // only cuts and mitres around it, if there is one, counts as after every chain).
+    let after_all = chains.iter().map(|(place, _)| place + 1).max().unwrap_or(0);
+    let index: BTreeMap<&str, usize> = sketch.curves.iter().enumerate().map(|(k, c)| (c.id.as_str(), k)).collect();
+    let place_of = |ids: &[String]| -> usize {
+        let first = ids.iter().filter_map(|id| index.get(id.as_str())).min();
+        first.and_then(|k| laid.get(*k)).and_then(|at| owners.get(*at)).copied().unwrap_or(after_all)
+    };
+    let kept: Vec<(usize, Region2)> =
+        find_profiles(&sketch).into_iter().map(|p| (place_of(&p.outer_curves), p.region)).filter(|(_, r)| inside_wall(r.interior_point())).collect();
     if kept.is_empty() {
         return Err(bad("the wall has no area"));
     }
-    Ok(merge_regions(&kept))
+    let faces: Vec<Region2> = kept.iter().map(|(_, r)| r.clone()).collect();
+    let merged = merge_regions(&faces);
+    if !placed || chains.len() < 2 {
+        let place = chains.first().map_or(0, |(place, _)| *place);
+        return Ok(merged.into_iter().map(|region| (place, region)).collect());
+    }
+    // The merge walks the faces' sides in order and starts a region at the first one left on
+    // its outline, so a region stands where the first face with a side on its outline does.
+    let mut places: Vec<Option<usize>> = vec![None; merged.len()];
+    let outlines: Vec<Vec<(&Seg2, Aabb2)>> =
+        merged.iter().map(|r| r.outer.segs.iter().map(|s| (s, s.bounds().inflated(MERGE_TOL))).collect()).collect();
+    let on = |outline: &[(&Seg2, Aabb2)], p: Vec2| {
+        outline.iter().any(|(s, bounds)| bounds.contains(p) && s.point_at(s.closest_param(p)).dist(p) <= MERGE_TOL)
+    };
+    let mut left = merged.len();
+    for (place, face) in &kept {
+        if left == 0 {
+            break;
+        }
+        for (outline, found) in outlines.iter().zip(&mut places).filter(|(_, found)| found.is_none()) {
+            if face.outer.segs.iter().any(|s| on(outline, s.mid())) {
+                *found = Some(*place);
+                left -= 1;
+                break;
+            }
+        }
+    }
+    Ok(merged.into_iter().zip(places).map(|(region, place)| (place.unwrap_or(after_all), region)).collect())
 }
 
 fn seg_is_finite(s: &Seg2) -> bool {
@@ -505,11 +576,13 @@ fn offset_freeform(s: &Seg2, d: f64) -> Result<Vec<Seg2>> {
     Ok(out.into_iter().map(|(_, c)| c).collect())
 }
 
-/// The outline segments as the curves of a sketch (duplicate lines once).
-fn outline_sketch(boundary: &[Seg2]) -> Result<Sketch> {
+/// The outline segments as the curves of a sketch (duplicate lines once), and for each curve
+/// of the sketch the outline segment it was made from.
+fn outline_sketch(boundary: &[Seg2]) -> Result<(Sketch, Vec<usize>)> {
     let mut sk = Sketch::new();
     let mut lines: Vec<(Vec2, Vec2)> = Vec::new();
-    for s in boundary {
+    let mut laid: Vec<usize> = Vec::new();
+    for (at, s) in boundary.iter().enumerate() {
         match *s {
             Seg2::Line { a, b } => {
                 if a.dist(b) <= 1e-9 {
@@ -532,8 +605,9 @@ fn outline_sketch(boundary: &[Seg2]) -> Result<Sketch> {
             }
             _ => return Err(bad("not supported yet: this kind of wall curve")),
         }
+        laid.resize(sk.curves.len(), at);
     }
-    Ok(sk)
+    Ok((sk, laid))
 }
 
 /// One side of a chain's wall: its pieces in the chain's direction, and for each whether it is
