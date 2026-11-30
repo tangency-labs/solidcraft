@@ -1395,7 +1395,7 @@ fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
 fn png_dir_sequence_only_section_preserves_existing_frames() {
     let mut s = rail();
     run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
-    s.section.push(crate::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 5.0), normal: solidcore_record::Vec3::Z });
+    s.section.push(crate::SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::Z });
     let dir = out_dir("png_preserve");
     std::fs::create_dir_all(&dir).unwrap();
     let existing = dir.join("frame-0001.png");
