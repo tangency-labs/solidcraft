@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use super::*;
 use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, onto_form, onto_knots, onto_seam, seams};
 use crate::p21;
+use crate::write::{GeomWriter, Writer};
 use solidcore::math::det;
 use solidcore_ops::pcurve::TrimFace;
 use solidcore_record::brep::{Curve2, EdgeUseRef, Face, Loop, Region, Shell};
@@ -1469,6 +1470,24 @@ fn torus_spike(c: V, major: f64, minor: f64) -> (Solid, V) {
     let floor = c[2] - minor;
     faces_away(&s.brep, 0, |p| if p[2] > floor + 1e-8 * minor { [p[0], p[1], floor] } else { [p[0], p[1], floor + 1e-8 * minor] });
     (s, pole)
+}
+
+#[test]
+fn writing_a_cone_as_its_form_keeps_the_nurbs_surface() {
+    let body = solidcore_ops::make_cone([137.3, 23.7, 17.9], 1.3, 0.0, 1.3).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    assert!(record.faces.iter().any(|face| matches!(face.surface, BSurface::Cone { .. }) && face.nurbs.is_some()));
+
+    let mut analytic = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut analytic), &record, "cone").unwrap();
+    assert!(analytic.data().contains("CONICAL_SURFACE("));
+
+    let mut form = Writer::new();
+    crate::write::topology::brep_with_forms(&mut GeomWriter::new(&mut form), &record, "cone", |surface| matches!(surface, BSurface::Cone { .. }))
+        .unwrap();
+    let data = form.data();
+    assert!(!data.contains("CONICAL_SURFACE("));
+    assert!(data.contains("B_SPLINE_SURFACE_WITH_KNOTS("));
 }
 
 /// The end of the form of [`torus_spike`]'s face that lies nearer `pole`: its parameter along

@@ -121,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -1553,7 +1553,8 @@ pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneR
 /// A new sketch on `plane`, as `sketch.create` replies.
 pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
-    let before = entry_point(s);
+    // The new sketch is inserted at the history marker, after all the evaluated features.
+    let before = entry_point(s, Default::default());
     if face::is_face(p) {
         face::capture_positions(s, &plane)?;
     }
@@ -1650,24 +1651,25 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = component;
         s.active_occurrence_path = (!path.is_empty()).then_some(path);
     }
-    // An entry copied from a longer history than this session has (a worker's scratch copy starts with
-    // none) can never lead back, so opening the sketch again takes a fresh one, as a scratch session did
-    // before it copied the entry: Cancel Sketch then works after a plugin's or agent's Edit Sketch.
-    let outlives_history = s.sketch_entry.as_ref().is_some_and(|entry| entry.sketch == id && entry.undo_len > s.undo.len());
-    if s.active_sketch != Some(id) || outlives_history || s.sketch_entry.as_ref().is_none_or(|entry| entry.sketch != id) {
-        let restore_marker = match requested {
-            Some(crate::schema::sketch::EditMarker::Restore(marker)) => Some(marker),
-            Some(crate::schema::sketch::EditMarker::InPlace) => None,
+    // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
+    // boundary in that history, while Finish still compares against the model before the edit.
+    let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+        let restore_marker = match (requested, continuing) {
+            (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
+            (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
+            (None, Some(entry)) => entry.restore_marker,
             // Left out: features the timeline evaluates after the sketch would be rebuilt by
             // every sketch command (their fingerprints chain through it, #14010). Roll to the
             // sketch for the edit and come back on Finish or Cancel, as the app's Edit Sketch
             // does, so they are rebuilt once.
-            None => {
+            (None, None) => {
                 let end = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
                 s.doc.feature_index(id).filter(|&index| index + 1 < end).map(|_| s.doc.marker)
             }
         };
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s) });
+        let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1685,10 +1687,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The design and undo history as they are now, where a sketch is entered (its id set after).
-fn entry_point(s: &Session) -> SketchEntry {
+fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -> SketchEntry {
     SketchEntry {
         sketch: 0,
         doc: s.doc.clone(),
+        working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         restore_marker: None,
@@ -3140,7 +3143,7 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 /// [`constrain`], replying as the commands that add one constraint do.
-fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
+pub(super) fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
     let made = constrain(s, p, cmd, f)?;
     reply(cmd, ConstraintResult { made, param_warnings: Vec::new() })
 }
@@ -5717,6 +5720,20 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.constraints.retain(|c| !cons.contains(&c.id));
         let (kept, broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
+        // The source edge's name of each curve of a link that stays, by curve id, while its names
+        // stand one for one for its curves: the curves going take theirs with them (below).
+        let edge_names: Vec<(String, std::collections::BTreeMap<String, String>)> = sk
+            .links
+            .iter()
+            .filter(|l| kept.contains(&l.id))
+            .filter_map(|l| {
+                let held = sk.link_curves(&l.id);
+                (!held.is_empty() && held.len() == l.curve_edges.len()).then(|| {
+                    let names = held.iter().zip(&l.curve_edges).filter_map(|(c, name)| Some((sk.curves.get(*c)?.id.clone(), name.clone()))).collect();
+                    (l.id.clone(), names)
+                })
+            })
+            .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
         // Linked geometry from the model, by its entity count before the delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
@@ -5729,6 +5746,16 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
+        // The link's names stay one for one with the curves it keeps, in their order: a later
+        // delete finds its curves by them, and an update matches the fresh edges to them
+        // (`update_link_named_pieces`). A curve without a recorded name leaves none.
+        for (id, names) in &edge_names {
+            let rest: Option<Vec<String>> =
+                sk.link_curves(id).iter().map(|c| sk.curves.get(*c).and_then(|curve| names.get(&curve.id).cloned())).collect();
+            if let Some(link) = sk.links.iter_mut().find(|l| l.id == *id) {
+                link.curve_edges = rest.unwrap_or_default();
+            }
+        }
         // Part of a link deleted that its source edges cannot leave out: the rest is broken off
         // where it is. Still linked, the next refresh would rebuild the whole link, deleted
         // curves and all, as normal geometry.

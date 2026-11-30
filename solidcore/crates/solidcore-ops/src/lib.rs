@@ -75,6 +75,7 @@ pub mod fab;
 pub mod face_pair;
 pub mod face_surface;
 pub mod faceted;
+pub mod faceted_exchange;
 pub mod facing_trough;
 pub mod file;
 pub mod finger_joint;

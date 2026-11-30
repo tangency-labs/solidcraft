@@ -1366,9 +1366,15 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
     if let Some(m) = &app.keymap.message {
         ui_kit::text(ui, m, ui_kit::Text::Report("keymap_message", true));
     }
-    if let Some((_, key, _, _)) = app.keymap.conflict.clone() {
+    if let Some((id, key, _, holders)) = app.keymap.conflict.clone() {
+        // Says what the one click does (#24303): the key leaves the commands that hold it and
+        // goes to the one being changed.
+        let name = |c: &str| solidcraft_engine::find_command(c).map(|spec| app.tr_command(spec.id, spec.label).to_string());
+        let from: Vec<String> = holders.iter().filter(|o| o.as_str() != id && clash(o, &id)).filter_map(|o| name(o)).collect();
+        let label =
+            tr!("keymap.move_key", key = &crate::ui_kit::chord_label(&key), from = &from.join(", "), to = &name(&id).unwrap_or_else(|| id.clone()));
         ui.horizontal_wrapped(|ui| {
-            let replace = ui_kit::button(ui, tr!("keymap.use_anyway", key = &crate::ui_kit::chord_label(&key)), ui_kit::Button::Normal);
+            let replace = ui_kit::button(ui, label, ui_kit::Button::Primary);
             crate::scenario::publish_target("keymap:replace", replace.rect);
             if replace.clicked() {
                 chosen = Some("replace");
@@ -2247,8 +2253,11 @@ mod tests {
         assert_eq!(conflict, Some(("sketch.constraint.fix", "P")), "{:?}", h.app.keymap.message);
         // The search shows why, and the choice, above the shortcuts it found.
         let message = h.app.keymap.message.clone().unwrap_or_default();
-        assert!(h.widget(&message).is_some() && h.widget("Use P here anyway").is_some(), "{message}");
-        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("use P anyway");
+        let label = |id: &str| solidcraft_engine::find_command(id).map(|c| c.label).unwrap_or_default();
+        let holders: Vec<&str> = commands_for(&h.app, "P").into_iter().filter(|o| clash(o, "sketch.constraint.fix")).map(label).collect();
+        let button = format!("Move P from {} to {}", holders.join(", "), label("sketch.constraint.fix"));
+        assert!(h.widget(&message).is_some() && h.widget(&button).is_some(), "{message} / {button}");
+        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("move P");
         assert_eq!(effective(&h.app, "sketch.constraint.fix").as_deref(), Some("P"));
 
         h.step(&json!({"click": {"handle": "shortcut:sketch.constraint.fix:1"}})).expect("record a second key");
@@ -2258,6 +2267,27 @@ mod tests {
         h.frames(2);
         assert!(h.app.keymap.capturing.is_none(), "typing in the search stops the recording");
         assert_eq!(h.app.prefs_window.shell.filter, "unfixx");
+    }
+
+    /// A key another command uses moves in one click (#24303): the button names the key, the
+    /// command losing it and the one getting it, and nothing changes until it is clicked.
+    #[test]
+    fn a_key_another_command_uses_moves_to_this_one_in_one_click() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_for(&mut h.app, "solid.chamfer");
+        h.frames(2);
+        h.step(&json!({"key": "M", "pressed": true})).unwrap();
+        h.step(&json!({"key": "M", "pressed": false})).unwrap();
+        h.frames(65);
+        assert!(h.app.keymap.conflict.is_some(), "{:?}", h.app.keymap.message);
+        assert_eq!(effective(&h.app, "solid.move").as_deref(), Some("M"), "nothing moves before the click");
+        assert_eq!(effective(&h.app, "solid.chamfer"), None);
+        assert!(h.widget("Move M from Move/Copy to Chamfer").is_some(), "{:?}", h.app.keymap.message);
+        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("move M");
+        assert_eq!(effective(&h.app, "solid.chamfer").as_deref(), Some("M"));
+        assert!(!keys(&h.app, "solid.move").iter().any(|k| k == "M"), "Move/Copy lost M");
+        assert!(h.app.keymap.conflict.is_none() && h.app.keymap.message.is_none());
     }
 
     /// Dialog OK (`ui.dialog_ok`, #17416) has no default key: a Preferences search finds it on

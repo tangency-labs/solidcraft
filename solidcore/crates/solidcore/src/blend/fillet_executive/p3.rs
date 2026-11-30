@@ -2456,6 +2456,20 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         Ok(false)
     }
 
+    /// Whether `solver` is bridged by a classified [`BlendCornerEvent::TightCornerJoin`] pair
+    /// whose geometric room has already been proved (#17346 / solidcore#2546). Defaults to
+    /// `false` for adapters without solvers.
+    ///
+    /// # Errors
+    /// The lookup's own errors.
+    fn creation_is_tight_corner_bridge(&self, _solver: O) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Disarms any active tight-corner bridges so a post-match build failure falls back to
+    /// today's rolling-ball `NoRoom` refusal (`refuse_irregular_balls`).
+    fn creation_clear_tight_corner_bridges(&mut self) {}
+
     /// Not the fork's (#14846): for a constant ball (of `radius`, `None`: the solver's own),
     /// the end of its edge that every ball on the edge's faces lies past, so that the round
     /// has no section between the edge's ends, and the largest radius that has one
@@ -4416,6 +4430,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut worst_solver: Option<(O, bool)> = None;
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
+            if access.creation_is_tight_corner_bridge(solver)? {
+                index += 1;
+                continue;
+            }
             let (mut first, const_radius) = access.creation_ball_is_regular(k, solver)?;
             // (#16768) a collapsed offset whose ball zone is open at an end of the edge is the
             // collapsed-offset refusal's (#2401, `refuse_collapsed_offsets`), which names the
@@ -4645,6 +4663,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
+            if access.creation_is_tight_corner_bridge(solver)? {
+                continue;
+            }
             if let Some(rail) = access.creation_rail_below_resolution(k, solver)? {
                 if worst.is_none_or(|(w, _)| rail.fit < w.fit) {
                     worst = Some((rail, solver));
@@ -4697,6 +4718,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
+            if access.creation_is_tight_corner_bridge(solver)? {
+                continue;
+            }
             if let Some(open) = access.creation_ball_zone_open(k, solver, None)? {
                 if least.is_none_or(|(l, _)| open.radius < l.radius) {
                     least = Some((open, solver));
@@ -4801,6 +4825,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
+            if access.creation_is_tight_corner_bridge(solver)? {
+                continue;
+            }
             if let Some(past) = access.creation_ball_past_an_end(k, solver, None)? {
                 if least.is_none_or(|(l, _)| past.radius < l.radius) {
                     least = Some((past, solver));
@@ -4933,22 +4960,47 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // lies past its arc's axis
         self.refuse_rails_below_resolution(k, access)?;
 
-        self.create_corner_vertices(k, access)?;
-        self.adjust_corner_topology(k, access)?;
-        self.calculate_solver_geometry(k, access)?;
-        self.refuse_blends_larger_than_faces(k, access)?;
-        self.refuse_face_consuming_blends(k, access)?;
-        self.refuse_overlapping_bands(k, access)?;
-        self.ease_set_back_sections(k, access)?;
-        self.calculate_corner_edges(k, access)?;
-        if let Err(failed) = self.trim_solver_rails(k, access) {
-            return self.refuse_corner_past_its_face(k, access, failed);
+        let mut has_tight_corner = false;
+        for &solver in &self.solvers {
+            if access.creation_is_tight_corner_bridge(solver)? {
+                has_tight_corner = true;
+                break;
+            }
         }
-        if let Err(failed) = self.classify_solver_rails(k, access) {
-            return self.refuse_rollover_past_its_fit(k, access, failed);
+        let build_result: Result<()> = (|| {
+            self.create_corner_vertices(k, access)?;
+            self.adjust_corner_topology(k, access)?;
+            self.calculate_solver_geometry(k, access)?;
+            self.refuse_blends_larger_than_faces(k, access)?;
+            self.refuse_face_consuming_blends(k, access)?;
+            self.refuse_overlapping_bands(k, access)?;
+            self.ease_set_back_sections(k, access)?;
+            self.calculate_corner_edges(k, access)?;
+            if let Err(failed) = self.trim_solver_rails(k, access) {
+                return self.refuse_corner_past_its_face(k, access, failed);
+            }
+            if let Err(failed) = self.classify_solver_rails(k, access) {
+                return self.refuse_rollover_past_its_fit(k, access, failed);
+            }
+            let fillet = self.build_fillet_faces(k, access)?;
+            self.stitch_fillet_faces(k, access, fillet)?;
+            Ok(())
+        })();
+        if let Err(err) = build_result {
+            if has_tight_corner
+                && !err.is_unported_or_cancelled()
+                && self.error.code != FilletErrorType::NoRoom as i32
+            {
+                // If a matched tight-corner fails to build, disarm its bridges and fall back
+                // to the rolling-ball irregularity refusal (today's `NoRoom` / `BallDoesNotFit`).
+                let saved = self.error.clone();
+                self.error = ErrorInfo::default();
+                access.creation_clear_tight_corner_bridges();
+                self.refuse_irregular_balls(k, access)?;
+                self.error = saved;
+            }
+            return Err(err);
         }
-        let fillet = self.build_fillet_faces(k, access)?;
-        self.stitch_fillet_faces(k, access, fillet)?;
         if let Some(output) = error_out {
             output.assign(&self.error);
         }

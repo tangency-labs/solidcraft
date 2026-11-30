@@ -1942,6 +1942,12 @@ impl Dialog {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Revolve { angle, .. } => ("Angle", ValueKind::Angle, angle),
+            // Variable and spline fillets have several independent radii. Their dialog
+            // fields (and spline handles) remain available, but a single canvas radius
+            // field or arrow would misrepresent the feature.
+            Kind::Fillet { chamfer: false, .. } if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline")) => {
+                return None;
+            }
             Kind::Fillet { radius, chamfer, .. } => {
                 let label = if *chamfer {
                     "Distance"
@@ -2753,9 +2759,17 @@ impl Dialog {
             return rows.iter().filter_map(|r| r.first().and_then(|k| items.get(*k)).cloned()).collect();
         }
         let ordered = self.inputs.get(i).is_some_and(|inp| inp.ordered_points);
+        let places = self.inputs.get(i).is_some_and(|inp| inp.places);
         let mut rows: Vec<Sel> = Vec::new();
         let mut shown: Vec<Sel> = Vec::new();
         for item in self.inputs.get(i).map(|inp| inp.items.as_slice()).unwrap_or_default() {
+            // Where face picks are places, each point picked on one face is a row (#24384).
+            if places && matches!(item, Sel::Face { .. }) {
+                if !rows.iter().any(|x| selection::same_pick(true, x, item)) {
+                    rows.push(item.clone());
+                }
+                continue;
+            }
             if !ordered && shown.iter().any(|x| selection::same_item(x, item)) {
                 continue;
             }
@@ -2805,6 +2819,8 @@ impl Dialog {
                     m.remove_row(&mut inp.items, row);
                 }
             }
+            // A place on a face goes alone: the other points picked on that face stay (#24384).
+            (_, Sel::Face { .. }, _) if inp.places => inp.items.retain(|x| !selection::same_pick(true, x, item)),
             // Without the model to find the chain in, the row goes on its own.
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
@@ -4232,6 +4248,8 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Plane { name } => names.label(name).to_string(),
         Sel::Axis { name } | Sel::ConstructionPoint { name } | Sel::Body { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
+        // Points picked on one face are told apart by where they are (#24384).
+        Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
         Sel::Edge { body, .. } if axis => format!("{body} · circle axis"),
         Sel::Edge { body, index, .. } if d.edge_is_centre(inp) && edge_circle(s, body, *index).is_some() => {
@@ -4789,7 +4807,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let setback_in_field = d.extra.get("setbacks").is_none();
             let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
+            let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
+                let names = crate::refused_part::operands(app, &c, &d.items());
+                crate::refused_part::needs_repair_among(&app.session.model, names.iter().map(String::as_str))
+            });
             let mut apply_fit: Option<String> = None;
+            let mut run_repair: Option<String> = None;
             let rect = ui
                 .vertical(|ui| {
                     match &plain {
@@ -4829,6 +4852,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         if matches!(plain, Some(FilletRefusal::InField)) {
                             return;
                         }
+                        if let Some(body_name) = &repair_operand {
+                            let ready = solidcraft_engine::find_command(crate::refused_part::REPAIR).map(|c| c.info(&app.session));
+                            let enabled = ready.as_ref().is_some_and(|i| i.enabled);
+                            let repair = crate::ui_kit::button(ui, tr!("refused.repair"), crate::ui_kit::Button::Enabled(enabled));
+                            crate::scenario::publish_handle("dialog:repair_part", repair.rect.center());
+                            if repair.clicked() {
+                                run_repair = Some(body_name.clone());
+                            }
+                        }
                         let response = crate::ui_kit::button(ui, "Create Issue…", crate::ui_kit::Button::Normal);
                         crate::scenario::publish_handle("dialog:create_issue", response.rect.center());
                         if response.clicked() {
@@ -4838,6 +4870,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 })
                 .response
                 .rect;
+            if let Some(body_name) = run_repair {
+                crate::refused_part::repair(app, &body_name);
+                return;
+            }
             if let Some(fit_text) = apply_fit {
                 if let Kind::Fillet { radius, .. } = &mut d.kind {
                     *radius = fit_text;
@@ -5996,6 +6032,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if applied && d.editing.is_none() {
         remember(app, &d);
+        crate::hole_presets::remember_last(app, &d);
         if let Some(distance) = remembered_extrude_distance(app, &d) {
             app.preferences.extrude_last_distance = distance;
         }

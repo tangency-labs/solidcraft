@@ -112,6 +112,14 @@ static HOST: Catalogue = Catalogue {
     strong: &["isolate"],
 };
 
+/// Add the selection menu only to the stock layout shipped before it existed.
+pub(super) fn upgrade_legacy_bar(bar: &mut crate::navigation_bar::NavigationBar) {
+    const OLD_BAR: &[&str] = &["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "visual_style", "display"];
+    if bar.slots == OLD_BAR {
+        bar.slots.insert(8, "selection_mode".to_owned());
+    }
+}
+
 /// Installs SolidCraft's catalogue, once per process, before preferences are read or the first
 /// frame; later calls find it installed.
 pub fn install() {

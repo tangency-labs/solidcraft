@@ -1062,6 +1062,10 @@ pub struct SolveApp {
     /// The status message that came at this time stays until it is dismissed, instead of going
     /// after a few seconds (an export that left bodies out).
     pub status_sticky_at: Option<f64>,
+    /// The clock the status message ages on, in ms ([`SolveApp::status_now_ms`]): `None` is the
+    /// wall clock. The scenario harness sets it to its own frame clock, so a message lasts the
+    /// same number of frames however slowly they run.
+    pub status_clock_ms: Option<f64>,
     pub quit_requested: bool,
     /// How long quitting has waited for queued view memories (`view_memory::quit_may_proceed`).
     quit_wait: std::cell::Cell<view_memory::QuitWait>,
@@ -1454,6 +1458,7 @@ impl SolveApp {
             status_undo: false,
             status_save_sc: false,
             status_sticky_at: None,
+            status_clock_ms: None,
             quit_requested: false,
             quit_wait: std::cell::Cell::new(view_memory::QuitWait::default()),
             autosave: None,
@@ -1936,6 +1941,11 @@ impl SolveApp {
         if let Some(mut p) = v.get("preferences").filter(|p| p.is_object()).map(prefs::lenient) {
             if !prefs::MSAA.contains(&p.msaa) {
                 p.msaa = prefs::Prefs::default().msaa;
+            }
+            // Before the selection menu existed, the stock bar was saved as an explicit slot list.
+            // Newer saves record pick_mode even if the user deliberately removed the menu.
+            if v.get("pick_mode").is_none() && flag("pick_bodies").is_some() {
+                navigation_slots::upgrade_legacy_bar(&mut p.navigation_bar);
             }
             self.ui.layout = p.layout;
             self.preferences = p;
@@ -3739,6 +3749,8 @@ impl SolveApp {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
             }
+            // Not in `for_command`, which also builds the dialog an edit fills in.
+            hole_presets::recall_last(self, &mut d);
             // The pre-selection now belongs to the dialog's inputs.
             if d.wants_picks() && self.session.has_selection() {
                 let _ = self.session.execute("select.clear", &json!({}));
@@ -4354,6 +4366,16 @@ impl SolveApp {
         self.ui.perspective
     }
 
+    /// Now on the clock the status message ages on: the wall clock ([`now_ms`]), or the frame
+    /// clock of whatever drives the frames ([`SolveApp::status_clock_ms`]).
+    pub fn status_now_ms(&self) -> f64 {
+        #[cfg(test)]
+        let fallback = test_support::harness_status_clock().unwrap_or_else(now_ms);
+        #[cfg(not(test))]
+        let fallback = now_ms();
+        self.status_clock_ms.unwrap_or(fallback)
+    }
+
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
         self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
     }
@@ -4363,9 +4385,11 @@ impl SolveApp {
     /// so a file named like one would be rewritten. Translate any engine error that is part of
     /// the text with [`i18n::tr_diagnostic`] before building it.
     pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
-        let at = now_ms();
-        self.messages.push(&text, error, at);
-        self.status = Some((text, at, error));
+        self.messages.push(&text, error, now_ms());
+        self.status = Some((text, self.status_now_ms(), error));
+        // Stickiness is matched by time; a frame clock gives two messages one time, so a new
+        // message is never sticky until [`Self::set_status_sticky`] says so.
+        self.status_sticky_at = None;
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
@@ -6017,7 +6041,10 @@ pub fn friendly_error(id: &str, e: &str) -> String {
 
 pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+    #[cfg(test)]
+    let ms = ms + test_support::wall_clock_skipped_ms();
+    ms
 }
 
 #[cfg(test)]

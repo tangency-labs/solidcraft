@@ -646,9 +646,18 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
+    refresh_detail(s, doc, id, sk, &mut Vec::new())
+}
+
+/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
+/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
+/// warning says so).
+pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
-    if sk.links.is_empty() && sk.wires.is_empty() {
+    // So are the curves its Pierce constraints read.
+    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
+    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
         return Vec::new();
     }
     #[cfg(test)]
@@ -675,7 +684,12 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
     // edited, that is what the refresh says.
     let warnings = match refreshed {
         Ok(warnings) => warnings,
-        Err(e) => return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()],
+        Err(e) => {
+            if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
+                lost.extend(links.iter().cloned());
+            }
+            return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()];
+        }
     };
     if let Ok(stored) = sketch_store::read(&doc, id)
         && sk.positions_in(stored).is_some()
