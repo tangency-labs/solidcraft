@@ -329,7 +329,8 @@ offset) strays.
 until λ E_l and the law's term meet the tolerance asked. A wall is cut at the law's angles, and at
 every half turn when any profile line runs along the axis, since that line sweeps an exact
 cylinder face (`cylinder_piece`) that cannot turn on itself; that cylinder keeps no definition
-(`screw-cylinder`). The stations are the wall's knots across the turns: double inside, triple at
+(`screw-cylinder`). A profile curve on the axis sweeps no face: its wall is left out, and the walls
+and caps beside it meet along the axis (#23809). The stations are the wall's knots across the turns: double inside, triple at
 the ends. A wall's first and last stations are the caps' points by construction.
 
 **Turns that meet** (`sweep::screw::overlap`, `sweep_meeting_turns`). When the section is wider

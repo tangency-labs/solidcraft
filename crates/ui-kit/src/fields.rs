@@ -8,7 +8,7 @@ use crate::BackingTooltipExt as _;
 use crate::{Container, Surface};
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// One alignment policy for every kit text input. Align the galley itself rather than
 /// approximating font metrics with integer margins (Plex Mono and Sans differ).
@@ -2110,6 +2110,25 @@ impl Default for Slider {
     }
 }
 
+/// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
+/// ignored and "−" is a minus.
+fn typed_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    text.parse().ok()
+}
+
+/// Whether `event` changes the text of a focused editor.
+fn edits_text(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Cut
+            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+    )
+}
+
 /// The only slider element, including stepped preferences and editor-free timeline controls.
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
@@ -2146,8 +2165,32 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             // View-dependent ranges and blur's step should only affect edited values.
             widget = widget.clamping(egui::SliderClamping::Edits);
         }
+        // The value box reads its text back when it loses the keyboard, and that text is the
+        // value rounded for display: text nobody edited must not replace the value.
+        let edited = ui.next_auto_id().with("sc_slider_edited");
+        let shown = Rc::new(RefCell::new(String::new()));
         if options.show_value {
-            widget = widget.custom_formatter(move |v, _| (options.format)(v));
+            let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            widget = widget
+                .custom_formatter(move |v, _| {
+                    let text = (options.format)(v);
+                    current.borrow_mut().clone_from(&text);
+                    text
+                })
+                .custom_parser(move |text| {
+                    // Text that matches what is shown counts only when keys made it so: one more
+                    // edit of edited text, or several in this frame. Without one it is the shown
+                    // text itself (also regenerated, as after an `f32` round trip).
+                    if *shown.borrow() == text {
+                        let keys = ctx.input(|i| i.events.iter().filter(|event| edits_text(event)).count());
+                        let was_edited = ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false));
+                        if keys == 0 || (keys == 1 && !was_edited) {
+                            return None;
+                        }
+                    }
+                    ctx.data_mut(|data| data.insert_temp(edited, true));
+                    typed_number(text)
+                });
         }
         if let Some(step) = options.step {
             widget = widget.step_by(step);
@@ -2158,6 +2201,9 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
         let layer = ui.layer_id();
         let paint_start = ui.ctx().graphics(|graphics| graphics.get(layer).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()));
         let response = ui.add(widget);
+        if !response.has_focus() {
+            ui.data_mut(|data| data.remove::<bool>(edited));
+        }
         let slider = egui::Rect::from_min_size(response.rect.min, vec2(ui.spacing().slider_width, response.rect.height()));
         // egui 0.36.2 paints the rail, then the circular handle, then the value editor.
         // Suppress only a positively identified pair added by this widget. A backing

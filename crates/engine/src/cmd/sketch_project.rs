@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Ske
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, str_, vec3};
+use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
@@ -1203,7 +1203,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None => "u".to_string(),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v") => d.to_ascii_lowercase(),
         Some(v) => {
-            let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
+            let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
             format!("{},{},{}", d.x, d.y, d.z)
         }
     };
