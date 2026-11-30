@@ -2,7 +2,7 @@
 //! lies on a mirror image or a bisector. The engine command applies these to a sketch and
 //! lets the solver verify every constraint.
 
-use solidcore_record::Vec2;
+use crate::model::Vec2;
 use solidcraft_geom::prelude::*;
 
 /// Where the mirrored line of a perpendicular symmetry must lie.

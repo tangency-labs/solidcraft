@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use solidcore_record::Vec2;
+use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashSet};
