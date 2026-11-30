@@ -525,3 +525,45 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
     assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
 }
+
+/// A new drawing from each built-in template (#24621): every label, and every word the template
+/// types over a cell, fits its cell at its own size, so `drawing.inspect` notes no fit on any cell.
+#[test]
+fn every_built_in_word_fits_its_cell() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let mut over = Vec::new();
+    for template in solidcraft_doc::drawing::template::BUILT_INS {
+        run(&mut s, "drawing.create", json!({"template": template}));
+        for cell in cells(&mut s) {
+            let fit: Vec<&Value> = cell["notes"].as_array().into_iter().flatten().filter(|note| note.get("fit").is_some()).collect();
+            if !fit.is_empty() {
+                over.push(format!("{template} {}: {:?} {fit:?}", cell["name"], cell["text"]));
+            }
+        }
+        run(&mut s, "drawing.close", json!({}));
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
+/// A label too wide for its cell (#24621) is set as a value is: smaller to fit the width a value
+/// has below it, then clipped with an ellipsis, never past the cell; `drawing.inspect` notes each.
+#[test]
+fn a_label_too_wide_for_its_cell_stays_inside_it() {
+    let (mut s, sheet) = drawing();
+    let mut block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    let block_cells = block["cells"].as_array_mut().unwrap();
+    let mut relabel = |name: &str, text: String| block_cells.iter_mut().find(|c| c["name"] == name).unwrap()["label"]["text"] = json!(text);
+    relabel("language", "Language code".into());
+    relabel("revision", "W".repeat(64));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+    let drawn = runs(&s, sheet);
+    for (name, whole, said) in [("language", true, json!([{"fit": "width"}])), ("revision", false, json!([{"fit": "width"}, {"fit": "clipped"}]))] {
+        let cell = placed(&s, name);
+        let label = drawn.iter().find(|r| r.origin.dist(cell.label_at.unwrap()) < 1e-9).unwrap_or_else(|| panic!("{name}'s label is drawn"));
+        let end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+        assert!(end <= cell.value_box.max.x + 1e-6, "{name}'s label `{}` ends at {end}, past {}", label.text, cell.value_box.max.x);
+        assert_eq!((label.text == "Language code", label.text.ends_with("...")), (whole, !whole), "{name}: {}", label.text);
+        assert_eq!(notes(&mut s, name), said, "{name}");
+    }
+}
