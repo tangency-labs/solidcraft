@@ -4,7 +4,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
-use crate::params::{bad, num, req_vec2, req_vec3, vec3};
+use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
@@ -655,12 +655,12 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut fit = framed;
     if let Some(value) = p.get("direction") {
-        let dir = vec3(value)
+        let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
             .and_then(|v| v.normalized())
             .ok_or_else(|| bad(cmd, "direction must be a finite nonzero vector of length at most 2"))?;
         // The view turns the shortest way, so how the screen is turned carries over; a view
-        // along an axis squares up to a quarter turn (#21480).
+        // along an axis squares up to a quarter turn (#21480). An upright view stays upright.
         let along_an_axis = [dir.x, dir.y, dir.z].iter().filter(|c| c.abs() > 1e-9).count() == 1;
         cam = cam.turned_to(cam.from_frame(dir), along_an_axis);
     } else {
@@ -1231,8 +1231,8 @@ mod tests {
     }
 
     /// #21480: a direction chosen on a navigator turns the view the shortest way, so how the
-    /// screen is turned carries over. A direction along an axis squares up; a slanted one keeps
-    /// the exact tilt. The issue's case: from Front rolled 90°, Top keeps world X where it was.
+    /// screen is turned carries over. A direction along an axis squares up; from a rolled view a
+    /// slanted one keeps the exact tilt. The issue's case: from Front rolled 90°, Top keeps world X where it was.
     #[test]
     fn a_chosen_direction_turns_the_view_the_shortest_way() {
         use std::f64::consts::{FRAC_PI_2, PI};

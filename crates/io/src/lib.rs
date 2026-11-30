@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod airfoil;
+pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]
 #[path = "../build.rs"]
@@ -26,12 +27,14 @@ mod gerber;
 mod gerber_area;
 mod gerber_set;
 mod glb;
+pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
 pub use design::DesignPreview;
 pub use design::FileKind;
 pub use design::ImportCache;
+pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
 pub use design::ProvenanceChain;
@@ -47,12 +50,14 @@ pub use design::THUMBNAIL_SIZE;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
+pub use design::has_form_recovery_draft;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_geometry;
+pub use design::read_design_link_paths;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -65,8 +70,11 @@ pub use design::read_design_thumbnail_file;
 pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
+pub use design::read_recovery_container;
+pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
 pub use design::write_design_container;
+pub use design::write_design_container_as_is;
 pub use design::write_design_container_reusing;
 pub use design::write_design_container_with_cache;
 pub use design::write_design_container_with_compression;
@@ -74,6 +82,7 @@ pub use design::write_design_container_with_preview;
 pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
 pub use design::write_drawing_container;
+pub use design::write_recovery_container;
 pub use design::written_design_provenance_chain;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -418,17 +427,27 @@ fn generic_name(n: &str) -> bool {
 
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
 /// one is missing or says nothing.
-fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
+fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[String], instance: Option<&String>, names: StepNames) -> String {
     let usable = |n: &&String| !generic_name(n);
     let chosen = match names {
-        StepNames::Auto if b.name.trim().eq_ignore_ascii_case("none") => b.common_face_name.as_ref().filter(usable),
-        StepNames::Auto if !generic_name(&b.name) => Some(&b.name),
-        StepNames::Auto => b.path.iter().rev().find(usable).or_else(|| b.instance.as_ref().filter(usable)),
+        StepNames::Auto if name.trim().eq_ignore_ascii_case("none") => common_face_name.filter(usable),
+        StepNames::Auto if !generic_name(name) => None,
+        StepNames::Auto => path.iter().rev().find(usable).or_else(|| instance.filter(usable)),
         StepNames::Solid => None,
-        StepNames::Product => b.path.last().filter(usable),
-        StepNames::Instance => b.instance.as_ref().filter(usable).or(b.path.last().filter(usable)),
+        StepNames::Product => path.last().filter(usable),
+        StepNames::Instance => instance.filter(usable).or(path.last().filter(usable)),
     };
-    chosen.cloned().unwrap_or_else(|| b.name.clone())
+    chosen.cloned().unwrap_or_else(|| name.to_string())
+}
+
+fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
+    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names)
+}
+
+/// The body names `records` produces under `names`, read directly from the stored metadata without
+/// rebuilding any B-rep bodies.
+pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
+    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names)).collect()
 }
 
 /// A name a flattened body should not keep: one [`generic_name`] gives up on, a name an exporting
@@ -491,10 +510,10 @@ pub struct StepFeature {
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
-/// not UTF-8, which in a STEP or IGES file are names and descriptions.
+/// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 
-/// STEP or IGES bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
+/// STEP bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
 /// legacy encoding instead of Part 21 escapes (GBK from Chinese vendors, Shift_JIS from Japanese
 /// ones), so a name reads `圆角` rather than U+FFFD noise (#2344). The syntax itself is ASCII in
 /// every such encoding. The file is decoded string by string ([`step_pieces`]), and the legacy
@@ -546,12 +565,48 @@ fn step_text(bytes: &[u8]) -> String {
     text
 }
 
+/// Guess from the same data columns the IGES parser joins. A code point may be split by a
+/// card's sequence number and newline. Decoding the physical file would count those as text.
+fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    let mut sample = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let data = match line.get(72) {
+            Some(b'G' | b'D') => &line[..72],
+            Some(b'P') => &line[..64],
+            Some(b'T') => break,
+            _ => continue,
+        };
+        detector.feed(data, false);
+        if !data.is_ascii() {
+            sample += data.len();
+        }
+        if sample >= ENCODING_SAMPLE_BYTES {
+            let guess = detector.guess(None, true);
+            if guess != encoding_rs::UTF_8 {
+                return guess;
+            }
+            // Keep validating UTF-8 in case a later name needs the legacy decoder.
+            sample = 0;
+        }
+    }
+    detector.feed(&[], true);
+    detector.guess(None, true)
+}
+
+fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+    let encoding = iges_encoding(bytes);
+    move |value| encoding.decode_without_bom_handling(value).0.into_owned()
+}
+
 /// `bytes` cut so that each quoted string (with its quotes) and each `/* */` comment is a piece
 /// of its own; the pieces put together are `bytes`. A `''` inside a string is a quote, and an
 /// unclosed string or comment runs to the end. No byte of a GBK, GB18030, Big5, Shift_JIS, EUC or
 /// UTF-8 character outside ASCII is `'`, `/` or `*`, so the cuts fall between characters. This
-/// only cuts the bytes for decoding; the STEP reader parses the text. IGES strings are not quoted
-/// (`12HJane O'Brien`), so an IGES file gets coarser pieces, down to one for the whole file.
+/// only cuts the bytes for decoding; the STEP reader parses the text.
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
@@ -632,9 +687,10 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
         native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+    } else if is_iges_path(file) {
+        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {
-        let text = step_text(bytes);
-        if is_iges_path(file) { solidcraft_kernel::iges_to_step(&text).map_err(IoError::Invalid)? } else { (text, Vec::new()) }
+        (step_text(bytes), Vec::new())
     };
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
@@ -713,8 +769,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    let text = solidcraft_kernel::records_text(&records)?;
-    design::check_step_importable(&text)?;
+    design::check_step_importable_bytes(records.digest()?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -754,9 +809,48 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             step: "".into(),
             components: imp.tree.clone(),
             skip,
-            records: Some(std::sync::Arc::new(records)),
+            records: Some(solidcraft_kernel::SharedRecords::new(records)),
         },
         warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
+        import: imp,
+    })
+}
+
+/// Package SolidCraft's own evaluated B-rep bodies directly into an Import feature keeping native
+/// B-rep records (no STEP export/re-import round-trip), matching [`step_import_feature`]'s naming,
+/// size limits and shared-import caching.
+pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
+    let _span = solidcraft_profile::span("import", "native_records_import_feature");
+    let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
+    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    if imp.bodies.is_empty() {
+        return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
+    }
+    let stem = std::path::Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Import".into());
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default())).collect();
+    let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
+    let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+        ([root], _) if !generic_name(&root.name) => root.name.clone(),
+        (_, [only]) if !generic_name(only) => only.clone(),
+        _ => stem,
+    };
+    let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    Ok(StepFeature {
+        name,
+        body_names,
+        invisible,
+        kind: solidcraft_doc::FeatureKind::Import {
+            file: file_name,
+            step: "".into(),
+            components: imp.tree.clone(),
+            skip: Vec::new(),
+            records: Some(records),
+        },
+        warnings: Vec::new(),
         import: imp,
     })
 }
@@ -1872,6 +1966,45 @@ pub fn export_with_parts_noted(
 /// Most threads an export meshes its bodies on, as many as the model cache encodes them on.
 pub(crate) const EXPORT_THREADS: usize = 16;
 
+/// A body's tessellation welded as the tagged 3MF export welds its mesh (docs/formats/3mf-face-tags.md):
+/// vertices within 10⁻⁶ of the body size merged, T-junctions split, counter-clockwise seen from
+/// outside, each triangle with the B-rep face it lies on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaggedMesh {
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    /// The B-rep face (in the body's own face order) of each triangle.
+    pub tri_faces: Vec<u32>,
+    /// How many B-rep faces the body has (faces without triangles count too); every tag is below it.
+    pub faces: u32,
+}
+
+/// [`TaggedMesh`] of a body at chord tolerance `tolerance` (mm, finite and above zero): at the
+/// export's chord ([`MeshQuality::spec`]) the tagged 3MF export's own mesh.
+pub fn tagged_mesh(body: &solidcraft_kernel::Body, tolerance: f64) -> Result<TaggedMesh> {
+    Ok(tagged_mesh_with_edges(body, tolerance)?.0)
+}
+
+/// [`tagged_mesh`] with the body's B-rep edges, in its edge order: the welded vertices along
+/// each, in order (empty for an edge the mesh does not hold), and the faces it bounds.
+pub fn tagged_mesh_with_edges(body: &solidcraft_kernel::Body, tolerance: f64) -> Result<(TaggedMesh, Vec<Vec<u32>>, Vec<Vec<u32>>)> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(IoError::Invalid(format!("chord tolerance {tolerance} is not a positive number")));
+    }
+    // The mesh path the exports take ([`export_mesh_noted`]), so at the export's chord this is
+    // the tagged 3MF's mesh.
+    let (Mesh { positions, triangles, tri_face, edges, edge_faces, .. }, _) = body.export_mesh(&solidcraft_kernel::MeshSpec::chord(tolerance))?;
+    // Weld with each triangle's own index as its tag: the pieces of a split triangle keep it,
+    // and its face follows from it.
+    let n = u32::try_from(triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
+    let (positions, triangles, origin, paths) =
+        threemf::weld_tagged_lines(&positions, &triangles, &(0..n).collect::<Vec<_>>(), weld_eps(body), &edges);
+    let tri_faces: Vec<u32> = origin.iter().map(|t| tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
+    let most = tri_faces.iter().max().map_or(0, |f| f.saturating_add(1));
+    let faces = u32::try_from(body.face_count()).unwrap_or(u32::MAX).max(most);
+    Ok((TaggedMesh { positions, triangles, tri_faces, faces }, paths, edge_faces))
+}
+
 /// Keep each triangle's source index through welding so its face and colour follow it.
 type TaggedTriangles = (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>);
 
@@ -1961,18 +2094,136 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<V
             _ => Ok(None),
         })
         .collect::<std::result::Result<_, _>>()?;
-    for (b, framed) in local.bodies.iter().zip(&framed) {
-        let comp = doc.model_body_component(b);
+    let owners = doc.model_body_components(local);
+    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
         let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
+    // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
+    // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
+    // the occurrences inside it where the poses say, and a product is one arrangement of its
+    // children: such an occurrence gets products of its own.
+    let mut posed = Posed::of(doc, &index);
     for o in doc.active_occurrences() {
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
+        let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, o.transform, o.name.clone()));
         }
     }
     Ok(solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes())
+}
+
+/// The products that the posed occurrences of a design need for themselves in a STEP assembly.
+struct Posed<'d> {
+    doc: &'d Document,
+    /// The product every occurrence of a component shares, by component.
+    index: &'d std::collections::HashMap<u64, usize>,
+    /// The occurrences placed in each component.
+    children: std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
+    /// The occurrences that have poses, each with the inner occurrences it has them for.
+    poses: std::collections::HashMap<u64, std::collections::HashSet<u64>>,
+    /// The occurrences a pose says its copy is under (`PlacedPose::through`).
+    under: std::collections::HashSet<u64>,
+    /// Whether a component holds, at any depth, an occurrence a posed occurrence has a pose
+    /// for: found once for each pair.
+    holds: std::collections::HashMap<(u64, u64), bool>,
+    /// The product made for a component below the occurrences of a path that decide how it
+    /// is arranged there.
+    made: std::collections::HashMap<(u64, Vec<u64>), usize>,
+}
+
+impl<'d> Posed<'d> {
+    /// What `doc`'s poses say, looked up once: the occurrences that have poses, with the inner
+    /// occurrences they are for, and the occurrences a copy is under. The occurrences by parent are
+    /// listed only when there is a pose, so a design without one pays for no more than this.
+    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>) -> Self {
+        let mut poses: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+        let mut under = std::collections::HashSet::new();
+        for pose in &doc.assembly.poses {
+            poses.entry(pose.occurrence).or_default().insert(pose.inner);
+            under.extend(pose.through.iter().copied());
+        }
+        let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
+        if !poses.is_empty() {
+            for o in &doc.occurrences {
+                children.entry(o.parent).or_default().push(o);
+            }
+        }
+        Posed { doc, index, children, poses, under, holds: Default::default(), made: Default::default() }
+    }
+
+    /// Whether `component` holds, at any depth, an occurrence that `posed` has a pose for.
+    /// `depth` ends a walk of occurrences that lead back to themselves, and is no part of what
+    /// is remembered. It cuts an answer short only where a component lies `MAX_PLACEMENT_DEPTH`
+    /// levels below `component`, so deeper than that below the design, and
+    /// `step_export_products` refuses an assembly that deep: no file is written from a cut
+    /// answer. Remembered for each depth, what one level of [`Self::product`] found below it
+    /// would be looked for again at the next level.
+    fn holds(&mut self, component: u64, posed: u64, depth: usize) -> bool {
+        if let Some(known) = self.holds.get(&(component, posed)) {
+            return *known;
+        }
+        let inner: Vec<(u64, u64)> = self.children.get(&component).into_iter().flatten().map(|x| (x.id, x.component)).collect();
+        let has = |poses: &Self, id: u64| poses.poses.get(&posed).is_some_and(|mine| mine.contains(&id));
+        let found =
+            depth < solidcraft_doc::MAX_PLACEMENT_DEPTH && inner.iter().any(|(id, below)| has(self, *id) || self.holds(*below, posed, depth + 1));
+        self.holds.insert((component, posed), found);
+        found
+    }
+
+    /// The product for `component` at the end of `path`: occurrence ids from the outermost
+    /// posed occurrence above it down to the occurrence that shows it. The product every
+    /// occurrence shares when no occurrence of the path has a pose inside it, else one of its
+    /// own with its children where the world shows them along that path
+    /// ([`Document::posed_local`]), made once for the occurrences of the path that decide that.
+    fn product<'a>(&mut self, products: &mut Vec<solidcraft_kernel::ExportProduct<'a>>, component: u64, path: &[u64], depth: usize) -> Result<usize> {
+        let lost = || IoError::Invalid("the design's occurrences do not lead from one to the next".into());
+        let shared = *self.index.get(&component).ok_or_else(lost)?;
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Ok(shared);
+        }
+        let posed: Vec<u64> = path.iter().copied().filter(|id| self.poses.contains_key(id)).collect();
+        let matter: Vec<u64> = posed.into_iter().filter(|id| self.holds(component, *id, 0)).collect();
+        if matter.is_empty() {
+            return Ok(shared);
+        }
+        // What of the path decides the arrangement: the occurrences with poses inside this
+        // component, and the ones a pose says its copy is under.
+        let key: Vec<u64> = path.iter().copied().filter(|id| matter.contains(id) || self.under.contains(id)).collect();
+        if let Some(made) = self.made.get(&(component, key.clone())) {
+            return Ok(*made);
+        }
+        if products.len() >= solidcraft_doc::MAX_PLACEMENTS {
+            return Err(IoError::Invalid(
+                "the design has more posed arrangements than a STEP assembly can hold: make fewer occurrences flexible".into(),
+            ));
+        }
+        let (name, bodies) = {
+            let plain = products.get(shared).ok_or_else(lost)?;
+            let of =
+                matter.first().and_then(|posed| self.doc.occurrences.iter().find(|o| o.id == *posed)).map(|o| o.name.as_str()).unwrap_or_default();
+            let bodies = plain.bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: b.body, color: b.color }).collect();
+            (format!("{} ({of})", plain.name), bodies)
+        };
+        let at = products.len();
+        products.push(solidcraft_kernel::ExportProduct { name, bodies, children: Vec::new() });
+        self.made.insert((component, key), at);
+        let inner: Vec<&'d solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
+        let mut children = Vec::with_capacity(inner.len());
+        let mut below = path.to_vec();
+        for x in inner {
+            below.push(x.id);
+            let local = self.doc.posed_local(&below, x);
+            let child = self.product(products, x.component, &below, depth + 1)?;
+            below.pop();
+            children.push((child, local, x.name.clone()));
+        }
+        if let Some(product) = products.get_mut(at) {
+            product.children = children;
+        }
+        Ok(at)
+    }
 }
 
 /// Whether the bytes are an AutoCAD DWG: every DWG starts with its version (`AC1032`),
@@ -2015,7 +2266,7 @@ pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
             binary.join(" and ")
         )));
     }
-    Ok(doc.to_json_checked()?.into_bytes())
+    design::reopens(doc.to_json_checked()?.into_bytes())
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
@@ -2121,6 +2372,78 @@ mod tests {
     use super::*;
     use solidcore_record::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
+
+    #[test]
+    fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
+        use solidcraft_geom::subdivision::{EdgeCrease, VertexCrease, primitives::Parameters};
+        let mut cage = Parameters { segments: [1; 3], dimensions: [4., 6., 8.], ..Default::default() }.build().unwrap();
+        let edge = [cage.faces[0][0], cage.faces[0][1]];
+        cage.edge_creases.push(EdgeCrease { edge, sharpness: 2.5 });
+        cage.vertex_creases.push(VertexCrease { vertex: 2, sharpness: 5.625 });
+        let objects = vec![
+            blend::Object { name: "Cage with creases".into(), cage: cage.clone(), levels: 3 },
+            blend::Object { name: "Second".into(), cage, levels: 1 },
+        ];
+        let bytes = blend::write(&objects).unwrap();
+        let check = |bytes: &[u8]| {
+            let result = blend::read(bytes).unwrap();
+            assert!(result.rejected.is_empty(), "{:?}", result.rejected);
+            assert_eq!(result.objects.len(), 2);
+            for (actual, expected) in result.objects.iter().zip(&objects) {
+                assert_eq!(actual.name, expected.name);
+                assert_eq!(actual.levels, expected.levels);
+                assert_eq!(actual.cage.faces, expected.cage.faces);
+                assert!(actual.cage.points.iter().zip(&expected.cage.points).all(|(a, b)| a.dist(*b) < 1e-5));
+                assert!((actual.cage.edge_creases[0].sharpness - 2.5).abs() < 1e-5);
+                assert!((actual.cage.vertex_creases[0].sharpness - 5.625).abs() < 1e-5);
+            }
+        };
+        check(&bytes);
+        let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut compressed, &bytes).unwrap();
+        check(&compressed.finish().unwrap());
+        // The same SDNA/payload is legal in the classic 64-bit little-endian
+        // container, whose block header has a different field order and width.
+        let mut classic = b"BLENDER-v502".to_vec();
+        let mut at = 17;
+        while at < bytes.len() {
+            let h = &bytes[at..at + 32];
+            let n = u64::from_le_bytes(h[16..24].try_into().unwrap()) as usize;
+            classic.extend(&h[..4]);
+            classic.extend((n as u32).to_le_bytes());
+            classic.extend(&h[8..16]);
+            classic.extend(&h[4..8]);
+            classic.extend(&h[24..28]);
+            classic.extend(&bytes[at + 32..at + 32 + n]);
+            at += 32 + n;
+        }
+        check(&classic);
+    }
+
+    #[test]
+    fn blend_hostile_headers_layouts_pointers_and_truncation_are_errors() {
+        let cage = solidcraft_geom::subdivision::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bytes = blend::write(&[blend::Object { name: "Hostile reference".into(), cage, levels: 2 }]).unwrap();
+        for n in (0..bytes.len()).step_by(37) {
+            assert!(blend::read(&bytes[..n]).is_err(), "truncated at {n}");
+        }
+        for n in [0usize, 7, 9, 16, 21, 33, 41] {
+            let mut altered = bytes.clone();
+            altered[n] = 255;
+            let _ = blend::read(&altered);
+        }
+        assert!(blend::write(&[]).is_err());
+        // Pseudorandom bounded mutation exercises unchecked offsets and SDNA
+        // array counts in the normal test process, including overflow paths.
+        let mut state = 17u64;
+        for _ in 0..300 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut altered = bytes.clone();
+            let n = state as usize % altered.len();
+            altered[n] ^= (state >> 32) as u8;
+            let _ = blend::read(&altered);
+        }
+    }
 
     /// What a flattened import treats as a placeholder: what `generic_name` gives up on, an
     /// exporting translator's own names and a library model's bare number; a part's name is kept.
@@ -3139,3 +3462,8 @@ mod tests {
         assert!(!xml.contains("ft:"));
     }
 }
+
+/// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
+/// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
