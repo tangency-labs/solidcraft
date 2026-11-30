@@ -85,6 +85,7 @@ fn classify(e: &EngineError) -> Outcome {
         EngineError::Panel(_)
         | EngineError::BadParams { .. }
         | EngineError::Disabled(..)
+        | EngineError::FileChangedOnDisk(_)
         | EngineError::Refused { .. }
         | EngineError::Cancelled(_)
         | EngineError::UnknownCommand(_) => Outcome::new("rejected", msg),

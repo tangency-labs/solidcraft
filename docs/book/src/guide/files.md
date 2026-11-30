@@ -580,9 +580,9 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`

@@ -4,7 +4,7 @@
 //! a file picker, and the outcome is taken up as running the command here would have left it.
 
 use serde_json::Value;
-use solidcraft_engine::Session;
+use solidcraft_engine::{EngineError, Session};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
@@ -12,7 +12,7 @@ use crate::SolveApp;
 /// A save being written on a worker thread.
 pub struct Saving {
     command: &'static str,
-    done: std::sync::mpsc::Receiver<(Session, Result<Value, String>, bool)>,
+    done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
     /// How far the file is written, and its Cancel: until the file is replaced, a cancelled save
     /// leaves the file and its backup as they were, and the design unsaved.
     pub(crate) progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
@@ -96,18 +96,18 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
-            let r = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
-            // A cancelled save is the engine's cancellation, not an error: carry it as such
-            // rather than reading the message again (the panel's outcome depends on it).
-            let cancelled = matches!(&r, Err(solidcraft_engine::EngineError::Cancelled(_)));
-            let r = r.map_err(|e| e.to_string());
-            let _ = tx.send((copy, r, cancelled));
+            let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
+            let _ = tx.send((copy, result));
         });
         if job.is_ok() {
             app.saving = Some(Saving { command, done: rx, progress });
             return true;
         }
-        // No thread to write on: save here, as before.
+        // No worker could start: check before the synchronous save so it can still offer a copy.
+        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
+            app.disk_prompt = true;
+            return false;
+        }
     }
     let r = app.run(command, params);
     offer_container(app, &r);
@@ -237,13 +237,24 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     };
     let Some(Saving { command, .. }) = app.saving.take() else { return };
     let (r, cancelled) = match outcome {
-        Some((copy, Ok(v), _)) => {
+        Some((copy, Ok(v))) => {
             let previous = app.session.path.clone();
             app.session.adopt_save(&copy);
             crate::control::post_design_saved(app, &copy.document_id, previous);
             (Ok(v), false)
         }
-        Some((_, Err(e), cancelled)) => (Err(e), cancelled),
+        // Checking the bytes can take time on a synced drive. The worker asks here only for
+        // the interactive Save of the design still on screen. A close waits for the answer.
+        Some((copy, Err(EngineError::FileChangedOnDisk(path))))
+            if command == "file.save"
+                && app.session.uid == copy.uid
+                && app.session.document_id == copy.document_id
+                && app.session.path.as_deref() == Some(path.as_str()) =>
+        {
+            app.disk_prompt = true;
+            return;
+        }
+        Some((_, Err(e))) => (Err(e.to_string()), matches!(e, EngineError::Cancelled(_))),
         None => (Err(format!("{command}: the save stopped")), false),
     };
     let outcome = match &r {
@@ -605,7 +616,7 @@ mod tests {
         h.app.drain_control(&h.ctx);
         assert!(reply.try_recv().is_err(), "held while the save is written");
         assert_eq!(h.app.session.doc.features.len(), 1);
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && !h.app.session.is_dirty());
         h.app.drain_control(&h.ctx);
@@ -628,11 +639,31 @@ mod tests {
         h.app.saving = Some(super::Saving { command: "file.save_as", done, progress: Default::default() });
         // A change that reaches the session past the window's guards.
         h.app.session.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
         assert_eq!(h.app.session.doc.name, "Plate");
         assert!(h.app.session.is_dirty(), "the sphere is not in the file");
+    }
+
+    #[test]
+    fn closing_a_design_waits_for_the_save_workers_overwrite_prompt() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Part.sc");
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        std::fs::write(&path, b"other writer").unwrap();
+        crate::documents::close(&mut h.app, 0, false);
+        crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+        assert!(h.app.saving.is_some() && !h.app.disk_prompt);
+        super::tick(&mut h.app, true);
+        assert!(h.app.disk_prompt && crate::documents::saving_to_close(&h.app));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        super::tick(&mut h.app, true);
+        assert!(h.app.session.path.is_none(), "the saved tab has closed");
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(solidcraft_engine::io::read_design(&saved).unwrap().features.len(), 1);
     }
 
     /// #3044: Save writes on a worker while the window keeps drawing; the design waits (commands
@@ -725,7 +756,7 @@ mod tests {
         };
         assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.cancelling").to_string()), "drawn while it stops");
         // The worker stops before replacing the file: cancelled, not an error, still unsaved.
-        finish.send((h.app.session.scratch(), Err(format!("{}: save cancelled", path.display())), true)).unwrap();
+        finish.send((h.app.session.scratch(), Err(solidcraft_engine::EngineError::Cancelled("file.save_as".into())))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && h.app.session.is_dirty() && !path.exists());
         assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| !error), "{:?}", h.app.status);

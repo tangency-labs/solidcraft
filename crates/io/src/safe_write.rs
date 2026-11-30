@@ -4,6 +4,7 @@
 //! `<file>.bak`: the old file itself under that name (a hard link) where the file system allows,
 //! else a copy written the same way.
 
+use crate::design_lock::FileStamp;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub(crate) fn cancelled() -> bool {
 /// `like`: the permissions of the file it will replace. The new file takes them before a byte is
 /// written (on Unix it is created no more open than they are), so a private design is never
 /// readable by others part way through a save; failing to set them fails the write.
-fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permissions>) -> std::io::Result<()> {
+fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permissions>) -> std::io::Result<fs::File> {
     let watch = solidcraft_kernel::watch::current();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -53,7 +54,7 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
     }
     #[cfg(not(unix))]
     let _ = like;
-    // The file closes at the end of this block, before a failed one is removed.
+    // A failed file closes before it is removed. On success the caller can stamp this file.
     let written = {
         let mut f = options.open(path)?;
         // Unix: exactly the old mode (the umask may have narrowed it), through the open handle.
@@ -84,6 +85,7 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
             })
         })
         .and_then(|_| flush(&f))
+        .map(|()| f)
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
@@ -312,7 +314,7 @@ fn is_document_portal(path: &Path) -> bool {
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
-fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<()> {
+fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
     let watch = solidcraft_kernel::watch::current();
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
     let mut done = 0usize;
@@ -328,16 +330,19 @@ fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<()
         Ok(())
     })?;
     f.set_len(bytes.len() as u64)?;
-    flush(&f)
+    flush(&f)?;
+    Ok(f)
 }
 
-fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> std::io::Result<()> {
+fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
     if is_document_portal(path) {
-        return write_in_place(path, bytes, true);
+        return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
     let tmp = temp_beside(path, "new");
-    if let Err(e) = write_synced(&tmp, bytes, true, permissions.as_ref()).and_then(|_| keep_permissions(&permissions, &tmp)) {
+    if let Err(e) =
+        write_synced(&tmp, bytes, true, permissions.as_ref()).map(|file| written(&file)).and_then(|_| keep_permissions(&permissions, &tmp))
+    {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -366,6 +371,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> s
         // The last moment Cancel stops it: nothing has been replaced yet.
         let r = old
             .and_then(|old| write_synced(&bak_tmp, &old, false, permissions.as_ref()))
+            .map(drop)
             .and_then(|_| keep_permissions(&permissions, &bak_tmp))
             .and_then(|_| if cancelled() { Err(cancelled_error()) } else { Ok(()) })
             .and_then(|_| replace_synced(&bak_tmp, &backup_path(path)));
@@ -439,12 +445,24 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, backup, |_| {})
+}
+
+/// Save a design with its backup. Capture the stamp of the file just written, before another
+/// writer can replace the destination. A browser design has no disk stamp.
+pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
+    let mut stamp = None;
+    write_atomic_with(path, bytes, true, |file| stamp = FileStamp::from_file(file))?;
+    Ok(stamp.map(|s| s.with_bytes(bytes)))
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
     // In the browser the host stores files (one write is already atomic there).
     if cfg!(target_arch = "wasm32") {
         let _ = backup;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
-    resolve_links(path).and_then(|target| write_steps(&target, bytes, backup, None)).map_err(|e| explain_denied(e, path))
+    resolve_links(path).and_then(|target| write_steps(&target, bytes, backup, None, written)).map_err(|e| explain_denied(e, path))
 }
 
 /// Write validated relative files into a folder. Every file is written through the atomic
@@ -548,11 +566,8 @@ struct Seen {
 }
 
 /// Hash file bytes with fixed memory, including cancellation checks for large files.
-#[cfg(not(target_arch = "wasm32"))]
-fn content_digest(path: &Path) -> std::io::Result<[u8; 32]> {
+pub(crate) fn content_digest(mut file: impl std::io::Read) -> std::io::Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -621,7 +636,7 @@ fn stage_existing(source: &Path, destination: &Path) -> std::io::Result<Vec<Seen
             len: if directory { 0 } else { meta.len() },
             modified: meta.modified().ok().filter(|_| !directory),
             // Hash the bytes actually staged, including the copy fallback.
-            digest: if directory { None } else { Some(content_digest(&target)?) },
+            digest: if directory { None } else { Some(content_digest(fs::File::open(&target)?)?) },
         });
         Ok(())
     })?;
@@ -639,7 +654,7 @@ fn seen_in(root: &Path) -> std::io::Result<Vec<Seen>> {
             path: relative.join(entry.file_name()),
             len: if directory { 0 } else { meta.len() },
             modified: meta.modified().ok().filter(|_| !directory),
-            digest: if directory { None } else { Some(content_digest(&entry.path())?) },
+            digest: if directory { None } else { Some(content_digest(fs::File::open(entry.path())?)?) },
         });
         Ok(())
     })?;
@@ -673,7 +688,7 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     }
     let tmp = temp_beside(path, "new");
     let permissions = there.map(|m| m.permissions());
-    if let Err(e) = write_synced(&tmp, bytes, false, permissions.as_ref()).and_then(|_| keep_permissions(&permissions, &tmp)) {
+    if let Err(e) = write_synced(&tmp, bytes, false, permissions.as_ref()).map(drop).and_then(|_| keep_permissions(&permissions, &tmp)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -707,14 +722,14 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if fs::symlink_metadata(path).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
         }
-        return write_in_place(path, bytes, false);
+        return write_in_place(path, bytes, false).map(drop);
     }
     let tmp = temp_beside(path, "create");
     write_synced(&tmp, bytes, false, None)?;
     // From here the temporary file is the rename's: moved to the name, or removed when refused.
     let result = match rename_no_replace(&tmp, path) {
         // Written at the name itself; `create_new` refuses a file, folder or link already there.
-        Err(e) if refused_by_the_drive(&e) => write_synced(path, bytes, false, None),
+        Err(e) if refused_by_the_drive(&e) => write_synced(path, bytes, false, None).map(drop),
         published => published.map_err(|e| explain_refusal(e, cfg!(windows), false)),
     };
     if result.is_ok() {
@@ -1012,7 +1027,7 @@ mod tests {
             write_atomic(&p, b"two", true).unwrap();
             assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"two".to_vec(), b"one".to_vec()), "refused {refused}");
             for stop in [Step::TempWritten, Step::BackupWritten] {
-                write_steps(&p, b"three", true, Some(stop)).unwrap();
+                write_steps(&p, b"three", true, Some(stop), |_| {}).unwrap();
                 assert_eq!(fs::read(&p).unwrap(), b"two", "{stop:?}, refused {refused}");
                 let bak = fs::read(backup_path(&p)).unwrap();
                 let want: &[u8] = if stop == Step::TempWritten { b"one" } else { b"two" };
@@ -1474,7 +1489,7 @@ mod tests {
         let p = d.join("a.solidcraft");
         write_atomic(&p, b"old", true).unwrap();
         for stop in [Step::TempWritten, Step::BackupWritten, Step::Replaced] {
-            write_steps(&p, b"new content", true, Some(stop)).unwrap();
+            write_steps(&p, b"new content", true, Some(stop), |_| {}).unwrap();
             let now = fs::read(&p).unwrap();
             assert!(now == b"old" || now == b"new content", "{stop:?}: {now:?}");
             if stop < Step::Replaced {
