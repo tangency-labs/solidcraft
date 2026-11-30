@@ -1129,7 +1129,8 @@ It uses the design's units and length precision, independently of the view or sk
 Preferences → Graphics → **Show X/Y/Z distances** controls these extra lines and
 labels (default on, saved between runs). Set `ui.prefs {"measure_axis_distances": false}`
 to hide them while keeping the total distance and the dialog's ΔX/ΔY/ΔZ values. These
-overlays remain visible until Measure closes.
+overlays remain visible until Measure closes. While the pointer is on the ΔX, ΔY or ΔZ row
+of the dialog, only that axis's line and label are drawn beside the total distance.
 Overlay handles `measure:label:x`, `measure:label:y` and `measure:label:z` identify the extra
 labels; `prefs:measure_axis_distances` identifies the checkbox.
 A `ui.drag` from `measure:label` or one of the axis labels moves that label (screen offset, kept
