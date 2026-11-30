@@ -673,6 +673,90 @@ fn a_honeycomb_is_one_region_with_a_hole_per_cell() {
     assert_eq!(regions[0].holes.len(), 16);
 }
 
+/// A closed polygon through `pts`, one line a curve.
+fn polygon(pts: &[Vec2]) -> Vec<Vec<Seg2>> {
+    (0..pts.len()).map(|i| vec![Seg2::Line { a: pts[i], b: pts[(i + 1) % pts.len()] }]).collect()
+}
+
+/// A polygon with every corner cut by a segment `cut` long, as far along either side.
+fn chamfered(pts: &[Vec2], cut: f64) -> Vec<Vec<Seg2>> {
+    let n = pts.len();
+    let mut out = Vec::new();
+    for (i, p) in pts.iter().enumerate() {
+        let (da, db) = ((pts[(i + n - 1) % n] - *p).normalized().unwrap(), (pts[(i + 1) % n] - *p).normalized().unwrap());
+        let along = cut / 2.0 / (da.dot(db).acos() / 2.0).sin();
+        out.extend([*p + da * along, *p + db * along]);
+    }
+    polygon(&out)
+}
+
+/// The area of a wall along the closed convex polygon `curves`, counter-clockwise, whose
+/// short sides are corners of `whole` cut off: outside, the polygon grown by `outside` with a
+/// mitre at every corner; inside, `whole` shrunk by `inside`, when the wall is thick enough
+/// inside that the short sides' offsets are cut away.
+fn chamfered_wall_area(curves: &[Vec<Seg2>], whole: &[Vec2], inside: f64, outside: f64) -> f64 {
+    let grown = |curves: &[Vec<Seg2>], d: f64| {
+        let area: f64 = curves.iter().flatten().map(|s| s.area_term()).sum();
+        let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
+        let mitres: f64 = turns(curves, true).iter().map(|a| (a / 2.0).tan()).sum();
+        area + length * d + d * d * mitres
+    };
+    grown(curves, outside) - grown(&polygon(whole), -inside)
+}
+
+#[test]
+fn a_sharp_corner_cut_by_a_short_segment_keeps_its_whole_wall() {
+    // A 20 mm triangle whose corners are cut by a segment far shorter than the wall is thick
+    // (an imported outline's chamfer). A corner cut judged one joint at a time sees two
+    // corners of 120° there and lets the long sides' square ends through: with 1 µm cuts the
+    // wall was three specks at the corners, with 50 µm cuts a flag stuck out of every corner.
+    let whole = [v([0.0, 0.0]), v([20.0, 0.0]), v([10.0, 10.0 * 3f64.sqrt()])];
+    let outline = solidcore_record::Loop2 { segs: polygon(&whole).into_iter().flatten().collect() };
+    for (cut, inside, outside) in [(1e-3, 0.4, 0.4), (0.05, 0.8, 0.0), (1e-3, 0.8, 0.0), (0.05, 0.4, 0.4)] {
+        let what = format!("{cut} mm cuts, {inside} + {outside}");
+        let curves = chamfered(&whole, cut);
+        let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "{what}");
+        close(regions[0].area(), chamfered_wall_area(&curves, &whole, inside, outside));
+        // Inside the triangle the hole is its three sides moved in: nothing of the cuts.
+        assert_eq!(regions[0].holes[0].segs.len(), 3, "{what}");
+        for p in regions[0].holes[0].polyline(1e-3).iter() {
+            assert!((distance(&polygon(&whole), *p) - inside).abs() < 1e-6, "{what}: the inner side at {p:?}");
+        }
+        // No flag: an inside wall stays inside the triangle, and the outer side of any wall
+        // within a mitre's reach of it (a 60° turn: the thickness over cos 30°).
+        for p in regions[0].outer.polyline(1e-3).iter() {
+            let d = distance(&curves, *p);
+            assert!(d < outside / (PI / 6.0).cos() + 1e-6, "{what}: the outer side is {d} mm out at {p:?}");
+            assert!(outside > 0.0 || d < 1e-9, "{what}: the wall leaves the outline at {p:?}");
+        }
+        if outside == 0.0 {
+            assert!(regions[0].area() < outline.signed_area(), "{what}");
+        }
+    }
+    // The same with cuts of 40 to 80 nm, a wall of 0.89 mm either side (a random check's find:
+    // 113.43 mm² of wall came out as 4.22 mm² of specks under the one-joint rule).
+    let pts = [
+        [-1.0680298214000385, 11.279372198958132],
+        [-1.0681078891956477, 11.279352749965264],
+        [-5.69942393790949, -12.134835729428145],
+        [-5.699391966921754, -12.134862641865652],
+        [12.356883898527132, -5.20050352677525],
+        [12.356899192946965, -5.200446094324977],
+    ]
+    .map(v);
+    let curves = polygon(&pts);
+    // The triangle the cuts were taken from: where the long sides' lines meet.
+    let meet = |a: Vec2, b: Vec2, c: Vec2, d: Vec2| a + (b - a) * ((c - a).cross(d - c) / (b - a).cross(d - c));
+    let whole = [meet(pts[5], pts[0], pts[1], pts[2]), meet(pts[1], pts[2], pts[3], pts[4]), meet(pts[3], pts[4], pts[5], pts[0])];
+    let t = 0.8911156732029468;
+    let regions = thin_wall_regions(&curves, t, t).unwrap();
+    assert_eq!((regions.len(), regions[0].holes.len()), (1, 1));
+    let expected = chamfered_wall_area(&curves, &whole, t, t);
+    assert!((expected - 113.43).abs() < 0.01, "{expected}");
+    close(regions[0].area(), expected);
+}
+
 /// A rectangle of `w` by `h` with corners rounded at radius `r`, where every arc leaves and
 /// meets its lines turned by `kink` (radians) instead of tangent: the arcs are shorter by the
 /// kink at either end, and the lines join their ends.
@@ -681,6 +765,36 @@ fn kinked_rounded_rectangle(w: f64, h: f64, r: f64, kink: f64) -> Vec<Vec<Seg2>>
     let arcs: Vec<Seg2> =
         corners.iter().map(|(c, from)| Seg2::Arc { center: v(*c), radius: r, start: from + kink, sweep: PI / 2.0 - 2.0 * kink }).collect();
     (0..4).flat_map(|k| [vec![Seg2::Line { a: arcs[(k + 3) % 4].end(), b: arcs[k].start() }], vec![arcs[k]]]).collect()
+}
+
+#[test]
+fn a_rounded_rectangle_with_slightly_kinked_fillets_is_one_ring() {
+    // Fillets that meet their lines at 1e-4 rad (0.006°), as an imported outline's do. The
+    // union of bands builds the inside wall, and fails or leaves slits in the centred and the
+    // two-sided one; a corner cut for sharp corners only splits all three into four bodies
+    // along the square band ends at the kinks.
+    let (w, h, r, kink) = (26.837, 37.454, 2.5388, 1e-4);
+    let curves = kinked_rounded_rectangle(w, h, r, kink);
+    let joints = turns(&curves, true);
+    assert!(joints.iter().all(|a| (a.abs() - kink).abs() < 1e-9), "{joints:?}");
+    let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
+    let bends: f64 = curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+    let corners: f64 = joints.iter().map(|a| (a / 2.0).tan()).sum();
+    for (inside, outside) in [(0.2266, 0.0), (0.1133, 0.1133), (0.2266, 0.0199)] {
+        let what = format!("{inside} + {outside}");
+        let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(regions[0].holes.len(), 1, "{what}");
+        sound_wall(&regions, &curves, inside + outside, 0.0, inside.max(outside) * (1.0 + kink * kink), &what);
+        // Four lines and four arcs a side, and nothing at the kinks but a corner.
+        assert_eq!((regions[0].outer.segs.len(), regions[0].holes[0].segs.len()), (8, 8), "{what}");
+        // The band along the outline, with what its corners and bends add outside and take
+        // inside (see the arrow); the union's inside wall is 27.9877 mm² (55.9754 mm³ at 2 mm).
+        let expected = length * (inside + outside) + (outside * outside - inside * inside) * (corners + bends / 2.0);
+        close(regions[0].area(), expected);
+        if outside == 0.0 {
+            assert!((regions[0].area() - 27.9877).abs() < 2e-4, "{}", regions[0].area());
+        }
+    }
 }
 
 /// The widest gap between the end of one segment of a loop and the start of the next.
