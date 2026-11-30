@@ -22,6 +22,9 @@ pub(crate) struct HeldCell {
     /// The record once made, and why the body did not give one when it did not.
     made: OnceLock<(Arc<Brep>, Option<String>)>,
     reads: AtomicU64,
+    /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
+    /// it gives none or gives one that does not hold together (the record answers then).
+    topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
 }
 
 impl std::fmt::Debug for HeldCell {
@@ -32,7 +35,26 @@ impl std::fmt::Debug for HeldCell {
 
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
-        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0) }
+        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
+    }
+
+    /// The body's topology in canonical indices, walked once from what its kernel gives
+    /// ([`HeldBody::topology`]) and kept; `None` when the kernel gives none, or gives one that does
+    /// not hold together or panics giving it (logged): the caller reads the record then.
+    pub(crate) fn topology(&self) -> Option<&crate::topology::Topology> {
+        self.topology
+            .get_or_init(|| {
+                let given = crate::guard("held body topology", || match self.body.topology() {
+                    None => Ok(None),
+                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some),
+                });
+                given.unwrap_or_else(|e| {
+                    log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
+                    None
+                })
+            })
+            .as_ref()
+            .map(|(t, _)| t)
     }
 
     /// The record, exported the first time it is read; every read counted at `at`. A body that
