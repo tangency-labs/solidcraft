@@ -178,7 +178,7 @@ fn centroid_clearance(poly: &[Vec2]) -> f64 {
 /// The polygon without the corners that end a side shorter than [`ROUND_TOL`] or turn less than
 /// [`ROUND_TOL`].
 fn without_slivers(poly: &[Vec2]) -> Vec<Vec2> {
-    let mut pts: Vec<Vec2> = Vec::with_capacity(poly.len());
+    let mut pts: Vec<Vec2> = Vec::new();
     for &p in poly {
         if pts.last().is_none_or(|q| q.distance(p) > ROUND_TOL) {
             pts.push(p);
@@ -222,7 +222,7 @@ fn rounded(poly: &[Vec2], r: f64) -> Option<(Convex, f64, Vec<Prim>, f64)> {
     }
     let core = Convex::new(without_slivers(&core))?;
     let m = core.pts.len();
-    let mut prims = Vec::with_capacity(2 * m);
+    let mut prims = Vec::new();
     let mut perimeter = 0.0;
     let outward = |k: usize| -> Option<Vec2> {
         let d = (*core.pts.get(ring_next(k, m))? - *core.pts.get(k)?).normalized()?;
@@ -312,7 +312,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
         .collect::<Option<_>>()?;
     // For the corner after each piece: where the piece now ends, a joining arc if there is one,
     // and where the next piece now starts.
-    let mut joints: Vec<(Vec2, Option<Prim>, Vec2)> = Vec::with_capacity(n);
+    let mut joints: Vec<(Vec2, Option<Prim>, Vec2)> = Vec::new();
     for k in 0..n {
         let (p, q) = (*kept.get(k)?, *kept.get(ring_next(k, n))?);
         let (mp, mq) = (moved.get(k)?, moved.get(ring_next(k, n))?);
@@ -348,7 +348,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
         };
         joints.push(joint);
     }
-    let mut prims = Vec::with_capacity(2 * n);
+    let mut prims = Vec::new();
     for k in 0..n {
         let (before, after) = (joints.get(ring_prev(k, n))?, joints.get(k)?);
         prims.push(between(moved.get(k)?, before.2, after.0)?);
@@ -368,7 +368,7 @@ fn inset_loops(
     w: f64,
 ) -> Option<(Vec<Loop>, Vec<Loop>)> {
     let roles = keepout_loops(loops);
-    let mut moved: Vec<Option<Loop>> = Vec::with_capacity(loops.len());
+    let mut moved: Vec<Option<Loop>> = Vec::new();
     for (lp, &keepout) in loops.iter().zip(&roles) {
         if !(if keepout { keepouts } else { fields }) {
             moved.push(None);
