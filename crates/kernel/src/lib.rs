@@ -275,6 +275,8 @@ pub use boundary_network::CurveSource;
 pub use boundary_network::MAX_CHAIN_CURVES;
 pub use boundary_network::MAX_EDGE_PICKS;
 pub use boundary_network::MAX_NETWORK_CURVES;
+pub use boundary_network::MAX_TANGENT_STRENGTH;
+pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use bridge::Frame;
@@ -576,7 +578,7 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
-pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
@@ -1025,3 +1027,21 @@ mod trimmed_face_mesh_tests;
 // A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
+
+/// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
+/// Path for file-based readers of `tests/step-regressions/block_edge_off_its_face.step`.
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+/// Shared compile-time input: `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/cylinder_seam.step"));
+/// Path for file-based readers of `tests/step-conformance/cylinder_seam.step`.
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+/// Shared compile-time input: `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/plate_100_holes.step"));
+/// Path for file-based readers of `tests/step-conformance/plate_100_holes.step`.
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+/// Shared compile-time input: `tests/step-conformance/washer.step`.
+pub const STEP_WASHER: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/washer.step"));
+/// Path for file-based readers of `tests/step-conformance/washer.step`.
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
