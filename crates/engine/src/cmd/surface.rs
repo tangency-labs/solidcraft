@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
-use crate::params::{bad, bool_, expr_problem, opt_expr, opt_num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr_problem, opt_expr, opt_num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -22,8 +22,8 @@ use crate::schema::surface::{
 use crate::schema::surface_blend::BlendParams;
 use crate::schema::surface_fillet::{SurfaceChamferParams, SurfaceFilletParams};
 use crate::schema::surface_midsurface::{
-    MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceCluster, MidsurfaceCompleteness, MidsurfaceLeftover, MidsurfacePair, MidsurfaceParams,
-    MidsurfaceUncovered,
+    MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceCluster, MidsurfaceCompleteness, MidsurfaceJoint, MidsurfaceLeftover, MidsurfacePair,
+    MidsurfaceParams, MidsurfaceUncovered,
 };
 use crate::schema::surface_profile::{SurfaceExtrudeParams, SurfaceRevolveParams};
 use crate::schema::surface_ruled::SurfaceRuledParams;
@@ -117,13 +117,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
+        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
         .icon("surface_offset")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
-        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
+        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
     CommandSpec::new("surface.ruled", "Ruled Surface", crate::checked!("surface.ruled", ruled)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_ruled")
@@ -805,6 +805,11 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 faces: x.faces,
                 points: x.points,
                 thickness: x.thickness,
+                thinnest: x.thinnest,
+                thickest: x.thickest,
+                draft: x.draft,
+                thickness_origin: x.thickness_origin,
+                thickness_gradient: x.thickness_gradient,
                 area: x.overlap_area,
                 coverage: x.coverage,
                 aspect: x.aspect,
@@ -824,14 +829,32 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                     mid::Reason::OutOfRange { gap } => ("out_of_range", Some(*gap), Vec::new()),
                     mid::Reason::TooThin { gap } => ("too_thin", Some(*gap), Vec::new()),
                     mid::Reason::NoOverlap { gap } => ("no_overlap", Some(*gap), Vec::new()),
+                    mid::Reason::Steep { gap, .. } => ("too_steep", Some(*gap), Vec::new()),
+                    mid::Reason::Unchecked { .. } => ("unchecked", None, Vec::new()),
                     mid::Reason::NoFacingFace => ("no_facing_face", None, Vec::new()),
                 };
-                MidsurfaceLeftover { face: l.face, reason: reason.into(), gap, pairs }
+                let draft = match &l.reason {
+                    mid::Reason::Steep { draft, .. } => Some(*draft),
+                    _ => None,
+                };
+                MidsurfaceLeftover { face: l.face, reason: reason.into(), gap, draft, pairs }
             })
             .collect(),
         clusters: mid::thickness_clusters(&a)
             .iter()
             .map(|k| MidsurfaceCluster { thickness: k.thickness, up_to: k.up_to, area: k.area, pairs: k.pairs, suggested_limit: k.suggested_limit })
+            .collect(),
+        joints: a
+            .joints
+            .iter()
+            .map(|j| {
+                let (kind, centre, radius, why) = match &j.kind {
+                    mid::JointKind::Circle { centre, radius } => ("circle", Some(*centre), Some(*radius), None),
+                    mid::JointKind::Tangent => ("tangent", None, None, None),
+                    mid::JointKind::Open(why) => ("not_joined", None, None, Some(why.clone())),
+                };
+                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre, radius, why }
+            })
             .collect(),
         completeness: MidsurfaceCompleteness {
             faces: c.faces,
@@ -962,7 +985,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let direction = match (mode, p.get("direction").filter(|v| !v.is_null())) {
         (RuledMode::Angle | RuledMode::Direction, Some(v)) => {
-            let d = vec3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
+            let d = direction3(v).filter(|d| d.len() > 1e-12).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?;
             Some(d)
         }
         (RuledMode::Direction, None) => return Err(bad(cmd, "`direction` is required with mode direction")),
@@ -1245,7 +1268,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Value::String(d)) if d.trim() == "normal" => (None, false),
                 Some(Value::String(d)) if d.trim() == "face_normal" => (None, true),
                 Some(v) => {
-                    let d = vec3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
+                    let d = direction3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
                     if !(d.len() > 1e-12) {
                         return Err(bad(cmd, "`curves.direction` must not be zero"));
                     }

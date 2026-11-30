@@ -305,6 +305,29 @@ fn geared_bars_keep_their_ratio() {
 }
 
 #[test]
+fn a_geared_follower_at_its_stop_holds_the_mechanism_still() {
+    // The gear asks the right bar past a narrow limit, and the design clamps it there. In the
+    // run the stop pins the follower while the link pins the driver to it, so the bars stay
+    // where they are, and the reply says so.
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
+    run(&mut s, "joint.limits", json!({"joint": "Right hinge", "min": -17, "max": 17}));
+    run(&mut s, "joint.drive", json!({"joint": "Left hinge", "value": 90}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.05}));
+    assert_eq!(r["links"], json!([0]));
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("hold the mechanism still"))), "{warnings:?}");
+    for smp in r["samples"].as_array().unwrap() {
+        let (a, b) = (joint_value(smp, 0), joint_value(smp, 1));
+        assert!((a - 90.0).abs() < 1e-6 && (b + 17.0).abs() < 1e-6, "{smp}");
+        assert!(smp["joints"][1]["at_stop"][0] == json!(true), "{smp}");
+    }
+}
+
+#[test]
 fn unsupported_joints_are_named() {
     let mut s = Session::default();
     frame(&mut s);
@@ -321,16 +344,28 @@ fn unsupported_joints_are_named() {
 }
 
 #[test]
-fn active_joint_limits_are_refused_instead_of_simulating_through_the_stop() {
+fn saved_limits_stop_a_joint_in_the_run() {
     let mut s = Session::default();
     frame(&mut s);
     bar(&mut s, "Bar", 0.0);
     run(&mut s, "joint.limits", json!({"joint":"Bar hinge","min":0,"max":90}));
+    // The joint solver clamps the drive to the limit, so the run starts there.
     run(&mut s, "joint.drive", json!({"joint":"Bar hinge","value":2}));
     let before = s.doc.occurrences.clone();
-    let e = s.execute("motion.simulate", &json!({"duration":0.5})).unwrap_err().to_string();
-    assert!(e.contains("not supported yet") && e.contains("Bar hinge") && e.contains("limits"), "{e}");
-    assert_eq!(s.doc.occurrences, before, "refusing unsupported stops leaves the design in place");
+    let r = run(&mut s, "motion.simulate", json!({"duration":0.5, "output_interval":0.01}));
+    let samples = r["samples"].as_array().unwrap();
+    assert!(samples.len() > 10);
+    let mut at_stop = 0;
+    for smp in samples {
+        let v = joint_value(smp, 0);
+        assert!((-1e-6..=90.0 + 1e-6).contains(&v), "value {v} outside the limits: {smp}");
+        at_stop += usize::from(smp["joints"][0]["at_stop"].as_array().is_some_and(|f| f.first() == Some(&json!(true))));
+    }
+    assert!(at_stop > 0, "the bar never sat at a limit: {r}");
+    // The bar falls from the horizontal limit onto the lower one and rests there.
+    let last = samples.last().unwrap();
+    assert!(joint_value(last, 0).abs() < 1e-6, "{}", last["joints"]);
+    assert_eq!(s.doc.occurrences, before, "the run leaves the design in place");
 
     // A suppressed joint does not constrain the moving body, so its stored limits do not apply.
     run(&mut s, "joint.edit", json!({"joint":"Bar hinge","suppressed":true}));
@@ -344,6 +379,42 @@ fn active_joint_limits_are_refused_instead_of_simulating_through_the_stop() {
     let r = run(&mut s, "motion.simulate", json!({"duration":0.001}));
     assert_eq!(r["joints"], json!([]));
     assert_eq!(r["groups"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn a_drive_asking_past_a_saved_limit_follows_it_to_the_limit() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let l = 0.05;
+    run(&mut s, "joint.limits", json!({"joint": "Arm hinge", "min": 0, "max": 45}));
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.5, "step": 0.001, "output_interval": 0.05,
+        "drives": [{"joint": "Arm hinge", "profile": {"type": "ramp", "from": 0, "to": 60, "duration": 1.0}}]}),
+    );
+    let samples = r["samples"].as_array().unwrap();
+    assert!(samples.len() > 10);
+    let mut held = 0;
+    for smp in samples {
+        let t = num(&smp["time"]);
+        let (angle, _, _) = ramp60(t);
+        // The drive follows the ramp inside the limits and holds at 45° past them.
+        let want = angle.to_degrees().min(45.0);
+        let got = joint_value(smp, 0);
+        assert!((got - want).abs() < 1e-6, "t={t}: {got} vs {want}: {smp}");
+        if angle.to_degrees() > 45.0 {
+            held += 1;
+            assert!(smp["joints"][0]["at_stop"][0] == json!(true), "t={t}: {smp}");
+            // Holding the arm at 45° takes gravity's torque about the hinge, in N·m.
+            let hold = -m * G_SI * l * (45.0_f64).to_radians().cos();
+            let effort = num(&smp["drives"][0]["effort"]);
+            assert!((effort - hold).abs() < 1e-4, "t={t}: {effort} vs {hold}");
+        }
+    }
+    assert!(held > 5, "the drive never asked past the limit: {r}");
+    assert_eq!(r["samples"].as_array().map(Vec::len), Some(31));
 }
 
 #[test]

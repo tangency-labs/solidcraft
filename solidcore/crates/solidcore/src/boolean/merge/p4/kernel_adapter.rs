@@ -1230,16 +1230,40 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         // within a certified tolerance of each other are one edge; related first, the imprint
         // below does not copy each onto the other face as a second edge between the two
         // vertices (coincident_edges).
-        if matches!(status, p1::FaceCoincidenceCheck::NeedsMerge { .. })
-            && crate::boolean::merge::coincident_edges::relate_coincident_edges(
+        if matches!(status, p1::FaceCoincidenceCheck::NeedsMerge { .. }) {
+            // (the mates of the two faces' edges: a relation can move only off one of them)
+            let edges = &self.merge.intersector.edges;
+            let mates: Vec<_> = crate::topology::topology_traverser::face_edges(primary, face)?
+                .into_iter()
+                .map(|pe| (pe, edges.other(pe)))
+                .collect();
+            let other_mates: Vec<_> =
+                crate::topology::topology_traverser::face_edges(other, other_face)?
+                    .into_iter()
+                    .map(|oe| (oe, edges.primary(oe)))
+                    .collect();
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
                 primary,
                 other,
                 face,
                 other_face,
                 &mut self.merge.intersector,
             )? > 0
-        {
-            status = check(&self.merge.intersector, primary, other)?;
+            {
+                // A relation moved off a common edge (#24090) leaves the classification's
+                // list of common edges stale: it starts again, as after a topology change.
+                let edges = &self.merge.intersector.edges;
+                let moved = mates
+                    .iter()
+                    .any(|&(pe, mate)| mate.is_some_and(|m| edges.other(pe) != Some(m)))
+                    || other_mates
+                        .iter()
+                        .any(|&(oe, mate)| mate.is_some_and(|m| edges.primary(oe) != Some(m)));
+                if moved {
+                    return Ok((vec![face], vec![other_face], true));
+                }
+                status = check(&self.merge.intersector, primary, other)?;
+            }
         }
         let p1::FaceCoincidenceCheck::NeedsMerge { edge_counts } = status else {
             return Ok((vec![face], vec![other_face], false));

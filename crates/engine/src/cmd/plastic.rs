@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, bool_, opt_expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, opt_expr, req_expr, str_, string_list};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
     AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions, RuleInfo,
@@ -219,7 +219,7 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
     let (position, direction) = placed(s, p, cmd)?;
     let along = match p.get("along") {
         Some(v) => Some(
-            vec3(v)
+            direction3(v)
                 .and_then(|a| a.normalized())
                 .filter(|a| a.cross(direction).len() > 1e-6)
                 .ok_or_else(|| bad(cmd, "`along` must be a direction across the face"))?,
@@ -260,7 +260,7 @@ fn required(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<so
 fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
     let at = crate::params::opt_vec3(cmd, p, "position")?.ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
-        Some(v) => vec3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
+        Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
         None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
     };
     Ok((at, dir))
@@ -661,7 +661,8 @@ mod tests {
     #[test]
     fn enclosure_snap_fit_follows_resized_front_wall() {
         let mut s = Session::default();
-        let script: Value = serde_json::from_str(include_str!("../../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+        let script: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
         s.run_script(&script).unwrap();
         let feature = s.doc.find_feature("SnapFit1").unwrap().clone();
         run(&mut s, "parameters.change", json!({"name":"board_d","expression":"50 mm"}));
