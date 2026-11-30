@@ -853,6 +853,87 @@ fn joints_too_slight_for_a_corner_leave_no_gap_in_the_outline() {
     }
 }
 
+/// A closed chain round the circle of radius 10 about the origin: a quarter arc from (0, -10)
+/// to (10, 0), a half circle on to (-10, 0) whose radius is `off` smaller (so its ends are
+/// `off` from its neighbours', and the vertex tolerance joins them), and six cubics back round
+/// the third quadrant, each after the first leaving its joint turned by `kink` degrees, one
+/// way and then the other.
+fn arcs_into_kinked_cubics(off: f64, kink: f64) -> Vec<Vec<Seg2>> {
+    let r = 10.0;
+    let mut chain = vec![
+        Seg2::Arc { center: Vec2::ZERO, radius: r, start: -PI / 2.0, sweep: PI / 2.0 },
+        Seg2::Arc { center: Vec2::ZERO, radius: r - off, start: 0.0, sweep: PI },
+    ];
+    let step = PI / 12.0;
+    let handle = r * 4.0 / 3.0 * (step / 4.0).tan();
+    for i in 0..6 {
+        let (a0, a1) = (PI + i as f64 * step, PI + (i + 1) as f64 * step);
+        let turn = match i {
+            0 => 0.0,
+            _ if i % 2 == 1 => kink.to_radians(),
+            _ => -kink.to_radians(),
+        };
+        let (p0, p3) = (Vec2::from_angle(a0) * r, Vec2::from_angle(a1) * r);
+        let (out, into) = (Vec2::from_angle(a0 + PI / 2.0 + turn), Vec2::from_angle(a1 + PI / 2.0));
+        let start = if i == 0 { Vec2::from_angle(a0) * (r - off) } else { p0 };
+        chain.push(Seg2::Cubic { p0: start, p1: p0 + out * handle, p2: p3 - into * handle, p3 });
+    }
+    vec![chain]
+}
+
+#[test]
+fn arcs_whose_ends_are_a_hair_apart_keep_their_wall_whole_and_exact() {
+    // Review 2 of #15246: a joint where two arcs' ends are up to 1e-6 mm apart counts as
+    // tangent, and the second arc is turned to start where the first ends. Keeping its radius,
+    // a half circle (whose chord is a diameter) could not be turned at all: the whole chain
+    // went back to the union of bands, slivers and all. Or it was turned with its centre moved
+    // by 1e-4 mm for ends 1e-9 mm apart, and the wall's area was off by 0.002 mm².
+    for (kink, inside, outside) in [(0.5, 0.0, 0.8), (0.5, 0.4, 0.4), (0.02, 0.0, 0.8)] {
+        let what = format!("half circle 1e-7 mm off, kinks of {kink}°, {inside} + {outside}");
+        let curves = arcs_into_kinked_cubics(1e-7, kink);
+        let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "{what}");
+        let far = inside.max(outside) / (kink.to_radians() / 2.0).cos();
+        sound_wall(&regions, &curves, inside + outside, 0.0, far, &what);
+        // The sides that are offsets close exactly; the side that is the curves themselves is
+        // as open as they are.
+        let offsets = [(&regions[0].outer, outside), (&regions[0].holes[0], inside)];
+        for (side, _) in offsets.iter().filter(|(_, t)| *t > 0.0) {
+            let n = side.segs.len();
+            let gap = (0..n).map(|i| side.segs[i].end().dist(side.segs[(i + 1) % n].start())).fold(0.0, f64::max);
+            assert!(gap <= 1e-12, "{what}: the outline is open by {gap} mm");
+        }
+        // The same wall as with the half circle's ends on its neighbours', but for the half
+        // circle being 1e-7 mm smaller.
+        let whole = area(&arcs_into_kinked_cubics(0.0, kink), inside, outside);
+        assert!((regions[0].area() - whole).abs() < 1e-5, "{what}: {} mm², not {whole}", regions[0].area());
+    }
+    // A circle of radius 10 as two half circles, the second smaller by `off`.
+    for off in [1e-9, 1e-8, 1e-7, 9e-7] {
+        let curves = vec![vec![
+            Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Arc { center: Vec2::ZERO, radius: 10.0 - off, start: PI, sweep: PI },
+        ]];
+        for (inside, outside) in [(1.0, 0.0), (0.5, 0.5), (0.0, 1.0)] {
+            let what = format!("two half circles {off} mm apart, {inside} + {outside}");
+            let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "{what}");
+            assert_eq!((regions[0].outer.segs.len(), regions[0].holes[0].segs.len()), (2, 2), "{what}");
+            if inside > 0.0 && outside > 0.0 {
+                let gap = widest_gap(&regions);
+                assert!(gap <= 1e-12, "{what}: the outline is open by {gap} mm");
+            }
+            // Each half circle's half of a ring: within the fit tolerance along both sides, and
+            // as near as an exact circle's ring is (arcs need no fit).
+            let half = |r: f64| PI / 2.0 * ((r + outside).powi(2) - (r - inside).powi(2));
+            let expected = half(10.0) + half(10.0 - off);
+            let length = 2.0 * PI * (10.0 + outside) + 2.0 * PI * (10.0 - inside);
+            assert!((regions[0].area() - expected).abs() < length * 1e-4, "{what}: {} mm², not {expected}", regions[0].area());
+            close(regions[0].area(), expected);
+        }
+    }
+}
+
 #[test]
 fn walls_come_in_the_order_the_union_alone_gives_them() {
     // One sketch with walls that meet (a circle with a bar across it: the union builds those)

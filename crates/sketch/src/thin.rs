@@ -755,7 +755,9 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
             let (t0, t1) = (if k == 0 { head.0 } else { 0.0 }, if k == last { tail.0 } else { 1.0 });
             let mut piece = if t0 == 0.0 && t1 == 1.0 { *piece } else { extended(piece, t0, t1)? };
             if let (0, Some(p)) = (k, head.1) {
-                piece = if *turned { arc_from(&piece, p)? } else { with_start(&piece, p) };
+                // An arc that cannot be turned stays as it is, starting up to `MERGE_TOL` from
+                // where the run before it ends.
+                piece = if *turned { arc_from(&piece, p).unwrap_or(piece) } else { with_start(&piece, p) };
             }
             if let (true, Some(p)) = (k == last, tail.1) {
                 piece = with_end(&piece, p);
@@ -1040,23 +1042,23 @@ fn with_start(s: &Seg2, p: Vec2) -> Seg2 {
 }
 
 /// The arc `s` turned about its end to start at `p`, a point within [`MERGE_TOL`] of its start:
-/// the arc of the same radius from `p` to where `s` ends.
+/// of the arcs from `p` to where `s` ends, the one whose centre is nearest the old one. `None`
+/// when that centre is more than [`FIT_TOL`] from the old one (a short arc whose start is off
+/// across its chord).
 fn arc_from(s: &Seg2, p: Vec2) -> Option<Seg2> {
-    let Seg2::Arc { center, radius, sweep, .. } = *s else { return None };
+    let Seg2::Arc { center, sweep, .. } = *s else { return None };
     let end = s.end();
-    let chord = end - p;
-    let half = 0.5 * chord.len();
-    // The centre lies on the chord's bisector, on the old centre's side of the chord.
-    let across = chord.perp().normalized()?;
-    let mid = p.lerp(end, 0.5);
-    let height = (radius * radius - half * half).max(0.0).sqrt();
-    let centre = mid + across * height * if (center - mid).dot(across) < 0.0 { -1.0 } else { 1.0 };
+    // The centre lies on the chord's bisector: the old centre moved onto it along the chord.
+    // (Keeping the radius instead moves it along the bisector, by up to the square root of the
+    // radius times the gap where the chord is nearly a diameter, or finds no centre at all.)
+    let along = (end - p).normalized()?;
+    let centre = center - along * (center - p.lerp(end, 0.5)).dot(along);
     let (from, to) = ((p - centre).angle(), (end - centre).angle());
     // The same way round, by the turn nearest the old one.
     let turns = ((sweep - (to - from)) / TAU).round();
     let sweep = to - from + turns * TAU;
-    let moved = Seg2::Arc { center: centre, radius, start: from, sweep };
-    (moved.start().dist(p) <= 1e-9 && moved.end().dist(end) <= 1e-9 && centre.dist(center) <= 1e-3).then_some(moved)
+    let moved = Seg2::Arc { center: centre, radius: centre.dist(end), start: from, sweep };
+    (moved.start().dist(p) <= 1e-9 && moved.end().dist(end) <= 1e-9 && centre.dist(center) <= FIT_TOL).then_some(moved)
 }
 
 /// `s` ending at `p` instead (see [`with_start`]).
