@@ -3566,3 +3566,46 @@ fn scale_threads_undo_redo_param_edit_and_cached_reopen() {
     let reopened_warn = reopened.model.result(ur_id).and_then(|r| r.warning.as_deref()).unwrap_or_default();
     assert!(reopened_warn.contains("Pin") && reopened_warn.contains("M8"), "reopened warning `{reopened_warn}`");
 }
+
+/// The design JSON as a build from before scaled bodies dropped their thread records saved it: no
+/// per-Scale mark and the change not listed among the format's pending changes.
+fn saved_before_scale_dropped_threads(s: &Session) -> String {
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in v["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("keeps_thread_records");
+    }
+    if let Some(pending) = v.get_mut("format_pending").and_then(Value::as_array_mut) {
+        pending.retain(|name| name != "scale-drops-thread-records");
+    }
+    v.to_string()
+}
+
+#[test]
+fn scale_threads_old_designs_keep_their_records_and_new_designs_drop_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 2.0}));
+    assert!(s.model.state().threads.is_empty(), "a Scale made now drops the record");
+    let saved_now = s.doc.to_json();
+
+    // An old design (threaded body, then a Scale) replays as it did: the record survives reopen
+    // and rebuild, exactly as the build that saved it kept it.
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    let kept: Vec<_> = reopened.model.state().threads.iter().map(|t| (t.body.clone(), t.designation.clone())).collect();
+    assert_eq!(kept, [("Pin".to_string(), "M8".to_string())], "old design lost its thread record on open");
+    let scale = reopened.model.results.iter().find(|r| r.warning.is_some());
+    assert!(scale.is_none(), "old design gained a warning: {:?}", scale.map(|r| &r.warning));
+    run(&mut reopened, "solid.cylinder", json!({"base": [80, 20, 0], "radius": 2, "height": 5, "body_name": "Later"}));
+    assert_eq!(reopened.model.state().threads.len(), 1, "record lost on a later edit");
+    // Saving it again keeps the old meaning.
+    let resaved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert_eq!(resaved.model.state().threads.len(), 1, "record lost after save and reopen");
+
+    // A new design keeps the drop across save and reopen.
+    let again = Session::new(solidcraft_doc::Document::from_json(&saved_now).unwrap());
+    assert!(again.model.state().threads.is_empty(), "a new design's scaled thread came back");
+    let warned = again.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("Pin") && w.contains("M8"));
+    assert!(warned, "a new design's warning is gone after reopen");
+}

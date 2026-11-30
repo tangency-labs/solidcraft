@@ -553,7 +553,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _ } => {
+        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()

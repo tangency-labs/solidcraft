@@ -6739,7 +6739,18 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
     };
-    add_feature(s, p, FeatureKind::Scale { bodies: bodies.into_iter().map(BodyName).collect(), origin: Position(origin), about, factor, factors })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Scale {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            origin: Position(origin),
+            about,
+            factor,
+            factors,
+            keeps_thread_records: false,
+        },
+    )
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {

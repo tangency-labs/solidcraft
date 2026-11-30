@@ -1826,6 +1826,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = ["X scale", "Y scale", "Z scale"])]
         factors: Option<[Expr; 3]>,
+        /// A design saved before scaled bodies dropped their thread records keeps them: the scaled
+        /// body still carries the records it had. Off in a Scale made now, which drops them and
+        /// warns. Set by the format step of `scale-drops-thread-records`, and never by a command.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_thread_records: bool,
     },
     /// Move planar faces (at the given points) along their normals; the body keeps its shape.
     OffsetFace {

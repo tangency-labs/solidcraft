@@ -22988,7 +22988,7 @@ fn eval_feature_kind(
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
-        FeatureKind::Scale { bodies, origin, about, factor, factors } => {
+        FeatureKind::Scale { bodies, origin, about, factor, factors, keeps_thread_records } => {
             let k = match factors {
                 Some(fs) => [val(vals, &fs[0], Kind::Unitless)?, val(vals, &fs[1], Kind::Unitless)?, val(vals, &fs[2], Kind::Unitless)?],
                 None => {
@@ -23059,7 +23059,9 @@ fn eval_feature_kind(
             if let Some(e) = prep_err {
                 return Err(e);
             }
-            drop_scaled_threads(st, bodies, o, k, warning);
+            if !*keeps_thread_records {
+                drop_scaled_threads(st, bodies, o, k, warning);
+            }
             Ok(())
         }
         FeatureKind::OffsetFace { faces, distance, body } => {

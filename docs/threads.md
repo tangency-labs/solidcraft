@@ -8,7 +8,8 @@ designations) and `crates/doc/src/eval_thread.rs` (the thread on its face, the c
 
 Scaling a threaded body with `solid.scale` (by anything other than 1) drops the thread records
 of the bodies it scales and warns, since a scaled thread is no longer a standard thread; bodies
-it does not scale keep theirs.
+it does not scale keep theirs. A design saved before this change keeps the records through its
+Scale features, as it did when it was saved.
 
 ## Forms
 
