@@ -18,7 +18,7 @@ use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, Coupling, JointDynamics, JointKind};
 use solidcraft_doc::{Mat, mat_inverse, mat_mul};
 use solidcraft_dynamics as dyn_;
-use solidcraft_dynamics::{Body, Coord, Link, Marker, Mat3, Model, Quat, STANDARD_GRAVITY, Settings};
+use solidcraft_dynamics::{Body, Coord, Link, Marker, Mat3, Model, Quat, STANDARD_GRAVITY, Settings, Stop};
 
 use super::CommandSpec;
 use super::mass_properties::assembly;
@@ -64,7 +64,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          output_path?: file path (also writes the whole result, samples included, as JSON; the files an agent may write only) \
          → groups: [{group, occurrences, mass_kg}] (the moving rigid groups, as \
          assembly.mass_properties finds them), joints: [ids] and links: [indices] simulated, samples: [{time, groups: [{group, \
-         origin, x, y, z}] (each moving group's frame, world mm), joints: [{joint, values}] (deg and mm), energy: {kinetic, \
+         origin, x, y, z}] (each moving group's frame, world mm), joints: [{joint, values, at_stop?}] (deg and mm; at_stop: which of the \
+         joint's values sit at a saved limit), energy: {kinetic, \
          potential (gravity only), input? (J of work put in by drives, motors and loads, when there are any), spring?, dissipated? (J stored in springs and taken out by \
          dampers, with forces or use_joint_dynamics)}, drives?: [{joint, index, effort (N·m or N), velocity (deg/s or mm/s), power_w}] (what each \
          drive takes), reactions? (with include_reactions)}], summary? (with drives, forces, include_reactions or summary_only: {joints: [{joint, max_force_n, \
@@ -73,7 +74,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          in mm for translations, radians for angular links and dimensionless for axis alignment), redundant_equations, warnings. \
          Starts where the assembly is, at rest, \
          every body at its material's density; revolute, slider, cylindrical, planar, ball and rigid joints between rigid groups, \
-         and gear, rack-and-pinion and screw links; a joint inside one rigid group or between fixed groups is left out. Read-only: \
+         and gear, rack-and-pinion and screw links; a joint's saved limits stop and hold its values in the run (a hard stop with no \
+         bounce; a ball joint's limits are left out with a warning); a joint inside one rigid group or between fixed groups is left out. Read-only: \
          the design does not move",
     )];
 
@@ -106,6 +108,8 @@ pub(crate) struct Mapping {
     /// Effective document values, including the initial angular branch (radians and mm).
     initial_values: BTreeMap<u64, Vec<f64>>,
     links: Vec<usize>,
+    /// Each simulated link's follower: (joint id, value index).
+    link_followers: Vec<(u64, usize)>,
     groups: Vec<SimulatedGroup>,
     warnings: Vec<String>,
     /// Occurrence → its rigid group.
@@ -137,6 +141,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         joints: Vec::new(),
         initial_values: joints::joint_values(&doc.assembly),
         links: Vec::new(),
+        link_followers: Vec::new(),
         groups: Vec::new(),
         warnings: mass.warnings.clone(),
         group_of: group_of.clone(),
@@ -193,8 +198,17 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         if ga == gb || (!map.bodies.contains_key(&ga) && !map.bodies.contains_key(&gb)) {
             continue;
         }
-        if j.limits.iter().take(j.kind.dofs().len()).any(Option::is_some) {
-            return Err(bad(CMD, format!("not supported yet: joint '{}' has motion limits", j.name)));
+        // A saved limit stops the joint's value in the run. A ball joint's cone limits have no
+        // joint value to stop, so they are left out with a warning.
+        if j.kind == JointKind::Ball {
+            if j.limits.iter().take(j.kind.dofs().len()).any(Option::is_some) {
+                map.warnings.push(format!("ball joint `{}`: its limits are not simulated", j.name));
+            }
+        } else {
+            for (dof, l) in j.limits.iter().take(j.kind.dofs().len()).enumerate() {
+                let Some((lo, hi)) = l.filter(|(lo, hi)| lo.is_finite() && hi.is_finite()) else { continue };
+                model.stops.push(Stop { at: Coord::new(model.joints.len(), dof), lower: lo, upper: hi });
+            }
         }
         let kind = match j.kind {
             JointKind::Rigid => dyn_::JointKind::Rigid,
@@ -243,12 +257,27 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         };
         model.links.push(Link { driver: Coord::new(a, l.ia), follower: Coord::new(b, l.ib), ratio: l.ratio, offset: None });
         map.links.push(i);
+        map.link_followers.push((l.b, l.ib));
     }
     Ok((model, map))
 }
 
 fn finite_positive(cmd_field: &str, v: f64) -> Result<f64> {
     if v.is_finite() && v > 0.0 { Ok(v) } else { Err(bad(CMD, format!("`{cmd_field}` must be a positive number of seconds"))) }
+}
+
+/// One warning per link whose follower sits at a stop in the run: the link and the stop then
+/// pull against each other.
+fn stop_warnings(map: &Mapping, samples: &[dyn_::Sample]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, follower) in map.links.iter().zip(&map.link_followers) {
+        let Some(at) = map.joints.iter().position(|(id, _)| *id == follower.0) else { continue };
+        let stopped = samples.iter().any(|s| s.joints.get(at).is_some_and(|j| j.at_stop.get(follower.1) == Some(&true)));
+        if stopped {
+            out.push(format!("motion link {i}: its follower sits at a stop, so the link and the stop pull against each other"));
+        }
+    }
+    out
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
@@ -320,6 +349,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
+    warnings.extend(stop_warnings(&map, &traj.samples));
     let mut out = SimulateResult {
         groups: map.groups.clone(),
         joints: map.joints.iter().map(|(id, _)| *id).collect(),
@@ -404,7 +434,8 @@ fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            Ok(JointValues { joint: *id, values })
+            let at_stop = (!j.at_stop.is_empty()).then(|| j.at_stop.clone());
+            Ok(JointValues { joint: *id, values, at_stop })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(SimulationSample {
