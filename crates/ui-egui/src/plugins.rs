@@ -301,6 +301,8 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
             plugin.screen_frames = true;
         }
         plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
+        // A page's `on_select` runs from a pick on the page, as a panel's entries run from it.
+        plugin.panel_entries.extend(runtime.pages.iter().filter_map(|page| page.on_select.clone()));
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
