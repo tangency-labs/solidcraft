@@ -1181,26 +1181,18 @@ fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
 
 /// A circular arc through `start`, `mid` and `end`.
 fn arc_segment(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Seg2 {
-    let (a, b, c) = (start, mid, end);
-    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-    if d.abs() < 1e-12 {
-        return Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(c[0], c[1]) };
+    use solidcraft_kernel::planar;
+    let line = || Seg2::Line { a: Vec2::new(start[0], start[1]), b: Vec2::new(end[0], end[1]) };
+    // The kernel's circle through the three points: its centre, radius and the arc's unsigned sweep.
+    let Some((center, radius, sweep)) = planar::three_point_circle(start, end, mid) else { return line() };
+    if !(radius.is_finite() && radius > 1e-9 && sweep.is_finite()) {
+        return line();
     }
-    let ux =
-        ((a[0] * a[0] + a[1] * a[1]) * (b[1] - c[1]) + (b[0] * b[0] + b[1] * b[1]) * (c[1] - a[1]) + (c[0] * c[0] + c[1] * c[1]) * (a[1] - b[1])) / d;
-    let uy =
-        ((a[0] * a[0] + a[1] * a[1]) * (c[0] - b[0]) + (b[0] * b[0] + b[1] * b[1]) * (a[0] - c[0]) + (c[0] * c[0] + c[1] * c[1]) * (b[0] - a[0])) / d;
-    let center = [ux, uy];
-    let radius = distance2(center, a);
-    if !(radius.is_finite() && radius > 1e-9) {
-        return Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(c[0], c[1]) };
-    }
-    let angle = |p: [f64; 2]| (p[1] - center[1]).atan2(p[0] - center[0]);
-    let (a0, am, a1) = (angle(a), angle(b), angle(c));
-    let norm = |x: f64| x.rem_euclid(std::f64::consts::TAU);
-    let ccw = norm(am - a0) <= norm(a1 - a0);
-    let sweep = if ccw { norm(a1 - a0) } else { -norm(a0 - a1) };
-    Seg2::Arc { center: Vec2::new(ux, uy), radius, start: a0, sweep }
+    // The arc runs anticlockwise when the middle point comes before the end, going anticlockwise from the start.
+    let from = planar::direction_angle(center, start);
+    let turn = |to: [f64; 2]| (planar::direction_angle(center, to) - from).rem_euclid(std::f64::consts::TAU);
+    let anticlockwise = turn(mid) <= turn(end);
+    Seg2::Arc { center: Vec2::new(center[0], center[1]), radius, start: from, sweep: if anticlockwise { sweep.abs() } else { -sweep.abs() } }
 }
 
 fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
@@ -2439,7 +2431,7 @@ fn regions_from_loops(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>) -> Vec<R
 fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, notes: &mut Vec<String>) -> Vec<Region2> {
     let areas: Vec<f64> = loops.iter().map(|l| l.signed_area().abs()).collect();
     let polylines: Vec<_> = loops.iter().map(|l| l.polyline(1e-3)).collect();
-    let samples: Vec<Vec2> = polylines.iter().map(loop_sample_cached).collect();
+    let samples: Vec<Vec2> = loops.iter().zip(&polylines).map(|(l, poly)| loop_sample_cached(l, poly)).collect();
     // Each loop's box: a sample outside it can't be inside the loop, so most pairs skip the polygon test.
     let boxes: Vec<(Vec2, Vec2)> = polylines
         .iter()
@@ -2633,14 +2625,10 @@ fn slot_loop(center: Vec2, width: f64, height: f64, angle: f64) -> Loop2 {
     Loop2::polygon(&pts)
 }
 
-fn loop_sample_cached(poly: &solidcraft_geom::Ring<Vec2>) -> Vec2 {
-    let (mut area, mut moment) = (0.0, Vec2::ZERO);
-    for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)).take(poly.len()) {
-        let cross = a.cross(*b);
-        area += cross;
-        moment += (*a + *b) * cross;
-    }
-    let c = if area.abs() < 1e-15 { poly.first().copied().unwrap_or_default() } else { moment / (3.0 * area) };
+/// A point inside `loop_`: its centroid when that is inside, else a point just in from a side of
+/// `poly`, the loop's polyline (computed once by the caller).
+fn loop_sample_cached(loop_: &Loop2, poly: &solidcraft_geom::Ring<Vec2>) -> Vec2 {
+    let c = loop_.centroid();
     if poly.contains(c) {
         return c;
     }
