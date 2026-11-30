@@ -165,14 +165,14 @@ mod tests {
         let held = hold(solid.clone());
         assert_eq!(held.record(), solid.record());
         let tool = crate::box_solid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(15.0, 15.0, 15.0)).unwrap();
-        let a = crate::boolean(&solid, &tool, crate::BoolOp::Union).unwrap();
-        let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap();
+        let a = crate::boolean(&solid, &tool, crate::BoolOp::Union).unwrap().unwrap();
+        let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap().unwrap();
         assert_eq!(a.record(), b.record());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
     }
 
     #[test]
-    fn a_mesh_body_an_empty_one_and_a_held_one_stay_as_they_are() {
+    fn a_body_held_already_is_held_as_it_is() {
         let held = hold(boxed());
         let again = hold(held.clone());
         assert!(again.same(&held));
