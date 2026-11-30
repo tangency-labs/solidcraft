@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="780" height="370" viewBox="0 0 780 370">
+  <title>coincident-edge-pair</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="780" height="370" fill="#ffffff"/>
+    <path id="cradle_section" data-name="cradle section" d="M30 250 L30 187.5 L87.14 187.5 C132.809 227.776 191.608 250 252.5 250 C313.392 250 372.191 227.776 417.86 187.5 L475 187.5 L475 250 Z" fill="#f0f0f0" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <polygon id="box_section" data-name="box section" points="30,187.5 475,187.5 475,250 30,250" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10" stroke-dasharray="8 5"/>
+    <circle id="P" cx="252.5" cy="250" r="4" fill="#555555"/>
+    <line id="leader_to_zoom" data-name="leader to zoom" x1="256" y1="252" x2="510" y2="262" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="4 3"/>
+    <rect id="zoom_frame" data-name="zoom frame" x="510" y="120" width="240" height="190" fill="none" stroke="#999999" stroke-miterlimit="10"/>
+    <path id="left_wedge" data-name="left wedge" d="M520 260 L520 200 C566.667 240 603.333 260 630 260 Z" fill="#f0f0f0" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <path id="right_wedge" data-name="right wedge" d="M740 260 L740 200 C693.333 240 656.667 260 630 260 Z" fill="#f0f0f0" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle id="P_zoom" data-name="P zoom" cx="630" cy="260" r="4" fill="#555555"/>
+    <line id="leader_e1" data-name="leader e1" x1="630" y1="175" x2="630" y2="252" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <line id="leader_e2" data-name="leader e2" x1="630" y1="268" x2="630" y2="282" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A trough touching the bottom plane: two edges at one place</tspan></text>
+    <text transform="matrix(1 0 0 1 30 75)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Section at y = 45 through the cradle and the box (dashed)</tspan></text>
+    <text transform="matrix(1 0 0 1 200 212)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">box fills the trough</tspan></text>
+    <text transform="matrix(1 0 0 1 38 232)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">cradle</tspan></text>
+    <text transform="matrix(1 0 0 1 246 274)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">P</tspan></text>
+    <text transform="matrix(1 0 0 1 520 140)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#555555"><tspan x="0" y="0">near P</tspan></text>
+    <text transform="matrix(1 0 0 1 630 168)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">e1: trough | trough</tspan></text>
+    <text transform="matrix(1 0 0 1 630 298)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">e2: bottom | bottom</tspan></text>
+    <text transform="matrix(1 0 0 1 30 335)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">The box&apos;s bottom is split at P. The intersection related that split edge to e1; the cradle&apos;s bottom faces in the box share e2,</tspan></text>
+    <text transform="matrix(1 0 0 1 30 352)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">so their coincident pairs did not match. The relation now moves to e2, and the classification starts again.</tspan></text>
+  </g>
+</svg>
