@@ -124,6 +124,10 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
         return Ok(RefForm::Name(name));
     }
     let body = || str_(v, "body").unwrap_or("").to_string();
+    // A point given out of range is refused, not passed over for the next form.
+    if let Some(k) = ["edge", "face", "vertex"].into_iter().find(|k| v.get(*k).is_some_and(crate::params::point_out_of_range_value)) {
+        return Err(crate::params::point_out_of_range_words(k));
+    }
     if let Some(at) = v.get("edge").and_then(vec3) {
         return Ok(RefForm::Edge { body: body(), at });
     }
@@ -1332,6 +1336,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
         {
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
+        crate::params::refuse_points_out_of_range(cmd, v, &["vertex", "on_edge"])?;
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
         // String forms from interactive snapping: "vertex:x,y,z" and "mid:<line>".
         let vertex = vertex.or_else(|| {

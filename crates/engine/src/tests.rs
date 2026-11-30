@@ -1496,8 +1496,7 @@ fn an_unusable_optional_number_is_refused_not_read_as_left_out() {
     let mut wrong = Vec::new();
     for (r, command, base, key, coordinates) in rows {
         let mut left_out = rig(r);
-        let base_reply = left_out.execute(command, &base).unwrap_or_else(|e| panic!("{command} {base}: {e}"));
-        let base_design = serde_json::to_value(&*left_out.doc).unwrap();
+        left_out.execute(command, &base).unwrap_or_else(|e| panic!("{command} {base}: {e}"));
         for v in &unusable {
             let value = match coordinates {
                 0 => v.clone(),
@@ -1511,9 +1510,9 @@ fn an_unusable_optional_number_is_refused_not_read_as_left_out() {
                 // A text where an expression goes is refused naming the key, or naming the text
                 // when it is evaluated.
                 Err(e) if e.to_string().contains(key) || v.as_str().is_some_and(|t| e.to_string().contains(&format!("`{t}`"))) => {}
-                // A text where only a plain number goes is of the wrong kind, the documented
-                // lenient reading: exactly the result of leaving the key out.
-                Ok(reply) if v.is_string() && reply == base_reply && serde_json::to_value(&*s.doc).unwrap() == base_design => {}
+                // A text where only a plain number goes (`"NaN"`, `"inf"`) was given and names no
+                // number: it is refused naming the key, as a number out of range is, and no
+                // longer read as left out (which defaulted it).
                 other => wrong.push(format!("{command} {p}: {other:?}")),
             }
         }
@@ -10651,5 +10650,27 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         }
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
+    }
+}
+
+/// A text given for a plain number that is no number is refused naming the parameter; it is never
+/// read as left out, which would give the parameter its default. Derivation: "1e9*2" and "abc"
+/// spell no number, and the same call with the number 45 (or with no angle) still builds, so the
+/// refusal is the text's alone.
+#[test]
+fn a_text_given_for_a_plain_number_is_refused() {
+    let corner = |angle: Option<Value>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let mut p = json!({"center": [0, 0], "radius": 5, "sides": 6});
+        if let Some(a) = angle {
+            p["angle"] = a;
+        }
+        s.execute("sketch.polygon.inscribed", &p).map(|_| serde_json::to_value(&*s.doc).unwrap())
+    };
+    assert!(corner(Some(json!(45))).is_ok() && corner(None).is_ok());
+    for text in [json!("1e9*2"), json!("abc"), json!("1".repeat(5000))] {
+        let e = corner(Some(text.clone())).unwrap_err().to_string();
+        assert!(e.contains("`angle`"), "{e}");
     }
 }

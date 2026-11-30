@@ -1099,7 +1099,8 @@ fn strict_may_name_another_problem_first_and_refuses_ignored_wrong_types() {
         ("joint.limits", json!({"joint": "Hinge", "limits": [5]})),
         ("joint.limits", json!({"joint": "Hinge", "index": "0", "min": 1, "max": 2})),
         ("joint.solve", json!({"quiet": "yes"})),
-        ("joint.delete", json!({"joint": "Hinge", "link": "x"})),
+        // `link: "x"` is no longer here: a text that is no number was given, so the handler refuses
+        // it naming `link` (it used to read it as left out), as strict does.
         ("joint.delete", json!({"joint": "Hinge", "origin": 5})),
     ] {
         let works = |level| hinged(level).execute(id, &p).is_ok();

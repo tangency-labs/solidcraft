@@ -632,7 +632,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
 fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        given => opt_expr(cmd, p, key).ok().flatten().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+        given => opt_expr(cmd, p, key)?.map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
     }
 }
 

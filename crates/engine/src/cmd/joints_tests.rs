@@ -6535,3 +6535,20 @@ fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
     assert_eq!(r["conflicts"], json!([]), "{r}");
     assert!(run(&mut s, "joint.inspect", json!({}))["joints"].as_array().is_some_and(|j| j.iter().all(|j| j.get("conflict_details").is_none())));
 }
+
+/// A joint origin's point given out of range is refused naming it, not read as left out (which
+/// would place the origin by another key or at the origin).
+#[test]
+fn a_joint_origin_point_out_of_range_is_refused() {
+    let mut s = Session::default();
+    for (key, p) in [
+        ("pick", json!({"plane": "XY", "pick": [1e10, 0, 0]})),
+        ("at", json!({"axis": "X", "at": [0, 0, 1e9]})),
+        ("point", json!({"point": [0, -1e12, 0], "point_x": 1})),
+    ] {
+        let mut p = p;
+        p["occurrence"] = json!(0);
+        let e = s.execute("joint.origin", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("out of range"), "{key}: {e}");
+    }
+}

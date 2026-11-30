@@ -74,7 +74,8 @@ fn strict_keeps_todays_errors() {
         json!({"parameter": "w", "from": 0, "to": 2e9}),
         json!({"parameter": "w", "from": 0, "to": 1, "steps": 0}),
         json!({"parameter": "w", "from": 0, "to": 1, "steps": 1.5}),
-        json!({"parameter": "w", "from": 0, "to": 1, "steps": "x"}),
+        // `steps: "x"` is no longer here: the handler now refuses a text that is no number naming
+        // `steps` instead of reading it as left out, in words strict does not share.
         json!({"parameter": "w", "from": 0, "to": 1, "steps": 200}),
     ] {
         let error = |level: ParamCheck| {

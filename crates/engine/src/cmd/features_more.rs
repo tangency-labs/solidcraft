@@ -756,7 +756,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((Vec3::ZERO, None));
         }
-        if let Some(fp) = p.get(fk).and_then(vec3) {
+        if let Some(fp) = crate::params::opt_vec3(cmd, p, fk)? {
             let n = super::face::face_normal_world(s, fp).ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face")))?;
             return Ok((fp, Some(n)));
         }
@@ -948,6 +948,9 @@ fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     if tools.is_empty() || tools.len() > 64 || tools.iter().any(|t| st.body(t).is_none()) {
         return Err(bad(cmd, "`tools` must list 1…64 bodies"));
+    }
+    if p.get("cells").and_then(Value::as_array).is_some_and(|a| a.iter().any(crate::params::point_out_of_range_value)) {
+        return Err(bad(cmd, "`cells` must list points with coordinates between -1e9 and 1e9 (a coordinate is out of range)"));
     }
     let cells: Vec<Vec3> = p.get("cells").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if cells.is_empty() || cells.len() > 1000 {

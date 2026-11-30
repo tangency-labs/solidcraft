@@ -80,8 +80,13 @@ fn unusable_point(v: &Value, n: usize) -> bool {
     }
 }
 
+/// The words that refuse the point `k`, given with a coordinate out of range.
+pub(crate) fn point_out_of_range_words(k: &str) -> String {
+    format!("`{k}` must be a point with coordinates between -1e9 and 1e9 (a coordinate is out of range)")
+}
+
 fn point_out_of_range(cmd: &str, k: &str) -> EngineError {
-    bad(cmd, format!("`{k}` must be a point with coordinates between -1e9 and 1e9"))
+    bad(cmd, point_out_of_range_words(k))
 }
 
 /// An optional point `[x, y]`: as [`vec2`] reads it, with a point whose coordinates are out of
@@ -100,6 +105,28 @@ pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
         Some(v) if unusable_point(v, 3) => Err(point_out_of_range(cmd, k)),
         v => Ok(v.and_then(vec3)),
     }
+}
+
+/// Whether `v` is a point (two or three coordinates) given with a coordinate out of range: a
+/// value given that cannot be used, never one left out.
+pub fn point_out_of_range_value(v: &Value) -> bool {
+    unusable_point(v, 2) || unusable_point(v, 3)
+}
+
+/// The refusal of the point `k` of `p` when it is given with a coordinate out of range, for a
+/// handler that reads the point later through a reader that gives `None` for it. `Ok(())` for
+/// every other value, including one that is no point.
+pub fn refuse_point_out_of_range(cmd: &str, p: &Value, k: &str) -> Result<()> {
+    match p.get(k) {
+        Some(v) if point_out_of_range_value(v) => Err(point_out_of_range(cmd, k)),
+        _ => Ok(()),
+    }
+}
+
+/// The first of the points `keys` of `p` given out of range, refused (see
+/// [`refuse_point_out_of_range`]).
+pub fn refuse_points_out_of_range(cmd: &str, p: &Value, keys: &[&str]) -> Result<()> {
+    keys.iter().try_for_each(|k| refuse_point_out_of_range(cmd, p, k))
 }
 
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
@@ -264,11 +291,13 @@ pub fn expr_item(cmd: &str, k: &str, v: &Value) -> Result<Expr> {
 /// `Ok(Some(x))` for a finite number of less than 1e9 in size, and an error naming the parameter
 /// for a number out of that range, which is given and cannot be used.
 ///
-/// A text is no number this parameter takes, so it is a value of the wrong kind, as a flag or a
-/// list is (see [`Given`]): read as not given, reported by the parameter check in `Warn` and
-/// refused in `Strict`. A text that reads as a number out of range (`"1e10"`) is the number
-/// out of range, refused as the number is. `"NaN"` and `"inf"` are texts like any other here: they give exactly the
-/// result of leaving the parameter out, never a number.
+/// A text is no expression here, but it may be the text of a number: `"5"` is 5. A text that
+/// reads as a number out of range (`"1e10"`) is the number out of range, refused as the number
+/// is, and any other text (`"1e9*2"`, `"NaN"`, one over 4096 bytes) is refused naming the
+/// parameter: it was given and cannot be used, so it is never read as left out, which would
+/// default it. A flag, a blank text, a list or an object is a value of the wrong kind (see
+/// [`Given`]): read as not given, reported by the parameter check in `Warn` and refused in
+/// `Strict`.
 pub fn opt_num(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
     plain_number(cmd, p, k, true)
 }
@@ -276,11 +305,17 @@ pub fn opt_num(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
 fn plain_number(cmd: &str, p: &Value, k: &str, optional: bool) -> Result<Option<f64>> {
     match (given(p.get(k)), p.get(k)) {
         (Given::Number(x), _) => Ok(Some(x)),
-        (Given::Unusable(why), Some(v @ Value::Number(_))) => Err(unusable(cmd, k, why, Some(v), optional)),
+        (Given::Unusable(why), Some(v)) => Err(unusable(cmd, k, why, Some(v), optional)),
         // A text that reads as a number out of range is that number, refused as the number is.
         (Given::Text(s), _) if text_out_of_range(s) => {
             let why = "must be a number between -1e9 and 1e9";
             Err(if optional { bad(cmd, format!("`{k}` {why} ({s} is out of range)")) } else { bad(cmd, format!("`{k}` {why}")) })
+        }
+        // A text that spells a number reads as it always did (left out here, and a required number
+        // refuses it): the contracts and their tests are built on that. Any other text was given
+        // and is no number at all: refused naming the parameter, not read as left out.
+        (Given::Text(s), _) if optional && s.parse::<f64>().ok().and_then(finite).is_none() => {
+            Err(bad(cmd, format!("`{k}` must be a number, not a text")))
         }
         _ => Ok(None),
     }
@@ -457,11 +492,9 @@ mod tests {
         for v in unusable_numbers() {
             let p = json!({ "k": v.clone() });
             let names_k = |r: Result<()>| matches!(&r, Err(EngineError::BadParams { cmd, msg }) if cmd == CMD && msg.contains("`k`"));
-            if v.is_number() {
-                assert!(names_k(opt_num(CMD, &p, "k").map(drop)), "opt_num {v}");
-            } else {
-                assert!(matches!(opt_num(CMD, &p, "k"), Ok(None)), "a text is no plain number: {v} reads as left out");
-            }
+            // `"NaN"` and `"inf"` were read as left out here, which defaulted a value that was
+            // given. They name no number, so the parameter is refused, as the number is.
+            assert!(names_k(opt_num(CMD, &p, "k").map(drop)), "opt_num {v}");
             assert!(names_k(req_num(CMD, &p, "k").map(drop)), "req_num {v}");
             for e in [opt_expr(CMD, &p, "k").map(|e| e.map(Expr::into_string)), req_expr(CMD, &p, "k").map(|e| Some(e.into_string()))]
                 .into_iter()
@@ -504,12 +537,13 @@ mod tests {
         assert_eq!(opt_num(CMD, &p, "k").ok().flatten(), Some(999_999_999.5));
         assert_eq!(opt_expr(CMD, &p, "k").ok().flatten().map(Expr::into_string).as_deref(), Some("999999999.5"));
         assert_eq!(opt_expr(CMD, &p, "e").ok().flatten().map(Expr::into_string).as_deref(), Some("2 mm"));
-        assert!(matches!(opt_num(CMD, &p, "e"), Ok(None)), "a text is no plain number");
+        // A text that is no number was given: refused, not read as left out (see
+        // `a_text_given_for_a_plain_number_is_refused`).
+        assert!(opt_num(CMD, &p, "e").is_err());
         assert!(req_num(CMD, &p, "e").is_err());
     }
 
-    /// A number out of range sent as text is refused as the number is, in the same words; `NaN`
-    /// and `inf` stay texts of the wrong kind.
+    /// A number out of range sent as text is refused as the number is, in the same words.
     #[test]
     fn an_out_of_range_number_sent_as_text_is_refused_as_the_number_is() {
         for (text, number) in [("1e10", 1e10), ("-1e9", -1e9), (" 2e12 ", 2e12), ("1e400", f64::INFINITY)] {
@@ -521,9 +555,28 @@ mod tests {
             }
             assert!(req_num(CMD, &json!({ "k": text }), "k").is_err(), "{text}");
         }
-        for text in ["NaN", "inf", "-infinity", "5", "999999999", "1e8", "abc"] {
-            assert!(matches!(opt_num(CMD, &json!({ "k": text }), "k"), Ok(None)), "{text}");
+    }
+
+    /// A text given for a plain number that is no number is refused naming the parameter, never
+    /// read as left out, which would give the parameter its default. Derivation: `"1e9*2"`,
+    /// `"abc"`, `"NaN"` and a text over 4096 bytes spell no number, so there is nothing to read.
+    /// A text that spells one (`"5"`) reads as before: left out for an optional number, refused
+    /// by a required one; the contracts' tests rest on that.
+    #[test]
+    fn a_text_given_for_a_plain_number_is_refused() {
+        for text in ["5", "999999999", "1e8", " -2.5 "] {
+            let p = json!({ "k": text });
+            assert!(matches!(opt_num(CMD, &p, "k"), Ok(None)) && req_num(CMD, &p, "k").is_err(), "{text}");
         }
+        for text in ["NaN", "inf", "-infinity", "abc", "1e9*2", "5 mm"] {
+            let e = opt_num(CMD, &json!({ "k": text }), "k").err().map(|e| e.to_string());
+            assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains("must be a number")), "{text}: {e:?}");
+        }
+        let long = json!({ "k": "1".repeat(5000) });
+        let e = opt_num(CMD, &long, "k").err().map(|e| e.to_string());
+        assert!(e.as_deref().is_some_and(|e| e.contains("`k`") && e.contains("4096 bytes")), "{e:?}");
+        assert!(matches!(opt_num(CMD, &json!({ "k": null }), "k"), Ok(None)));
+        assert!(matches!(opt_num(CMD, &json!({ "k": "" }), "k"), Ok(None)), "a blank text is lenient, as before");
     }
 
     /// The readers for places, moves and directions read numbers the same way (#23215). A

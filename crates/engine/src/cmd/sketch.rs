@@ -1577,7 +1577,10 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // Sketching on a face projects the face's edges (unless turned off).
-    let face = p.get("plane").and_then(|v| v.get("face")).and_then(vec3);
+    let face = match p.get("plane") {
+        Some(plane) => crate::params::opt_vec3("sketch.create", plane, "face")?,
+        None => None,
+    };
     let mut link = None;
     if let Some(at) = face
         && bool_(p, "project_edges").unwrap_or(s.auto_project)

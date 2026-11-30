@@ -446,8 +446,9 @@ fn replies_match_the_output_schema() {
     let id = s.active_sketch.unwrap();
     for p in [
         json!({"text": DXF, "path": 5, "plane": 7, "name": [1]}),
-        json!({"text": DXF, "width": 60, "height": "x", "scale": "y", "angle": 90, "align": "center", "at": {"x": 1, "y": 2}}),
-        json!({"text": DXF, "height": 10, "scale": "y", "tolerance": 0.01}),
+        // The unread `height` and `scale` are null: a text that is no number is refused naming the key now.
+        json!({"text": DXF, "width": 60, "height": null, "scale": null, "angle": 90, "align": "center", "at": {"x": 1, "y": 2}}),
+        json!({"text": DXF, "height": 10, "scale": null, "tolerance": 0.01}),
         json!({"text": DXF, "scale": 2, "align": "origin", "sketch": id}),
         json!({"text": DXF, "sketch": s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()}),
         json!({"path": dxf_path, "text": null, "sketch": null}),

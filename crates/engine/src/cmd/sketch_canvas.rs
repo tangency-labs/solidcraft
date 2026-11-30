@@ -137,7 +137,14 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     // A decal sits where the face was picked.
-    let at = p.get("at").or_else(|| p.get("plane").and_then(|v| v.get("face"))).and_then(crate::params::vec3).map(|q| pl.to_local(q));
+    let at = match crate::params::opt_vec3(cmd, p, "at")? {
+        Some(q) => Some(q),
+        None => match p.get("plane") {
+            Some(plane) => crate::params::opt_vec3(cmd, plane, "face")?,
+            None => None,
+        },
+    }
+    .map(|q| pl.to_local(q));
     let center = crate::params::opt_vec2(cmd, p, "center")?.or(at).unwrap_or(Vec2::ZERO);
     let width = opt_num(cmd, p, "width")?.unwrap_or(100.0);
     if !(width > 1e-6 && width < 1e7) {

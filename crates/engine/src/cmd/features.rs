@@ -6578,6 +6578,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => {
             // A point is `[x, y, z]`, `{x, y, z}` or `{point}` (as a `face` is); a plane is a name,
             // an id or an object holding an `origin`, a `normal`, `x_dir` or `y_dir`.
+            crate::params::refuse_points_out_of_range(cmd, &json!({ "up_to": v }), &["up_to"])?;
             let point = vec3(v).or_else(|| v.get("point").and_then(vec3));
             let plane_object = v.as_object().is_some_and(|o| ["face", "origin", "normal", "x_dir", "y_dir"].iter().any(|k| o.contains_key(*k)));
             match point {

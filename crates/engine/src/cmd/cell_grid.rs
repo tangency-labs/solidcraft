@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGrid
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
-use crate::params::{bad, bool_, expr, opt_expr, req_expr, str_, string_list};
+use crate::params::{bad, bool_, opt_expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -177,7 +177,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
             };
             let mut out = Vec::with_capacity(2);
             for (c, axis) in coords.into_iter().zip(["x", "y"]) {
-                let e = opt_expr(cmd, &serde_json::json!({ "cell_origin": c }), "cell_origin").ok().flatten().ok_or_else(want)?;
+                let e = opt_expr(cmd, &serde_json::json!({ "cell_origin": c }), "cell_origin")?.ok_or_else(want)?;
                 let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
                 let x = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
                 if !(x.is_finite() && x.abs() < 1e9) {
@@ -262,7 +262,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`sides` must be a number or an expression"));
         }
     }
-    let seed = expr(p, "seed");
+    let seed = opt_expr(cmd, p, "seed")?;
     if let Some(e) = &seed {
         check_expr(s, e, Kind::Unitless, cmd, "seed")?;
         let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("seed: {err}")))?;
@@ -273,7 +273,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("seed").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`seed` must be a number or an expression"));
     }
-    let irregularity = expr(p, "irregularity");
+    let irregularity = opt_expr(cmd, p, "irregularity")?;
     if let Some(e) = &irregularity {
         check_expr(s, e, Kind::Unitless, cmd, "irregularity")?;
         let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("irregularity: {err}")))?;
@@ -283,7 +283,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("irregularity").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`irregularity` must be a number or an expression"));
     }
-    let corner_radius = match expr(p, "corner_radius") {
+    let corner_radius = match opt_expr(cmd, p, "corner_radius")? {
         Some(e) => {
             check_expr(s, &e, Kind::Length, cmd, "corner_radius")?;
             // A bare number means the design's unit.
