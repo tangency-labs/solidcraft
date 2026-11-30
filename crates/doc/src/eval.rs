@@ -15595,7 +15595,15 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         .sketch(line.sketch.0)
         .ok_or_else(|| DocError::Unknown(format!("centerline sketch {} (it must come earlier in the timeline)", line.sketch)))?;
     let mapped = path_in_frame(doc, cs, consumer)?;
-    path_segments(mapped.as_ref(), &line.curves, start)
+    let mut segs = path_segments(mapped.as_ref(), &line.curves, start)?;
+    // A chain of several curves comes in the order its curves are listed: it is turned round
+    // when that runs from its far end, so the loft meets its sections in their order.
+    if let (Some(first), Some(last)) = (segs.first(), segs.last())
+        && last.end().dist(start) < first.start().dist(start)
+    {
+        segs = segs.into_iter().rev().map(|seg| seg.reversed()).collect();
+    }
+    Ok(segs)
 }
 
 /// A pipe's section: a circle of radius `r`, hollow when it has a wall.

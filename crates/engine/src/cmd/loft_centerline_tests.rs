@@ -86,6 +86,11 @@ fn circles_on_one_plane_lofted_along_a_half_circle_make_half_a_torus() {
     let want = 500.0 * PI * PI;
     let built = volume(&s, "Bend");
     assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+    // The centerline's curves listed from the far end are the same chain: the loft still
+    // runs from its first section.
+    loft(&mut s, ["Start", "Far"], "Back", json!({"centerline": {"sketch": "Path", "curves": ["rest", "quarter"]}})).unwrap();
+    let back = volume(&s, "Back");
+    assert!((back - built).abs() < 1e-6 * want, "volume {back} vs {built}");
 }
 
 /// Refused, and the design stays as it was: a centerline that is not a chain of curves of a

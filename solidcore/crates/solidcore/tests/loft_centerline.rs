@@ -155,6 +155,21 @@ fn an_arc_meets_a_plane_at_the_roots_of_its_distance() {
         .unwrap();
     assert_eq!(touch.len(), 1);
     assert!((touch[0] - 0.5).abs() <= 1e-7, "{touch:?}");
+    // Three quarters of the circle touch the plane x = -10 on the far side of the centre, two
+    // thirds of the way along: one crossing, not the same root twice.
+    let most = Path {
+        pieces: vec![Piece::Arc {
+            centre: Point3::ZERO,
+            axis: Vec3::Z,
+            start: Point3::new(R, 0.0, 0.0),
+            angle: 1.5 * PI,
+        }],
+    };
+    let far = most
+        .plane_crossings(Point3::new(-R, 0.0, 0.0), Vec3::X)
+        .unwrap();
+    assert_eq!(far.len(), 1, "{far:?}");
+    assert!((far[0] - 2.0 / 3.0).abs() <= 1e-7, "{far:?}");
     let bent = Path {
         pieces: vec![
             Piece::Line {

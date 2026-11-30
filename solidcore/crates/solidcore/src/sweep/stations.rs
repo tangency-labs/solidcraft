@@ -531,14 +531,18 @@ impl Path {
                     } else if c.abs() <= reach {
                         let middle = det::atan2(b, a);
                         let half = det::acos((-c / reach).clamp(-1.0, 1.0));
-                        let bases = if half > 0.0 {
-                            vec![middle - half, middle + half]
+                        let tol = 1e-9 * (1.0 + p0.length().max(p1.length()));
+                        // the circle only touches the plane (by the point rule): its two
+                        // roots are one, on the plane's side of the centre
+                        let bases = if reach - c.abs() <= tol {
+                            let side = if c <= 0.0 { 0.0 } else { std::f64::consts::PI };
+                            vec![middle + side]
                         } else {
-                            vec![middle]
+                            vec![middle - half, middle + half]
                         };
                         // an end on the plane is taken at the end, below: a root within the
                         // point rule's angle of an end is that end
-                        let near = 1e-9 * (1.0 + p0.length().max(p1.length())) / radius;
+                        let near = tol / radius;
                         for base in bases {
                             let mut phi = base.rem_euclid(std::f64::consts::TAU);
                             while phi < angle {
