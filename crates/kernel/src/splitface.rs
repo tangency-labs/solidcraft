@@ -1091,28 +1091,114 @@ pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, 
     }
 }
 
-/// `tool`, a prism run along `travel`, cut at the sphere `offset` past face `face` of `target`
-/// (a sphere) along the travel, a negative offset that far short of it, on the crossing the
-/// point `near` of the face lies on (see [`split_at_facing_side`]): the pieces, as
-/// [`split_body`] gives them. The offset sphere is the face's own, its radius grown or shrunk
-/// exactly ([`solidcore_ops::facing_cup::offset_radius`]: past the crossing where the tool comes
-/// out of the ball lies outside it, past the one where it goes in inside), not a sheet the
-/// offset builds. Refused, with its reason, where that sphere has no size (the offset reaches the
-/// centre of the sphere or beyond it) or where it lies closer to the face than the tool's and the
-/// target's intersection tolerance, a shell no boolean of them tells from the face. An offset
-/// sphere within that tolerance of a round side of the tool about the line through the centre
-/// along the travel ends that side tangentially, at its radius
-/// ([`solidcore_ops::facing_cup::end_radius`]). `face` must be a sphere.
-pub fn split_at_offset_sphere(tool: &Body, target: &Body, face: usize, near: Vec3, travel: Vec3, offset: f64) -> Result<Vec<Body>> {
-    use solidcore_ops::facing_cup::{EndRefused, coaxial_round, end_radius, pair_tolerance};
-    let Some(crate::FaceSurface::Sphere { center, radius }) = crate::face_surface(target, face) else {
-        return Err(invalid("the To face is not a sphere"));
+/// The sphere a face of a body is, or lies within its body's tolerance of ([`face_sphere`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSphere {
+    /// Its centre.
+    pub center: Vec3,
+    /// Its radius.
+    pub radius: f64,
+    /// The most the face strays from it: `0` for a face whose surface is that sphere.
+    pub deviation: f64,
+}
+
+/// The sphere face `face` of `target` is: its own surface when that is a sphere, else the sphere
+/// its exact surface lies within the body's tolerance of (a revolved arc fitted by a spline,
+/// #1578), read from points of the surface over its whole domain, at least four per span of
+/// its knots ([`solidcore_ops::facing_cup::fit_sphere`]): the most they stray from it is its
+/// [`FaceSphere::deviation`]. `None` for a face that is no sphere within the tolerance (or
+/// whose surface cannot be read).
+///
+/// # Errors
+/// The kernel's failure to evaluate the surface.
+pub fn face_sphere(target: &Body, face: usize) -> Result<Option<FaceSphere>> {
+    if let Some(crate::FaceSurface::Sphere { center, radius }) = crate::face_surface(target, face) {
+        return Ok(Some(FaceSphere { center, radius, deviation: 0.0 }));
+    }
+    let record = target.record();
+    let Some(f) = record.faces.get(face) else { return Ok(None) };
+    // Only a curved face of free form can be a sphere it does not say it is.
+    let spline_knots = |s: &Surface| match s {
+        Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. } => Some((u_knots.clone(), v_knots.clone())),
+        _ => None,
     };
+    let knots = match &f.surface {
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => spline_knots(&f.surface),
+        Surface::PlacedRevolution { .. } => f.nurbs.as_ref().and_then(spline_knots),
+        _ => match f.nurbs.as_ref().and_then(spline_knots) {
+            Some(k) => Some(k),
+            None => return Ok(None),
+        },
+    };
+    let Ok(surface) = solidcore_ops::face_surface::FaceSurface::of(record, face) else { return Ok(None) };
+    let [[u0, u1], [v0, v1]] = surface.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0) {
+        return Ok(None);
+    }
+    // At least four points per span of the knots over the domain, at least 64 along each way,
+    // and no more than 1024.
+    let spans = |k: &[f64], lo: f64, hi: f64| k.windows(2).filter(|w| w[1] > w[0] && w[1] > lo && w[0] < hi).count();
+    let (nu, nv) = knots.as_ref().map_or((64, 64), |(ku, kv)| (spans(ku, u0, u1) * 4, spans(kv, v0, v1) * 4));
+    let steps = |n: usize, lo: f64, hi: f64| -> Vec<f64> {
+        let n = n.clamp(64, 1024);
+        (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect()
+    };
+    let grid = surface.grid(&steps(nu, u0, u1), &steps(nv, v0, v1)).map_err(|e| KernelError::Failed(format!("face points: {e}")))?;
+    let points: Vec<[f64; 3]> = grid.into_iter().flatten().collect();
+    let Some((center, radius, deviation)) = solidcore_ops::facing_cup::fit_sphere(&points) else { return Ok(None) };
+    let tolerance = solidcore_ops::facing_cup::pair_tolerance(record.tolerance, record.tolerance);
+    Ok((deviation <= tolerance).then_some(FaceSphere { center: v3(center), radius, deviation }))
+}
+
+/// The sphere a tool ends on, `offset` past a sphere along the travel ([`split_at_offset_sphere`]),
+/// for [`check_sphere_end`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereEnd {
+    /// The sphere the offset is from.
+    pub sphere: FaceSphere,
+    /// The offset.
+    pub offset: f64,
+    /// Whether the end is past the crossing where the tool comes out of the ball.
+    pub leaving: bool,
+    /// The centre of the sphere the tool ends on.
+    pub center: Vec3,
+    /// Its radius.
+    pub radius: f64,
+    /// The tool's and the target's intersection tolerance.
+    pub tolerance: f64,
+    /// How far from the line through the sphere's centre along the travel a round side of the
+    /// tool runs, when that is within the tolerance and not on it (the nearest such side).
+    pub side_off: Option<f64>,
+}
+
+/// `tool`, a prism run along `travel`, cut at the sphere `offset` past `sphere` (a face of
+/// `target`, [`face_sphere`]) along the travel, a negative offset that far short of it, on the
+/// crossing the point `near` of the face lies on (see [`split_at_facing_side`]): the pieces, as
+/// [`split_body`] gives them, and the sphere they end on. The offset sphere is the face's own,
+/// its radius grown or shrunk exactly ([`solidcore_ops::facing_cup::offset_radius`]: past the
+/// crossing where the tool comes out of the ball lies outside it, past the one where it goes in
+/// inside), not a sheet the offset builds. Refused, with its reason, where that sphere has no
+/// size (the offset reaches the centre of the sphere or beyond it). An offset sphere within the
+/// tool's and the target's intersection tolerance of a round side of the tool about the line
+/// through the centre along the travel ends that side tangentially: the sphere of its radius
+/// about its own axis ([`solidcore_ops::facing_cup::end_sphere`]). No offset is refused for
+/// being short: whether a boolean builds an end that near the face is for
+/// [`check_sphere_end`] to measure on what it builds.
+pub fn split_at_offset_sphere(
+    tool: &Body,
+    target: &Body,
+    sphere: FaceSphere,
+    near: Vec3,
+    travel: Vec3,
+    offset: f64,
+) -> Result<(Vec<Body>, SphereEnd)> {
+    use solidcore_ops::facing_cup::{EndRefused, coaxial_round, end_sphere, pair_tolerance};
+    let FaceSphere { center, radius, .. } = sphere;
     let leaving = solidcore_ops::facing_cup::sphere_crossing(a3(center), radius, a3(near), a3(travel))
         .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
     let tolerance = pair_tolerance(tool.record().tolerance, target.record().tolerance);
     let reach = tool.exact_bounds()?.diagonal();
-    let rounds: Vec<f64> = (0..tool.face_count())
+    let rounds: Vec<_> = (0..tool.face_count())
         .filter_map(|f| match crate::face_surface(tool, f) {
             Some(crate::FaceSurface::Cylinder { origin, axis, radius }) => {
                 coaxial_round(a3(center), a3(travel), a3(origin), a3(axis.vec()), radius, reach, tolerance)
@@ -1120,16 +1206,162 @@ pub fn split_at_offset_sphere(tool: &Body, target: &Body, face: usize, near: Vec
             _ => None,
         })
         .collect();
-    let r = end_radius(radius, offset, leaving, tolerance, &rounds).map_err(|why| match why {
+    let end = end_sphere(radius, offset, leaving, tolerance, &rounds).map_err(|why| match why {
         EndRefused::NoSize => invalid(format!(
             "the To offset of {offset} mm reaches the centre of the {radius} mm radius sphere, so the sphere it ends on has no size; use an offset short of the centre"
         )),
-        EndRefused::Thinner => invalid(format!(
-            "the To offset of {offset} mm leaves a shell thinner than the bodies' tolerance of {tolerance} mm between the sphere and the sphere it ends on, which the kernel cannot tell from the face; use an offset of at least {tolerance} mm, or 0"
-        )),
         EndRefused::Unusable => invalid(format!("the To offset of {offset} mm from the {radius} mm radius sphere is not a usable number")),
     })?;
-    split_at_sphere(tool, center, r, travel, leaving)
+    let at = center + v3(end.shift);
+    let pieces = split_at_sphere(tool, at, end.radius, travel, leaving)?;
+    // How near the centre's line a round side runs, off it: the nearest.
+    let side_off = rounds.iter().map(|r| v3(r.shift).len()).filter(|&o| o > 0.0).fold(None, |m: Option<f64>, o| Some(m.map_or(o, |m| m.min(o))));
+    Ok((pieces, SphereEnd { sphere, offset, leaving, center: at, radius: end.radius, tolerance, side_off }))
+}
+
+/// Whether the end of `tool` (run along `travel` from its start, the plane through `start`
+/// square to the travel) on the sphere `offset` past `sphere` at the crossing `near` is on lies
+/// behind the start somewhere over the profile: where the line goes into the ball, a point of the
+/// start inside the offset sphere meets it going in behind the start. Measured at the start's
+/// point nearest the sphere's centre, on the exact tool (the centre's foot on the start, or the
+/// rim nearest it). Where the line comes out of the ball, `false`: the end lies ahead of every
+/// point of the start inside the offset sphere, and the pick's own end says the rest.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a travel of no length; the kernel's measure as it gives it.
+pub fn sphere_end_behind_start(tool: &Body, sphere: FaceSphere, near: Vec3, travel: Vec3, offset: f64, start: Vec3) -> Result<bool> {
+    use solidcore_ops::facing_cup::{offset_radius, sphere_crossing};
+    let leaving = sphere_crossing(a3(sphere.center), sphere.radius, a3(near), a3(travel))
+        .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
+    let Some(r) = offset_radius(sphere.radius, offset, leaving).filter(|_| !leaving) else { return Ok(false) };
+    let foot = solidcore_ops::facing_cup::foot_on_start(a3(sphere.center), a3(travel), a3(start))
+        .map(v3)
+        .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
+    let faces: Vec<usize> = (0..tool.face_count()).collect();
+    let Some(q) = crate::point_closest(foot, tool, crate::Members::Faces(&faces))? else { return Ok(false) };
+    Ok((q.to - sphere.center).len() < r)
+}
+
+/// What `op` of `target` and `piece` (a piece [`split_at_offset_sphere`] kept, ending on `end`,
+/// run along `travel`) builds, checked where it ends: the boolean, SMLib's check of its result
+/// ([`crate::check_kept`], of the body and of each of its lumps), then at points of the piece's
+/// end (lines along the travel through its cross-section, met on the end's sphere) that the
+/// result has a face on the end's sphere there exactly where it must: where the point lies in the target's material for a cut or an
+/// intersection, outside it for a join. The end measured on the result is the offset it was
+/// built at. A point of the end within the target's tolerance of its boundary is placed by the
+/// sphere (inside it or out, as the To face's outward normal at `near` says the material lies).
+/// `Ok` when it holds or the piece has no end on that sphere.
+///
+/// # Errors
+/// [`KernelError::Invalid`] in words where the boolean fails, its result fails the check, or the
+/// result has no end where it must (the kernel took the end for the face, within the tolerance,
+/// or lost the shell between them); [`KernelError::Internal`] as the boolean gives it.
+pub fn check_sphere_end(target: &Body, face: usize, near: Vec3, piece: &Body, end: &SphereEnd, travel: Vec3, op: crate::BoolOp) -> Result<()> {
+    let gap = (end.radius - end.sphere.radius).abs();
+    let scale = 1.0 + end.radius.abs();
+    // Tight enough to tell the end from the face and the end's centre from the face's.
+    let fit = (1e-9 * scale).min(0.25 * gap.max(1e-12 * scale));
+    let on_end = |body: &Body, f: usize| {
+        matches!(crate::face_surface(body, f), Some(crate::FaceSurface::Sphere { center, radius })
+            if (radius - end.radius).abs() <= fit && (center - end.center).len() <= fit)
+    };
+    let ends: Vec<usize> = (0..piece.face_count()).filter(|&f| on_end(piece, f)).collect();
+    if ends.is_empty() {
+        return Ok(());
+    }
+    // Lines along the travel through a grid over the piece's cross-section, and the end's axis.
+    let b = piece.exact_bounds()?;
+    let through = solidcore_ops::facing_cup::end_lines(a3(end.center), a3(travel), a3(b.min), a3(b.max), 6)
+        .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
+    let mut points = Vec::new();
+    for p in through {
+        let Some(q) = solidcore_ops::facing_cup::cup_point(a3(end.center), end.radius, p, a3(travel), end.leaving).map(v3) else { continue };
+        for &f in &ends {
+            if piece.point_lies_on_face(f, q, fit)?.is_some() {
+                points.push(q);
+                break;
+            }
+        }
+    }
+    if points.is_empty() {
+        return Ok(());
+    }
+    // A length for words: six figures.
+    let mm = |x: f64| {
+        if x == 0.0 || !x.is_finite() {
+            return x;
+        }
+        let p = 10f64.powi(5 - x.abs().log10().floor() as i32);
+        (x * p).round() / p
+    };
+    let (tol, r) = (end.tolerance, end.sphere.radius);
+    let words = |cause: &str| {
+        // At the tolerance or within it (an offset of the tolerance itself among them).
+        invalid(if gap <= tol * (1.0 + 1e-9) {
+            format!(
+                "the To offset of {} mm ends {} mm from the {r} mm radius sphere, within the bodies' tolerance of {tol} mm, where a boolean may take the two for one surface, and {cause}; use a larger offset, or 0",
+                end.offset,
+                mm(gap)
+            )
+        } else if let Some(off) = end.side_off {
+            format!(
+                "the profile's round side runs {} mm from the centre of the {r} mm radius sphere, within the bodies' tolerance of {tol} mm but not through it, and {cause}: the kernel does not build a round side that near the centre and off it (a Distance fails there too); centre the profile on the line through the sphere's centre, or move it at least {tol} mm off",
+                mm(off)
+            )
+        } else {
+            format!(
+                "the To offset of {} mm ends on the {} mm radius sphere about the {r} mm one's centre, and {cause}; use a Distance",
+                end.offset,
+                mm(end.radius)
+            )
+        })
+    };
+    let built = match crate::boolean(target, piece, op) {
+        Ok(b) => b,
+        Err(e @ KernelError::Internal(_)) => return Err(e),
+        Err(_) => return Err(words("the kernel cannot build that end against the body (its boolean fails)")),
+    };
+    // The body, and each piece of it apart from the rest (as a feature keeps them), checked.
+    if let Some(b) = &built {
+        let lumps = b.lumps()?;
+        if crate::check_kept(b).is_err() || (lumps.len() > 1 && lumps.iter().any(|l| crate::check_kept(l).is_err())) {
+            return Err(words("the body the kernel builds with that end fails its check"));
+        }
+    }
+    // Which side of the To face the material lies: its outward normal at the pick against the
+    // way out from the sphere's centre.
+    let ball = match target.face_normal_at(face, near) {
+        Ok(Some(n)) => solidcore_ops::facing_cup::material_inside(a3(end.sphere.center), a3(near), a3(n)),
+        _ => true,
+    };
+    for q in points {
+        let inside = match target.classify_point(q)? {
+            crate::PointClass::Inside => true,
+            crate::PointClass::Outside => false,
+            crate::PointClass::OnBoundary => ((q - end.sphere.center).len() < end.sphere.radius) == ball,
+        };
+        let must = inside != matches!(op, crate::BoolOp::Union);
+        let has = match &built {
+            Some(b) => {
+                let mut has = false;
+                for f in (0..b.face_count()).filter(|&f| on_end(b, f)) {
+                    if b.point_lies_on_face(f, q, fit)?.is_some() {
+                        has = true;
+                        break;
+                    }
+                }
+                has
+            }
+            None => false,
+        };
+        if must && !has {
+            return Err(words("the kernel builds no end there: it takes the end for the face, or loses the shell between them"));
+        }
+        if has && !must {
+            return Err(words("the kernel builds an end where none belongs"));
+        }
+    }
+    Ok(())
 }
 
 /// `tool`, a prism run along `travel`, cut at the sphere about `center` of `radius` where it

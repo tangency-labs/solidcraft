@@ -1994,10 +1994,17 @@ fn a_cut_to_a_spherical_cavity_with_a_to_offset_ends_on_the_offset_sphere() {
 /// 1.25 on a sketch touching it, picked on the near side (the offset shrinks the sphere) or the
 /// far side (a negative offset shrinks it): an offset that reaches the centre leaves no sphere to
 /// end on. An offset out of range is refused rather than read as none. An offset of 1e-9 or less
-/// is an offset of 0 for every To face: the cut ends on the ball and takes nothing. An offset of the
-/// bodies' tolerance (2e-5) or more ends on the offset sphere, taking `cap(R) - cap(R - d)` (see
-/// [`sphere_cap`]); a shorter one is refused, see
-/// [`a_to_offset_from_a_sphere_shorter_than_the_tolerance_is_refused_by_one_rule`].
+/// is an offset of 0 for every To face: the cut ends on the ball and takes nothing. An offset the
+/// kernel builds ends on the offset sphere, taking `cap(R) - cap(R - d)` (see [`sphere_cap`]),
+/// from 1.9e-5, under the bodies' tolerance (2e-5), up. One whose end the kernel does not build is
+/// refused in words that say where the end lies and why, never with the kernel's text and never
+/// with a cut that ends elsewhere: an end within the tolerance of the sphere (near side 1e-7, the
+/// kernel took the end for the face and cut nothing; 1e-5, it built a body its check refused; far
+/// side -1e-6, it lost the shell and cut through), and a profile whose round side runs within the
+/// tolerance of the sphere's centre but off it (a circle of radius 0.4 at 1e-5 to 1.9e-5 from the
+/// axis), which the kernel does not build even for a Distance; off by more it ends on the offset
+/// sphere (`cap(R) - cap(R - d)` of [`sphere_cap_off_axis`]). See
+/// [`a_to_offset_from_a_sphere_shorter_than_the_tolerance_ends_on_it_or_is_refused_in_words`].
 #[test]
 fn a_cut_to_a_sphere_with_a_to_offset_it_cannot_end_on_is_refused_in_words() {
     let (big, a) = (2.5f64, 1.25f64);
@@ -2013,10 +2020,39 @@ fn a_cut_to_a_sphere_with_a_to_offset_it_cannot_end_on_is_refused_in_words() {
     }
     let (res, removed) = ball_cut_to(big, 0.0, a, [big, 0.0, 0.0], 1e-9);
     assert!(res.is_ok() && removed.abs() < 1e-9, "d 1e-9, an offset of 0: {res:?} removed {removed}");
-    for d in [2e-5f64, 1e-4, 1e-3] {
+    for d in [1.9e-5f64, 2e-5, 1e-4, 1e-3] {
         let (res, removed) = ball_cut_to(big, 0.0, a, [big, 0.0, 0.0], d);
         let want = sphere_cap(big, a) - sphere_cap(big - d, a);
         assert!(res.is_ok() && (removed - want).abs() < want * 1e-3, "d {d}: {res:?} removed {removed}, want {want}");
+    }
+    // Ends the kernel does not build within the tolerance: words, nothing cut.
+    let thin =
+        "mm from the 2.5 mm radius sphere, within the bodies' tolerance of 0.00002 mm, where a boolean may take the two for one surface, and the";
+    for (pick, d, cause) in [(big, 1e-7f64, "builds no end there"), (big, 1e-5, "fails its check"), (-big, -1e-6, "builds no end there")] {
+        let (res, removed) = ball_cut_to(big, 0.0, a, [pick, 0.0, 0.0], d);
+        let e = res.as_ref().err().cloned().unwrap_or_default();
+        let built = res.is_ok() && {
+            let want = if pick > 0.0 { sphere_cap(big, a) - sphere_cap(big - d, a) } else { sphere_cap(big, a) + sphere_cap(big + d, a) };
+            (removed - want).abs() <= want * 1e-6
+        };
+        assert!(
+            built || (e.contains(thin) && e.contains(cause) && !e.contains("SMLib") && removed.abs() < 1e-12),
+            "pick {pick} d {d}: {res:?} removed {removed}"
+        );
+    }
+    // A round side within the tolerance of the centre's line but off it, and one off by more.
+    let near_centre = "mm from the centre of the 2.5 mm radius sphere, within the bodies' tolerance of 0.00002 mm but not through it";
+    for cy in [1e-5f64, 1.2e-5, 1.9e-5, 2.5e-5] {
+        for d in [0.5f64, 1.0] {
+            let (res, removed) = ball_cut_to(big, cy, 0.4, [big, 0.0, 0.0], d);
+            let want = sphere_cap_off_axis(big, 0.4, cy) - sphere_cap_off_axis(big - d, 0.4, cy);
+            let built = res.is_ok() && (removed - want).abs() <= want * 1e-6;
+            let e = res.as_ref().err().cloned().unwrap_or_default();
+            assert!(
+                built || (cy < 2e-5 && e.contains(near_centre) && !e.contains("SMLib") && removed.abs() < 1e-12),
+                "cy {cy} d {d}: {res:?} removed {removed}, want {want}"
+            );
+        }
     }
 }
 
@@ -2043,46 +2079,71 @@ fn made_ball_cut_to(kind: &str, px: f64, a: f64, to: [f64; 3], d: f64) -> (Resul
 }
 
 /// A To offset from a sphere shorter than the bodies' intersection tolerance (the sum of their zone
-/// tolerances, 2e-5 mm for two bodies at the kernel's default) ends the cut within that tolerance
-/// of the sphere all over: the shell between the sphere and the offset sphere is thinner than a
-/// boolean tells from the face, and it merged them (nothing cut, no word) or left a result its
-/// check refused (SMLib's own text), by thickness, on the near and far sides alike. One rule
-/// refuses it in words at every thickness in that band, whichever side, sketch or ball (a Sphere
-/// or a revolved half circle), and from the tolerance up the cut ends on the offset sphere (#23669).
-/// Near side (the pick at x = 2.5 where the tool goes in): it takes the shell between the spheres,
-/// `cap(R) - cap(R - d)` ([`sphere_cap`]). Far side (the pick at x = -2.5), a negative offset: the
-/// tool runs from the sketch at x = px to the sphere of radius `R + d` behind the centre: the cylinder
-/// to the centre (`π a² px`, a sketch inside the ball) or the near cap (`cap(R)`, a sketch clear
-/// of it), and `cap(R + d)` beyond.
+/// tolerances, 2e-5 mm for two bodies at the kernel's default) is built, and the end measured on
+/// what the boolean builds: it ends the cut on the offset sphere wherever the kernel builds that
+/// end, and is refused in words where it does not (it took the end for the face and cut nothing,
+/// lost the shell between them and cut through, or built a body its check refused), never with
+/// the kernel's own text and never with a cut that ends elsewhere (#23669). No blanket refusal by
+/// size: the kernel builds many offsets that short exactly, the far side's whole band on the axis among them.
+/// Swept from 1e-7 to 1e-4 either way, on the near side and the far side, on the axis (a circle
+/// of radius 1.25) and off it (a circle of radius 0.4 at 0.3 from it), for a Sphere and a revolved
+/// half circle. Near side (the pick at x = 2.5 where the tool goes in), a positive offset: the
+/// shell between the spheres, `cap(R) - cap(R - d)` ([`sphere_cap`], off the axis
+/// [`sphere_cap_off_axis`]); a negative one ends behind the sketch, which touches the ball there,
+/// and is refused as that at every size. Far side (the pick at x = -2.5), from a sketch at x = px:
+/// the cylinder to the centre (`π a² px`, a sketch inside the ball) or the near cap (`cap(R)`, a
+/// sketch touching it), and `cap(R + d)` beyond, the whole tube `cap(R)` beyond for `d > 0`.
 #[test]
-fn a_to_offset_from_a_sphere_shorter_than_the_tolerance_is_refused_by_one_rule() {
-    let (big, a) = (2.5f64, 1.25f64);
-    let tol = 2e-5;
+fn a_to_offset_from_a_sphere_shorter_than_the_tolerance_ends_on_it_or_is_refused_in_words() {
+    let big = 2.5f64;
+    let sweep = [1e-7f64, 1e-6, 2e-6, 5e-6, 8e-6, 1e-5, 1.5e-5, 1.9e-5, 1.99999e-5, 2e-5, 3e-5, 1e-4];
+    let thin = "within the bodies' tolerance of 0.00002 mm, where a boolean may take the two for one surface";
+    // A build ends on the offset sphere; a refusal says where the end lies and why, cutting nothing.
+    let check = |ctx: &str, res: &Result<Value, String>, removed: f64, want: f64| {
+        match res {
+            Ok(_) => assert!((removed - want).abs() <= want * 1e-6, "{ctx}: removed {removed}, want {want}"),
+            Err(e) => assert!(
+                (e.contains(thin) || e.contains("within the bodies' tolerance of 0.00002 mm but not through it"))
+                    && !e.contains("SMLib")
+                    && removed.abs() < 1e-12,
+                "{ctx}: {e} removed {removed}"
+            ),
+        }
+        res.is_ok()
+    };
     for kind in ["sphere", "revolved"] {
-        let mut cases: Vec<(f64, f64, f64)> =
-            [2e-6f64, 5e-6, 8e-6, 1e-5, 1.5e-5, 1.9e-5, -1e-6, -1e-5, -1.9e-5].iter().map(|&d| (big, big, d)).collect();
-        for px in [0.0f64, 1.0, 2.5] {
-            cases.extend([-1e-6f64, -5e-6, -1e-5, -1.5e-5, -1.9e-5, 1e-6, 1e-5].iter().map(|&d| (px, -big, d)));
-        }
-        for (px, pick, d) in cases {
-            let (res, removed) = made_ball_cut_to(kind, px, a, [pick, 0.0, 0.0], d);
-            let e = res.as_ref().err().cloned().unwrap_or_default();
-            assert!(
-                e.contains(&format!("leaves a shell thinner than the bodies' tolerance of {tol} mm")) && !e.contains("SMLib") && removed.abs() < 1e-9,
-                "{kind} px {px} pick {pick} d {d}: {res:?} removed {removed}"
-            );
-        }
-        for d in [2e-5f64, 3e-5] {
+        let a = 1.25f64;
+        for &d in &sweep {
             let (res, removed) = made_ball_cut_to(kind, big, a, [big, 0.0, 0.0], d);
-            let want = sphere_cap(big, a) - sphere_cap(big - d, a);
-            assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "{kind} near d {d}: {res:?} removed {removed}, want {want}");
+            let built = check(&format!("{kind} near d {d}"), &res, removed, sphere_cap(big, a) - sphere_cap(big - d, a));
+            // What the kernel builds exactly: from 1.9e-5 up.
+            assert!(built || d < 1.9e-5, "{kind} near d {d}: {res:?}");
+            let (res, removed) = made_ball_cut_to(kind, big, a, [big, 0.0, 0.0], -d);
+            let e = res.as_ref().err().cloned().unwrap_or_default();
+            assert!(e.contains("ends behind the start of the extrude") && removed.abs() < 1e-12, "{kind} near d {}: {res:?} removed {removed}", -d);
             for px in [0.0f64, 1.0, 2.5] {
-                let (res, removed) = made_ball_cut_to(kind, px, a, [-big, 0.0, 0.0], -d);
                 let to_centre = if px * px + a * a >= big * big { sphere_cap(big, a) } else { PI * a * a * px };
-                let want = to_centre + sphere_cap(big - d, a);
-                assert!(res.is_ok() && (removed - want).abs() < want * 1e-6, "{kind} far px {px} d {}: {res:?} removed {removed}, want {want}", -d);
+                let (res, removed) = made_ball_cut_to(kind, px, a, [-big, 0.0, 0.0], -d);
+                let built = check(&format!("{kind} far px {px} d {}", -d), &res, removed, to_centre + sphere_cap(big - d, a));
+                // From 5e-6 up on a sketch touching the ball.
+                assert!(built || px < 2.5 || d < 5e-6, "{kind} far px {px} d {}: {res:?}", -d);
+                let (res, removed) = made_ball_cut_to(kind, px, a, [-big, 0.0, 0.0], d);
+                assert!(
+                    res.is_ok() && (removed - (to_centre + sphere_cap(big, a))).abs() < 1e-9,
+                    "{kind} far px {px} d {d}: {res:?} removed {removed}"
+                );
             }
         }
+    }
+    // Off the axis: a circle of radius 0.4 at 0.3 from it, on a sketch touching the ball.
+    let (a, cy) = (0.4f64, 0.3f64);
+    for &d in &sweep {
+        let (res, removed) = ball_cut_to(big, cy, a, [big, 0.0, 0.0], d);
+        check(&format!("off near d {d}"), &res, removed, sphere_cap_off_axis(big, a, cy) - sphere_cap_off_axis(big - d, a, cy));
+        let (res, removed) = ball_cut_to(big, cy, a, [-big, 0.0, 0.0], -d);
+        check(&format!("off far d {}", -d), &res, removed, sphere_cap_off_axis(big, a, cy) + sphere_cap_off_axis(big - d, a, cy));
+        let (res, removed) = ball_cut_to(big, cy, a, [-big, 0.0, 0.0], d);
+        check(&format!("off far d {d}"), &res, removed, 2.0 * sphere_cap_off_axis(big, a, cy));
     }
 }
 
@@ -2094,7 +2155,11 @@ fn a_to_offset_from_a_sphere_shorter_than_the_tolerance_is_refused_by_one_rule()
 /// under it. The cut takes, on the near side, the cap between the ball and the sphere of radius
 /// `a` (`cap(R) - (2π/3) a³`, [`sphere_cap`] at `r = a`), on the far side the near cap and the
 /// half ball of radius `a` (`cap(R) + (2π/3) a³`). Past the tolerance it ends on the sphere of
-/// radius `r` (over `a`), or the profile reaches past it (under `a`), refused as before.
+/// radius `r` (over `a`), or the profile reaches past it (under `a`), refused as before. A profile
+/// whose centre lies off the axis by less than the tolerance (1e-5) is about that line to the
+/// bodies: its side ends on the sphere of radius `a` about its own axis, as on the axis, the near
+/// cap then `cap(R)` over the disk off the axis ([`sphere_cap_off_axis`]); it was refused (that the
+/// offset sphere only grazes the side) for every `r` within the tolerance of `a`.
 #[test]
 fn an_offset_sphere_within_the_tolerance_of_the_profile_ends_its_side_on_the_rim() {
     let (big, a) = (2.5f64, 1.25f64);
@@ -2111,6 +2176,62 @@ fn an_offset_sphere_within_the_tolerance_of_the_profile_ends_its_side_on_the_rim
             }
             let want = sphere_cap(big, a) + sign * if dl >= 2e-5 { sphere_cap(r, a) } else { half };
             assert!(res.is_ok() && (removed - want).abs() < want * 1e-6, "{ctx}, want {want}");
+        }
+    }
+    let cy = 1e-5f64;
+    for dl in [-1.9e-5f64, -1e-5, 0.0, 1e-5, 1.9e-5] {
+        let r = a + dl;
+        for (pick, d, sign) in [(big, big - r, -1.0f64), (-big, r - big, 1.0)] {
+            let (res, removed) = ball_cut_to(big, cy, a, [pick, 0.0, 0.0], d);
+            let want = sphere_cap_off_axis(big, a, cy) + sign * half;
+            assert!(res.is_ok() && (removed - want).abs() < want * 1e-6, "cy {cy} r - a {dl} pick {pick}: {res:?} removed {removed}, want {want}");
+        }
+    }
+}
+
+/// A ball the sketch does not say is a sphere: a spline fitted through `n` points of a half
+/// circle of radius 2.5 on XZ, closed by its diameter on Z and revolved a full turn about Z,
+/// cut by a circle of radius 1.25 about the x axis on a sketch touching it at x = 2.5, run along
+/// -x To the pick `to` with offset `d`: the result, and the volume removed from the spline ball
+/// (its own before less after).
+fn spline_ball_cut_to(n: usize, to: [f64; 3], d: f64) -> (Result<Value, String>, f64) {
+    let big = 2.5f64;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Half"}));
+    let points: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let t = -PI / 2.0 + PI * i as f64 / (n - 1) as f64;
+            [big * t.cos(), big * t.sin()]
+        })
+        .collect();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 2.5], [0, -2.5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": 360, "body_names": ["Ball"]}));
+    let before = body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [big, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1.25}));
+    run(&mut s, "sketch.finish", json!({}));
+    let res = s.execute("solid.extrude", &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": to, "to_offset": d}));
+    let left = body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    (res.map_err(|e| e.to_string()), before - left)
+}
+
+/// A To offset from a ball whose face is a spline within the bodies' tolerance of a sphere ends
+/// on that sphere's offset, as from a Sphere (#1578, #23669): it was refused, with the false reason
+/// that the profile reaches past the offset surface. The splines through 33 and 129 points of the
+/// half circle lie about 1e-6 and 1e-8 from it (their balls' volumes are 1.9e-6 and 7.5e-9 under
+/// the sphere's). Near side, offset 0.5: the shell between the spheres, `cap(R) - cap(R - 0.5)`;
+/// far side, offset -0.5: the near cap and the cap of the sphere of radius 2, `cap(R) + cap(R -
+/// 0.5)` ([`sphere_cap`]), each to the fit's error.
+#[test]
+fn a_cut_to_a_spline_ball_with_a_to_offset_ends_on_the_offset_sphere() {
+    let (big, a) = (2.5f64, 1.25f64);
+    for n in [33usize, 129] {
+        for (pick, d, sign) in [(big, 0.5f64, -1.0f64), (-big, -0.5, 1.0)] {
+            let (res, removed) = spline_ball_cut_to(n, [pick, 0.0, 0.0], d);
+            let want = sphere_cap(big, a) + sign * sphere_cap(big - 0.5, a);
+            assert!(res.is_ok() && (removed - want).abs() < want * 1e-6, "n {n} pick {pick} d {d}: {res:?} removed {removed}, want {want}");
         }
     }
 }

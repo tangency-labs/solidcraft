@@ -612,7 +612,7 @@ pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
 pub use splitface::split_at_facing_side;
-pub use splitface::split_at_offset_sphere;
+pub use splitface::{FaceSphere, SphereEnd, check_sphere_end, face_sphere, sphere_end_behind_start, split_at_offset_sphere};
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
