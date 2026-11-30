@@ -45,7 +45,8 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
     let mut x = rect.left();
     if chord.is_empty() {
         let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), t.form_dim);
-        ui.painter().galley(pos2(x + t.space_4, rect.center().y - galley.size().y / 2.0), galley, t.form_dim);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        ui.painter().galley(pos2(x + t.space_4, rect.center().y - galley.size().y / 2.0 - rise), galley, t.form_dim);
     } else {
         for part in chord_parts(chord) {
             let width = ui.painter().layout_no_wrap(part.to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10;
@@ -145,6 +146,9 @@ impl SearchBox {
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(editor));
+                // As in command search: egui 0.37 floors a text edit's height at the theme's
+                // interact height, which centered the text below the field's middle (#22642).
+                ui.spacing_mut().interact_size.y = editor.height();
                 let mut response = ui.add_sized(
                     editor.size(),
                     // As tall as the frame, not a field's height: the editor stays inside its box.

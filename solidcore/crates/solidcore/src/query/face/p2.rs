@@ -180,6 +180,7 @@ use crate::intersect::point_class::{
 use crate::kernel::Kernel;
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment, WalkExclusion};
 use crate::surface::surface::p1::{
     get_surface_cache_with_face, get_trim_surface_cache, make_surface_cache, make_trim_srf_cache,
@@ -255,8 +256,11 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
     }
 
     fn create_uv_trim_curves(&mut self, k: &Kernel) -> Result<()> {
-        // (TRUE, NULL, NULL, ..): adjust tolerances, no given curves
-        crate::topology::face::p3::create_uv_trim_curves(k, self.b, self.f, true, None).map(|_| ())
+        // No given curves. A validate-only body keeps its tolerances: a check must report
+        // the gaps it finds, not hide them by growing a vertex over one (#19593).
+        let adjust_tolerances = !self.b.validate_only();
+        crate::topology::face::p3::create_uv_trim_curves(k, self.b, self.f, adjust_tolerances, None)
+            .map(|_| ())
     }
 
     fn upward_loopuses(&self) -> Result<Vec<EntityRef>> {
@@ -1126,9 +1130,45 @@ fn point_classify_with_topology(
 
     // No Work: TargetPoint outside of Face->UVDomain
     let scaled_zero = EFF_ZERO_SQRT * (1.0 + face_uv_domain.size().length());
+    // Not upstream: a closed surface repeats a UV point every period, and a solve may name the
+    // seam's far side. A drop the face stops short of is the same point as one whole period
+    // away on the face's own chart, so classify that point but keep the stored drop (#23204).
+    let mut uv = uv;
     if !face_uv_domain.contains_point(uv, scaled_zero) {
-        // TargetPoint is outside of Face
-        return Ok(());
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(());
+        };
+        let nat_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let mut on_chart = None;
+        for (axis, period) in [
+            (SurfParamType::U, nat_domain.x_length()),
+            (SurfParamType::V, nat_domain.y_length()),
+        ] {
+            if !period.is_finite() || period <= 0.0 {
+                continue;
+            }
+            if !surface.is_closed(k, &nat_domain, axis, None, false)?.0 {
+                continue;
+            }
+            for n in [1.0, -1.0] {
+                let candidate = match axis {
+                    SurfParamType::U => Point2::new(uv.x + n * period, uv.y),
+                    _ => Point2::new(uv.x, uv.y + n * period),
+                };
+                if face_uv_domain.contains_point(candidate, scaled_zero) {
+                    on_chart = Some(candidate);
+                    break;
+                }
+            }
+            if on_chart.is_some() {
+                break;
+            }
+        }
+        let Some(point) = on_chart else {
+            // TargetPoint is outside of Face
+            return Ok(());
+        };
+        uv = point;
     }
 
     // locals
@@ -2306,6 +2346,39 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
     uv_space_okay: bool,
     face_has_seam_known: Option<bool>,
 ) -> Result<bool> {
+    curve_on_classify_mut_with_seams_and_own_edge(
+        k,
+        f,
+        objects,
+        do_point_classify,
+        cc,
+        has_big_gaps,
+        do_check_3d,
+        uv_space_okay,
+        face_has_seam_known,
+        None,
+    )
+}
+
+/// [`curve_on_classify_mut_with_seams`], when the curve being classified is already known to be
+/// boundary edge `own_edge` of face `f` (as in a coincident face-pair intersection). Restricting
+/// the self-classification of `own_edge` on its own face to `own_edge`, its endpoints, and edges
+/// of `f` adjacent to those endpoints preserves tangent-corner overlaps while preventing an
+/// unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from falsely
+/// splitting `own_edge` on its own face.
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
+    k: &Kernel,
+    f: FaceId,
+    objects: &mut impl CurveOnClassifyBrep<O>,
+    do_point_classify: bool,
+    cc: &mut CurveClassification<O>,
+    has_big_gaps: bool,
+    do_check_3d: bool,
+    uv_space_okay: bool,
+    face_has_seam_known: Option<bool>,
+    own_edge: Option<EdgeId>,
+) -> Result<bool> {
     let earlier = cc.seam_hint();
     cc.set_seam_hint(face_has_seam_known.map(|s| (objects.face(f), s)));
     let result = curve_on_classify_body(
@@ -2317,13 +2390,14 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
         has_big_gaps,
         do_check_3d,
         uv_space_okay,
+        own_edge,
     );
     cc.set_seam_hint(earlier);
     result
 }
 
 /// The body of [`curve_on_classify_mut_with_seams`].
-#[allow(clippy::fn_params_excessive_bools)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn curve_on_classify_body<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
@@ -2333,6 +2407,7 @@ fn curve_on_classify_body<O: ClassObject>(
     has_big_gaps: bool,
     do_check_3d: bool,
     uv_space_okay: bool,
+    own_edge: Option<EdgeId>,
 ) -> Result<bool> {
     // init output
     reset_classification(k, cc)?;
@@ -2376,7 +2451,26 @@ fn curve_on_classify_body<O: ClassObject>(
                         .ok_or_else(|| null(OP_CURVE, "unresolvable target loop"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let vertices = face_vertices(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+            let own_endpoints = if let Some(e) = own_edge.filter(|_| !cc.tgt_loops_only()) {
+                let (v0, v1) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                let mut vs = Vec::with_capacity(2);
+                if let Some(v) = v0 {
+                    vs.push(v);
+                }
+                if let Some(v) = v1 {
+                    if !vs.contains(&v) {
+                        vs.push(v);
+                    }
+                }
+                Some((e, vs))
+            } else {
+                None
+            };
+            let vertices = if let Some((_, ref vs)) = own_endpoints {
+                vs.clone()
+            } else {
+                face_vertices(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
+            };
             if objects.classify_surface(f)?.is_none() {
                 return Err(null(OP_CURVE, "face without surface"));
             }
@@ -2425,7 +2519,24 @@ fn curve_on_classify_body<O: ClassObject>(
             cc.intersect_vertices_mut(k, &mut geometry, &vertices, &surface, has_big_gaps, true)?;
 
             // 2nd intersect face edges with the curve
-            let edges = face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+            let edges = if let Some((own_e, ref vs)) = own_endpoints {
+                let all_edges =
+                    face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                let mut kept = Vec::new();
+                for e in all_edges {
+                    if e == own_e {
+                        kept.push(e);
+                        continue;
+                    }
+                    let (a, b) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                    if a.is_some_and(|v| vs.contains(&v)) || b.is_some_and(|v| vs.contains(&v)) {
+                        kept.push(e);
+                    }
+                }
+                kept
+            } else {
+                face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
+            };
             intersect_edges(k, objects, cc, &edges, f, has_big_gaps)?;
         }
     }
