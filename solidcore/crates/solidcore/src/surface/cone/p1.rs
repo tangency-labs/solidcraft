@@ -147,6 +147,7 @@ use crate::geom::tol::{approx_tol3d, are_same, are_same_to_tol, is_zero};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max3, BIG_DOUBLE, EFF_ZERO, INFINITE_PARAMETER, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
@@ -698,7 +699,7 @@ impl Cone {
         let z_axis = x_axis.cross(y_axis);
         let mut line_vec = z_axis;
         let angle_rad = deg2rad(cone.semi_angle_deg);
-        let scale = 1.0 / angle_rad.cos();
+        let scale = 1.0 / det::cos(angle_rad);
         // (WR-713: upstream rotates for a semi-angle above `SM_EFF_ZERO` radians only,
         // leaving the generator of a negative one, and of a positive one below that
         // (`5.7e-11` degrees) that is no cylinder (`SM_IS_ZERO` of the degrees), parallel
@@ -846,7 +847,7 @@ impl Cone {
         // modify m_dSemiAngleDeg for nonCylinder shapes
         let radius_diff = top_radius - bot_radius;
         if radius_diff.abs() > EFF_ZERO {
-            cone.semi_angle_deg = radius_diff.atan2(height) * 180.0 / PI;
+            cone.semi_angle_deg = det::atan2(radius_diff, height) * 180.0 / PI;
         }
 
         // The parameterization of the generator is the height from the origin.
@@ -997,7 +998,7 @@ impl Cone {
                 inside_out,
             )?,
             Some(h) => {
-                let top_radius = bot_radius + deg2rad(semi_angle_deg).tan() * h;
+                let top_radius = bot_radius + det::tan(deg2rad(semi_angle_deg)) * h;
                 // Not upstream (WR-63): upstream passes `FALSE` as `bInsideOut` and the
                 // caller's `bInsideOut` as `bMakeNurbGenCurve`, dropping the request; the
                 // bounded two-radius overload passes `(inside_out, false)`, as here.
@@ -1144,14 +1145,14 @@ impl Cone {
     /// The radius at the height `height` (`GetRadius`).
     #[must_use]
     pub fn radius(&self, height: f64) -> f64 {
-        self.base_radius + deg2rad(self.semi_angle_deg).tan() * height
+        self.base_radius + det::tan(deg2rad(self.semi_angle_deg)) * height
     }
 
     /// Not upstream: the tangent of the semi-angle, the radius's slope along the axis as
     /// [`Self::radius`] takes it (the stored angle's, not a difference of two radii).
     #[must_use]
     pub(crate) fn tan_semi_angle(&self) -> f64 {
-        deg2rad(self.semi_angle_deg).tan()
+        det::tan(deg2rad(self.semi_angle_deg))
     }
 
     /// The radius at the bottom of the STEP domain (`GetBotRadius`; `SmCylinder`'s
@@ -1321,9 +1322,33 @@ impl Cone {
                 param: 0.0,
             });
         }
-        let height = -self.base_radius / (self.semi_angle_deg * PI / 180.0).tan();
+        let height = -self.base_radius / det::tan(self.semi_angle_deg * PI / 180.0);
         let point = self.rev.position.origin() + height * self.rev.position.z_axis();
-        let param = self.gen()?.step_inversion(k, point)?;
+        // Not upstream (#3386): a generator line that starts in the base plane with an
+        // axial speed of 1 has the height along the axis as its STEP parameter (a cone
+        // builds it so, and `transform` keeps it so), and the apex's is its height;
+        // upstream inverts the apex point on the line, whose world coordinates round with
+        // the distance the cone was moved (1e-12 inside the domain at 1e4). Both tests
+        // allow the rounding of those coordinates (`EFF_ZERO` of the distance from the
+        // world origin), within which the two answers differ only by that rounding. Any
+        // other generator is inverted as upstream does.
+        let gen = self.gen()?;
+        let origin = self.rev.position.origin();
+        let z_axis = self.rev.position.z_axis();
+        let on_height = match gen.kind() {
+            CurveKind::Line(line) => {
+                let c = line.canonical();
+                let rounding = EFF_ZERO * (1.0 + origin.length() + c.point.length());
+                (c.point - origin).dot(z_axis).abs() <= rounding
+                    && are_same_to_tol(c.vector.dot(z_axis), 1.0, rounding)
+            }
+            _ => false,
+        };
+        let param = if on_height {
+            height
+        } else {
+            gen.step_inversion(k, point)?
+        };
         Ok(Apex {
             is_cylinder,
             point,
@@ -1720,8 +1745,8 @@ impl Cone {
         let r = self.radius(v);
         let rv =
             (self.radius(linear_ivl.max()) - self.radius(linear_ivl.min())) / linear_ivl.length();
-        let cos_u = (uv.x * PI / 180.0).cos();
-        let sin_u = (uv.x * PI / 180.0).sin();
+        let cos_u = det::cos(uv.x * PI / 180.0);
+        let sin_u = det::sin(uv.x * PI / 180.0);
 
         let n = (hu + 1) * (hv + 1);
         let d = d
@@ -2026,13 +2051,25 @@ impl Cone {
                 )
             {
                 let angle_rad = deg2rad(semi_angle_deg);
-                let speed = 1.0 / angle_rad.cos();
+                let speed = 1.0 / det::cos(angle_rad);
                 let line_scale = gen_line.line_scale();
                 scaled_zero = EFF_ZERO * (1.0 + line_scale);
                 if !are_same_to_tol(line_scale, speed, scaled_zero) {
                     // Don't call SetCanonical: that recreates m_pNurb.
                     gen_line.set_line_scale(speed);
                     gen_line.set_analytic_domain(v_ivl);
+                }
+            } else {
+                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
+                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
+                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
+                // half angle and failed "Bad Cone Line Scale". A speed off by more than
+                // the check's own rounding term is the semi-angle's again; the domain
+                // already has the height domain's length.)
+                let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
+                let line_scale = gen_line.line_scale();
+                if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
+                    gen_line.set_line_scale(speed);
                 }
             }
         }
@@ -2287,7 +2324,7 @@ mod tests {
     fn canonical_cone_shape() {
         let c = cone123();
         assert!(!c.is_cylinder());
-        assert!((c.semi_angle_deg() - 1.0f64.atan2(3.0).to_degrees()).abs() < 1e-12);
+        assert!((c.semi_angle_deg() - det::atan2(1.0f64, 3.0).to_degrees()).abs() < 1e-12);
         assert!((c.bot_radius() - 1.0).abs() < 1e-12);
         assert!((c.top_radius() - 2.0).abs() < 1e-12);
         assert_eq!(c.type_code(), CONE_TYPE);
@@ -2709,7 +2746,11 @@ mod tests {
         for (u, v) in [(30.0_f64, 1.5), (200.0, 10.0), (120.0, -6.0)] {
             // radius 1 + v / 3, negative past the apex (the point turned by 180 degrees)
             let r = 1.0 + v / 3.0;
-            let p = Vec3::new(r * u.to_radians().cos(), r * u.to_radians().sin(), v);
+            let p = Vec3::new(
+                r * det::cos(u.to_radians()),
+                r * det::sin(u.to_radians()),
+                v,
+            );
             let (uv, _) = non_planar.step_inversion_unbounded(&k, p, 1e-9).unwrap();
             assert!(
                 (uv - Point2::new(u, v)).length() < 1e-9,
@@ -2735,7 +2776,7 @@ mod tests {
         let bot = 1.0;
         let semi_deg = 30.0;
         let h = 2.0;
-        let expected_top = bot + deg2rad(semi_deg).tan() * h;
+        let expected_top = bot + det::tan(deg2rad(semi_deg)) * h;
 
         for swap_uv in [false, true] {
             let def_cone = Cone::create_canonical_with_semi_angle(
@@ -2768,7 +2809,7 @@ mod tests {
             let want = ConeCanonical {
                 origin: std_placement(),
                 radius: bot,
-                semi_angle_deg: (expected_top - bot).atan2(h) * 180.0 / PI,
+                semi_angle_deg: det::atan2(expected_top - bot, h) * 180.0 / PI,
                 swap_uv,
                 inside_out: true,
             };
@@ -2890,7 +2931,7 @@ mod tests {
                     // The unbounded nappe through radius 1 at height 0 has its apex
                     // at -1/tan(semi); WR-713: a positive semi-angle runs from the apex
                     // up to +infinity, a negative one from -infinity up to the apex.
-                    let apex = -1.0 / top_radius.to_radians().tan();
+                    let apex = -1.0 / det::tan(top_radius.to_radians());
                     if top_radius > 0.0 {
                         assert!((def_cone.bot_height() - apex).abs() < 1e-12);
                         assert_eq!(def_cone.top_height(), INFINITE_PARAMETER);
@@ -2923,11 +2964,12 @@ mod tests {
                     assert_eq!(semi.canonical(), want, "height = {height}");
 
                     if top_radius > 0.0 {
-                        let t = deg2rad(top_radius).tan();
+                        let t = det::tan(deg2rad(top_radius));
                         for (u, v) in [(0.0_f64, 0.0), (75.0, 2.5), (290.0, 40.0)] {
                             let p = def_cone.evaluate_step_point(Point2::new(u, v)).unwrap();
                             let r = 1.0 + v * t;
-                            let want = Vec3::new(r * deg2rad(u).cos(), r * deg2rad(u).sin(), v);
+                            let want =
+                                Vec3::new(r * det::cos(deg2rad(u)), r * det::sin(deg2rad(u)), v);
                             assert!(
                                 p.distance(want) <= 1e-12 * (1.0 + want.length()),
                                 "height = {height}, ({u}, {v}): {p:?} vs {want:?}"
@@ -2963,7 +3005,7 @@ mod tests {
                     &k_def,
                     &std_placement(),
                     1.5,
-                    1.5 + deg2rad(25.0).tan() * 3.0,
+                    1.5 + det::tan(deg2rad(25.0)) * 3.0,
                     3.0,
                     swap_uv,
                     inside_out,
