@@ -157,10 +157,14 @@ impl Run<'_> {
             let Some(own) = p.own_inertia else { continue };
             let start = ydot.as_ref().and_then(|yd| self.sys.rigid_motion(prev, yd, p.stop, p.bound));
             let (tau, speed) = match start {
-                Some((g0, r0, a0)) if g0 < 0.0 => {
-                    let tau = arrival_time(g0, r0, a0).map_or(h, |tau| tau.clamp(0.0, h));
-                    (tau, r0 + a0 * tau)
-                }
+                Some((g0, r0, a0)) if g0 < 0.0 => match arrival_time(g0, r0, a0) {
+                    Some(tau) => {
+                        let tau = tau.clamp(0.0, h);
+                        (tau, r0 + a0 * tau)
+                    }
+                    // No arrival time to read a speed at: the speed the projection met is the record.
+                    None => (h, p.rate),
+                },
                 Some((_, r0, _)) => (0.0, r0),
                 None => (h, p.rate),
             };

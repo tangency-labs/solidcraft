@@ -510,6 +510,26 @@ fn a_fast_arrival_on_an_end_stop_element_is_one_impact() {
     assert!(!hit.bottomed_out);
 }
 
+/// A damped compliant stop (2 kg, 800 kg/s², 40 kg/s) at 42.5 mm, reached at 100 mm/s: the damping
+/// makes the force jump to c·v = 4000 mN where the value arrives, which the error control cannot
+/// follow at a step fixed at 10 ms (`min_step` = `max_step`) and tolerances of 10⁻⁵. The step that
+/// carries the value past 42.5 mm is cut back to the instant it arrives, 42.5/100 = 0.425 s,
+/// instead of being rejected for good (`StepTooSmall`); the run ends in the contact at 0.5 s.
+#[test]
+fn a_step_the_error_control_would_reject_is_cut_back_to_the_element_it_crosses() {
+    let law = StopLaw::Compliant { stiffness: 800.0, damping: 40.0 };
+    let model = on_x(2.0, 0.0, 100.0, vec![end_stop(Bound::Max, 42.5, law)]);
+    let mut settings = Settings::adaptive(0.5, 0.1, 1e-5, 1e-5);
+    settings.integrator = Integrator::Adaptive { rel_tol: 1e-5, abs_tol: 1e-5, min_step: 0.01, max_step: 0.01 };
+    let traj = ok(simulate(&model, &settings));
+    assert_eq!(traj.impacts.len(), 1, "{:?}", traj.impacts);
+    let hit = impact(&traj, 0);
+    near(hit.time, 0.425, 1e-9, "time");
+    near(hit.arrival_speed, 100.0, 1e-5, "arrival");
+    near(hit.peak_force.unwrap_or(f64::NAN), 4000.0, 0.5, "peak force c·v");
+    near(last(&traj).time, 0.5, 1e-9, "the run reaches its end");
+}
+
 // ---- Input ----
 
 #[test]

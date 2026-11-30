@@ -1497,12 +1497,14 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         let fa =
             joints::resolve_origin(doc, st, &j.a).ok().map(|frame| j.offset_frame_a(frame)).filter(|_| joints::resolve_origin(doc, st, &j.b).is_ok());
         match fa {
-            Some(fa) if exists(j.a.occurrence) && exists(j.b.occurrence) && j.a.occurrence != j.b.occurrence => usable.push((j, fa)),
+            // A side on a further placement's copy is not usable, however well it resolves: the tree
+            // has no link for it, and the joint would move the first placement's.
             _ if on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b) => {
                 let why = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
                 tree.notes.push(Note::Text(format!("joint `{}` is skipped: {why}", j.name)));
                 tree.skip(&j.name, why.to_string(), None);
             }
+            Some(fa) if exists(j.a.occurrence) && exists(j.b.occurrence) && j.a.occurrence != j.b.occurrence => usable.push((j, fa)),
             _ => {
                 tree.notes.push(Note::Text(format!("joint `{}` is skipped: its origins don't resolve or it joins an occurrence to itself", j.name)));
                 tree.skip(&j.name, "its origins don't resolve or it joins an occurrence to itself".to_string(), None);

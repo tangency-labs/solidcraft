@@ -107,6 +107,9 @@ by the occurrence path, sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). `pose`
 limits are written relative to the pose. `static` then defaults to false. The reply carries
 `links`, `joints` and a `report`. SDF 1.9 has no mimic: motion links are only warned about.
 Decals are not written in this form, and `bodies` cannot be combined with it.
+A model that is not static is held to the world by a fixed joint on its root link (`world_to_<link>`);
+a link SDFormat reserves a name for (`world`, `__model__`) is written `world_link`, `model_link`,
+with a warning.
 
 ## Not covered
 

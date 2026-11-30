@@ -107,7 +107,9 @@ time_s,source,name,fx_n,fy_n,fz_n,mx_nm,my_nm,mz_nm
 `source` is `moving_joint`, `rigid_cut` or `applied_load` (force and moment of the interface),
 `weight` (m·g, no moment), `inertial` (−m·a and its moment about the centre of mass) or `bolt`
 (`name` is "group #index"; shear along x and y and axial force along z in the force columns,
-the moment columns empty). Names with a comma or a quote are quoted.
+the moment columns empty). Names with a comma or a quote are quoted; a name that starts with `=`,
+`+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so that a spreadsheet does not read it
+as a formula (the numbers keep their sign).
 
 ## JSON
 

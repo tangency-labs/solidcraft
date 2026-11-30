@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::{self, JointKind, JointOrigin, Snap};
 use solidcraft_doc::{Document, Mat, ModelState, apply_point, mat_inverse, mat_mul};
@@ -186,13 +187,32 @@ fn faces_of(origin: &JointOrigin, side: &str) -> Vec<FaceRef> {
     }
 }
 
-/// A joint of the design or of a rigid group by id or name.
+/// The item `key` names: the one whose id it is, else the only one that bears it as a name (a
+/// name some other item's id spells does not hide it, and an id is never read as a name). `Err(n)`:
+/// `n` items bear the name, so it names none of them.
+fn by_id_or_name<T>(
+    items: &[T],
+    key: &str,
+    id: impl Fn(&T) -> Option<String>,
+    name: impl Fn(&T) -> &str,
+) -> std::result::Result<Option<usize>, usize> {
+    if let Some(i) = items.iter().position(|t| id(t).is_some_and(|v| v == key)) {
+        return Ok(Some(i));
+    }
+    let named: Vec<usize> = items.iter().enumerate().filter(|(_, t)| name(t) == key).map(|(i, _)| i).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        many => Err(many.len()),
+    }
+}
+
+/// A joint of the design or of a rigid group by id, or by name when no id is it.
 fn find_joint<'a>(all: &'a [joints::Joint], key: &str) -> Result<&'a joints::Joint> {
-    let hits: Vec<&joints::Joint> = all.iter().filter(|j| j.id.to_string() == key || j.name == key).collect();
-    match hits.as_slice() {
-        [one] => Ok(one),
-        [] => Err(bad(CMD, format!("no joint `{key}`"))),
-        _ => Err(bad(CMD, format!("`{key}` names more than one joint: use its id"))),
+    match by_id_or_name(all, key, |j| Some(j.id.to_string()), |j| &j.name) {
+        Ok(Some(i)) => all.get(i).ok_or_else(|| bad(CMD, format!("no joint `{key}`"))),
+        Ok(None) => Err(bad(CMD, format!("no joint `{key}`"))),
+        Err(n) => Err(bad(CMD, format!("`{key}` names {n} joints: use the id of the one you mean"))),
     }
 }
 
@@ -843,11 +863,13 @@ fn plan_bolts(
     warnings: &mut Vec<String>,
 ) -> Result<Bolts> {
     let key = &group.interface.0;
-    let (index, iface) = planned
-        .iter()
-        .enumerate()
-        .find(|(_, p)| p.joint.is_some_and(|j| j.to_string() == *key) || p.name == *key)
-        .ok_or_else(|| bad(CMD, format!("bolts: `{key}` is not an interface of the result (a joint of the part)")))?;
+    let missing = || bad(CMD, format!("bolts: `{key}` is not an interface of the result (a joint of the part)"));
+    let index = match by_id_or_name(planned, key, |p| p.joint.map(|j| j.to_string()), |p| &p.name) {
+        Ok(Some(i)) => i,
+        Ok(None) => return Err(missing()),
+        Err(n) => return Err(bad(CMD, format!("bolts: `{key}` names {n} interfaces of the result: use the id of the joint you mean"))),
+    };
+    let iface = planned.get(index).ok_or_else(missing)?;
     let name = group.name.clone().unwrap_or_else(|| format!("bolts {n}"));
     let tolerance = group.seat_tolerance.unwrap_or(SEAT_TOLERANCE);
     if !(tolerance.is_finite() && tolerance >= 0.0) {

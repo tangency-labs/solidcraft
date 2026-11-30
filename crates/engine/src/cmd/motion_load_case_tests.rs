@@ -5,6 +5,7 @@
 
 use std::f64::consts::TAU;
 
+use crate::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::IDENTITY;
 use solidcraft_doc::joints::{JointOrigin, Snap};
@@ -562,6 +563,42 @@ fn the_csv_quotes_what_needs_it() {
     let text = super::export::csv(&result);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines, [super::export::HEADER, "0.5,moving_joint,\"Flange, \"\"upper\"\"\",1,2,3,4,5,6"]);
+}
+
+/// A name a spreadsheet would run as a formula is written with a `'` in front; the other names
+/// are as they were. Only names come through `field`: the numeric columns are written as numbers.
+#[test]
+fn the_csv_defuses_names_that_a_spreadsheet_would_read_as_formulas() {
+    let field = super::export::field;
+    assert_eq!(field("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+    assert_eq!(field("+1"), "'+1");
+    assert_eq!(field("-2+3"), "'-2+3");
+    assert_eq!(field("@cmd"), "'@cmd");
+    assert_eq!(field("\tx"), "'\tx");
+    // A carriage return also needs the quotes.
+    assert_eq!(field("\rx"), "\"'\rx\"");
+    // Defused and quoted: the prefix goes first, then the quotes.
+    assert_eq!(field("=a,\"b\""), "\"'=a,\"\"b\"\"\"");
+    // Nothing else changes: not at the start, not a name.
+    assert_eq!(field("Flange"), "Flange");
+    assert_eq!(field("a=b"), "a=b");
+    assert_eq!(field("Flange #1"), "Flange #1");
+}
+
+/// A key is a joint's id first and only then a name: id 3 is not hidden by a joint named "3",
+/// a name borne by two joints names neither, and a name borne once names its joint.
+#[test]
+fn a_joint_key_is_an_id_first_then_an_unambiguous_name() {
+    let joints = [(Some(3_u64), "Hinge"), (Some(4), "3"), (Some(5), "Hinge"), (None, "Cap")];
+    let pick = |key: &str| super::by_id_or_name(&joints, key, |j| j.0.map(|id| id.to_string()), |j| j.1);
+    // Id 3 is the first joint, though the second one is named "3".
+    assert_eq!(pick("3"), Ok(Some(0)));
+    assert_eq!(pick("5"), Ok(Some(2)));
+    // "Hinge" is two joints: refused with the count, whichever comes first.
+    assert_eq!(pick("Hinge"), Err(2));
+    // One name, no id: found; an unknown key finds nothing.
+    assert_eq!(pick("Cap"), Ok(Some(3)));
+    assert_eq!(pick("9"), Ok(None));
 }
 
 #[test]

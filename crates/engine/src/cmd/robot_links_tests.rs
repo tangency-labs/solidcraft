@@ -537,6 +537,24 @@ fn sdf_with_kinematics_has_every_link_and_joint_with_limits_relative_to_the_pose
     let _ = std::fs::remove_dir_all(&d.dir);
 }
 
+/// A model that moves is held to the world by a fixed joint on its root link, so that what the
+/// design grounds does not fall; a static one is the world's own and needs none.
+#[test]
+fn a_moving_sdf_model_is_fixed_to_the_world_and_a_static_one_is_not() {
+    let mut d = designs("sdf-world");
+    let moving = d.dir.join("Moving");
+    let r = run(&mut d.top, "file.export_sdf", json!({"path": moving, "kinematics": true}));
+    let sdf = std::fs::read_to_string(moving.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sdf.contains("<static>false</static>"), "{sdf}");
+    assert!(sdf.contains("<parent>world</parent>"), "{sdf}");
+    assert_eq!(sdf.matches("<joint ").count() as u64, r["joints"].as_u64().unwrap_or(u64::MAX), "{r}");
+    let still = d.dir.join("Still");
+    run(&mut d.top, "file.export_sdf", json!({"path": still, "kinematics": true, "static": true}));
+    let sdf = std::fs::read_to_string(still.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sdf.contains("<static>true</static>") && !sdf.contains("<parent>world</parent>"), "{sdf}");
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
+
 #[test]
 fn sdf_kinematics_without_expanding_welds_each_linked_design_and_refuses_what_it_cannot_write() {
     let mut d = designs("kinematics-only");

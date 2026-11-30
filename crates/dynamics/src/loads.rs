@@ -190,9 +190,14 @@ pub fn distribute(points: &[[f64; 2]], force: [f64; 3], moment: [f64; 3]) -> Bol
         return BoltForces { axial: Vec::new(), shear: Vec::new(), bending_carried: true, torsion_carried: true };
     }
     let count = n as f64;
-    let cx = points.iter().map(|p| p[0]).sum::<f64>() / count;
-    let cy = points.iter().map(|p| p[1]).sum::<f64>() / count;
-    let rel: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - cx, p[1] - cy]).collect();
+    // The centroid is found as offsets from the first bolt: bolts that coincide then have offsets
+    // of exactly zero, where the mean of large coordinates is off by a rounding of its own and
+    // would leave them a spread (`polar` > 0) that carries a torsion they cannot.
+    let first = points.first().copied().unwrap_or([0.0; 2]);
+    let offsets: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - first[0], p[1] - first[1]]).collect();
+    let mean = [offsets.iter().map(|p| p[0]).sum::<f64>() / count, offsets.iter().map(|p| p[1]).sum::<f64>() / count];
+    let (cx, cy) = (first[0] + mean[0], first[1] + mean[1]);
+    let rel: Vec<[f64; 2]> = offsets.iter().map(|p| [p[0] - mean[0], p[1] - mean[1]]).collect();
     // The moment about the centroid: M − c × F, with c = (cx, cy, 0).
     let mc = [moment[0] - cy * force[2], moment[1] + cx * force[2], moment[2] - (cx * force[1] - cy * force[0])];
     let sxx: f64 = rel.iter().map(|p| p[1] * p[1]).sum();

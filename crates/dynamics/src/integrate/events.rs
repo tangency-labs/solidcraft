@@ -62,22 +62,28 @@ impl Run<'_> {
             let (mut state, err) = self.raw_step(*t, y, h)?;
             // The usual controller: 0.9·err^(−1/5), within [0.2, 5].
             let factor = if err > 0.0 { (0.9 * err.powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
-            // A step the error control rejects is shrunk; crossings are looked for only on accepted
-            // steps, whose state can be trusted.
-            if err > 1.0 {
-                self.stats.rejected += 1;
-                if let Integrator::Adaptive { min_step, .. } = self.settings.integrator {
-                    if h <= min_step * (1.0 + 1e-9) {
-                        return Err(DynamicsError::StepTooSmall { time: *t });
-                    }
-                    *h_next = (h * factor).max(min_step);
-                }
-                continue;
-            }
+            // A step the error control rejects is shrunk, unless it carries a value past an element:
+            // the force that starts there is what makes its error large, and no shorter step is
+            // needed once the step is cut back to the instant the element is reached (below).
+            let too_rough = err > 1.0;
             let landed = h >= remaining;
             let t_new = if landed { t_end } else { *t + h };
-            let mut pending = self.finish_step(&y[..], *t, &mut state, t_new)?;
-            let mut events = self.sys.entering(y, &state);
+            let (mut pending, mut events) = if too_rough {
+                (Pending::default(), self.sys.entering(y, &state))
+            } else {
+                let pending = self.finish_step(&y[..], *t, &mut state, t_new)?;
+                (pending, self.sys.entering(y, &state))
+            };
+            if too_rough {
+                if events.is_empty() {
+                    self.reject_rough(*t, h, factor, h_next)?;
+                    continue;
+                }
+                // The next step is shorter in either case, as for any step the error rejects.
+                if let Integrator::Adaptive { min_step, .. } = self.settings.integrator {
+                    *h_next = (h * factor).max(min_step);
+                }
+            }
             // `state` is the state at `hi`, past the elements in `events`.
             let mut hi = h;
             if events.is_empty() && self.sys.armed_near(y, h) {
@@ -123,6 +129,11 @@ impl Run<'_> {
                     lo_pending = probe_pending;
                 }
             }
+            // A rough step that no probe found past an element was no crossing: it is rejected.
+            if too_rough && hi >= h {
+                self.reject_rough(t0, h, factor, h_next)?;
+                continue;
+            }
             let mut hitting = self.sys.crossed_set(&state, &events);
             if hitting.is_empty() {
                 hitting = events;
@@ -139,6 +150,19 @@ impl Run<'_> {
             self.track(y, &hitting);
         }
         *t = t_end;
+        Ok(())
+    }
+
+    /// Rejects the step of `h` at `t` whose error is above the tolerance, and shrinks the next
+    /// one; fails when `h` is already the shortest step.
+    fn reject_rough(&mut self, t: f64, h: f64, factor: f64, h_next: &mut f64) -> Result<()> {
+        self.stats.rejected += 1;
+        if let Integrator::Adaptive { min_step, .. } = self.settings.integrator {
+            if h <= min_step * (1.0 + 1e-9) {
+                return Err(DynamicsError::StepTooSmall { time: t });
+            }
+            *h_next = (h * factor).max(min_step);
+        }
         Ok(())
     }
 

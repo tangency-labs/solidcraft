@@ -13,6 +13,8 @@
 //!   x and y and its axial force along z (N) in the force columns, no moment.
 //!
 //! A moment column that does not apply is left empty.
+//! A `name` that a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
+//! carriage return) has a `'` in front.
 
 use std::fmt::Write as _;
 
@@ -21,9 +23,12 @@ use crate::schema::motion_load_case::{InterfaceKind, LoadCaseResult};
 /// The first line of the file.
 pub(super) const HEADER: &str = "time_s,source,name,fx_n,fy_n,fz_n,mx_nm,my_nm,mz_nm";
 
-/// A text as one CSV field.
-fn field(text: &str) -> String {
-    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+/// A text as one CSV field. A spreadsheet reads a text that starts with `=`, `+`, `-`, `@`, a tab
+/// or a carriage return as a formula, so such a text gets a `'` in front (the OWASP advice). Only
+/// the text fields come through here: the numbers keep their sign (`-1.5`).
+pub(super) fn field(text: &str) -> String {
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.to_string() };
+    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text }
 }
 
 fn row(out: &mut String, time: f64, source: &str, name: &str, force: [f64; 3], moment: Option<[f64; 3]>) {

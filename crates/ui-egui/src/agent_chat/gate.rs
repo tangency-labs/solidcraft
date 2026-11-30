@@ -220,6 +220,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "motion.load_case"
         )
 }
 
@@ -923,6 +924,16 @@ mod tests {
             let p = case(extra);
             assert!(!matches!(exec("motion.load_case", p.clone()), Verdict::Ask(_)), "{p}");
         }
+    }
+
+    /// A load case only reads (the design does not move, `.noundo()`): without an output path it is
+    /// no change to take back, and with one it still asks (#24244).
+    #[test]
+    fn a_load_case_is_not_a_change() {
+        let p = json!({"occurrence": "Arm", "simulation": {"duration": 1}});
+        assert_eq!(exec("motion.load_case", p.clone()), Verdict::Run { change: false });
+        let own = request_as("engine.execute", &json!({"command": "motion.load_case", "params": p}), 5, Reach::OwnFiles);
+        assert_eq!(own, Verdict::Run { change: false });
     }
 
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by

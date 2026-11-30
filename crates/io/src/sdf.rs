@@ -8,6 +8,8 @@
 //! colour, a collision per closed body, and one visual per decal whose material takes the image
 //! as its albedo map, as Gazebo's PBR materials do.
 
+use std::collections::HashSet;
+
 use solidcore_record::Vec3;
 use solidcraft_doc::{Document, IDENTITY, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
@@ -210,6 +212,57 @@ fn note_text(note: Note) -> String {
     }
 }
 
+/// Whether SDFormat keeps `name` for itself: `world` is the world frame, and a name that begins and
+/// ends with `__` (`__model__`, the model's own frame) is reserved.
+fn reserved_name(name: &str) -> bool {
+    name == "world" || (name.len() >= 4 && name.starts_with("__") && name.ends_with("__"))
+}
+
+/// The names the model's links are written under, in order: each as it is, but a reserved name
+/// (see [`reserved_name`]) is written `<name>_link` without its underscores, with `_` added while
+/// that is another link's name. The notes say what was renamed.
+fn sdf_link_names<'a>(names: impl Iterator<Item = &'a str> + Clone) -> (Vec<String>, Vec<String>) {
+    let mut taken: HashSet<String> = names.clone().map(str::to_string).collect();
+    let mut notes = Vec::new();
+    let out = names
+        .map(|name| {
+            if !reserved_name(name) {
+                return name.to_string();
+            }
+            let mut renamed = format!("{}_link", name.trim_matches('_'));
+            while taken.contains(&renamed) {
+                renamed.push('_');
+            }
+            taken.insert(renamed.clone());
+            notes.push(format!("link `{name}` is written as `{renamed}`: SDFormat reserves that name"));
+            renamed
+        })
+        .collect();
+    (out, notes)
+}
+
+/// The fixed joints that hold the links in `roots` (the ones no joint has as its child) to the
+/// world, named `world_to_<link>` and not any of `taken`: a model that is not static would
+/// otherwise leave what is grounded free to fall. Returns the joints' text and how many.
+fn world_anchors(link_names: &[String], roots: &[usize], taken: &mut HashSet<String>) -> (String, usize) {
+    let mut text = String::new();
+    let mut count = 0;
+    for name in roots.iter().filter_map(|&i| link_names.get(i)) {
+        let mut joint = format!("world_to_{name}");
+        while taken.contains(&joint) {
+            joint.push('_');
+        }
+        text += &format!(
+            "    <joint name=\"{}\" type=\"fixed\">\n      <parent>world</parent>\n      <child>{}</child>\n    </joint>\n",
+            attr(&joint),
+            attr(name)
+        );
+        taken.insert(joint);
+        count += 1;
+    }
+    (text, count)
+}
+
 /// A link's `<inertial>`: its centre of mass, mass and inertia, in the link's frame.
 fn inertial_text(i: &Inertial) -> String {
     let m = i.inertia;
@@ -256,10 +309,12 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     let value = |j: &UrdfJoint| j.source.and_then(|(id, k)| values.get(&id)?.get(k).copied()).unwrap_or(0.0);
     let frames = walked.model.link_frames(value);
     let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
+    let (link_names, renamed) = sdf_link_names(walked.model.links.iter().map(|l| l.name.as_str()));
+    warnings.extend(renamed);
     let mut links = String::new();
     let mut drawn = 0;
-    for (l, frame) in walked.model.links.iter().zip(&frames) {
-        links += &format!("    <link name=\"{}\">\n      <pose>{}</pose>\n", attr(&l.name), pose_text(frame));
+    for ((l, frame), link_name) in walked.model.links.iter().zip(&frames).zip(&link_names) {
+        links += &format!("    <link name=\"{}\">\n      <pose>{}</pose>\n", attr(link_name), pose_text(frame));
         // A moving link with no `<inertial>` weighs 1 kg in SDF: the token mass every URDF link
         // without a body has stands in, as it does there.
         if !options.is_static {
@@ -269,7 +324,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
             drawn += 1;
             links += &format!(
                 "      <visual name=\"{}_visual\">\n        <pose>{}</pose>\n        <geometry><mesh><uri>{}</uri></mesh></geometry>\n",
-                attr(&l.name),
+                attr(link_name),
                 pose_text(&l.mesh_origin),
                 attr(&uri(file))
             );
@@ -295,7 +350,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
             };
             links += &format!(
                 "      <collision name=\"{}_collision_{}\">\n        <pose>{}</pose>\n        <geometry>{geometry}</geometry>\n      </collision>\n",
-                attr(&l.name),
+                attr(link_name),
                 k + 1,
                 pose_text(origin)
             );
@@ -304,8 +359,18 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     }
     let mut joints = String::new();
     let mut written = 0;
+    // A model that moves is held to the world where the design is grounded: the root link stands
+    // for the ground, and the rest hangs from it.
+    if !options.is_static {
+        let children: HashSet<usize> = walked.model.joints.iter().map(|j| j.child).collect();
+        let roots: Vec<usize> = (0..link_names.len()).filter(|i| !children.contains(i)).collect();
+        let mut taken: HashSet<String> = walked.model.joints.iter().map(|j| j.name.clone()).collect();
+        let (anchors, count) = world_anchors(&link_names, &roots, &mut taken);
+        joints += &anchors;
+        written += count;
+    }
     for j in &walked.model.joints {
-        let (Some(parent), Some(child)) = (walked.model.links.get(j.parent), walked.model.links.get(j.child)) else { continue };
+        let (Some(parent), Some(child)) = (link_names.get(j.parent), link_names.get(j.child)) else { continue };
         let kind = match (j.step, j.limit) {
             (Step::Fixed, _) => "fixed",
             (Step::Revolute, None) => "continuous",
@@ -316,8 +381,8 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
         joints += &format!(
             "    <joint name=\"{}\" type=\"{kind}\">\n      <parent>{}</parent>\n      <child>{}</child>\n",
             attr(&j.name),
-            attr(&parent.name),
-            attr(&child.name)
+            attr(parent),
+            attr(child)
         );
         if j.step != Step::Fixed {
             // The pose the links are written at is the joint's zero: its limits move with it.
@@ -491,5 +556,39 @@ mod tests {
         for name in ["", "  ", "a/b", "a\\b", "c:", "x\ny"] {
             assert!(sdf_model(&doc, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
         }
+    }
+
+    /// SDFormat reserves `world` and the `__…__` names: a link of such a name is written as the name
+    /// without its underscores and `_link`, and `_` is added while another link has that name. Every
+    /// other name is as it was, so a joint's parent and child still find their link.
+    #[test]
+    fn a_link_named_for_a_reserved_word_is_written_under_another_name() {
+        let names = ["world", "__model__", "arm", "world_link", "worldly"];
+        let (written, notes) = sdf_link_names(names.iter().copied());
+        // `world_link` is taken by the fourth link: `world` becomes `world_link_`. `__model__` has its
+        // underscores stripped: `model_link`.
+        assert_eq!(written, ["world_link_", "model_link", "arm", "world_link", "worldly"]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("`world`") && notes[0].contains("`world_link_`"), "{notes:?}");
+        let (same, none) = sdf_link_names(["base_link", "a__b", "__x"].iter().copied());
+        assert_eq!(same, ["base_link", "a__b", "__x"]);
+        assert!(none.is_empty());
+    }
+
+    /// A model that moves holds each root link to the world with a fixed joint named for it, the name
+    /// kept clear of the model's own joints; a model with no root link has none.
+    #[test]
+    fn the_root_of_a_moving_model_is_fixed_to_the_world() {
+        let links = ["base_link".to_string(), "arm".to_string()];
+        let mut taken: HashSet<String> = ["world_to_base_link".to_string()].into();
+        let (text, count) = world_anchors(&links, &[0], &mut taken);
+        assert_eq!(count, 1);
+        assert_eq!(
+            text,
+            "    <joint name=\"world_to_base_link_\" type=\"fixed\">\n      <parent>world</parent>\n      <child>base_link</child>\n    </joint>\n"
+        );
+        assert!(taken.contains("world_to_base_link_"));
+        let (none, zero) = world_anchors(&links, &[], &mut taken);
+        assert!(none.is_empty() && zero == 0);
     }
 }

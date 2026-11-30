@@ -242,3 +242,17 @@ fn a_line_of_bolts_cannot_carry_bending_about_the_line_and_one_bolt_no_torsion()
     }
     assert!(close(n, 900.0, 1e-9) && close(mx, 60_000.0, 1e-6) && close(my, -30_000.0, 1e-6), "{n} {mx} {my}");
 }
+
+/// Three bolts projected onto the same point, (0.1, 0.7) mm: they have no spread, so they cannot
+/// carry a torsion. The mean of 0.1 + 0.1 + 0.1 over three is not 0.1 in floating point (it is
+/// 0.10000000000000002), which left the bolts a spread of 10⁻¹⁷ mm and a torsion that was
+/// carried; as offsets from the first bolt the spread is exactly zero. The pull and the shear
+/// are shared in three: 90/3 = 30 N, (30, 60)/3 = (10, 20) N.
+#[test]
+fn bolts_that_coincide_cannot_carry_torsion_whatever_the_rounding_of_their_mean() {
+    let same = [[0.1, 0.7]; 3];
+    let split = distribute(&same, [30.0, 60.0, 90.0], [0.0, 0.0, 1000.0]);
+    assert!(!split.torsion_carried, "{split:?}");
+    assert!(all_close(&split.axial, &[30.0; 3]), "{split:?}");
+    assert_eq!(split.shear, vec![[10.0, 20.0]; 3]);
+}
