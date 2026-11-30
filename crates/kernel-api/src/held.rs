@@ -114,6 +114,42 @@ pub struct HeldHistory {
     pub edges: Vec<(u64, Vec<EdgeOrigin>)>,
 }
 
+/// The surface a face of a held body lies on ([`HeldBody::face_surface`]), with the defining
+/// numbers of an analytic one. Directions are unit vectors; the router checks the numbers (a
+/// radius more than 0, a half-angle between 0 and a right angle, every number finite) and takes
+/// a surface whose numbers are out of range as [`HeldSurface::Other`] where a kind is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeldSurface {
+    /// A plane: a point on it, and its normal out of the material as the face is used.
+    Plane { point: [f64; 3], normal: [f64; 3] },
+    /// A cylinder: a point on its axis, the axis, the radius.
+    Cylinder { origin: [f64; 3], axis: [f64; 3], radius: f64 },
+    /// A cone: its apex, its axis pointing from the apex into the cone, its half-angle (radians).
+    Cone { apex: [f64; 3], axis: [f64; 3], half_angle: f64 },
+    /// A sphere: its centre and radius.
+    Sphere { center: [f64; 3], radius: f64 },
+    /// A torus: the centre of its ring, its axis, the ring (major) and tube (minor) radii. A face
+    /// the kernel holds as a spline or a blend that is a torus (a constant-radius round) is one.
+    Torus { center: [f64; 3], axis: [f64; 3], major: f64, minor: f64 },
+    /// A B-spline or NURBS surface that is none of the above. A flat face held as a B-spline is
+    /// one too: the kernel's own kind for the face is given, not the face's shape.
+    Spline,
+    /// Any other surface (a blend or sweep held by its definition that is not a torus, a profile
+    /// revolved and placed), or an analytic one whose outward side or numbers the kernel could
+    /// not read.
+    Other,
+}
+
+/// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
+/// point on it, and two unit directions in it at a right angle whose cross product points out
+/// of the material as the face is used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldPlane {
+    pub origin: [f64; 3],
+    pub x: [f64; 3],
+    pub y: [f64; 3],
+}
+
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
 /// behind one handle.
 pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
@@ -174,6 +210,19 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The history of the operation that made the body, in kernel ids ([`HeldHistory`]). `None`:
     /// the kernel reports none, and the body has no history.
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
+        None
+    }
+
+    /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
+    /// reads the record's.
+    fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// The plane face `face` (its id in [`HeldBody::topology`]) lies on, with its frame, when the
+    /// face is flat: a plane, or a B-spline face the kernel finds flat. `Some(Ok(None))`: the face
+    /// is not flat. `None`: the router reads the record's.
+    fn face_plane(&self, _face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
         None
     }
 }
