@@ -349,7 +349,7 @@ fn without_a_path_the_texts_come_back_and_a_router_cuts_true_size() {
 /// segments in order, so a closed outline is a run of segments back to its first point.
 fn outline_sizes(geoms: Vec<solidcraft_io::Geom2>) -> Vec<(f64, f64)> {
     let mut sizes = Vec::new();
-    let mut run: Vec<solidcore_record::Vec2> = Vec::new();
+    let mut run: Vec<solidcraft_kernel::fab::Vec2> = Vec::new();
     for g in geoms {
         let solidcraft_io::Geom2::Line(a, b) = g else {
             run.clear();

@@ -8,6 +8,7 @@ pub use solidcore_ops::fab::{
     Machine, PartKind, Shape, SheetSettings, Style, Warning,
 };
 
+pub use solidcore_record::{Vec2, Vec3};
 pub use solidcore_tess::PlateFrame;
 
 use crate::{Body, KernelError, Result};

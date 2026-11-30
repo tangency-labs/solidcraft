@@ -12,7 +12,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Align2, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -20,6 +19,7 @@ use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_engine::kernel::fab::PlateFrame;
+use solidcraft_kernel::fab::{Vec2, Vec3};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;

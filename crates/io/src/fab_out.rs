@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::fab::Vec2;
 
 use crate::dxf_out::{DxfEntity, DxfLayer, DxfShape, write_dxf_drawing_units};
 use crate::paper::{nano, number, push_number};
