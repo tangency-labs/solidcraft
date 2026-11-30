@@ -23,7 +23,8 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 /// Make the mid-surfaces of a thin-walled solid: for each pair of faces that face each other
-/// across material (flat walls and round walls), the surface halfway between them, joined where
+/// across material (flat walls; drafted walls, two planes tilted apart by up to 10 degrees, whose
+/// surface is the plane bisecting them; and round walls), the surface halfway between them, joined where
 /// walls meet, holes through both faces carried. Without `pairs`, the pairs the analysis is sure
 /// of are built (see `surface.midsurface_analyze`); pairs that need a decision are left out unless
 /// `include_review_pairs`. The feature stores the pairs chosen, including a chosen round pair that
@@ -39,15 +40,19 @@ pub struct MidsurfaceParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. Default: the analysis's suggestion (the thickest
-    /// confident wall thickness found, half as much again, below the next one).
+    /// The thickest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thickest section, two faces tilted apart) is no more than this plus the analysis's
+    /// tolerance (about a millionth of the body's size), so a wall reported a hair over it can
+    /// still be taken. Default: the analysis's suggestion (the thickest confident
+    /// wall thickness found, half as much again, below the next one).
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. Default: 0.
+    /// The thinnest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thinnest section) is no less than this less the analysis's tolerance. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
-    /// Walls whose span is less than this many times their thickness need a decision (chunky,
-    /// not shell-like). Default: 5. With `pairs`, it only decides which of the pairs not chosen
+    /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
+    /// need a decision (chunky, not shell-like). Default: 5. With `pairs`, it only decides which of the pairs not chosen
     /// the `warning` says need a decision.
     #[serde(default)]
     pub min_aspect: Option<f64>,
@@ -101,13 +106,18 @@ pub struct MidsurfaceAnalyzeParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. Default: the suggestion from a first look at the body.
+    /// The thickest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thickest section, two faces tilted apart) is no more than this plus the analysis's
+    /// tolerance (about a millionth of the body's size), so a wall reported a hair over it can
+    /// still be taken. Default: the suggestion from a first look at the body.
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. Default: 0.
+    /// The thinnest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thinnest section) is no less than this less the analysis's tolerance. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
-    /// Walls whose span is less than this many times their thickness need a decision. Default: 5.
+    /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
+    /// need a decision. Default: 5.
     #[serde(default)]
     pub min_aspect: Option<f64>,
 }
@@ -119,14 +129,49 @@ pub struct MidsurfacePair {
     pub faces: [usize; 2],
     /// A point inside each face: what `pairs` takes to build this pair.
     pub points: [[f64; 3]; 2],
-    /// The wall's thickness, mm.
+    /// The wall's thickness, mm. For a drafted wall, its mean over the sheet (what the sheet
+    /// carries), measured along the sheet's normal: over what the two faces' outlines share less
+    /// the openings through both, an opening in one face only (filled over, see
+    /// `filled_over`) counted as the wall the two planes bound there. `thinnest` and
+    /// `thickest` give its range over the same area.
     pub thickness: f64,
+    /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness`
+    /// for a flat or round wall. Where that area has a curved edge it is read through points on
+    /// the edge at a sag s of 1e-4 × the body's size (its bounding-box diagonal, mm), never under
+    /// 1e-4 mm: on an arc within s × 2 tan(draft / 2), under a micrometre for most parts. The
+    /// points are a sample, not a bound: on a spline edge with an S-bend the value can be off by
+    /// more. The thickness limits take a pair when its thinnest and thickest both lie within
+    /// them (and the analysis's tolerance).
+    pub thinnest: f64,
+    /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness`
+    /// for a flat or round wall. Read as `thinnest` is. `aspect` is read against it.
+    pub thickest: f64,
+    /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
+    /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
+    pub draft: f64,
+    /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
+    /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point
+    /// of its mid-plane, for a round one a point of its axis. With `thickness_gradient` it gives
+    /// the thickness anywhere on the sheet.
+    pub thickness_origin: [f64; 3],
+    /// How the thickness changes across the sheet, mm per mm (a vector in world coordinates):
+    /// the wall at a point `p` of the sheet (on its plane, such as a mesh node of the
+    /// mid-surface) is `thickness + thickness_gradient · (p - thickness_origin)` thick.
+    /// `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies in the sheet, square to
+    /// the line where the two faces' planes meet, pointing the way the wall gets thicker (away
+    /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this
+    /// is exact, and an FE shell model reads its element or node thicknesses from it (the mean
+    /// alone is wrong for a taper). Both fields are the pair's own, over its sheet before the joints: where a joint
+    /// moves the sheet's edge into a neighbouring wall (a leg into its base plate), the field
+    /// there extrapolates this pair's two planes; it does not measure the neighbour.
+    pub thickness_gradient: [f64; 3],
     /// The sheet's area before its joints are made, mm² (a slanted bore's hole is its exact
     /// section on the halfway plane, an ellipse).
     pub area: f64,
     /// The share of the smaller face the other covers, 0 to 1.
     pub coverage: f64,
-    /// The square root of the area over the thickness: below `min_aspect`, not shell-like.
+    /// The square root of the area over the thickness (`thickest`): below `min_aspect`, not
+    /// shell-like.
     pub aspect: f64,
     /// `high` (built by default) or `review` (needs a decision: see `notes`).
     pub confidence: String,
@@ -148,11 +193,27 @@ pub struct MidsurfaceLeftover {
     /// `rim` (the thin end of a paired wall: accounted for), `not_plane_or_cylinder`,
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
     /// looks back nearer than `min_thickness`), `no_overlap` (a face looks back within the limits
-    /// but the two do not overlap), or `no_facing_face`.
+    /// but the two do not overlap), `too_steep` (a planar face looks back across material within
+    /// the limits, but the two lean `draft` degrees apart, past the 10 degrees a drafted wall may
+    /// have), `unchecked` (a planar face tilted toward it looks back, but the candidate could not be
+    /// checked exactly: what the two share, or a ray between them meeting a face the kernel cannot
+    /// test; the pair is not proposed, and the completeness entry says which), or
+    /// `no_facing_face` (also for two planar faces leaning 45 degrees or more apart: a chamfer or
+    /// a slope is not looked at as a wall).
     pub reason: String,
-    /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm.
+    /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. When
+    /// the two are drafted (tilted apart), measured across the wall between them: for
+    /// `out_of_range` its thickest (or, for a wall far past the limit, a thickness it is at
+    /// least; for drafted faces that share no area, the least distance across, an estimate of
+    /// the gap; for drafted faces too far apart with a face between them, the greatest distance
+    /// across, which may span more than one wall: neither is one wall's thickness), for
+    /// `too_thin` its thinnest, for `no_overlap` the least it would be between the two faces.
+    /// For `too_steep`: the wall's thinnest, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f64>,
+    /// For `too_steep`: the angle between the two faces, degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<f64>,
     /// For `rim`: the pairs (indices into `pairs`) whose walls hold it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<usize>,
@@ -169,7 +230,10 @@ pub struct MidsurfaceCluster {
     pub area: f64,
     /// How many pairs.
     pub pairs: usize,
-    /// A `max_thickness` that takes this wall thickness and thinner ones, and no thicker one.
+    /// A `max_thickness` that takes this wall thickness and thinner ones and, where a limit can
+    /// part them, no thicker one: short of the next thicker pair (more than the analysis's
+    /// tolerance past it); where the next lies within that tolerance, the cluster's own (half as
+    /// much again), which takes the next as well.
     pub suggested_limit: f64,
 }
 

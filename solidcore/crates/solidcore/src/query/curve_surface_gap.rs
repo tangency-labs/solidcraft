@@ -2090,6 +2090,119 @@ fn gap_over_samples(
     Ok(gap.and_then(|g| plus_net_offset(g, off)))
 }
 
+/// Outward-rounded upper bound on the distance from `point` to the surface of `face`,
+/// witnessed at `uv_hint` clamped into the face's `uv_domain`.
+///
+/// For any parameter `(u, v)` inside the face's surface domain, `dist(point, S_face) <=
+/// |point - S_face(u, v)|`. Here `S_face(u, v)` is enclosed by the surface's NURBS net
+/// (`NetSurface::of` or `NetSurface::of_exact`) plus any continuation slack and cone/cylinder
+/// net-to-surface residual (`cone_net_residual_within`). Returns `None` when the inputs are
+/// non-finite, the face has no surface or defined domain, or the surface cannot be enclosed.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling face; the kernel's unported and cancelled statuses.
+pub fn point_face_gap_bound(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    point: crate::math::Point3,
+    uv_hint: Point2,
+) -> Result<Option<f64>> {
+    k.check_cancelled(OP)?;
+    if !(point.x.is_finite()
+        && point.y.is_finite()
+        && point.z.is_finite()
+        && uv_hint.x.is_finite()
+        && uv_hint.y.is_finite())
+    {
+        return Ok(None);
+    }
+    let rec = brep.face(face)?;
+    let (u_dom, v_dom) = (rec.uv_domain.u_interval(), rec.uv_domain.v_interval());
+    let (u0, u1) = (u_dom.min(), u_dom.max());
+    let (v0, v1) = (v_dom.min(), v_dom.max());
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u0 <= u1
+        && v0 <= v1)
+    {
+        return Ok(None);
+    }
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let uv_dom = Point2::new(uv_hint.x.max(u0).min(u1), uv_hint.y.max(v0).min(v1));
+    let mut net = match NetSurface::of(k, &surface, &[uv_dom])? {
+        Some(n) => n,
+        None => match NetSurface::of_exact(k, &surface, &[uv_dom])? {
+            Some(n) => n,
+            None => return Ok(None),
+        },
+    };
+    let (nu, nv) = net.domain();
+    let mut uv = uv_dom;
+    let in_net = nu.lo <= uv.x && uv.x <= nu.hi && nv.lo <= uv.y && uv.y <= nv.hi;
+    if !in_net {
+        let (iu0, iu1) = (u0.max(nu.lo), u1.min(nu.hi));
+        let (iv0, iv1) = (v0.max(nv.lo), v1.min(nv.hi));
+        if iu0 <= iu1 && iv0 <= iv1 {
+            uv = Point2::new(uv.x.max(iu0).min(iu1), uv.y.max(iv0).min(iv1));
+            let Some(reprobed) = net.probed(k, &surface, &[uv])? else {
+                return Ok(None);
+            };
+            net = reprobed;
+        }
+    }
+    let (nu, nv) = net.domain();
+    let outside_net = !(nu.lo <= uv.x && uv.x <= nu.hi && nv.lo <= uv.y && uv.y <= nv.hi);
+    let lk = usize::from(outside_net);
+    let box_uv = [V3 {
+        x: Ivl::from(uv.x),
+        y: Ivl::from(uv.y),
+        z: Ivl::from(0.0),
+    }];
+    let (partials, slack) = match net.partials(&box_uv, lk, 0) {
+        Ok(res) => res,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if !slack.is_finite() {
+        return Ok(None);
+    }
+    let s = partials.at(0, 0);
+    let diff = V3 {
+        x: s.x - Ivl::from(point.x),
+        y: s.y - Ivl::from(point.y),
+        z: s.z - Ivl::from(point.z),
+    };
+    let Some(dist) = norm_upper(diff) else {
+        return Ok(None);
+    };
+    let base = if slack > 0.0 {
+        (Ivl::from(dist) + Ivl::from(slack)).hi
+    } else {
+        dist
+    };
+    if !base.is_finite() {
+        return Ok(None);
+    }
+    let off = match surface.kind() {
+        crate::surface::surface::SurfaceKind::Cone(c) if net.offset.is_none() => {
+            let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
+            let Some(o) = cone_residual::cone_net_residual_within(k, c, &net.net, box_opt)? else {
+                return Ok(None);
+            };
+            o
+        }
+        _ => 0.0,
+    };
+    Ok(plus_net_offset(base, off))
+}
+
 /// Not upstream (#20643): the distance from the net `net` of a cone (or cylinder) `surface`
 /// to the point the cone evaluates ([`net_to_surface_bound`]), for a bound taken on a net
 /// [`NetSurface::of`] gives to hold for the surface; `0` for any other surface (whose net is
@@ -11578,7 +11691,6 @@ mod tests {
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
-
     /// A ruled triangle with one side collapsed to one point: between the curves `a` and `b`,
     /// cubic along them and linear across, both starting at that point (the patch a loft
     /// between two curves that meet at one end gives, as Surface › Boundary builds it, at the
@@ -11667,5 +11779,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn point_face_gap_bound_covers_plane_cylinder_sphere_and_bspline() {
+        use crate::eval::vec::VecExt;
+        use crate::surface::surface::SurfaceKind;
+        use crate::Vec3;
+
+        let mid = |d: &crate::geom::extent2d::Extent2d| {
+            Point2::new(0.5 * (d.min().x + d.max().x), 0.5 * (d.min().y + d.max().y))
+        };
+
+        let mut k = Kernel::default();
+        // Plane face (top face of a box at z = 3.0)
+        let box_b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 3.0)
+                .unwrap();
+        let top_face = crate::query::api_queries::get_faces(&box_b)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = box_b.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = mid(&rec.uv_domain);
+                (s.evaluate_point(&k, uv).unwrap().z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+        let uv_plane = mid(&box_b.face(top_face).unwrap().uv_domain);
+        let s_plane = box_b
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_plane)
+            .unwrap();
+        let lift = 3.5e-4;
+        let pt_plane = Point3::new(s_plane.x, s_plane.y, s_plane.z + lift);
+        let b_plane = point_face_gap_bound(&k, &box_b, top_face, pt_plane, uv_plane)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_plane >= lift && (b_plane - lift).abs() < 1e-9,
+            "plane {b_plane:e} vs {lift:e}"
+        );
+
+        // Cylinder (`Cone`) face
+        let cyl = crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 4.0)
+            .unwrap();
+        let cyl_face = crate::query::api_queries::get_faces(&cyl)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let uv_cyl = mid(&cyl.face(cyl_face).unwrap().uv_domain);
+        let s_cyl = cyl
+            .face(cyl_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_cyl)
+            .unwrap();
+        let radial = Vec3::new(s_cyl.x, s_cyl.y, 0.0).normalized().unwrap();
+        let pt_cyl = s_cyl + radial * lift;
+        let b_cyl = point_face_gap_bound(&k, &cyl, cyl_face, pt_cyl, uv_cyl)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_cyl >= lift && b_cyl <= lift + 1e-7,
+            "cyl {b_cyl:e} vs {lift:e}"
+        );
+
+        // Sphere face
+        let sph =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 4.0).unwrap();
+        let sph_face = crate::query::api_queries::get_faces(&sph)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    sph.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Sphere(_)
+                )
+            })
+            .unwrap();
+        let uv_sph = mid(&sph.face(sph_face).unwrap().uv_domain);
+        let s_sph = sph
+            .face(sph_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_sph)
+            .unwrap();
+        let n_sph = s_sph.normalized().unwrap();
+        let pt_sph = s_sph + n_sph * lift;
+        let b_sph = point_face_gap_bound(&k, &sph, sph_face, pt_sph, uv_sph)
+            .unwrap()
+            .unwrap();
+        assert!(
+            b_sph >= lift && (b_sph - lift).abs() < 1e-9,
+            "sphere {b_sph:e} vs {lift:e}"
+        );
+
+        // BSpline face
+        let mut bs_brep = box_b;
+        let s_bs = bs_brep
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone();
+        let bs = as_b_spline(&k, &s_bs).unwrap().unwrap().into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let f = bs_brep.face_mut(top_face).unwrap();
+            f.surface = Some(Surface::from(bs));
+            f.uv_domain = bs_domain;
+        }
+        let uv_bs = mid(&bs_domain);
+        let s_pt = bs_brep
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, uv_bs)
+            .unwrap();
+        let b_bs = point_face_gap_bound(
+            &k,
+            &bs_brep,
+            top_face,
+            s_pt + Vec3::new(0.0, 0.0, lift),
+            uv_bs,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            b_bs >= lift && (b_bs - lift).abs() < 1e-9,
+            "bspline {b_bs:e} vs {lift:e}"
+        );
     }
 }

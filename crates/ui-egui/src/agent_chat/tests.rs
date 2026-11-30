@@ -726,6 +726,37 @@ fn the_gate_refuses_and_limits() {
 }
 
 #[test]
+fn identical_gate_refusals_fold_within_one_turn() {
+    let (mut app, tx) = app_in_a_turn();
+    for _ in 0..8 {
+        let reply = ask(&tx, "document.revision_unknown", json!({}));
+        frame(&mut app);
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], false);
+        // Other notices between polls must not prevent folding.
+        app.agent_chat.notice("between calls", false);
+    }
+    let refusals = |app: &SolveApp| {
+        app.agent_chat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Notice { text, .. } if text.contains("document.revision_unknown") => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = refusals(&app);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ends_with("×8"));
+    end_turn(&mut app);
+    start_turn(&mut app, "another turn".into(), false, None, Vec::new());
+    let reply = ask(&tx, "document.revision_unknown", json!({}));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], false);
+    assert_eq!(refusals(&app).len(), 2, "a new turn gets its own refusal row");
+}
+
+#[test]
 fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     // Distinct designs: what counts is which `Arc` a snapshot holds.
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
@@ -6886,6 +6917,36 @@ fn right_clicking_a_message_offers_copy_message() {
     let item = solidcraft_ui_registry::handle_at("agent_chat:copy_menu:1").expect("the right-click menu's Copy message row");
     click_at(&mut h, item, egui::PointerButton::Primary);
     assert_eq!(copied_text(&h).as_deref(), Some("# Result\n\nA plate with holes.\n\n```rust\nlet x = 1;\n```"));
+}
+
+/// Right-clicking selected reply text keeps the selection, and the menu's Copy row copies just
+/// that text, not the whole reply and not the selected CAD body (#10882). Without a selection the
+/// menu offers only Copy message.
+#[test]
+fn right_clicking_selected_reply_text_keeps_it_and_copies_only_it() {
+    let mut h = transcript_clipboard_harness(crate::ui_kit::LayoutMode::Docked);
+    let at = transcript_text_position(&h);
+    // A double click selects the word "Transcript".
+    transcript_click(&mut h, at);
+    transcript_click(&mut h, at);
+    h.frames(1);
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"), "the double click selects one word");
+
+    click_at(&mut h, at, egui::PointerButton::Secondary);
+    h.frames(1); // let the popup settle at its final place before clicking its row
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"), "the right-click keeps the selection");
+    let item = solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").expect("the menu's Copy row for the selection");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some(), "Copy message stays in the menu");
+    click_at(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(copied_text(&h).as_deref(), Some("Transcript"), "only the selected word");
+    assert!(h.app.copied_bodies.is_empty(), "copying text must not copy a CAD body");
+
+    // The click on the row ended the selection: the next menu has no Copy row.
+    let msg = solidcraft_ui_registry::rect_of("agent_chat:msg:0").expect("the reply's message area");
+    click_at(&mut h, msg.center(), egui::PointerButton::Secondary);
+    h.frames(1);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some(), "the menu is open");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").is_none(), "no selection, no Copy row");
 }
 
 /// A reply that is still streaming copies the stable text received so far.

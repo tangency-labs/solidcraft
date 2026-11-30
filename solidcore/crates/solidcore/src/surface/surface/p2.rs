@@ -837,6 +837,13 @@ pub(crate) fn any_nested_geometry(
                                 }
                                 push(Geometry::Surface(&mixed.common));
                             }
+                            CornerDefinition::TightCorner(tc) => {
+                                push(Geometry::Surface(&tc.base));
+                                push(Geometry::Surface(&tc.cylinder));
+                                for wall in &tc.walls {
+                                    push(Geometry::Surface(wall));
+                                }
+                            }
                             // Clone shares a Setback's fill instead of cloning its surfaces; a
                             // Ball holds a sphere and B-spline boundary curves, nothing nested.
                             CornerDefinition::Setback(_) | CornerDefinition::Ball(_) => {}
@@ -8330,8 +8337,17 @@ impl crate::geom::content::Content for Surface {
             definition,
             fitted_net: _,
         } = self;
-        if definition.is_some() {
-            return None;
+        // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
+        // (a thread's or a coil's), written before its net with whether the net is fitted to
+        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
+        // their faces are never clean
+        if let Some(definition) = definition {
+            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
+                return None;
+            };
+            d.tag(0x5EE9);
+            sweep.content(d)?;
+            d.bool(self.net_is_fitted());
         }
         match self.kind() {
             SurfaceKind::BSpline(s) => {
