@@ -3195,6 +3195,42 @@ fn a_tongue_on_stretches_of_a_holes_edge_bends_each_its_own_way() {
     }
 }
 
+/// A tongue's ends set back from its hole's corners stand where their set-backs put them, square
+/// across the edge, in place of the relief width it gives up there otherwise: 5 at each end of the
+/// hole's 40 mm bottom edge leave a bend of 30 (x 85 … 115), its reliefs beside it in the hole.
+/// Extended, its flat runs on past its bend's ends: by 1 at each end it stays in the hole (x 81 …
+/// 119) and the bend keeps its 36 (x 82 … 118); by 3 it would run 1 past each of the hole's sides
+/// onto the plate, and it is refused, the document left as it was.
+#[test]
+fn a_tongue_set_back_from_its_holes_corners_or_extended_past_its_bends_ends() {
+    let hole = [[80.0, 30.0], [120.0, 90.0]];
+    let tongue = |ends: [(&str, &str); 2]| {
+        let mut p = json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90});
+        for (k, v) in ends {
+            p[k] = json!(v);
+        }
+        p
+    };
+    for (ends, length) in
+        [([("start_setback", "5 mm"), ("end_setback", "5 mm")], 30.0), ([("start_extension", "1 mm"), ("end_extension", "1 mm")], 36.0)]
+    {
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, hole);
+        run(&mut s, "sheet.flange", tongue(ends));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{ends:?}: {:?}", s.model.results);
+        let f = flat(&mut s);
+        let bends = f["bends"].as_array().cloned().unwrap_or_default();
+        assert!(bends.len() == 1 && (bends[0]["length"].as_f64().unwrap_or(0.0) - length).abs() < 1e-9, "{ends:?}: {f}");
+        assert!((volume(&mut s) - 2.0 * flat_area(&f)).abs() < 1e-6, "{ends:?}");
+    }
+    let mut s = Session::default();
+    plate_with_a_cut(&mut s, hole);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.flange", &tongue([("start_extension", "3 mm"), ("end_extension", "3 mm")])).unwrap_err().to_string();
+    assert!(error.contains("a flange on a hole's edge") && error.contains("when laid flat"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// A tongue follows its hole through the history: the hole moved 30 to the left by a parameter,
 /// the tongue moves with it (its bend from x 52 … 88, the relief width inside the hole's corners),
 /// and the sheet unfolds, refolds and reopens alike. In a hole with rounded corners (r 5) it takes
