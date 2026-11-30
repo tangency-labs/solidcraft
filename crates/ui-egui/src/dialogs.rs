@@ -2364,6 +2364,7 @@ impl Dialog {
             return false;
         }
         input.items = profiles;
+        self.drag_undo.picked();
         if !input.multi {
             self.advance();
         }
@@ -2391,6 +2392,7 @@ impl Dialog {
 
     /// A pick in the viewport (already accepted by the active input).
     pub fn pick(&mut self, s: &Session, sel: Sel) {
+        self.drag_undo.picked();
         if transform_face::take_pivot(s, self, &sel) {
             return;
         }
@@ -2517,6 +2519,7 @@ impl Dialog {
 
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
+        self.drag_undo.picked();
         if self.active == 1 && transform_face::pivot_input(self).is_some() {
             // A marquee is not a click on one offered point.
             return;
