@@ -839,3 +839,27 @@ fn the_help_says_the_voronoi_parameters_are_refused_with_other_shapes() {
     let help = crate::cmd::find_command("solid.cell_grid").map(|c| c.params).unwrap_or_default();
     assert!(help.contains("seed, irregularity and corner_radius are refused with any other shape"), "{help}");
 }
+
+#[test]
+fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
+    // The three voronoi inputs come before Margin and Depth in the input list, so giving them
+    // moves those inputs' slots: each name must stay with its own input, not its old slot.
+    let mut s = plate(62.0, 3.0);
+    cut(&mut s, json!({"depth": 1.5, "margin": 1, "shape": "voronoi"})).unwrap();
+    let names = |s: &Session| -> std::collections::BTreeMap<&'static str, String> {
+        let f = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CellGrid { .. })).unwrap();
+        f.kind.inputs().into_iter().zip(&f.param_names).map(|((label, _, _), name)| (label, name.clone())).collect()
+    };
+    let before = names(&s);
+    let grid = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CellGrid { .. })).unwrap().name.clone();
+    let params = json!({"sketch": "Field", "shape": "voronoi", "size": 10, "web": 2, "clip": "whole", "anchor": [6, 6, 0],
+        "depth": 1.5, "margin": 1, "seed": 7, "irregularity": 0.4, "corner_radius": "0.5 mm"});
+    run(&mut s, "timeline.redefine", json!({"feature": grid, "command": "solid.cell_grid", "params": params}));
+    let after = names(&s);
+    for label in ["Margin", "Depth"] {
+        assert_eq!(after[label], before[label], "{label}: {before:?} -> {after:?}");
+    }
+    for label in ["Seed", "Irregularity", "Corner radius"] {
+        assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
+    }
+}
