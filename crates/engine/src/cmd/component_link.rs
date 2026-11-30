@@ -32,7 +32,7 @@ use crate::schema::component_link::{
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
     MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams, UpdateLinksResult,
 };
-use crate::schema::{TypedContract, output_schema_for};
+use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 #[path = "component_extract.rs"]
@@ -2836,6 +2836,15 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.insert_design";
     let selection = configuration_key(p, None, cmd)?;
+    // Refuse unsupported inputs even when optional session contract checking is off. Use the
+    // published keys so a future supported parameter needs no separate allowlist.
+    if let Some(params) = p.as_object() {
+        let allowed = INSERT_DESIGN_CONTRACT.allowed_keys();
+        if let Some(key) = params.keys().find(|key| !allowed.contains(*key)) {
+            let key: String = key.chars().take(64).collect();
+            return Err(bad(cmd, format!("unknown parameter `{key}`")));
+        }
+    }
     // The design to link: a file, or the design the caller holds in memory (one open in this
     // session that has no file yet, #16829).
     let (given, held) = match (p.get("path"), p.get("document")) {
@@ -8477,5 +8486,43 @@ mod tests {
         assert!(after_reselect < expected_without_chamfer - 1.0, "Chamfer3 must cut material after reselect: {after_reselect}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24262: a design inserted from a file that itself links another design (two levels of
+    /// links) measures exactly, as the part opened or inserted alone does: every body has its
+    /// volume, mass and `closed`, none is left out unseen.
+    #[test]
+    fn insert_design_of_a_design_linking_a_design_measures_every_body_exactly() {
+        for linked_bodies in [true, false] {
+            let dir = std::env::temp_dir().join(format!("solidcraft-nested-measure-{linked_bodies}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (a, b) = (dir.join("A.sc"), dir.join("B.sc"));
+            save_box(&a, 10.0);
+            let mut middle = Session::default();
+            run(&mut middle, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+            run(&mut middle, "component.insert_design", json!({"path": a, "name": "Inner", "translate": [30, 0, 0]}));
+            run(&mut middle, "file.save", json!({"path": b, "linked_bodies": linked_bodies}));
+            let (b_volume, b_bodies) = {
+                let m = run(&mut middle, "inspect.measure", json!({}));
+                (m["total"]["volume_mm3"].as_f64().unwrap(), m["body_count"].as_u64().unwrap())
+            };
+            assert!((b_volume - 3000.0).abs() < 1e-6 && b_bodies == 2, "B alone: {b_volume} in {b_bodies} bodies");
+
+            let mut parent = Session::default();
+            run(&mut parent, "component.insert_design", json!({"path": b, "name": "Middle", "translate": [0, 100, 0]}));
+            let m = run(&mut parent, "inspect.measure", json!({}));
+            assert_eq!(m["body_count"], 2, "{m}");
+            assert!((m["total"]["volume_mm3"].as_f64().unwrap() - 3000.0).abs() < 1e-6, "{m}");
+            assert_eq!(m["total"]["open_bodies_skipped"], 0, "{m}");
+            assert!(m.get("unmeasured_bodies").is_none() && m.get("warnings").is_none(), "{m}");
+            for body in m["bodies"].as_array().unwrap() {
+                assert_eq!(body["closed"], true, "{body}");
+                assert!(body["volume_mm3"].as_f64().is_some_and(|v| v > 0.0), "{body}");
+                assert!(body["mass_g"].as_f64().is_some_and(|v| v > 0.0), "{body}");
+                assert!(body.get("error").is_none(), "{body}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -3,10 +3,10 @@
 //! SOLIDCRAFT_BENCH_OUTPUT_DIR is the folder for JSON evidence. Not a CI speed threshold.
 #![cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_geom::MeshGeom;
 use solidcraft_gpu as gpu;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_gpu::view::{Frame, GpuScene, GpuTarget, Renderer};
 use std::{

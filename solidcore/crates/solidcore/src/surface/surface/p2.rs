@@ -8337,8 +8337,17 @@ impl crate::geom::content::Content for Surface {
             definition,
             fitted_net: _,
         } = self;
-        if definition.is_some() {
-            return None;
+        // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
+        // (a thread's or a coil's), written before its net with whether the net is fitted to
+        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
+        // their faces are never clean
+        if let Some(definition) = definition {
+            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
+                return None;
+            };
+            d.tag(0x5EE9);
+            sweep.content(d)?;
+            d.bool(self.net_is_fitted());
         }
         match self.kind() {
             SurfaceKind::BSpline(s) => {
