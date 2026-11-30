@@ -915,7 +915,7 @@ pub fn popup_list(
         })
         .fold(0.0_f32, f32::max);
     let scrolls = options.len() > POPUP_LIST_ROWS;
-    let style = ctx.style();
+    let style = ctx.global_style();
     let frame = Container::popup_frame(&style)
         .fill(t.control_fill)
         .stroke(t.primary_border(t.dialog_border))
