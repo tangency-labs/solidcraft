@@ -553,7 +553,7 @@ pub fn relieved_slot_outline(
     let n = corners.len();
     let r = options.radius;
     let axis = Vec3::new(0.0, 0.0, 1.0);
-    let mut arcs = Vec::with_capacity(n);
+    let mut arcs = Vec::new();
     // Corner i: walls out to corner i + 1 (`a`) and back to corner i − 1 (`b`).
     let nexts = corners.iter().cycle().skip(1);
     let prevs = corners.iter().cycle().skip(n.saturating_sub(1));
@@ -589,7 +589,7 @@ pub fn relieved_slot_outline(
             la,
         ));
     }
-    let mut segs = Vec::with_capacity(2 * n);
+    let mut segs = Vec::new();
     for ((arc, far_a, _, la), (next, _, next_far_b, _)) in
         arcs.iter().zip(arcs.iter().cycle().skip(1))
     {
