@@ -1620,9 +1620,11 @@ mod tests {
 
     #[test]
     fn card_fill_defaults_and_theme_file_colours() {
-        let blueprint: Value = serde_json::from_str(include_str!("../../look/themes/blueprint.json")).unwrap();
-        let blueprint = from_value(&json!({"format":FORMAT,"name":"Blueprint","base":"dark","colors":blueprint["colors"]})).unwrap();
-        for t in [Tokens::light(), Tokens::dark(), resolve(&blueprint)] {
+        // A theme with dialog colours of its own (Blueprint's navy) and no card_fill gets a fill derived from them.
+        let navy = from_value(&json!({"format":FORMAT,"name":"Navy","base":"dark",
+            "colors":{"dialog_bg":"#0c223c","dialog_body":"#112d4b","form_ink":"#c3e6f6"}}))
+        .unwrap();
+        for t in [Tokens::light(), Tokens::dark(), resolve(&navy)] {
             assert_ne!(t.dialog_bg.blend(t.card_fill), t.dialog_bg);
             assert!(t.card_fill.a() > 0 && t.card_fill.a() < 255);
         }
