@@ -68,7 +68,11 @@ pub static COMMANDS: &[CommandSpec] = &[
          position?: inside|outside|middle|material_outside|tangent (where the bend starts: the outer virtual sharp on the edge (default), \
          the bend starting at the edge (bend_outside is the same), half way, the inner virtual sharp on the edge, \
          or the bend's outer face tangent to the edge's face (below 90 deg the bend's end on that face)), \
-         offset? (how far each bend moves out past its position, the panel growing by that strip; negative moves it in; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
+         offset? (how far each bend moves out past its position, the panel growing by that strip; negative moves it in; default 0), \
+         start_setback?, end_setback? (how far each flange, its bend with it, stops short of its edge's start and end, the start met first walking along the edge with the sheet on the left; \
+         only at an end no other edge of the feature meets, a corner between two of its edges closing as without them; \
+         the rule's bend relief is cut beside each end it stops short of, or where the sheet runs on less than its width past the end, the sheet is cut back to the bend's tangent line; default 0), \
+         start_extension?, end_extension? (how far each flange's flat runs on past its bend's start and end, at the same ends, the bend staying as long as the edge; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
          the relief at the corners these flanges make (default: the rule's); \
          bend_relief_shape?: rectangular|obround|tear (the relief beside a bend's end where the sheet runs on past it; default: the rule's); \
          then?: [{angle?, height, flip?}] further bends (at most 16), each a flange on the far edge of the one before, flip: true turns that bend the other way (edge only); \
@@ -114,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PERFORATE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-        "diameter, pitch: expr; margin?: expr (clear of edges, cut-outs, bends and the outline; default: the diameter); pattern?: staggered (60°, default) | square; body?; sketch? + profiles? (the outline: closed profiles of a sketch on a face of the sheet; holes only inside them, out of their inner loops) - a perforation field over the whole flat sheet or inside the outline: holes in the flat pattern (perforations), the DXF (layer PERFORATION) and the measured volume, not cut into the B-rep (#732)",
+        "diameter, pitch: expr; margin?: expr (clear of edges, cut-outs, bends and the outline; default: the diameter); pattern?: staggered (60°, default) | square; cut?: annotate (default) | model (the holes cut into the solid too, each on a flat panel clear of every bend; margin at least 0.01 mm); body?; sketch? + profiles? (the outline: closed profiles of a sketch on a face of the sheet; holes only inside them, out of their inner loops) - a perforation field over the whole flat sheet or inside the outline: holes in the flat pattern (perforations), the DXF (layer PERFORATION) and the measured volume, and with cut: model in the B-rep (#732)",
     ),
     CommandSpec::new("sheet.bead", "Bead", crate::checked!("sheet.bead", bead)).begins_edit()
         .icon("rib")
@@ -506,6 +510,9 @@ const RULE_ONLY: &[&str] = &[
 /// The rule values an edge flange may set for itself: the corner relief and the bend relief's shape.
 const EDGE_RELIEF: [&str; 3] = ["corner_relief", "corner_relief_shape", "bend_relief_shape"];
 
+/// The edge flange's inputs that set where its ends stand on its edge.
+const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension", "end_extension"];
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -530,6 +537,11 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if ty != "edge" && p.get("offset").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`offset` is only for edge flanges (it moves an edge flange's bend out past its position)"));
+    }
+    if ty != "edge"
+        && let Some(key) = SET_BACKS.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null()))
+    {
+        return Err(bad(cmd, format!("`{key}` is only for edge flanges (it sets where an edge flange's ends stand on its edge)")));
     }
     if ty != "edge" && p.get("segments").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "segments is only for edge flanges (a base or contour flange has no edge to divide)"));
@@ -648,6 +660,12 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(o) = &offset {
                 check_expr(s, o, Kind::Length, cmd, "offset")?;
             }
+            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| expr(p, key));
+            for (key, value) in SET_BACKS.iter().zip([&start_setback, &end_setback, &start_extension, &end_extension]) {
+                if let Some(v) = value {
+                    check_expr(s, v, Kind::Length, cmd, key)?;
+                }
+            }
             let flip = bool_(p, "flip").unwrap_or(false);
             let mut before = surface_panel_counts(s);
             let mut reply = add_feature(
@@ -667,6 +685,10 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     bend_relief_shape: bend_relief_shape.clone(),
                     corners,
                     offset: offset.clone(),
+                    start_setback,
+                    end_setback,
+                    start_extension,
+                    end_extension,
                 },
             )?;
             // The first bend owns the supplied name. Keep its identity and report the completed chain's result.
@@ -693,6 +715,10 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         bend_relief_shape: bend_relief_shape.clone(),
                         corners: Vec::new(),
                         offset: offset.clone(),
+                        start_setback: None,
+                        end_setback: None,
+                        start_extension: None,
+                        end_extension: None,
                     },
                 )?;
             }
@@ -810,6 +836,14 @@ pub(crate) fn perforation_pattern(t: &str) -> std::result::Result<&str, &'static
     }
 }
 
+/// A perforation's `cut`.
+pub(crate) fn perforation_cut(t: &str) -> std::result::Result<&str, &'static str> {
+    match t {
+        "annotate" | "model" => Ok(t),
+        _ => Err("`cut` is \"annotate\" (default: the flat pattern, its DXF and the measured mass) or \"model\" (cut into the solid too)"),
+    }
+}
+
 fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.perforate";
     let diameter = req_expr(cmd, p, "diameter")?;
@@ -821,6 +855,7 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, m, Kind::Length, cmd, "margin")?;
     }
     let pattern = str_(p, "pattern").map(|t| perforation_pattern(t).map(str::to_string).map_err(|why| bad(cmd, why))).transpose()?;
+    let cut = str_(p, "cut").map(|t| perforation_cut(t).map(str::to_string).map_err(|why| bad(cmd, why))).transpose()?;
     // The outline: only a sketch named here, never the active one.
     let sketch = match p.get("sketch") {
         Some(_) => Some(SketchId(feature_sketch(s, p, cmd)?)),
@@ -828,7 +863,11 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let profiles = p.get("profiles").map(|_| profiles(p, cmd)).transpose()?;
-    add_feature(s, p, FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body: str_(p, "body").map(BodyName::from), sketch, profiles })
+    add_feature(
+        s,
+        p,
+        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body: str_(p, "body").map(BodyName::from), sketch, profiles, cut },
+    )
 }
 
 /// The sizes a kind has, for a refusal.

@@ -1345,6 +1345,10 @@ pub(super) fn sheet_eval(
             bend_relief_shape,
             corners,
             offset,
+            start_setback,
+            end_setback,
+            start_extension,
+            end_extension,
         } if surface_flange_sheet(st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
@@ -1372,6 +1376,16 @@ pub(super) fn sheet_eval(
             let offset = match offset {
                 Some(e) => val(vals, e, Kind::Length)?,
                 None => 0.0,
+            };
+            let length = |e: &Option<crate::Expr>| -> Result<f64> {
+                match e {
+                    Some(e) => val(vals, e, Kind::Length),
+                    None => Ok(0.0),
+                }
+            };
+            let ends = crate::sheet_surface_features::FlangeEnds {
+                setback: (length(start_setback)?, length(end_setback)?),
+                extension: (length(start_extension)?, length(end_extension)?),
             };
             // Each edge's own height and angle, else the feature's, and the stretches it bends in:
             // the whole edge, or each run of its segments (see `segment_runs`). Every segment is
@@ -1451,9 +1465,31 @@ pub(super) fn sheet_eval(
             let order = doc.feature_index(f.id).unwrap_or(usize::MAX);
             let mut made = Vec::with_capacity(picks.len());
             let mut square = Vec::with_capacity(picks.len());
+            // The feature's own values are checked before any end drops them: a value no end uses
+            // now stays on the feature, for an edge a later edit frees.
+            ends.check()?;
+            // At a corner where its edge meets another edge of the feature, a flange neither stops
+            // short nor runs on: the feature closes that corner as it would without them. The
+            // start of an edge is its `b`, its end its `a` (see `SurfaceSheet::flanges_on`).
+            let meets = |k: usize, p, panel: usize| {
+                picks.iter().enumerate().any(|(j, (o, _))| j != k && o.panel == panel && (o.a.dist(p) <= 1e-9 || o.b.dist(p) <= 1e-9))
+            };
+            let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = picks
+                .iter()
+                .enumerate()
+                .map(|(k, (e, _))| {
+                    let (start, end) = (!meets(k, e.b, e.panel), !meets(k, e.a, e.panel));
+                    let keep = |on: bool, v: f64| if on { v } else { 0.0 };
+                    crate::sheet_surface_features::FlangeEnds {
+                        setback: (keep(start, ends.setback.0), keep(end, ends.setback.1)),
+                        extension: (keep(start, ends.extension.0), keep(end, ends.extension.1)),
+                    }
+                })
+                .collect();
             for (k, (edge, runs)) in picks.into_iter().enumerate() {
                 // One bend for each run: a split edge's butt where its runs meet.
-                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, from).map_err(named(k))?;
+                let ends = own_ends.get(k).copied().unwrap_or(ends);
+                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?;
                 square.push(sides);
                 if let Some((relief, size)) = own {
                     for &joint in &joints {
@@ -1552,7 +1588,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(st, body, Some(edge.0))),
-        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles } => {
+        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {
                 Some(n) => st.surface_sheets.iter().position(|s| &s.body == n),
@@ -1575,6 +1611,18 @@ pub(super) fn sheet_eval(
                     "perforation needs diameter > 0, pitch > diameter and margin >= 0 (diameter {d}, pitch {pitch}, margin {margin})"
                 )));
             }
+            // Cut into the solid (#732): no hole may touch an edge, a cut-out or a bend there.
+            let model = match cut.as_deref() {
+                None | Some("annotate") => false,
+                Some("model") => true,
+                Some(o) => return Err(DocError::Invalid(format!("perforation cut {o:?}: use \"annotate\" or \"model\""))),
+            };
+            if model && margin < crate::sheet_surface_perforation::MODEL_MARGIN {
+                return Err(DocError::Invalid(format!(
+                    "a perforation cut into the solid keeps its holes clear of the sheet's edges, cut-outs and bends: give it a margin of at least {} mm (margin {margin})",
+                    crate::sheet_surface_perforation::MODEL_MARGIN
+                )));
+            }
             let outline = match sketch {
                 Some(sk) => {
                     let ss = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk}")))?;
@@ -1590,11 +1638,21 @@ pub(super) fn sheet_eval(
                 append_warning(warning, "the perforation's outline does not overlap the sheet, so it holds no holes".into());
             }
             let sh = st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            sh.perforations.push(crate::sheet::SheetPerforation { feature: f.id, diameter: d, pitch, margin, square, from_right: false, outline });
+            sh.perforations.push(crate::sheet::SheetPerforation {
+                feature: f.id,
+                diameter: d,
+                pitch,
+                margin,
+                square,
+                from_right: false,
+                outline,
+                model,
+            });
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));
-            Ok(())
+            // Cut into the solid: the body is built again with the holes (#732).
+            if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
         }
         FeatureKind::SheetHem { edges, length, gap, flip, body }
             if surface_sheet_at(st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0)).is_some() =>
@@ -1613,11 +1671,13 @@ pub(super) fn sheet_eval(
             let before = sk.clone();
             let mut found = Vec::with_capacity(edges.len());
             for (k, p) in edges.iter().enumerate() {
-                found.push(before.edge_left_by_cuts(surface_edge_pick(st, &before, f.edge_names.get(k), p.0)?, p.0)?);
+                let whole = surface_edge_pick(st, &before, f.edge_names.get(k), p.0)?;
+                let edge = before.edge_left_by_cuts(whole, p.0)?;
+                found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for edge in found {
-                sk.add_hem_on(edge, l, g, *flip)?;
+            for (edge, corners) in found {
+                sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
             if let Some(slot) = st.surface_sheets.get_mut(i) {

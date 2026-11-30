@@ -58,6 +58,8 @@ fn schemas_and_the_key_check_agree() {
             "curves",
             "distance",
             "edges",
+            "end_extension",
+            "end_setback",
             "flip",
             "height",
             "height_from",
@@ -70,12 +72,14 @@ fn schemas_and_the_key_check_agree() {
             "rule",
             "segments",
             "sketch",
+            "start_extension",
+            "start_setback",
             "symmetric",
             "then",
             "type",
         ]),
     );
-    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
+    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "cut", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
     assert_keys(
         input_schema_for::<HardwareParams>(),
         &keys(&["diameter", "direction", "flip", "kind", "length", "points", "position", "single", "sketch", "targets", "thread"]),
