@@ -25164,12 +25164,14 @@ mod chain_tests {
     }
 
     /// A 20 box's top edge along y rounded r2, then the top front edge (along x) rounded r3: that
-    /// edge runs on tangentially into the round's end arc, so by default (tangent propagation)
-    /// the arc is rounded with it, which an r3 round on an r2 arc cannot be: refused, saying that
-    /// propagation blended the chain and how to blend the edge alone. With propagation off the
-    /// edge is rounded alone, ending on the r2 round.
+    /// edge runs on tangentially into the round's end arc and on down the front vertical edge, so
+    /// by default (tangent propagation) the three are rounded together. The r3 ball rolls past
+    /// the r2 arc as an exact tight corner (#24283), so the chain builds, removing
+    /// (L + H − 2R)(1 − π/4)R² + (R/3)(R² − r²(1 − π/4)) with L = H = 20, R = 3, r = 2 from the
+    /// r2-rounded box (8000 − 80(1 − π/4)). With propagation off the edge is rounded alone,
+    /// ending on the r2 round.
     #[test]
-    fn a_propagated_chain_that_cannot_build_says_how_to_blend_the_edge_alone() {
+    fn a_propagated_chain_past_a_smaller_round_builds_its_tight_corner() {
         let build = |chain: bool| {
             let mut doc = Document::new("T");
             let solid = FeatureKind::Box {
@@ -25185,12 +25187,18 @@ mod chain_tests {
             let last = doc.add_feature(fillet(Vec3::new(10.0, 0.0, 20.0), "3", chain), None).unwrap();
             let mut m = Model::new();
             m.evaluate(&doc);
-            (m.result(last).and_then(|r| r.error.clone()), m.state().bodies.first().map(|b| b.body.face_count()))
+            let first = m.state().bodies.first().map(|b| (b.body.face_count(), kernel::measure(&b.body).unwrap().volume));
+            (m.result(last).and_then(|r| r.error.clone()), first.map(|f| f.0), first.map(|f| f.1))
         };
-        let (on, _) = build(true);
-        let on = on.expect("the propagated chain is refused");
-        assert!(on.contains("with it off, tangent_chain: false, only the picked edges are blended"), "{on}");
-        let (off, faces) = build(false);
+        let k = 1.0 - std::f64::consts::FRAC_PI_4;
+        let (big, small) = (3.0_f64, 2.0_f64);
+        let rounded = 8000.0 - 80.0 * k;
+        let removed = (40.0 - 2.0 * big) * k * big * big + big / 3.0 * (big * big - small * small * k);
+        let (on, _, volume) = build(true);
+        assert_eq!(on, None, "the propagated chain builds");
+        let volume = volume.expect("a body");
+        assert!((volume - (rounded - removed)).abs() < 1e-6, "{volume} vs {}", rounded - removed);
+        let (off, faces, _) = build(false);
         assert_eq!(off, None);
         assert_eq!(faces, Some(8));
     }
