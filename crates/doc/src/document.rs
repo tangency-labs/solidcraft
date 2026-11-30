@@ -3627,8 +3627,7 @@ impl StretchDirection {
     pub const ALL: [StretchDirection; 6] = [Self::PlusX, Self::MinusX, Self::PlusY, Self::MinusY, Self::PlusZ, Self::MinusZ];
 
     /// The unit vector the moving side goes along.
-    pub fn vector(self) -> solidcore_record::Vec3 {
-        use solidcore_record::Vec3;
+    pub fn vector(self) -> Vec3 {
         match self {
             Self::PlusX => Vec3::X,
             Self::MinusX => Vec3::X * -1.0,

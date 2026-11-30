@@ -128,7 +128,7 @@ fn edit_sketch(s: &mut Session, body: &str, stretches: &[AxisStretch]) -> std::r
         let n = one.direction.vector();
         let cut = solidcraft_kernel::stretch_cut(&expected, n, one.from.as_ref().map(|face| face.0), at).map_err(|e| e.to_string())?;
         expected = solidcraft_kernel::stretch(&expected, cut, n, distance).map_err(|e| e.to_string())?;
-        planned.push(stretch_sketch::Planned { direction: one.direction, cut, distance });
+        planned.push(stretch_sketch::Planned { direction: one.direction, cut: cut.into(), distance });
     }
     let (edited, changes) = stretch_sketch::changes(s, &state, body, &planned)?;
     let errors_before = s.model.results.iter().filter(|r| r.error.is_some()).count();

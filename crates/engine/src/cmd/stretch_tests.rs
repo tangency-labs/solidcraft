@@ -3,9 +3,7 @@
 
 use crate::Session;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Document;
-use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
@@ -17,10 +15,29 @@ fn block() -> Session {
     s
 }
 
-fn size(s: &Session) -> (Vec3, Vec3, f64) {
+/// A corner of a body's box, as these tests read it.
+#[derive(Clone, Copy, Debug)]
+struct P {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl P {
+    fn of(v: [f64; 3]) -> P {
+        P { x: v[0], y: v[1], z: v[2] }
+    }
+
+    /// How far it is from `q`.
+    fn dist(self, q: [f64; 3]) -> f64 {
+        ((self.x - q[0]).powi(2) + (self.y - q[1]).powi(2) + (self.z - q[2]).powi(2)).sqrt()
+    }
+}
+
+fn size(s: &Session) -> (P, P, f64) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let m = solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap();
-    (m.bbox.min, m.bbox.max, m.volume)
+    (P::of(m.bbox.min.into()), P::of(m.bbox.max.into()), m.volume)
 }
 
 #[test]
@@ -29,7 +46,7 @@ fn a_stretch_along_x_makes_the_box_longer_and_the_left_side_stays_put() {
     let v = run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": "15 mm"}));
     assert_eq!(v["changed_bodies"], json!(["Block"]));
     let (min, max, volume) = size(&s);
-    assert!(min.dist(Vec3::ZERO) < 1e-9 && max.dist(Vec3::new(55.0, 30.0, 20.0)) < 1e-6, "{min:?} {max:?}");
+    assert!(min.dist([0.0; 3]) < 1e-9 && max.dist([55.0, 30.0, 20.0]) < 1e-6, "{min:?} {max:?}");
     assert!((volume - 55.0 * 30.0 * 20.0).abs() < 1e-6, "{volume}");
     // Undo, redo, and the saved design, all give the same body.
     let saved = s.doc.to_json();
@@ -113,7 +130,7 @@ fn one_step_stretches_along_two_axes_and_refuses_two_along_one() {
         json!({"body": "Block", "stretches": [{"direction": "+x", "distance": 15}, {"direction": "-y", "at": 10, "distance": 5}]}),
     );
     let (min, max, volume) = size(&s);
-    assert!(min.dist(Vec3::new(0.0, -5.0, 0.0)) < 1e-6 && max.dist(Vec3::new(55.0, 30.0, 20.0)) < 1e-6, "{min:?} {max:?}");
+    assert!(min.dist([0.0, -5.0, 0.0]) < 1e-6 && max.dist([55.0, 30.0, 20.0]) < 1e-6, "{min:?} {max:?}");
     assert!((volume - 55.0 * 35.0 * 20.0).abs() < 1e-6, "{volume}");
     assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Stretch { .. })).count(), 1);
     let before = s.doc.to_json();
@@ -141,10 +158,10 @@ fn plate() -> Session {
     s
 }
 
-fn plate_box(s: &Session) -> (Vec3, Vec3) {
+fn plate_box(s: &Session) -> (P, P) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
-    (m.bbox.min, m.bbox.max)
+    (P::of(m.bbox.min.into()), P::of(m.bbox.max.into()))
 }
 
 fn stretch_steps(s: &Session) -> usize {
@@ -159,7 +176,7 @@ fn edit_sketch_grows_the_dimension_across_the_cut_and_the_extrude_depth() {
     assert_eq!(v["made_by"], json!("sketch"), "{v}");
     assert_eq!(stretch_steps(&s), 0, "no Stretch step: the sketch changed");
     let (min, max) = plate_box(&s);
-    assert!(min.dist(Vec3::ZERO) < 1e-6 && max.dist(Vec3::new(115.0, 60.0, 10.0)) < 1e-6, "{min:?} {max:?}");
+    assert!(min.dist([0.0; 3]) < 1e-6 && max.dist([115.0, 60.0, 10.0]) < 1e-6, "{min:?} {max:?}");
     // Along Z, the Extrude's direction: its depth grows from 10 to 15.
     let v = run(&mut s, "solid.stretch", json!({"body": "Plate", "direction": "+z", "at": 5, "distance": 5, "edit_sketch": true}));
     assert_eq!(v["made_by"], json!("sketch"), "{v}");
@@ -168,7 +185,7 @@ fn edit_sketch_grows_the_dimension_across_the_cut_and_the_extrude_depth() {
     // Undo takes each change back whole.
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    assert!(plate_box(&s).1.dist(Vec3::new(100.0, 60.0, 10.0)) < 1e-6);
+    assert!(plate_box(&s).1.dist([100.0, 60.0, 10.0]) < 1e-6);
 }
 
 #[test]
@@ -243,7 +260,7 @@ fn edit_sketch_adds_both_axes_moves_to_a_corner_that_both_move() {
     assert_eq!(v["made_by"], json!("sketch"), "{v}");
     assert_eq!(stretch_steps(&s), 0);
     let (min, max) = plate_box(&s);
-    assert!(min.dist(Vec3::ZERO) < 1e-6 && max.dist(Vec3::new(115.0, 70.0, 10.0)) < 1e-6, "{min:?} {max:?}");
+    assert!(min.dist([0.0; 3]) < 1e-6 && max.dist([115.0, 70.0, 10.0]) < 1e-6, "{min:?} {max:?}");
     let st = s.model.state();
     let hole = st.sketches.iter().find(|k| k.name == "Hole").unwrap();
     assert!(
@@ -428,10 +445,10 @@ fn edit_sketch_keeps_the_unit_a_length_was_written_in() {
     assert_eq!(long.as_deref(), Some("5 in"));
 }
 
-fn body_box(s: &Session, name: &str) -> (Vec3, Vec3) {
+fn body_box(s: &Session, name: &str) -> (P, P) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let m = solidcraft_kernel::measure(&s.model.state().body(name).unwrap_or_else(|| panic!("no body {name}")).body).unwrap();
-    (m.bbox.min, m.bbox.max)
+    (P::of(m.bbox.min.into()), P::of(m.bbox.max.into()))
 }
 
 fn body_names(s: &Session) -> Vec<String> {

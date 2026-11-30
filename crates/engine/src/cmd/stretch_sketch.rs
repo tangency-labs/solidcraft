@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, FeatureKind, ModelState, StretchDirection};
 use solidcraft_geom::prelude::*;
@@ -21,7 +20,7 @@ use crate::Session;
 pub(super) struct Planned {
     pub direction: StretchDirection,
     /// A point on the cut plane.
-    pub cut: Vec3,
+    pub cut: [f64; 3],
     pub distance: f64,
 }
 
@@ -51,8 +50,8 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
     // Sketch points already moved by an earlier axis: a later axis adds to where they are now.
     let mut moved: HashSet<(u64, usize)> = HashSet::new();
     for p in planned {
-        let n = arr(p.direction.vector());
-        let cut = arr(p.cut);
+        let n: [f64; 3] = p.direction.vector().into();
+        let cut = p.cut;
         let lies = solidcraft_kernel::stretch_plane_lies(normal, p.direction.vector());
         match lies {
             // Along the Extrude: its depth grows, when the side that moves is the far cap.
@@ -79,7 +78,7 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
                 for point in f.kind.face_points_mut() {
                     // A picked point is an axis of no length: beyond the cut it moves with the part.
                     let (moved, ..) =
-                        solidcraft_kernel::stretch_axis(*point, p.direction.vector(), 0.0, 0.0, p.cut, p.direction.vector(), p.distance);
+                        solidcraft_kernel::stretch_axis(*point, p.direction.vector(), 0.0, 0.0, p.cut.into(), p.direction.vector(), p.distance);
                     *point = moved;
                 }
             }
@@ -92,7 +91,7 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
             if solidcraft_kernel::stretch_plane_lies(plane.normal(), p.direction.vector()) != Lies::InPlane {
                 continue;
             }
-            let on = SketchPlane { origin: arr(plane.origin), x_axis: arr(plane.x), y_axis: arr(plane.y) };
+            let on = SketchPlane { origin: plane.origin.into(), x_axis: plane.x.into(), y_axis: plane.y.into() };
             let spanning = spanning_dimensions(&solved.sketch, &on, cut, n);
             if f.id == base_sketch && !spanning.is_empty() {
                 base_spanned = true;
@@ -103,10 +102,10 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
             // Which side of the cut a point is on comes from the solved sketch; where it goes
             // adds this axis's move to any move an earlier axis made.
             for (i, (point, now)) in sketch.points.iter_mut().zip(&solved.sketch.points).enumerate() {
-                if point.link.is_none() && on.past_cut(xy(now.pos), cut, n) > 0.0 {
+                if point.link.is_none() && on.past_cut(now.pos.into(), cut, n) > 0.0 {
                     let from = if moved.insert((f.id, i)) { now.pos } else { point.pos };
-                    let [x, y] = on.moved(xy(from), n, p.distance);
-                    point.pos = Vec2::new(x, y);
+                    let [x, y] = on.moved(from.into(), n, p.distance);
+                    point.pos = [x, y].into();
                 }
             }
         }
@@ -192,7 +191,7 @@ fn plain(e: &str) -> Option<(f64, &str)> {
 /// The parameters of the driving dimensions of `sketch` (drawn `on` its plane) that measure
 /// across the cut through `cut` along `n`: two points on either side, measured along `n`.
 fn spanning_dimensions(sketch: &Sketch, on: &SketchPlane, cut: [f64; 3], n: [f64; 3]) -> Vec<String> {
-    let point = |i: usize| sketch.points.get(i).map(|p| xy(p.pos));
+    let point = |i: usize| sketch.points.get(i).map(|p| -> [f64; 2] { p.pos.into() });
     let side = |i: usize| point(i).map(|p| on.past_cut(p, cut, n));
     let line = |l: usize| match sketch.curves.get(l).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => Some((*a, *b)),
@@ -228,14 +227,6 @@ fn spanning_dimensions(sketch: &Sketch, on: &SketchPlane, cut: [f64; 3], n: [f64
 /// size)? The check that the edited sketch made the part the stretch makes.
 pub(super) fn same_part(state: &ModelState, body: &str, expected: &solidcraft_kernel::Body) -> bool {
     state.body(body).is_some_and(|b| solidcraft_kernel::same_stretched_part(&b.body, expected))
-}
-
-fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
-}
-
-fn xy(p: Vec2) -> [f64; 2] {
-    [p.x, p.y]
 }
 
 #[cfg(test)]
