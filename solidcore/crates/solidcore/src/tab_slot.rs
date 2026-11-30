@@ -18,12 +18,14 @@
 //! | [`laser_g_min`]              | none     |
 //! | [`TabSkip`], [`tab_outline`] | none     |
 //! | [`slot_outline`], [`slot_outline_split`], [`slot_outline_along`] | none |
+//! | [`SlotRelief`], [`relieved_slot_outline`] | none |
 //! | [`apart`]                    | none     |
 //! | [`vary`], [`stretch_seed`]    | none     |
 
+use crate::dogbone;
 use crate::error::{Result, SolidError};
 use crate::math::det;
-use crate::math::Point2;
+use crate::math::{Point2, Vec3};
 use crate::prism::placement::LoopPlacement;
 use crate::prism::profile::{Loop2, Region2, Seg2};
 
@@ -507,6 +509,110 @@ pub fn slot_outline_along(
         outer: Loop2 { segs },
         holes: Vec::new(),
     })
+}
+
+/// The router reliefs of a joint (relief design 3, 7): how each inside corner of a slot (and,
+/// with `tab_roots`, each tab's two roots on the tab plate) is relieved for a round bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotRelief {
+    /// Dogbone's options: the bit's radius, [`dogbone::Style::Normal`] or
+    /// [`dogbone::Style::TBone`], and the largest corner angle (π/2 here).
+    pub options: dogbone::Options,
+    /// Whether the tab roots on the tab plate are relieved too.
+    pub tab_roots: bool,
+}
+
+/// [`slot_outline_split`] with each of its 4 corners relieved for a round bit (relief design
+/// 4.1): the clearance rectangle united with the circle [`dogbone::corner_centre`] places in each
+/// corner. Each corner becomes one arc of the bit's radius, from the far end of the incoming
+/// wall's chord ([`dogbone::wall_chord`]) round the outside to the far end of the outgoing
+/// wall's, so the outline is 4 lines and 4 arcs, counter-clockwise, starting with corner
+/// `(u_k − c, w_A − c_t)`'s arc. The corners are lifted to `(x, y, 0)` about `+z`, so a T-bone's
+/// tie break between equal walls turns the same way round at every corner.
+///
+/// # Errors
+///
+/// Those of [`slot_outline_split`] and [`dogbone::Options::checked`];
+/// [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`] relief (its circle does not
+/// pass through the corner), a corner the options do not relieve, or reliefs whose chords meet on
+/// a wall (no straight stretch of it left between them).
+pub fn relieved_slot_outline(
+    start: f64,
+    width: f64,
+    faces: (f64, f64),
+    clearance: f64,
+    thickness_clearance: f64,
+    relief: &SlotRelief,
+) -> Result<Region2> {
+    let options = relief.options.checked()?;
+    if matches!(options.style, dogbone::Style::Minimal { .. }) {
+        return Err(invalid("a slot relief is a dogbone or a T-bone"));
+    }
+    let rect = slot_outline_split(start, width, faces, clearance, thickness_clearance)?;
+    let corners: Vec<Point2> = rect.outer.segs.iter().map(Seg2::start).collect();
+    let n = corners.len();
+    let r = options.radius;
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let mut arcs = Vec::with_capacity(n);
+    // Corner i: walls out to corner i + 1 (`a`) and back to corner i − 1 (`b`).
+    let nexts = corners.iter().cycle().skip(1);
+    let prevs = corners.iter().cycle().skip(n.saturating_sub(1));
+    for ((&p, &next), &prev) in corners.iter().zip(nexts).zip(prevs) {
+        let (a, la) = wall(p, next);
+        let (b, lb) = wall(p, prev);
+        let Ok(centre) = dogbone::corner_centre(a, b, axis, la, lb, &options)? else {
+            return Err(invalid("a slot corner the relief options do not relieve"));
+        };
+        let miss = || invalid("a slot relief misses its corner's walls");
+        let (_, far_a) = dogbone::wall_chord(centre, a, r).ok_or_else(miss)?;
+        let (_, far_b) = dogbone::wall_chord(centre, b, r).ok_or_else(miss)?;
+        if far_a + far_b <= 0.0 {
+            return Err(miss());
+        }
+        let c = Point2::new(p.x + centre.x, p.y + centre.y);
+        let from = det::atan2(b.y * far_b - centre.y, b.x * far_b - centre.x);
+        let to = det::atan2(a.y * far_a - centre.y, a.x * far_a - centre.x);
+        // Counter-clockwise from the incoming wall round the outside to the outgoing wall.
+        let sweep = (to - from).rem_euclid(std::f64::consts::TAU);
+        if sweep <= 0.0 {
+            return Err(miss());
+        }
+        arcs.push((
+            Seg2::Arc {
+                center: c,
+                radius: r,
+                start: from,
+                sweep,
+            },
+            far_a,
+            far_b,
+            la,
+        ));
+    }
+    let mut segs = Vec::with_capacity(2 * n);
+    for ((arc, far_a, _, la), (next, _, next_far_b, _)) in
+        arcs.iter().zip(arcs.iter().cycle().skip(1))
+    {
+        if la - far_a - next_far_b <= LENGTH_SLACK * la {
+            return Err(invalid("two slot reliefs meet on a wall"));
+        }
+        segs.push(*arc);
+        segs.push(Seg2::Line {
+            a: arc.end(),
+            b: next.start(),
+        });
+    }
+    Ok(Region2 {
+        outer: Loop2 { segs },
+        holes: Vec::new(),
+    })
+}
+
+/// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
+fn wall(p: Point2, q: Point2) -> (Vec3, f64) {
+    let (dx, dy) = (q.x - p.x, q.y - p.y);
+    let len = det::hypot(dx, dy);
+    (Vec3::new(dx / len, dy / len, 0.0), len)
 }
 
 /// Why one slot is not cut (design 7.4, the checks before cutting).

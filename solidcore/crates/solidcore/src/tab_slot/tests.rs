@@ -519,3 +519,118 @@ fn a_width_filling_the_whole_room_does_not_panic() {
         );
     }
 }
+
+// Relief design 8: the slot 10.2 x 6.2 (W 10, faces 0..6, c = c_t = 0.1), bit d = 3 (r = 1.5).
+
+fn relief(style: dogbone::Style, radius: f64) -> SlotRelief {
+    SlotRelief {
+        options: dogbone::Options {
+            radius,
+            style,
+            max_angle: std::f64::consts::FRAC_PI_2,
+        },
+        tab_roots: true,
+    }
+}
+
+fn relieved(style: dogbone::Style, radius: f64) -> Result<Region2> {
+    relieved_slot_outline(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &relief(style, radius))
+}
+
+const TBONE_LONGER: dogbone::Style = dogbone::Style::TBone {
+    side: dogbone::Side::Longer,
+};
+const TBONE_SHORTER: dogbone::Style = dogbone::Style::TBone {
+    side: dogbone::Side::Shorter,
+};
+
+/// 8 segments, arc then line, each starting where the one before ends, every arc a half circle
+/// of the bit's radius turning counter-clockwise; the loop's area (positive: counter-clockwise).
+fn shape_and_area(region: &Region2) -> f64 {
+    let segs = &region.outer.segs;
+    assert_eq!(segs.len(), 8, "{segs:?}");
+    for (k, (s, next)) in segs.iter().zip(segs.iter().cycle().skip(1)).enumerate() {
+        let gap = s.end() - next.start();
+        assert!(
+            gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12,
+            "seg {k}: {s:?} -> {next:?}"
+        );
+        match (k % 2, *s) {
+            (0, Seg2::Arc { radius, sweep, .. }) => {
+                assert!((radius - 1.5).abs() < 1e-15, "{s:?}");
+                assert!((sweep - std::f64::consts::PI).abs() < 1e-12, "{s:?}");
+            }
+            (1, Seg2::Line { .. }) => {}
+            _ => panic!("seg {k} out of order: {s:?}"),
+        }
+    }
+    assert!(region.holes.is_empty());
+    region.signed_area().unwrap().value
+}
+
+#[test]
+fn a_dogbone_relieved_slot_is_the_rectangle_and_four_half_circles() {
+    let area = shape_and_area(&relieved(dogbone::Style::Normal, 1.5).unwrap());
+    // 63.24 + 4 r² (π/2 − 1) = 63.24 + 9 (π/2 − 1) (relief design 8 rounds a corner to 1.28434
+    // and the area to 68.3774; r² (π/2 − 1) is 1.28429, the area 68.37717).
+    let want = 63.24 + 9.0 * (std::f64::consts::FRAC_PI_2 - 1.0);
+    assert!((area - want).abs() < 1e-9, "{area} vs {want}");
+    assert!((area - 68.3772).abs() < 5e-5, "{area}");
+}
+
+#[test]
+fn a_dogbone_arc_runs_between_its_chord_ends_on_both_walls() {
+    let region = relieved(dogbone::Style::Normal, 1.5).unwrap();
+    let Seg2::Arc { center, .. } = region.outer.segs[0] else {
+        panic!("{:?}", region.outer.segs[0]);
+    };
+    let h = 1.5 / std::f64::consts::SQRT_2;
+    let chord = 1.5 * std::f64::consts::SQRT_2;
+    assert!((center.x - (-0.1 + h)).abs() < 1e-12 && (center.y - (-0.1 + h)).abs() < 1e-12);
+    let (s, e) = (region.outer.segs[0].start(), region.outer.segs[0].end());
+    assert!(
+        (s.x + 0.1).abs() < 1e-12 && (s.y - (-0.1 + chord)).abs() < 1e-12,
+        "{s:?}"
+    );
+    assert!(
+        (e.x - (-0.1 + chord)).abs() < 1e-12 && (e.y + 0.1).abs() < 1e-12,
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_t_bone_relieved_slot_bites_the_chosen_walls() {
+    // 63.24 + 4 π r² / 2 = 63.24 + 4.5 π, whichever wall each bite goes into (3 + 3 < 6.2).
+    let want = 63.24 + 4.5 * std::f64::consts::PI;
+    for (style, centre) in [(TBONE_LONGER, (1.4, -0.1)), (TBONE_SHORTER, (-0.1, 1.4))] {
+        let region = relieved(style, 1.5).unwrap();
+        let area = shape_and_area(&region);
+        assert!((area - want).abs() < 1e-9, "{style:?}: {area} vs {want}");
+        assert!((area - 77.3772).abs() < 5e-5, "{area}");
+        let Seg2::Arc { center, .. } = region.outer.segs[0] else {
+            panic!("{:?}", region.outer.segs[0]);
+        };
+        assert!(
+            (center.x - centre.0).abs() < 1e-12 && (center.y - centre.1).abs() < 1e-12,
+            "{style:?}: {center:?}"
+        );
+        // The touched wall keeps its whole length: the arc starts or ends at the corner.
+        let (s, e) = (region.outer.segs[0].start(), region.outer.segs[0].end());
+        let corner = |p: Point2| (p.x + 0.1).abs() < 1e-12 && (p.y + 0.1).abs() < 1e-12;
+        assert!(
+            corner(if style == TBONE_LONGER { s } else { e }),
+            "{s:?} {e:?}"
+        );
+    }
+}
+
+#[test]
+fn a_minimal_relief_or_reliefs_that_meet_are_refused() {
+    assert!(relieved(dogbone::Style::Minimal { gap: 0.1 }, 1.5).is_err());
+    // Normal d = 4.4: chords 2 √2 · 2.2 = 6.22 on the 6.2 walls.
+    assert!(relieved(dogbone::Style::Normal, 2.2).is_err());
+    // T-bone shorter d = 3.2: 4 · 1.6 = 6.4 on the 6.2 walls; longer leaves 10.2 − 6.4.
+    assert!(relieved(TBONE_SHORTER, 1.6).is_err());
+    assert!(relieved(TBONE_LONGER, 1.6).is_ok());
+    assert!(relieved(dogbone::Style::Normal, 0.0).is_err());
+}
