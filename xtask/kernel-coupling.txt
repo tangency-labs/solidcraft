@@ -16,7 +16,6 @@ dep crates/engine solidcore-record
 dep crates/exchange solidcore-record
 dep crates/geom solidcore-record
 dep crates/geom solidcore-tess
-dep crates/gpu solidcore-record
 dep crates/io solidcore-record
 dep crates/render solidcore-record
 dep crates/sketch solidcore-record
@@ -31,7 +30,6 @@ refs crates/doc 837
 refs crates/engine 1366
 refs crates/exchange 15
 refs crates/geom 223
-refs crates/gpu 21
 refs crates/io 194
 refs crates/render 89
 refs crates/sketch 153
