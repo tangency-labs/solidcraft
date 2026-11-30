@@ -537,6 +537,26 @@ fn a_drive_follows_a_stop_and_reports_the_holding_effort() {
 }
 
 #[test]
+fn a_slider_stop_holds_it_under_its_spring() {
+    // The spring pulls the slider from 50 mm towards its 40 mm free length against a stop at
+    // 45: it crosses 45 at ω·t = π/3 (x = 40 + 10·cos ωt, ω = √(k/m) = 20) and the stop holds
+    // it there under the spring's pull.
+    let mut model = spring_mass(0.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 45.0, upper: 55.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(0.1, 1e-3, 0.01)));
+    for s in &traj.samples {
+        let v = value(s, 0, 0);
+        assert!(v >= 45.0 - 1e-6, "t={}: {v}", s.time);
+        if s.time >= 0.06 {
+            assert!((v - 45.0).abs() < 1e-6, "t={}: {v}", s.time);
+            let rate = s.joints.first().and_then(|j| j.rates.first()).copied().unwrap_or(f64::NAN);
+            assert!(rate.abs() < 1e-6, "t={}: rate {rate}", s.time);
+            assert!(s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&true)), "t={}", s.time);
+        }
+    }
+}
+
+#[test]
 fn a_start_beyond_a_stop_is_projected_onto_it() {
     let mut model = pendulum(100.0, 2.0, 0.0, 40.0);
     model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 4.0, upper: PI / 4.0 });
