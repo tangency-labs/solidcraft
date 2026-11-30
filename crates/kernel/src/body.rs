@@ -922,7 +922,7 @@ impl Body {
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
     pub(crate) fn from_record(record: Brep) -> Result<Body> {
-        Ok(Body::bare(solid_record(record)?, None))
+        Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
@@ -931,7 +931,20 @@ impl Body {
     /// record's import, and a body evaluated afresh would then differ from the same body read
     /// back from a file. Every operation starts from the record's import ([`Body::smlib`]).
     pub(crate) fn from_smlib_record(record: Brep) -> Result<Body> {
-        Ok(Body::bare(solid_record(record)?, None))
+        Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
+    /// when a build with it asks for it ([`crate::loopback`]).
+    #[cfg(feature = "backend-loopback")]
+    fn made(body: Body) -> Body {
+        crate::loopback::maybe_hold(body)
+    }
+
+    /// A body solidcore made, as the build keeps it: itself.
+    #[cfg(not(feature = "backend-loopback"))]
+    fn made(body: Body) -> Body {
+        body
     }
 
     /// A mesh body of `mesh`.

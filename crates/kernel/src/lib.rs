@@ -100,6 +100,8 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+#[cfg(feature = "backend-loopback")]
+pub mod loopback;
 mod matchsurf;
 mod measure;
 mod memory;
