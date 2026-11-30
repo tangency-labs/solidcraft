@@ -1011,6 +1011,22 @@ fn edit_brings_the_angles_back() {
     assert_eq!(section_angles(&h), ("20 deg".into(), "-10 deg".into()));
 }
 
+/// The × on the Section status hides the planes and keeps them in the Analysis folder: its eye
+/// brings them back.
+#[test]
+fn the_status_close_hides_the_planes_and_the_folder_eye_brings_them_back() {
+    let mut h = harness();
+    h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":2,"add":true})).unwrap();
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let id = crate::viewport_status::identity(&effect);
+    crate::viewport_status::dispatch(&mut h.app, vec![crate::ui_kit::StatusAction::Clear(id)]);
+    assert!(h.app.session.section.is_empty(), "nothing cuts");
+    assert_eq!(h.app.session.section_hidden.len(), 2, "both planes kept, hidden");
+    crate::browser::set_analysis_shown(&mut h.app, true);
+    assert_eq!(h.app.session.section.len(), 2, "the folder's eye shows them again");
+}
+
 /// A ring turns the plane about the rings' centre: that point stays on the plane, and the
 /// distance follows.
 #[test]

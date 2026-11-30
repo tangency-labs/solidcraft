@@ -158,7 +158,14 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
 }
 
 fn clear(app: &mut SolveApp, effect: &Effect) {
-    if let Err(error) = app.run(&effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear})) {
+    // Closing the section hides its planes (the Analysis folder's eye), keeping them in the
+    // browser to show or edit again; the folder's menu turns the section off for good.
+    let (command, params) = if effect.id == StatusId::Section {
+        ("inspect.section", serde_json::json!({"folder": false}))
+    } else {
+        (&*effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear}))
+    };
+    if let Err(error) = app.run(command, params) {
         app.set_status(error, true);
     }
 }
