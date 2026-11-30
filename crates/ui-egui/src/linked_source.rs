@@ -1572,6 +1572,10 @@ mod tests {
         settle(&mut app);
         assert!(app.docs.link_scope.is_some(), "the design keeps its caller's folders");
         assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the folders is not read: {}", volume(&app));
+        // A design the user opens in that tab (the Browser runs `doc.open` in it) reads its links
+        // as the user's: the caller's folders went with the design it opened.
+        app.run("doc.open", json!({"path": case})).unwrap();
+        assert!(app.docs.link_scope.is_none(), "the folders of the caller that opened the last design stay with it");
         // The same design opened by the user reads it.
         let mut app = SolveApp::new(Session::default(), Default::default());
         crate::file_load::begin_request(&mut app, crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open)).unwrap();
