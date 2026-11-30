@@ -374,8 +374,9 @@ pub enum EdgeEnd {
     NotEdge,
     /// The one face at the edge that can end the extrusion, by its index in the record.
     Face(usize),
-    /// An edge between flat faces at an angle that both can end it (a ridge or a valley): no
-    /// face to choose, so the pick's own level stands.
+    /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
+    /// valley or two cones of different slope): no face to choose, so the pick's own level
+    /// stands.
     Both,
 }
 
@@ -450,8 +451,8 @@ fn surface_of(record: &Record, face: usize) -> Option<solidcore::eval::Surface> 
 /// as far says the pick is none of them). Edges as near as that one, to the record's
 /// tolerance and a ten-millionth of the body's size, are the same pick (a vertex: all its
 /// edges), their faces together. Of the faces there, one the extrusion does not run along
-/// ([`solidcore::eval::sweep_along::runs_along`]) ends it ([`EdgeEnd::Face`]); several that
-/// are flat and do not all meet smoothly at the picked edges
+/// ([`solidcore::eval::sweep_along::runs_along`]) ends it ([`EdgeEnd::Face`]); several, of any
+/// surface kind, that do not all meet smoothly at the picked edges
 /// ([`crate::tangent::edges_smooth_ordered`] at
 /// [`solidcore::eval::sweep_along::SMOOTH_ANGLE`]) are [`EdgeEnd::Both`];
 /// otherwise the pick is [`EdgeEnd::NotEdge`].
@@ -521,20 +522,12 @@ pub fn edge_end(
             .first()
             .map_or(EdgeEnd::NotEdge, |&only| EdgeEnd::Face(only)));
     }
-    let flat = |f: &usize| {
-        matches!(
-            surface_of(record, *f),
-            Some(
-                solidcore::eval::Surface::Plane { .. }
-                    | solidcore::eval::Surface::PlaneThrough { .. }
-            )
-        )
-    };
-    if ends.is_empty() || !ends.iter().all(flat) {
+    if ends.is_empty() {
         return Ok(EdgeEnd::NotEdge);
     }
-    // Flat faces that meet smoothly at the picked edges are one surface; any two that do not,
-    // or that meet at no picked edge, leave no face to choose.
+    // Faces that meet smoothly at the picked edges are one surface; any two that do not (a
+    // ridge, a valley, two cones of different slope), or that meet at no picked edge, leave no
+    // face to choose.
     let between: Vec<usize> = picked
         .into_iter()
         .filter(|&e| faces_of(record, e).is_subset(&ends))
@@ -560,7 +553,7 @@ pub fn edge_end(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::make_box;
+    use crate::{make_box, make_cylinder};
 
     /// The rule on plain numbers: entities at 0, 1 and 3 on a line, the points' x their place.
     #[test]
@@ -734,6 +727,32 @@ mod tests {
         assert_eq!(
             vertices(&b, &[[0.0, f64::INFINITY, 0.0]], 0.1),
             Err(Error::Argument)
+        );
+    }
+
+    /// On a cylinder r 5 about z (z 0 to 10), a pick on its top rim at [0, 5, 10]: swept along z
+    /// the cylinder is run along, so the top ends the sweep; slanted along [0, 1, 1] neither is,
+    /// and a plane and a cylinder meeting square at the rim leave no face to choose, as two
+    /// planes at an angle do (it was no edge pick when only flat faces could be both).
+    #[test]
+    fn an_edge_pick_between_a_plane_and_a_curved_face_at_an_angle_is_both() {
+        let body = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                body.point_on_face(&order, f, [0.0, 0.0, 10.0], 1e-6)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap();
+        let rim = [0.0, 5.0, 10.0];
+        assert_eq!(
+            edge_end(&record, rim, [0.0, 0.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, rim, [0.0, 1.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Both
         );
     }
 
