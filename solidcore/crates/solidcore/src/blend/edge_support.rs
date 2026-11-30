@@ -64,28 +64,31 @@ impl Spine {
     }
 }
 
-/// The tube angle (degrees) of the unit normal `n` at the circle's point `p`: `atan2(n . z, n . rho)`
-/// with `rho` the unit radial at `p`.
-fn circle_tube_angle(frame: &Axis2Placement, p: Point3, n: Vec3) -> Result<f64> {
+/// The components `(n . rho, n . z)` of the unit normal `n` at the circle's point `p`, `rho` the
+/// unit radial at `p`: the normal in the plane of the pipe's tube.
+fn tube_components(frame: &Axis2Placement, p: Point3, n: Vec3) -> Result<(f64, f64)> {
     let z = frame.z_axis();
     let d = p - frame.origin();
     let rho = (d - z * d.dot(z)).unitize()?;
-    Ok(atan2(n.dot(z), n.dot(rho)).to_degrees())
+    Ok((n.dot(rho), n.dot(z)))
 }
 
-/// The tube angles `[lo, hi]` (degrees) clipped where the pipe folds through the axis
-/// (`major + radius cos a = 0`): a fan end past the fold is replaced by it. `None` when both ends are past.
+/// The tube angles `[lo, hi]` (degrees, `lo < hi`, `lo` in `(-180, 180]`) clipped to where the
+/// pipe does not fold through the axis (`major + radius cos a = 0`): the fan's part inside the
+/// fold. `None` where none is inside or the fan has two such parts.
 fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
     if radius <= major {
         return Some((lo, hi));
     }
-    let outside = |a: f64| major + radius * cos(a.to_radians()) <= 0.0;
     let fold = atan2((radius * radius - major * major).sqrt(), -major).to_degrees();
-    match (outside(lo), outside(hi)) {
-        (false, false) => Some((lo, hi)),
-        (true, true) => None,
-        (true, false) => Some((lo.signum() * fold, hi)),
-        (false, true) => Some((lo, hi.signum() * fold)),
+    // the angles inside the fold, as intervals of the unwrapped angle that `[lo, hi]` can reach
+    let mut parts = [(-fold, fold), (360.0 - fold, 360.0 + fold)]
+        .into_iter()
+        .map(|(a, b)| (lo.max(a), hi.min(b)))
+        .filter(|(a, b)| a <= b);
+    match (parts.next(), parts.next()) {
+        (Some(part), None) => Some(part),
+        _ => None,
     }
 }
 
@@ -107,13 +110,18 @@ pub fn edge_support(
     }
     let p = curve.evaluate_point(k, at)?;
     if let Some((frame, major, _, _)) = curve.is_arc(k, 5, 1.0e-8)? {
-        let t0 = circle_tube_angle(&frame, p, normals[0])?;
-        let t1 = circle_tube_angle(&frame, p, normals[1])?;
-        let (lo, hi) = (t0.min(t1), t0.max(t1));
-        if hi - lo >= 180.0 || hi - lo <= 0.0 {
+        let (r0, z0) = tube_components(&frame, p, normals[0])?;
+        let (r1, z1) = tube_components(&frame, p, normals[1])?;
+        // the signed angle from the first normal to the second in the tube's plane: it does not
+        // wrap where the two angles straddle 180 degrees
+        let sweep = atan2(r0 * z1 - z0 * r1, r0 * r1 + z0 * z1).to_degrees();
+        if sweep.abs() >= 180.0 || sweep == 0.0 {
             return Ok(None);
         }
-        let Some((lo, hi)) = clip_at_fold(major, radius, lo, hi) else {
+        let first = atan2(z0, r0).to_degrees();
+        let start = if sweep > 0.0 { first } else { first + sweep };
+        let lo = if start <= -180.0 { start + 360.0 } else { start };
+        let Some((lo, hi)) = clip_at_fold(major, radius, lo, lo + sweep.abs()) else {
             return Ok(None);
         };
         let domain = Extent2d::from_bounds(0.0, lo, 360.0, hi);
@@ -344,5 +352,29 @@ mod tests {
         let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 10.0)
             .unwrap();
         assert!(r.is_none());
+    }
+
+    /// A fan straddling 180 degrees keeps its short arc (the ends' angles 170 and -170 span 20).
+    #[test]
+    fn a_fan_across_180_degrees_is_the_short_arc() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let (c, s) = (10.0_f64.to_radians().cos(), 10.0_f64.to_radians().sin());
+        let normals = [Vec3::new(-c, 0.0, s), Vec3::new(-c, 0.0, -s)];
+        let e = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 360.0), normals, 0.0, 3.0)
+            .unwrap()
+            .unwrap();
+        let dist = |q: Point3| {
+            let rho = (q.x * q.x + q.y * q.y).sqrt();
+            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+        };
+        let in_fan = |q: Point3| {
+            let rho = (q.x * q.x + q.y * q.y).sqrt();
+            rho <= 7.0 - 3.0 * c + 1e-12 && (q.z - 10.0).abs() <= 3.0 * s + 1e-12
+        };
+        check_support(&k, &e, 3.0, dist, in_fan);
     }
 }
