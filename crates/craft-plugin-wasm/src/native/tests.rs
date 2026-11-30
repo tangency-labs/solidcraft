@@ -2547,72 +2547,77 @@ fn the_optional_folder_interface_links_and_reads_only_host_approved_roots() {
 fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     use folders::Host as _;
     let root = import_folder(&[("Part.BIN", b"abcdef"), (".secret", b"hidden")]);
-    std::fs::create_dir_all(root.join("parts")).unwrap();
-    std::fs::write(root.join("parts/sub.bin"), b"sub").unwrap();
-    let make = || {
-        let mut state = state(App::default());
-        state.input_folders.insert(
-            "library".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false },
-        );
-        state
-    };
-    let mut allowed = make();
-    assert_eq!(allowed.read("library".into(), "Part.BIN".into(), 2, 3).unwrap(), b"cde");
-    assert_eq!(allowed.read("library".into(), "parts/sub.bin".into(), 0, 4).unwrap(), b"sub");
-    assert_eq!(allowed.size("library".into(), "Part.BIN".into()).unwrap(), Some(6));
-    assert_eq!(allowed.size("library".into(), "absent".into()).unwrap(), None);
-    assert_eq!(allowed.resolve("library".into(), "part.bin".into()).unwrap(), Some("Part.BIN".into()));
-    assert_eq!(allowed.resolve("library".into(), "".into()).unwrap(), Some("".into()));
-    assert_eq!(allowed.resolve("library".into(), "absent".into()).unwrap(), None);
-    assert_eq!(allowed.resolve("library".into(), "Part.BIN".into()).unwrap(), Some("Part.BIN".into()));
-    assert_eq!(allowed.resolve("library".into(), "PARTS".into()).unwrap(), None);
-    // One free place in the file budget: the typed spelling takes it. Where the disk opens the file
-    // under that spelling it stays the answer and the run goes on; elsewhere the folder's spelling
-    // does not fit.
-    let mut edge = make();
-    edge.folder_files = (1..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
-    let answer = edge.resolve("library".into(), "part.bin".into());
-    if root.join("part.bin").is_file() {
-        assert_eq!(answer.unwrap(), Some("part.bin".into()));
-        assert_eq!(edge.size("library".into(), "part.bin".into()).unwrap(), Some(6));
-    } else {
-        assert!(answer.is_err());
-    }
-    let mut importing = make();
-    importing.import = Some(ImportState {
-        dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
-        dialog: None,
-        name: "Part.BIN".into(),
-        input_folder: true,
-        read_bytes: 0,
-        files: Default::default(),
-        design: Vec::new(),
-        evaluate: false,
-        scratch: Vec::new(),
-        evaluating: false,
-    });
-    assert_eq!(source::Host::resolve(&mut importing, "part.bin".into()).unwrap(), Some("Part.BIN".into()));
-    assert_eq!(source::Host::resolve(&mut importing, "Part.BIN".into()).unwrap(), Some("Part.BIN".into()));
-    assert_eq!(source::Host::resolve(&mut importing, "absent".into()).unwrap(), None);
-    for path in ["../outside", "/outside", ".secret", "parts/../../outside", "C:\\outside", "parts\\..\\outside"] {
-        assert!(make().read("library".into(), path.into(), 0, 1).is_err(), "{path}");
-    }
-    assert!(make().read("other".into(), "Part.BIN".into(), 0, 1).is_err());
-    assert!(files::Host::write_file(&mut make(), "library".into(), "Part.BIN".into(), b"changed".to_vec()).is_err());
-    assert_eq!(std::fs::read(root.join("Part.BIN")).unwrap(), b"abcdef");
-    assert!(make().read("library".into(), "Part.BIN".into(), 0, 0).is_err());
-    assert!(make().read("library".into(), "Part.BIN".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
-    let mut exhausted = make();
-    exhausted.folder_files = (0..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
-    assert!(exhausted.size("library".into(), "Part.BIN".into()).is_err());
-    let mut cancelled = make();
-    cancelled.host.cancelled = true;
-    assert!(matches!(cancelled.size("library".into(), "Part.BIN".into()), Err(PluginError::Cancelled)));
-    #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
-        assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        std::fs::create_dir_all(root.join("parts")).unwrap();
+        std::fs::write(root.join("parts/sub.bin"), b"sub").unwrap();
+        let make = || {
+            let mut state = state(App::default());
+            state.input_folders.insert(
+                "library".into(),
+                Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false },
+            );
+            state
+        };
+        let mut allowed = make();
+        assert_eq!(allowed.read("library".into(), "Part.BIN".into(), 2, 3).unwrap(), b"cde");
+        assert_eq!(allowed.read("library".into(), "parts/sub.bin".into(), 0, 4).unwrap(), b"sub");
+        assert_eq!(allowed.size("library".into(), "Part.BIN".into()).unwrap(), Some(6));
+        assert_eq!(allowed.size("library".into(), "absent".into()).unwrap(), None);
+        assert_eq!(allowed.resolve("library".into(), "part.bin".into()).unwrap(), Some("Part.BIN".into()));
+        assert_eq!(allowed.resolve("library".into(), "".into()).unwrap(), Some("".into()));
+        assert_eq!(allowed.resolve("library".into(), "absent".into()).unwrap(), None);
+        assert_eq!(allowed.resolve("library".into(), "Part.BIN".into()).unwrap(), Some("Part.BIN".into()));
+        assert_eq!(allowed.resolve("library".into(), "PARTS".into()).unwrap(), None);
+        // One free place in the file budget: the typed spelling takes it. Where the disk opens the file
+        // under that spelling it stays the answer and the run goes on; elsewhere the folder's spelling
+        // does not fit.
+        let mut edge = make();
+        edge.folder_files = (1..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
+        let answer = edge.resolve("library".into(), "part.bin".into());
+        if root.join("part.bin").is_file() {
+            assert_eq!(answer.unwrap(), Some("part.bin".into()));
+            assert_eq!(edge.size("library".into(), "part.bin".into()).unwrap(), Some(6));
+        } else {
+            assert!(answer.is_err());
+        }
+        let mut importing = make();
+        importing.import = Some(ImportState {
+            dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+            dialog: None,
+            name: "Part.BIN".into(),
+            input_folder: true,
+            read_bytes: 0,
+            files: Default::default(),
+            design: Vec::new(),
+            evaluate: false,
+            scratch: Vec::new(),
+            evaluating: false,
+        });
+        assert_eq!(source::Host::resolve(&mut importing, "part.bin".into()).unwrap(), Some("Part.BIN".into()));
+        assert_eq!(source::Host::resolve(&mut importing, "Part.BIN".into()).unwrap(), Some("Part.BIN".into()));
+        assert_eq!(source::Host::resolve(&mut importing, "absent".into()).unwrap(), None);
+        for path in ["../outside", "/outside", ".secret", "parts/../../outside", "C:\\outside", "parts\\..\\outside"] {
+            assert!(make().read("library".into(), path.into(), 0, 1).is_err(), "{path}");
+        }
+        assert!(make().read("other".into(), "Part.BIN".into(), 0, 1).is_err());
+        assert!(files::Host::write_file(&mut make(), "library".into(), "Part.BIN".into(), b"changed".to_vec()).is_err());
+        assert_eq!(std::fs::read(root.join("Part.BIN")).unwrap(), b"abcdef");
+        assert!(make().read("library".into(), "Part.BIN".into(), 0, 0).is_err());
+        assert!(make().read("library".into(), "Part.BIN".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
+        let mut exhausted = make();
+        exhausted.folder_bytes = MAX_IMPORT_INPUT_BYTES;
+        assert!(exhausted.read("library".into(), "Part.BIN".into(), 0, 1).is_err());
+        let mut exhausted = make();
+        exhausted.folder_files = (0..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
+        assert!(exhausted.size("library".into(), "Part.BIN".into()).is_err());
+        let mut cancelled = make();
+        cancelled.host.cancelled = true;
+        assert!(matches!(cancelled.size("library".into(), "Part.BIN".into()), Err(PluginError::Cancelled)));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
+            assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }
