@@ -229,6 +229,9 @@ pub struct GroupPose {
 pub struct JointValues {
     pub joint: u64,
     pub values: Vec<f64>,
+    /// Which of `values` sit at a saved limit (present only when the joint has saved limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_stop: Option<Vec<bool>>,
 }
 
 /// Energies at one time, J.
