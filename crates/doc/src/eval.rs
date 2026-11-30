@@ -15777,14 +15777,7 @@ fn from_profile_on_closed_edge_path(
     // The chain's point nearest the profile: the edge it is on, and the parameter there.
     let mut best: Option<(usize, f64, Vec3)> = None;
     for (k, (edge, _)) in chain.iter().enumerate() {
-        let Some(e) = record.edges.get(*edge) else { continue };
-        let nearest =
-            if matches!(e.parameters(), solidcore_record::brep::Curve::OnSurface { .. } | solidcore_record::brep::Curve::OnSurfaceRef { .. }) {
-                kernel::closest_on_screw_edge(body, *edge, start)
-            } else {
-                closest_on_curve(e.parameters(), e.interval, start)
-            };
-        let Some((t, q)) = nearest else { continue };
+        let Some((t, q)) = kernel::closest_on_edge(record, *edge, start) else { continue };
         if best.as_ref().is_none_or(|(_, _, bq)| q.dist(start) < bq.dist(start)) {
             best = Some((k, t, q));
         }
@@ -15835,37 +15828,6 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
         out.extend(groups[(k + i) % n].iter().copied());
     }
     out
-}
-
-/// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
-/// curve sampled and the nearest sample's piece narrowed.
-fn closest_on_curve(c: &solidcore_record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(c).ok()?;
-    /// Samples along the curve to find the nearest piece.
-    const SAMPLES: usize = 64;
-    let step = (t1 - t0) / SAMPLES as f64;
-    let mut best = (0usize, f64::INFINITY);
-    for i in 0..=SAMPLES {
-        let Some(q) = eval.point(t0 + step * i as f64) else { continue };
-        let d = q.dist(p);
-        if d < best.1 {
-            best = (i, d);
-        }
-    }
-    // Narrow the piece around the nearest sample (the distance is smallest near it).
-    let (mut lo, mut hi) = (t0 + step * best.0.saturating_sub(1) as f64, t0 + step * (best.0 + 1).min(SAMPLES) as f64);
-    for _ in 0..60 {
-        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        let da = eval.point(a).map_or(f64::INFINITY, |q| q.dist(p));
-        let db = eval.point(b).map_or(f64::INFINITY, |q| q.dist(p));
-        if da < db {
-            hi = b;
-        } else {
-            lo = a;
-        }
-    }
-    let t = 0.5 * (lo + hi);
-    Some((t, eval.point(t)?))
 }
 
 /// [`path_segments`] for a profile in `profile`: a closed path is followed from where the

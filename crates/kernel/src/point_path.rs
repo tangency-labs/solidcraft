@@ -246,15 +246,52 @@ pub fn edge_subpath(body: &Body, edge: usize, interval: [f64; 2]) -> Result<Vec<
     curve_path(e.parameters(), interval)
 }
 
-/// Nearest point on an exact on-surface edge `edge` of `body` to `p`, with its parameter.
-pub fn closest_on_screw_edge(body: &Body, edge: usize, p: Vec3) -> Option<(f64, Vec3)> {
-    let record = crate::native::brep_record(body).ok()?;
+/// The point of a record's edge nearest `p` and its native curve parameter.
+/// On-surface curves use the body record to resolve their supporting surface.
+pub fn closest_on_edge(record: &brep::Brep, edge: usize, p: Vec3) -> Option<(f64, Vec3)> {
     let e = record.edges.get(edge)?;
-    let [t0, t1] = e.interval;
+    match e.parameters() {
+        brep::Curve::OnSurface { .. } | brep::Curve::OnSurfaceRef { .. } => closest_on_screw_edge(record, edge, e.interval, p),
+        curve => closest_on_curve(curve, e.interval, p),
+    }
+}
+
+/// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
+/// curve sampled and the nearest sample's piece narrowed.
+fn closest_on_curve(c: &brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
+    let eval = solidcraft_geom::brep::eval::CurveEval::new(c).ok()?;
+    /// Samples along the curve to find the nearest piece.
+    const SAMPLES: usize = 64;
+    let step = (t1 - t0) / SAMPLES as f64;
+    let mut best = (0usize, f64::INFINITY);
+    for i in 0..=SAMPLES {
+        let Some(q) = eval.point(t0 + step * i as f64) else { continue };
+        let d = q.dist(p);
+        if d < best.1 {
+            best = (i, d);
+        }
+    }
+    // Narrow the piece around the nearest sample (the distance is smallest near it).
+    let (mut lo, mut hi) = (t0 + step * best.0.saturating_sub(1) as f64, t0 + step * (best.0 + 1).min(SAMPLES) as f64);
+    for _ in 0..60 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        let da = eval.point(a).map_or(f64::INFINITY, |q| q.dist(p));
+        let db = eval.point(b).map_or(f64::INFINITY, |q| q.dist(p));
+        if da < db {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    Some((t, eval.point(t)?))
+}
+
+fn closest_on_screw_edge(record: &brep::Brep, edge: usize, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
     if !(t0.is_finite() && t1.is_finite() && t1 > t0 && p.is_finite()) {
         return None;
     }
-    let query = solidcore_ops::query::Query::new(&record);
+    let query = solidcore_ops::query::Query::new(record);
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
     let mut best = (0usize, f64::INFINITY);

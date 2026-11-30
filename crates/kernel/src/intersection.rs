@@ -6,7 +6,7 @@
 //! the imprint's own history: an edge no edge of either operand became.
 
 use solidcore_record::Vec3;
-use solidcore_record::brep::Curve;
+use solidcore_record::brep::{Curve, Curve2, Frame};
 
 use crate::body::{Body, MeshTolerance};
 use crate::{KernelError, Result};
@@ -64,4 +64,62 @@ pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Optio
         out.push(MeetingEdge { curve: e.parameters().clone(), interval: e.interval, points: points.clone() });
     }
     Ok(out)
+}
+
+/// Reverse a record curve and remap its interval to keep the same trimmed portion.
+pub fn reverse_record_curve(curve: &Curve, [t0, t1]: [f64; 2]) -> (Curve, [f64; 2]) {
+    let mirror = |knots: &[f64]| {
+        let (a, b) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(0.0));
+        (knots.iter().rev().map(|k| a + b - k).collect::<Vec<_>>(), a + b)
+    };
+    match curve {
+        Curve::Line { start, end } => (Curve::Line { start: *end, end: *start }, [1.0 - t1, 1.0 - t0]),
+        Curve::Circle { frame, radius } => (Curve::Circle { frame: flipped(frame), radius: *radius }, [-t1, -t0]),
+        Curve::Ellipse { frame, radii } => (Curve::Ellipse { frame: flipped(frame), radii: *radii }, [-t1, -t0]),
+        Curve::Polyline { points } => {
+            let n = points.len().saturating_sub(1) as f64;
+            (Curve::Polyline { points: points.iter().rev().copied().collect() }, [n - t1, n - t0])
+        }
+        Curve::Spline { knots, points } => {
+            let (k, s) = mirror(knots);
+            (Curve::Spline { knots: k, points: points.iter().rev().copied().collect() }, [s - t1, s - t0])
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            let (k, s) = mirror(knots);
+            (Curve::RationalSpline { knots: k, homogeneous: homogeneous.iter().rev().copied().collect() }, [s - t1, s - t0])
+        }
+        Curve::SurfaceIntersection { surfaces, leader, tolerance } => {
+            let (leader, interval) = reverse_record_curve(leader, [t0, t1]);
+            (Curve::SurfaceIntersection { surfaces: surfaces.clone(), leader: Box::new(leader), tolerance: *tolerance }, interval)
+        }
+        // The surface stays; its UV curve runs the other way, on the mirrored knots.
+        Curve::OnSurface { surface, uv_curve, domain } => {
+            let (uv_curve, s) = reversed_uv(uv_curve, &mirror);
+            (Curve::OnSurface { surface: surface.clone(), uv_curve, domain: *domain }, [s - t1, s - t0])
+        }
+        Curve::OnSurfaceRef { owner, uv_curve, domain } => {
+            let (uv_curve, s) = reversed_uv(uv_curve, &mirror);
+            (Curve::OnSurfaceRef { owner: *owner, uv_curve, domain: *domain }, [s - t1, s - t0])
+        }
+    }
+}
+
+/// A UV curve run the other way, and the sum of its knot domain's ends (`mirror`'s).
+fn reversed_uv(c: &Curve2, mirror: &impl Fn(&[f64]) -> (Vec<f64>, f64)) -> (Curve2, f64) {
+    match c {
+        Curve2::Spline { knots, points } => {
+            let (k, s) = mirror(knots);
+            (Curve2::Spline { knots: k, points: points.iter().rev().copied().collect() }, s)
+        }
+        Curve2::RationalSpline { knots, homogeneous } => {
+            let (k, s) = mirror(knots);
+            (Curve2::RationalSpline { knots: k, homogeneous: homogeneous.iter().rev().copied().collect() }, s)
+        }
+    }
+}
+
+/// `f` with its y axis turned over, so a circle or ellipse on it runs the other way.
+fn flipped(f: &Frame) -> Frame {
+    let [x, y, z] = f.y_axis;
+    Frame { origin: f.origin, x_axis: f.x_axis, y_axis: [-x, -y, -z] }
 }
