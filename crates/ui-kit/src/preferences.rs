@@ -111,6 +111,8 @@ pub struct AccentCustomView {
     pub floor: f64,
     pub default: (f32, f32),
     pub tip: String,
+    /// The label of the vibrancy strip, from the host.
+    pub vibrancy: String,
 }
 
 pub struct ThemeOptionRow<'a> {
@@ -493,7 +495,7 @@ fn accent_control(ui: &mut Ui, view: &AccentView, value: &mut crate::theme_files
         .show(|ui| {
             super::scope(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = t.space_10;
-                let names = [solidcraft_ui_text::tr_by_id("color.hue"), solidcraft_ui_text::tr_by_id("prefs.accent_vibrancy")];
+                let names = [solidcraft_ui_text::tr_by_id("color.hue"), custom.vibrancy.as_str()];
                 let label_width = names.iter().map(|n| super::ContentWidth::label(ui, n)).fold(0.0, f32::max) + t.space_4;
                 let mut hue_at = along / width.max(1.0);
                 let mut vivid_at = (edited.1 - low) / (high - low);

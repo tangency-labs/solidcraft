@@ -1,5 +1,4 @@
 {
-  "prefs.accent_vibrancy": "Vivacité",
   "prefs.anti_aliasing_amd_dx12": "L'anticrénelage est à 1× car la vérification au démarrage n'a rien dessiné avec le multiéchantillonnage et a réussi à 1×. Vous pouvez choisir un autre réglage ci-dessus ; redémarrez pour l'appliquer si la vérification réussit.",
   "prefs.appearance.colour_vision_help": "Modifie les couleurs porteuses de sens : états des esquisses, axes, pliages, analyses et icônes.",
   "prefs.appearance.interface_scale": "Échelle de l'interface",

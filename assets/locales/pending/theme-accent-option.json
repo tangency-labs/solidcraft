@@ -1,66 +1,79 @@
 {
   "en": {
-    "prefs.accent_custom": "Custom accent colour",
+    "prefs.accent_custom": "Custom accent color",
+    "prefs.accent_vibrancy": "Vibrancy",
     "prefs.theme_option_accent": "Accent",
-    "prefs.theme_option_accent_help": "Selection, highlights and controls; workspace and status colours keep their meaning."
+    "prefs.theme_option_accent_help": "Selection, highlights and controls; workspace and status colors keep their meaning."
   },
   "ar": {
     "prefs.accent_custom": "لون مميز مخصص",
+    "prefs.accent_vibrancy": "الكثافة اللونية",
     "prefs.theme_option_accent": "اللون المميز",
     "prefs.theme_option_accent_help": "التحديد والتمييز وعناصر التحكم؛ تحتفظ ألوان مساحة العمل والحالة بمعناها."
   },
   "cs": {
     "prefs.accent_custom": "Vlastní barva akcentu",
+    "prefs.accent_vibrancy": "Sytost",
     "prefs.theme_option_accent": "Akcent",
     "prefs.theme_option_accent_help": "Výběr, zvýraznění a ovládací prvky; barvy pracovních prostředí a stavů si zachovávají svůj význam."
   },
   "de": {
     "prefs.accent_custom": "Eigene Akzentfarbe",
+    "prefs.accent_vibrancy": "Intensität",
     "prefs.theme_option_accent": "Akzent",
     "prefs.theme_option_accent_help": "Auswahl, Hervorhebungen und Steuerelemente; Arbeitsbereichs- und Statusfarben behalten ihre Bedeutung."
   },
   "fi": {
     "prefs.accent_custom": "Oma korostusväri",
+    "prefs.accent_vibrancy": "Värikylläisyys",
     "prefs.theme_option_accent": "Korostusväri",
     "prefs.theme_option_accent_help": "Valinta, korostukset ja ohjaimet; työtilojen ja tilojen värit säilyttävät merkityksensä."
   },
   "fr": {
     "prefs.accent_custom": "Couleur d'accentuation personnalisée",
+    "prefs.accent_vibrancy": "Vivacité",
     "prefs.theme_option_accent": "Accent",
     "prefs.theme_option_accent_help": "Sélection, surbrillances et commandes ; les couleurs des espaces de travail et des états gardent leur sens."
   },
   "he": {
     "prefs.accent_custom": "צבע הדגשה מותאם אישית",
+    "prefs.accent_vibrancy": "עוצמת צבע",
     "prefs.theme_option_accent": "צבע הדגשה",
     "prefs.theme_option_accent_help": "בחירה, הדגשות ופקדים; צבעי סביבת העבודה והסטטוס שומרים על משמעותם."
   },
   "ja": {
     "prefs.accent_custom": "カスタムのアクセントカラー",
+    "prefs.accent_vibrancy": "鮮やかさ",
     "prefs.theme_option_accent": "アクセント",
     "prefs.theme_option_accent_help": "選択・強調・操作部の色。ワークスペースや状態の色の意味は変えません。"
   },
   "ka": {
     "prefs.accent_custom": "საკუთარი აქცენტის ფერი",
+    "prefs.accent_vibrancy": "ფერის სიმკვეთრე",
     "prefs.theme_option_accent": "აქცენტი",
     "prefs.theme_option_accent_help": "არჩევანი, გამოკვეთა და მართვის ელემენტები; სამუშაო სივრცისა და სტატუსის ფერები თავის მნიშვნელობას ინარჩუნებს."
   },
   "ko": {
     "prefs.accent_custom": "사용자 지정 강조색",
+    "prefs.accent_vibrancy": "선명도",
     "prefs.theme_option_accent": "강조색",
     "prefs.theme_option_accent_help": "선택, 강조 및 컨트롤의 색상입니다. 작업 공간과 상태 색상의 의미는 유지됩니다."
   },
   "ru": {
     "prefs.accent_custom": "Свой цвет акцента",
+    "prefs.accent_vibrancy": "Насыщенность",
     "prefs.theme_option_accent": "Акцент",
     "prefs.theme_option_accent_help": "Выделение, подсветка и элементы управления; цвета рабочих пространств и состояний сохраняют свой смысл."
   },
   "vi": {
     "prefs.accent_custom": "Màu nhấn tùy chỉnh",
+    "prefs.accent_vibrancy": "Độ sống động",
     "prefs.theme_option_accent": "Màu nhấn",
     "prefs.theme_option_accent_help": "Vùng chọn, phần nổi bật và điều khiển; màu không gian làm việc và trạng thái giữ nguyên ý nghĩa."
   },
   "zh": {
     "prefs.accent_custom": "自定义强调色",
+    "prefs.accent_vibrancy": "鲜艳度",
     "prefs.theme_option_accent": "强调色",
     "prefs.theme_option_accent_help": "更改选择、高亮与控件的色调；工作空间和状态色保持原有含义。"
   }

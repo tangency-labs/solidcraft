@@ -1,5 +1,4 @@
 {
-  "prefs.accent_vibrancy": "Värikylläisyys",
   "prefs.anti_aliasing_amd_dx12": "Reunanpehmennys käyttää tasoa 1×, koska käynnistystarkistus ei piirtänyt mitään moninäytteistyksellä ja onnistui tasolla 1×. Voit valita toisen asetuksen yllä; käynnistä uudelleen ottaaksesi sen käyttöön, jos tarkistus onnistuu.",
   "prefs.appearance.colour_vision_help": "Muuttaa merkitystä kantavia värejä: luonnosten tilat, akselit, taivutukset, analyysit ja kuvakkeet.",
   "prefs.appearance.interface_scale": "Käyttöliittymän skaalaus",

@@ -3980,6 +3980,7 @@ fn accent_view(
     definition: &crate::theme_files::OptionDef,
     tokens: &Tokens,
     tip: &str,
+    vibrancy: &str,
 ) -> Option<ui_kit::AccentView> {
     use crate::theme_accent::AccentSwatch;
     let crate::theme_files::OptionKind::Accent(spec) = &definition.kind else { return None };
@@ -4006,6 +4007,7 @@ fn accent_view(
         floor,
         default: (l.default.hue, l.default.vividness),
         tip: tip.to_owned(),
+        vibrancy: vibrancy.to_owned(),
     });
     Some(ui_kit::AccentView { swatches, custom })
 }
@@ -4031,7 +4033,7 @@ fn theme_option_rows<'a>(
                     .flatten()
             });
             ui_kit::ThemeOptionRow {
-                accent: accent_view(file, definition, tokens, locale.text("prefs.accent_custom")),
+                accent: accent_view(file, definition, tokens, locale.text("prefs.accent_custom"), locale.text("prefs.accent_vibrancy")),
                 definition,
                 blur: definition.id == "blur",
                 label: text
@@ -4107,7 +4109,10 @@ fn theme_options_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     let before = values.clone();
-    let reset = ui_kit::settings_card(ui, |ui| ui_kit::theme_options_list(ui, &file.id, &file.name, &rows, &mut values, &theme_options_text())).inner;
+    let reset = ui_kit::settings_card(ui, |ui| {
+        ui_kit::theme_options_list(ui, &file.id, solidcraft_ui_text::tr_label(&file.name), &rows, &mut values, &theme_options_text())
+    })
+    .inner;
     let changes: BTreeMap<_, _> = values.into_iter().filter(|(id, value)| before.get(id) != Some(value)).collect();
     if reset || !changes.is_empty() {
         let update = if reset { json!({}) } else { json!(changes) };
@@ -4225,7 +4230,10 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
             .into_iter()
             .map(|o| {
                 let standard = crate::theme_options::standard(&o.id);
-                let named = crate::theme_options::provider(&o.id, crate::theme_options::PROVIDERS).and_then(|p| standard_option_text(p.id));
+                let named = crate::theme_options::provider(&o.id, crate::theme_options::PROVIDERS)
+                    .and_then(|p| standard_option_text(p.id))
+                    // An accent with no text of its own is named in the language, as its row is.
+                    .or_else(|| (matches!(o.kind, OptionKind::Accent(_)) && o.label.is_empty()).then(|| standard_option_text("accent")).flatten());
                 let availability = crate::theme_options::availability(file, &o.id, crate::theme_options::PROVIDERS, blur);
                 ThemeOptionDef {
                     id: o.id.clone(),
@@ -4240,7 +4248,7 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
                         }
                         OptionKind::Accent(spec) => {
                             let tokens = crate::theme_files::resolve_plain(file);
-                            let view = accent_view(file, o, &tokens, "");
+                            let view = accent_view(file, o, &tokens, "", "");
                             let hex = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
                             ThemeOptionKind::Accent {
                                 default: theme_option_value(o.default_value()),
