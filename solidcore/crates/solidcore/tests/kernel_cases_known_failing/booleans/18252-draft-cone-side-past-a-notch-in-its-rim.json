@@ -1,0 +1,5 @@
+{
+  "fails": "call 5 (draft) refused: the offset is refused at face 0: face 4 beside it never meets its new surface within 4.574538402682382 of vertex 0, where their edge ends: no extension of that face reaches it there, and the offset does not cut the face back",
+  "issue": "tangency-labs/solidcraft#18252",
+  "reason": "refused by name (SideMissesFace): the drafted cone r = 25 - 0.358 z is inside the notch's wall (radii 8.8 to 11.2 from the axis) above z = 45.25, so the wall and the drafted side share no point near the top of their edge; the right body cuts the notch's wall back to a bite in the side between z = 40 and 45.25, a change of topology the local operation does not make. The same draft builds without the notch and with the notch inside the top"
+}

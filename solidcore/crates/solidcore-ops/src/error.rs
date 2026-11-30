@@ -783,6 +783,20 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// The moved face's new surface and a face beside it that stays (`side`) have no common
+    /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
+    /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
+    /// the moved one there, and it would have to be cut back, a change of topology the
+    /// operation does not make (solidcraft#18252). `side` and `vertex` by their record
+    /// indices, `None` where the call's order does not hold them.
+    SideMissesFace {
+        /// The face beside it.
+        side: Option<usize>,
+        /// The end of their edge.
+        vertex: Option<usize>,
+        /// How far from the vertex they are proved to have no common point.
+        clear: f64,
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
@@ -878,6 +892,18 @@ impl std::fmt::Display for OffsetRefusal {
                     "a gap in its offset's loops cannot be bridged within tolerance"
                 )
             }
+            OffsetRefusal::SideMissesFace {
+                side,
+                vertex,
+                clear,
+            } => write!(
+                f,
+                "{} beside it never meets its new surface within {clear} of {}, where their \
+                 edge ends: no extension of that face reaches it there, and the offset does \
+                 not cut the face back",
+                named("face", *side, "a face"),
+                named("vertex", *vertex, "a vertex")
+            ),
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
@@ -886,6 +912,11 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
     }
+}
+
+/// "face 3" for a record index, else `none` ("a face").
+fn named(kind: &str, index: Option<usize>, none: &str) -> String {
+    index.map_or_else(|| none.to_owned(), |i| format!("{kind} {i}"))
 }
 
 /// What a body built by an offset, a shell or a local operation fails that its input did not
