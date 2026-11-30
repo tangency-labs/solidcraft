@@ -2934,18 +2934,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if ui_kit::Menu::any_open(ctx) {
         // Contextual keys still act on the menu's target; other global commands stay blocked.
         if app.viewport.context_menu.is_some() && !ctx.text_edit_focused() {
-            let presses = ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
+            // AltGr on Windows is Ctrl+Alt here too (#23867); the event is consumed as egui sent it.
+            let presses = ctx.input(|input| crate::keymap::chord_keys(input).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
             let mut ran = Vec::new();
-            for (index, (key, modifiers)) in presses.into_iter().enumerate() {
+            for (index, press) in presses.into_iter().enumerate() {
+                let (key, modifiers) = (press.key, press.modifiers);
                 let chord = crate::keymap::key_name(key, modifiers);
                 // Availability comes from the contextual row, not the unrelated selection.
                 let visibility =
@@ -2963,7 +2956,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 if let Some(tag) = tag
                     && crate::context_menu::press_shortcut(app, tag)
                 {
-                    ctx.input_mut(|input| input.consume_key(modifiers, key));
+                    ctx.input_mut(|input| input.consume_key(press.raw, key));
                     ran.push(index);
                 }
             }
@@ -3175,8 +3168,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
-                Key::N => crate::documents::new_design(app),
-                Key::Comma => crate::prefs::open_at(app, 0),
+                // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
+                Key::N if !mods.alt => crate::documents::new_design(app),
+                Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
                 Key::O if !mods.alt => {
                     app.pick_open(|app, path| {
                         if let Some(path) = path {
@@ -3226,8 +3220,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 Key::V if !mods.alt => {}
                 // Ctrl+Shift+S is Save As; Ctrl+S keeps saving over the current file (#6558).
                 Key::S if mods.shift && !mods.alt => save_as(app),
-                Key::S => save(app),
-                _ => crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat),
+                Key::S if !mods.alt => save(app),
+                _ => {
+                    // A key that ran a command doesn't type: AltGr+Q's `@` goes nowhere (#23867).
+                    let key = crate::keymap::key_name(k, mods);
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
+                    crate::keymap::press(app, &key, repeat);
+                }
             }
             continue;
         }
