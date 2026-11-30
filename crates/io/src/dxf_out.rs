@@ -58,6 +58,15 @@ impl DxfLinetype {
         }
     }
 
+    /// The LTYPE record's description (group 3).
+    fn description(self) -> &'static str {
+        match self {
+            DxfLinetype::Continuous => "Solid line",
+            DxfLinetype::Dashed => "Dashed __ __ __ __ __ __ __ __ __ __",
+            DxfLinetype::Hidden => "Hidden edges",
+        }
+    }
+
     /// The dash pattern in millimetres: a dash is positive, a gap negative. A file writes it in
     /// its own unit, and the reader expects it there.
     pub(crate) fn pattern_mm(self) -> &'static [f64] {
@@ -1055,8 +1064,17 @@ fn admit_entity(shape: &DxfShape, index: usize, layer: &str, total: &mut usize, 
     Ok(count)
 }
 
-/// Release 12, through the same `Out` and number rule as release 2000: `$INSUNITS`, then each
-/// entity with its layer. What release 12 can't hold is refused by name.
+/// A layer's name as release 12 writes it, in its table and on its entities: a blank name is
+/// layer 0.
+fn r12_layer_name(name: &str) -> &str {
+    if name.trim().is_empty() { "0" } else { name }
+}
+
+/// Release 12, through the same `Out` and number rule as release 2000: a header with its release
+/// (`$ACADVER` `AC1009`) and `$INSUNITS`, the LTYPE and LAYER tables, then each entity with its
+/// layer. Some readers, Adobe Illustrator among them, refuse a file without `$ACADVER` (#5321),
+/// and the LAYER table keeps each layer's colour and linetype. What release 12 can't hold is
+/// refused by name.
 fn write_r12(file: &DxfFile<DxfShape>, units: DxfUnits) -> Result<String> {
     if file.is_sketch_import() {
         return Err(IoError::Invalid("not supported yet: writing SketchImport source records requires explicit owned conversion".into()));
@@ -1068,9 +1086,58 @@ fn write_r12(file: &DxfFile<DxfShape>, units: DxfUnits) -> Result<String> {
     let mut o = Out::new(0, Some(crate::MAX_DRAWING_BYTES));
     o.code(0, "SECTION");
     o.code(2, "HEADER");
+    o.code(9, "$ACADVER");
+    o.code(1, "AC1009");
     o.code(9, "$INSUNITS");
     o.code(70, units.insunits());
     o.code(0, "ENDSEC");
+
+    // Each layer once by its written name (names match without case, as readers match them),
+    // and Continuous with each other linetype a layer names, in the order release 2000 lists them.
+    let mut layers: Vec<(&str, i16, DxfLinetype)> = Vec::new();
+    for layer in file.layers() {
+        let name = r12_layer_name(layer.name());
+        if !layers.iter().any(|(seen, ..)| seen.eq_ignore_ascii_case(name)) {
+            layers.push((name, layer.color(), layer.linetype()));
+        }
+    }
+    let linetypes: Vec<DxfLinetype> = [DxfLinetype::Continuous, DxfLinetype::Dashed, DxfLinetype::Hidden]
+        .into_iter()
+        .filter(|kind| *kind == DxfLinetype::Continuous || layers.iter().any(|(.., linetype)| linetype == kind))
+        .collect();
+    let unit = units.mm_per_unit();
+    o.code(0, "SECTION");
+    o.code(2, "TABLES");
+    o.code(0, "TABLE");
+    o.code(2, "LTYPE");
+    o.code(70, linetypes.len());
+    for linetype in &linetypes {
+        let pattern = linetype.pattern_mm();
+        o.code(0, "LTYPE");
+        o.code(2, linetype.name());
+        o.code(70, 0);
+        o.code(3, linetype.description());
+        o.code(72, 65);
+        o.code(73, pattern.len());
+        o.len(40, pattern_length(pattern) / unit);
+        for dash in pattern {
+            o.len(49, dash / unit);
+        }
+    }
+    o.code(0, "ENDTAB");
+    o.code(0, "TABLE");
+    o.code(2, "LAYER");
+    o.code(70, layers.len());
+    for (name, color, linetype) in &layers {
+        o.code(0, "LAYER");
+        o.code(2, *name);
+        o.code(70, 0);
+        o.code(62, *color);
+        o.code(6, linetype.name());
+    }
+    o.code(0, "ENDTAB");
+    o.code(0, "ENDSEC");
+
     o.code(0, "SECTION");
     o.code(2, "ENTITIES");
     for (index, entity) in file.entities().iter().enumerate() {
@@ -1079,7 +1146,7 @@ fn write_r12(file: &DxfFile<DxfShape>, units: DxfUnits) -> Result<String> {
         admit_entity(shape, index, layer, &mut total, MAX_DXF_FILE_VALUES)?;
         let refused =
             |kind: &str| IoError::Invalid(format!("DXF entity {} on layer {layer:?}: not in DXF R12: {kind}; write it as lines", index + 1));
-        let layer = if layer.trim().is_empty() { "0" } else { layer };
+        let layer = r12_layer_name(layer);
         match shape {
             DxfShape::Point(p) => {
                 o.code(0, "POINT");
@@ -1573,11 +1640,11 @@ where
     let mut linetypes: Vec<(&str, &str, &[f64])> = vec![
         ("ByBlock", "", &[]),
         ("ByLayer", "", &[]),
-        ("Continuous", "Solid line", &[]),
-        ("DASHED", "Dashed __ __ __ __ __ __ __ __ __ __", DxfLinetype::Dashed.pattern_mm()),
+        (DxfLinetype::Continuous.name(), DxfLinetype::Continuous.description(), &[]),
+        (DxfLinetype::Dashed.name(), DxfLinetype::Dashed.description(), DxfLinetype::Dashed.pattern_mm()),
     ];
     if layers.clone().any(|l| l.linetype == DxfLinetype::Hidden) {
-        linetypes.push(("HIDDEN", "Hidden edges", DxfLinetype::Hidden.pattern_mm()));
+        linetypes.push((DxfLinetype::Hidden.name(), DxfLinetype::Hidden.description(), DxfLinetype::Hidden.pattern_mm()));
     }
     let unit = units.mm_per_unit();
     let t = o.table("LTYPE", linetypes.len());
@@ -4165,12 +4232,9 @@ mod tests {
     fn release_12_writes_the_entities_it_holds_and_refuses_the_rest_by_name() {
         let file = mixed_file();
         let text = write_dxf_file_as(&file, DxfOutput { units: DxfUnits::Inches, version: DxfVersion::R12, profile: None }).unwrap();
+        // The entities, from their section on; release_12_names_its_release_and_declares_its_layers
+        // checks the header and tables.
         let expected = [
-            (0, "SECTION"),
-            (2, "HEADER"),
-            (9, "$INSUNITS"),
-            (70, "1"),
-            (0, "ENDSEC"),
             (0, "SECTION"),
             (2, "ENTITIES"),
             (0, "POINT"),
@@ -4209,9 +4273,9 @@ mod tests {
             (0, "EOF"),
         ];
         let written = pairs(&text);
-        assert_eq!(written, expected.map(|(c, v)| (c, v.to_string())));
-        // Both readers take release 12 back to the millimetre model. Release 12 names layers
-        // without a LAYER table, as before, so only layer 0 passes the strict reader.
+        let entities = written.iter().position(|(c, v)| (*c, v.as_str()) == (2, "ENTITIES")).unwrap() - 1;
+        assert_eq!(written[entities..], expected.map(|(c, v)| (c, v.to_string())));
+        // Both readers take release 12 back to the millimetre model.
         assert!(matches!(&read_dxf(&text).unwrap()[..], [Geom2::Point(_), Geom2::Line(_, b), ..] if b.dist(Vec2::new(609.6, 0.0)) < 1e-9));
         let mut zero = DxfFile::new().unwrap();
         zero.push(zero.default_layer(), DxfShape::Line(Vec2::ZERO, Vec2::new(609.6, 0.0)), None).unwrap();
