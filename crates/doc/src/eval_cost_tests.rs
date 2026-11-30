@@ -466,7 +466,8 @@ fn placed_imports(parts: usize) -> Document {
         let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
         let o = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
         o.transform = rigid(Vec3::new(0.0, 0.0, 5.0 * i as f64), Vec3::ZERO, Vec3::Z, 0.05 * i as f64);
-        let kind = FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None };
+        let kind =
+            FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         let id = doc.add_feature(kind, Some(&format!("Part {i}"))).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
@@ -907,7 +908,11 @@ fn an_import_after_a_moved_sketch_is_not_read_again() {
     let (mut doc, mut model, comp, _, _, _) = sketch_on_a_turned_occurrence();
     let part = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&part], "test").unwrap().into();
-    doc.add_feature(FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None }, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None },
+        None,
+    )
+    .unwrap();
     let work = counted(|| model.evaluate(&doc));
     assert_eq!(work.imports_read, 1, "the file is read once: {work:?}");
 
@@ -925,7 +930,8 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
     let solid = kernel::box_solid(Vec3::new(origin_x, 0.0, 0.0), Vec3::new(origin_x + size, size, size)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&solid], part_name).unwrap().into();
     let comp = doc.add_component(Some(part_name), 0).unwrap();
-    let kind = FeatureKind::Import { file: format!("{part_name}.step"), step, components: Vec::new(), skip: Vec::new(), records: None };
+    let kind =
+        FeatureKind::Import { file: format!("{part_name}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let id = doc.add_feature(kind, Some(part_name)).unwrap();
     let f = doc.feature_mut(id).unwrap();
     f.component = comp;
@@ -9044,6 +9050,21 @@ fn body_transfer_cache_invalidates_when_destination_component_is_added() {
     assert_eq!(cached.result(transfer).and_then(|r| r.error.as_deref()), None, "transfer must succeed once destination component exists");
     assert_eq!(cached.state().body("Plate").unwrap().component, dest);
     assert!(cached.last_recomputed >= 1);
+}
+
+#[test]
+fn feature_error_codes_do_not_describe_recovered_kernel_failures() {
+    kernel::failure::clear();
+    let body = kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 2.0, 10.0)).unwrap();
+    let failure = kernel::fillet(&body, &[Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 2.0, 10.0)], 1.5).unwrap_err();
+    let code = kernel::failure::last().expect("the refused round records its kernel code");
+    assert_eq!(super::feature_failure_code(&DocError::Kernel(failure)), Some(code));
+    // The feature recovered from that call and later refused unrelated input.
+    let invalid = DocError::Kernel(kernel::KernelError::Invalid("non-finite profile".into()));
+    assert!(kernel::failure::last().is_some(), "the recovered call is still recorded");
+    assert_eq!(super::feature_failure_code(&invalid), None);
+    assert_eq!(super::feature_failure_code(&DocError::Invalid("no profile".into())), None);
+    kernel::failure::clear();
 }
 
 /// Compare `reused` against a cold `no_cache` evaluation of `doc` bit-for-bit on world bodies,

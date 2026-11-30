@@ -258,7 +258,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: drawing, drawing, object: ids of the drawing open and of a view, dimension or balloon of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -1695,12 +1695,16 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &st
     }
 }
 
-/// Large payloads that timeline.edit cannot change, left out of a feature's definition: (field,
-/// what it holds).
+/// Payloads and source fields that timeline.edit cannot change, left out of a feature's
+/// definition: (field, what it holds).
 fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
     match kind {
         FeatureKind::Sketch { .. } => &[("sketch", "the sketch geometry (sketch.inspect; edit it with the sketch commands)")],
-        FeatureKind::Import { .. } => &[("step", "the imported STEP text"), ("components", "the imported product tree")],
+        FeatureKind::Import { .. } => &[
+            ("step", "the imported STEP text"),
+            ("components", "the imported product tree"),
+            ("body_index", "the selected STEP body (choose it when importing)"),
+        ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
     }
@@ -1783,12 +1787,16 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
     set
 }
 
-/// A Rotate step turns one member: an edit (`timeline.edit` or `timeline.redefine`) changes its
-/// angle, never which member it turns.
-fn keeps_member(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
+/// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
+/// step changes its angle, never which member it turns, and an Import keeps the STEP body it
+/// selected.
+fn keeps_source(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
     match (old, new) {
         (FeatureKind::FrameMemberTurn { member: before, .. }, FeatureKind::FrameMemberTurn { member: after, .. }) if before != after => {
             Err(bad(cmd, "A Rotate step keeps its member"))
+        }
+        (FeatureKind::Import { body_index: before, .. }, FeatureKind::Import { body_index: after, .. }) if before != after => {
+            Err(bad(cmd, "An Import keeps its `body_index`. Import the STEP file again to choose another body"))
         }
         _ => Ok(()),
     }
@@ -1864,7 +1872,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
-    keeps_member(&f.kind, &nf.kind, cmd)?;
+    keeps_source(&f.kind, &nf.kind, cmd)?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -2057,6 +2065,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !sets_path(set, "extent.from_curved_level") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
+    }
+    if !sets_path(set, "extent.to_snapped_face") {
+        keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
     }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
@@ -3272,6 +3283,15 @@ fn keep_from_level_on_the_same_face(s: &Session, before: &Feature, after: &mut F
     }
 }
 
+/// Keep an older design's extended To on the face its pick snapped to through edits that keep the
+/// same To pick; a new pick takes the face that ends the cut.
+fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.to_snapped_face = was.to_snapped_face && was.to == extent.to;
+    }
+}
+
 /// Keep an older curved start through edits that keep the same From face.
 fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
@@ -3700,6 +3720,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).
@@ -3717,7 +3738,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&new.kind) != std::mem::discriminant(&old.kind) && !(boundary(&new.kind) && boundary(&old.kind)) {
         return Err(bad(cmd, format!("{} is not a {} feature", old.name, cid)));
     }
-    keeps_member(&old.kind, &new.kind, cmd)?;
+    keeps_source(&old.kind, &new.kind, cmd)?;
     // The trial still holds the old feature, so a plane offset from its own name was made there,
     // and once swapped in it would be built on itself (#3567).
     if new.kind.names_feature(old.id, &old.name) {
