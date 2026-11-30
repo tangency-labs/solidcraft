@@ -736,7 +736,7 @@ mod tests {
         let mut state = ModelState::default();
         state.bodies = model_bodies;
         let state = Arc::new(state);
-        let set = ShownSet { state, bodies: shown_bodies, uncut: None, cut: cut_map, section_edges: BTreeMap::new() };
+        let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
 
         let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);

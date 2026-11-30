@@ -181,6 +181,9 @@ pub struct ShownSet {
     pub bodies: Vec<Shown>,
     /// In a section view, which of its parts it draws uncut, and why ([`measured`]).
     pub uncut: Option<String>,
+    /// In an offset section view, that a step of its line was closed, and which
+    /// ([`ModelBody::section_note`]): a closed step is never silent.
+    pub closed: Option<String>,
     /// In a section view, the cut bodies, by their index among the state's bodies (the
     /// ones it hatches), and how each tells its cut faces ([`CutFaces`]).
     pub cut: BTreeMap<usize, CutFaces>,
@@ -685,7 +688,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
     if bodies.is_empty() {
         Err(Unmeasured::NoBodies)
     } else {
-        Ok(ShownSet { state, bodies, uncut: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
+        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
     }
 }
 
@@ -921,6 +924,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
         Err(_) => Vec::new().into_iter(),
     };
     let mut section_edges = BTreeMap::new();
+    let mut closed: Option<String> = None;
     for shown in &set.bodies {
         let Some(body) = set.body(shown) else { continue };
         if shown.reference {
@@ -938,6 +942,9 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
         };
         match outcome {
             SectionCut::Kept(section, telling, edges) => {
+                if offset && closed.is_none() {
+                    closed = body.section_note(&cut.line).ok().flatten();
+                }
                 if let Some(slot) = state.bodies.get_mut(shown.index) {
                     if !edges.omitted.is_empty() || !edges.partial.is_empty() || !edges.silhouettes.is_empty() || !edges.wall_edges.is_empty() {
                         section_edges.insert(shown.index, edges);
@@ -967,7 +974,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok(ShownSet { state: Arc::new(state), bodies, uncut, cut: cut_bodies, section_edges })
+    Ok(ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges })
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:

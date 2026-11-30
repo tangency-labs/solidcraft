@@ -1019,6 +1019,7 @@ mod tests {
             state: both.state.clone(),
             bodies: both.bodies[1..].to_vec(),
             uncut: None,
+            closed: None,
             cut: Default::default(),
             section_edges: Default::default(),
         };

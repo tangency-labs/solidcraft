@@ -1059,6 +1059,11 @@ fn draw(
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
     // A section view also says which of its parts it draws uncut.
     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
+    // An offset section also says when it closed a step of its line.
+    let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
+        (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+        (closed, uncut) => closed.or(uncut),
+    };
     let why = match (crate::drawing_view::state_reason(s, view, failing), uncut) {
         (Some(state), Some(uncut)) => Some(format!("{state}; {uncut}")),
         (state, uncut) => state.or(uncut),

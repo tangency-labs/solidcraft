@@ -219,13 +219,15 @@ impl ModelBody {
     }
 
     /// How far a step of a cutting line may be closed on this body ([`Self::section_line`]): the
-    /// finer of the body's own tolerance and the precision its drawing reads its faces to
-    /// ([`Body::exact_planar_edges_tolerance`], scaled to the part's exact size, never to a
-    /// mesh). Closing a step moves a leg by up to this, so on a part small next to the body's
-    /// tolerance (whose tolerance is an absolute length) a step is closed only where the part's
-    /// own faces could not tell it from none. A mesh body has no exact size and is refused.
+    /// body's own tolerance (its record's `tolerance`, an absolute length), the
+    /// same rule at every part size. Two vertices closer than it are one vertex to the body, so a
+    /// step no longer than it cannot be held as two ends apart and the cut along it is the cut
+    /// as if the step were not there ([`Self::section_note`] says so).
     pub fn section_closing(&self) -> Result<f64> {
-        Ok(self.body.record().tolerance.min(self.body.exact_planar_edges_tolerance()?))
+        if self.body.is_mesh() {
+            return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
+        }
+        Ok(self.body.record().tolerance)
     }
 
     /// The cutting line this body is cut along: `line` with each step no longer than
@@ -235,22 +237,26 @@ impl ModelBody {
         line.closed_within(self.section_closing()?)
     }
 
+    /// What a view says when this body is cut along a line with a step closed: the shortest step
+    /// closed and the tolerance it is no longer than, so a closed step is never silent. `None`
+    /// when no step was closed.
+    pub fn section_note(&self, line: &CuttingLine) -> Result<Option<String>> {
+        let tolerance = self.section_closing()?;
+        let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+        Ok(kernel::section::inner_segment_within(&points, tolerance).map(|step| {
+            format!(
+                "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it was closed: the cut is made as if the step were not there"
+            )
+        }))
+    }
+
     /// What an offset section draws of this body. Intersect the exact body with the prism of
     /// the cutting line's kept region ([`Self::section_line`]), enclosing the body in the parent
-    /// plane's depth direction. A step the line keeps that is still no longer than the body's
-    /// own tolerance is refused, in words: the body cannot hold its two ends apart, so the cut
-    /// along it cannot be exact, and it is too long, next to the part, to close.
+    /// plane's depth direction. A step no longer than the body's own tolerance is closed first
+    /// ([`Self::section_note`] says so); no valid line is refused for its steps.
     pub fn offset_section(&self, line: &CuttingLine, parent: &Plane) -> Result<Option<ModelBody>> {
         self.cached_section(parent, Some(line), || {
             let line = self.section_line(line)?;
-            let tolerance = self.body.record().tolerance;
-            let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-            if let Some(step) = kernel::section::inner_segment_within(&points, tolerance) {
-                return Err(DocError::Invalid(format!(
-                    "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it cannot be cut exactly, and longer than the {:.3e} mm a part this size can close: lengthen the step or remove it",
-                    self.section_closing()?
-                )));
-            }
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
             let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
@@ -259,7 +265,28 @@ impl ModelBody {
             let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;
             let depth = parent.height(bounds.center());
             let half_depth = span(parent.normal()) + 1.0;
-            Ok(kernel::intersect_prism(&self.body, parent, &region, depth - half_depth, depth + half_depth)?)
+            kernel::intersect_prism(&self.body, parent, &region, depth - half_depth, depth + half_depth).map_err(|e| {
+                // The kernel cannot hold a step this short, next to a part this large, as two ends
+                // apart: say that, in words, never with its own message. A cancelled cut says so.
+                let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+                let shortest = points
+                    .get(1..points.len().saturating_sub(1))
+                    .unwrap_or_default()
+                    .windows(2)
+                    .filter_map(|w| match *w {
+                        [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
+                        _ => None,
+                    })
+                    .min_by(f64::total_cmp);
+                match shortest {
+                    Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
+                        "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
+                        self.body.record().tolerance,
+                        self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
+                    )),
+                    _ => e.into(),
+                }
+            })
         })
     }
 

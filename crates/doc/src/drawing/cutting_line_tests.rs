@@ -343,33 +343,62 @@ fn a_step_no_longer_than_the_tolerance_is_closed() {
     assert_eq!(two.closed_within(2e-6).unwrap(), want);
 }
 
-/// An offset section of a block is cut, closed or refused in words for every step the line
-/// accepts. With legs along y = 0.05 and y = 0.05 + jog through the 1 x 0.5 x 0.2 block at the
-/// origin and arrows to the right (towards -y), what is kept is y = 0..0.05 under the first half
-/// (x = 0..0.5) and y = 0..0.05 + jog under the second: 0.2 * (0.5 * 0.05 + 0.5 * (0.05 + jog))
-/// = 0.01 + 0.1 * jog. A step no longer than both the block's tolerance and the precision its
-/// faces are read to (scaled to the block) is closed, the second leg moved onto the first, which
-/// keeps 0.01. A longer step still within the block's tolerance cannot be cut exactly and is
-/// refused, naming the step; a step longer than the tolerance is cut.
+/// A step of an offset cutting line is closed by the body's tolerance, one rule at every part
+/// size: the record tolerance `tol` is an absolute length (2e-5 mm for a box), the same for a
+/// 1 micron part and a 10 m one, and two vertices closer than it are one vertex to the body.
+///
+/// Take a box `w x d x h` (x, y, z) and a Top view, with legs along `y = a` for `x < w / 2` and
+/// `y = a + jog` after it, arrows to the right (towards -y), so a leg keeps `y` from 0 to the
+/// leg, up to the box's depth `d`. The kept volume is `h * (w/2 * min(a, d) + w/2 * min(a +
+/// jog, d))`:
+/// - `jog <= tol`: the step is closed, the second leg moved onto the first, so `h * w * a`;
+/// - `jog > tol`: the step is kept, and the cut is exact (`h * w/2 * (min(a, d) + min(a + jog,
+///   d))`) or refused in words naming the step, never closed and never an SMLib message.
+///
+/// The sizes run 1e-3 to 1e4 mm (the tolerance is 0.02 of the smallest and 2e-9 of the
+/// largest), the steps from [`MIN_LENGTH`] to ten tolerances; a thin wall (`d` 50 tolerances, 1 mm
+/// across) and a thinner one (`d` 10 tolerances, 0.1 mm across) are cut the same way, `a` a fifth of `d`.
 #[test]
-fn an_offset_section_is_cut_closed_or_refused_for_every_step_the_line_accepts() {
+fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
     let parent = NamedView::Top.basis();
-    let body = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let (tol, precision) = (body.record().tolerance, body.exact_planar_edges_tolerance().unwrap());
-    let block = crate::ModelBody::new("Block".into(), body, 1);
-    for jog in [MIN_LENGTH, 0.5 * tol, tol, 1e-4, 0.1] {
-        let y = 0.05;
-        let stepped = line(SectionKind::Offset, &[(-0.1, y), (0.5, y), (0.5, y + jog), (1.1, y + jog)], ArrowSide::Right).unwrap();
-        let cut = block.offset_section(&stepped, &parent);
-        if jog > tol.min(precision) && jog <= tol {
-            let why = cut.err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(why.contains("step") && why.contains("tolerance"), "jog {jog}: {why}");
-            continue;
+    let mut failures = Vec::new();
+    let mut boxes: Vec<(f64, f64, f64)> = [1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1e3, 1e4].iter().map(|&k| (k, 0.5 * k, 0.2 * k)).collect();
+    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().tolerance;
+    boxes.extend([(1.0, 50.0 * tol, 1.0), (0.1, 10.0 * tol, 0.1)]);
+    for (w, d, h) in boxes {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(w, d, h)).unwrap_or_else(|e| panic!("box {w} x {d} x {h}: {e}"));
+        assert_eq!(body.record().tolerance, tol, "the record tolerance is one absolute length");
+        let block = crate::ModelBody::new("Block".into(), body, 1);
+        let a = 0.2 * d;
+        for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol, 3e-5, 1e-4, 2e-4, 1e-3] {
+            let jog = (a + jog) - a;
+            if jog < MIN_LENGTH {
+                continue;
+            }
+            let stepped = line(SectionKind::Offset, &[(-0.1 * w, a), (0.5 * w, a), (0.5 * w, a + jog), (1.1 * w, a + jog)], ArrowSide::Right).unwrap();
+            let cut = block.offset_section(&stepped, &parent);
+            let kept = |y: f64| y.min(d);
+            let (closed, cut_exactly) = (h * w * kept(a), h * 0.5 * w * (kept(a) + kept(a + jog)));
+            let want = if jog <= tol { closed } else { cut_exactly };
+            match cut {
+                Ok(Some(section)) => {
+                    let volume = section.body.volume_at(1e-6).unwrap();
+                    if (volume - want).abs() > 1e-9 * w * d * h {
+                        failures.push(format!("box {w} x {d} x {h}, jog {jog:e}: kept {volume:e}, not {want:e}"));
+                    }
+                }
+                Ok(None) => failures.push(format!("box {w} x {d} x {h}, jog {jog:e}: nothing kept")),
+                Err(e) if jog > tol => {
+                    let why = e.to_string();
+                    if !(why.contains("step") && why.contains("tolerance")) || why.contains("SMLib") || why.contains("imprint") {
+                        failures.push(format!("box {w} x {d} x {h}, jog {jog:e}: refused, not in words: {why}"));
+                    }
+                }
+                Err(e) => failures.push(format!("box {w} x {d} x {h}, jog {jog:e} (tolerance {tol:e}): a valid line was refused: {e}")),
+            }
         }
-        let volume = cut.unwrap().unwrap().body.volume_at(1e-6).unwrap();
-        let want = if jog <= tol.min(precision) { 0.01 } else { 0.01 + 0.1 * jog };
-        assert!((volume - want).abs() <= 1e-9, "jog {jog}: {volume} not {want}");
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Whether a step of a cutting line is closed is a decision about the model, so it rests on the
@@ -382,11 +411,55 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
     let stepped = line(SectionKind::Offset, &[(-0.1, 0.2), (0.5, 0.2), (0.5, 0.2 + 1e-6), (1.1, 0.2 + 1e-6)], ArrowSide::Right).unwrap();
     let why = mesh.section_line(&stepped).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(why.contains("mesh"), "a mesh body's cutting line was closed: {why:?}");
-    // A B-rep block's closing distance comes from its exact box: the finer of its tolerance and
-    // the face precision at the 1 x 0.5 x 0.2 box's diagonal, sqrt(1.29) mm * 1e-7 * 10.
-    let block = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
+    // A B-rep block's closing distance is its record tolerance, an absolute length: the same
+    // at every part size.
+    for k in [1e-3, 1.0, 1e4] {
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(k, 0.5 * k, 0.2 * k)).unwrap();
+        let tol = block.record().tolerance;
+        let block = crate::ModelBody::new("Block".into(), block, 1);
+        assert_eq!(block.section_closing().unwrap(), tol, "box {k}");
+    }
+}
+
+/// A closed step is said, never silent: the note names the step and the body's tolerance, and a
+/// step the line keeps (longer than the tolerance) or a line without one has none.
+#[test]
+fn a_closed_step_is_said_with_its_length_and_the_tolerance() {
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 5.0, 2.0)).unwrap();
     let tol = block.record().tolerance;
     let block = crate::ModelBody::new("Block".into(), block, 1);
-    let precision = (1.0f64 + 0.25 + 0.04).sqrt() * 1e-7 * 10.0;
-    assert!((block.section_closing().unwrap() - tol.min(precision)).abs() <= 1e-15, "{:?}", block.section_closing());
+    let stepped = |jog: f64| line(SectionKind::Offset, &[(-1.0, 1.0), (5.0, 1.0), (5.0, 1.0 + jog), (11.0, 1.0 + jog)], ArrowSide::Right).unwrap();
+    let note = block.section_note(&stepped(1e-5)).unwrap().unwrap();
+    assert!(note.contains("step of 1.000e-5 mm") && note.contains(&format!("tolerance ({tol:.3e} mm)")) && note.contains("closed"), "{note}");
+    assert_eq!(block.section_note(&stepped(1e-3)).unwrap(), None);
+    assert_eq!(block.section_note(&full((-1.0, 1.0), (11.0, 1.0), ArrowSide::Right)).unwrap(), None);
+}
+
+/// A step the kernel cannot hold as two ends on a part this large is refused in words naming the
+/// step, the tolerance and the part's size, never with the kernel's own message. A 10 m box cut
+/// along legs on its face y = 0 with a 1e-4 mm step (five tolerances, past what the body
+/// closes) fails in the kernel's boolean, as it does on upstream main.
+#[test]
+fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
+    let parent = NamedView::Top.basis();
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1e4, 1e4, 1e4)).unwrap();
+    let tol = body.record().tolerance;
+    let block = crate::ModelBody::new("Block".into(), body, 1);
+    let step = 1e-4;
+    assert!(step > tol && step <= 10.0 * tol);
+    let stepped = line(SectionKind::Offset, &[(-1e3, 0.0), (5e3, 0.0), (5e3, step), (1.1e4, step)], ArrowSide::Right).unwrap();
+    // Cut exactly or refused in words; never closed (the step is past the tolerance), never an SMLib message.
+    match block.offset_section(&stepped, &parent) {
+        Ok(Some(section)) => {
+            let volume = section.body.volume_at(1e-6).unwrap();
+            let want = 1e4 * 0.5e4 * step;
+            assert!((volume - want).abs() <= 1e-9 * 1e12, "{volume} not {want}");
+        }
+        Ok(None) => panic!("nothing kept"),
+        Err(e) => {
+            let why = e.to_string();
+            assert!(why.contains("step of 1.000e-4 mm") && why.contains("tolerance") && why.contains("across"), "{why}");
+            assert!(!why.contains("SMLib") && !why.contains("imprint"), "{why}");
+        }
+    }
 }
