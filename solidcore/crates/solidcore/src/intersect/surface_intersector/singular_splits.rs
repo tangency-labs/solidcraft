@@ -10,6 +10,8 @@
 //! | [`split_curves_at_singular_points`] | `sm_SplitCurvesAtSingularPoints`  |
 //! | `singular_sine` (private)          | `sm_SingularSine`                  |
 //! | `piece_deviation` (private)        | (solidcore's: certified piece deviation) |
+//! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
+//! | `move_end` (private)               | (solidcore's: the pieces end there) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -21,19 +23,29 @@
 //! (`piece_deviation`) instead of copied: it grows by the bound on the move of `Trim`'s
 //! end-span cleanup, and stays the parent's when that move is at most
 //! `EFF_ZERO (1 + scale)` (rounding, or a cleanup below that size); a curve whose
-//! reshaped piece cannot be bounded is left unsplit.
+//! reshaped piece cannot be bounded is left unsplit. Not the fork's (#19957): the split
+//! is at the singular point that the sine's minimum seeds (solved by the tangent tracer),
+//! both pieces are moved to end there, by the move's blend along each piece (linear on a
+//! non-rational piece, a convex blend of the same shares on a rational one), and
+//! a minimum where no singular point solves within the tracer's node reach is not split;
+//! the fork split at the minimum and left the pieces where the curve passes.
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::sqrt;
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::NOW;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
+
+use super::tangent_curves::node_reach;
+use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
 const OP: &str = "intersect::surface_intersector::split_curves_at_singular_points";
 
@@ -87,9 +99,14 @@ fn singular_sine(
 /// rescales or drops the interior knot bounding the span it drops, so a reshaped piece
 /// loses a parent knot value, and the knot-end trim is a pure restriction.
 ///
+/// Not the fork's (#19957): `moved` bounds how far the piece was moved after the cut, its
+/// ends onto singular points ([`move_end`]). Where the piece is bounded against the parent
+/// that move is in the bound already; a piece that keeps the parent's deviation without a
+/// certificate gets `moved` added to it, rounded up.
+///
 /// The deviation is the 3D curve's only: the UV curves' move under the same cleanup is
 /// not recorded (as for the joins of `join_through_tangent_points`, #17210).
-fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64) -> Option<f64> {
+fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) -> Option<f64> {
     let (CurveKind::BSpline(whole), CurveKind::BSpline(part)) = (parent.kind(), piece.kind())
     else {
         return None;
@@ -113,9 +130,155 @@ fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64) -> Option<f64>
                 .iter()
                 .filter(|&&t| a < t && t < b)
                 .all(|&t| count(part_nurb.knots(), t) >= count(whole_nurb.knots(), t));
-            keeps_all.then_some(deviation)
+            // (no move: the parent's deviation bit for bit)
+            let grown = if moved == 0.0 {
+                deviation
+            } else {
+                (Ivl::from(deviation) + Ivl::from(moved)).hi
+            };
+            (keeps_all && grown.is_finite()).then_some(grown)
         }
     }
+}
+
+/// Not the fork's (#19957): the singular point the curve passes at `t`, where the two
+/// surfaces meet with parallel normals (`S1 = S2`, `n1 = ±n2`), solved by `tracer` from
+/// the curve's UV points there; `None` when the solve finds no such contact within the
+/// tracer's node reach ([`node_reach`]) of the curve's point. The sine of the normals is
+/// only a measure along the curve: its minimum is where this approximation of the curve
+/// comes closest to the singular point, not the point itself. Every branch through a
+/// branch point solves to the same contact, so all of them are split at one point.
+#[allow(clippy::too_many_arguments)] // the two surfaces, their UV curves and the solver
+fn singular_point(
+    k: &Kernel,
+    tracer: &mut TangentTracer<'_>,
+    srf1: &Surface,
+    srf2: &Surface,
+    uv1: &Curve,
+    uv2: &Curve,
+    t: f64,
+    reach: f64,
+) -> Result<Option<TcPt>> {
+    let a = uv1.evaluate_point(k, t)?;
+    let b = uv2.evaluate_point(k, t)?;
+    let (a, b) = (Point2::new(a.x, a.y), Point2::new(b.x, b.y));
+    let n1 = srf1.evaluate_normal(k, a, Side::Left, Side::Left)?;
+    let n2 = srf2.evaluate_normal(k, b, Side::Left, Side::Left)?;
+    let seed = (srf1.evaluate_point(k, a)? + srf2.evaluate_point(k, b)?) * 0.5;
+    tracer.sign = if n1.dot(n2) < 0.0 { -1.0 } else { 1.0 };
+    tracer.tangent = true;
+    let mut x = [a.x, a.y, b.x, b.y];
+    let Some(node) = tracer.solve(
+        k,
+        &mut x,
+        SolveMode::Free,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        None,
+        0.0,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok((node.p.distance(seed) <= reach).then_some(node))
+}
+
+/// Not the fork's (#19957): moves the start (`start`) or the end of the clamped B-spline
+/// `c` onto `(x, y)`, and onto `z` when given (a UV curve keeps its third coordinates), by
+/// the move's blend along the curve; returns a bound, rounded up, on how far any point of
+/// the curve moves. Each control point moves by `d` (the move) times `a_i`, the place of
+/// its Greville abscissa in the interval `[a, b]` (`1 - a_i` for the start), and the end
+/// control point onto the target exactly. For a non-rational curve that is `c(t) + d (t -
+/// a) / (b - a)`: a polynomial of degree one is its B-spline with the Greville abscissae as
+/// coefficients. A rational curve's control points are homogeneous, `(w P, w)`; each moves
+/// by `w d a_i`, so the curve moves by `d` times `sum N_i w_i a_i / sum N_i w_i`, a convex
+/// blend of the `a_i` when every weight is positive: 0 at the other end, 1 at this one.
+/// Either way the knots and weights stay, the other end stays, and no point moves by more
+/// than the largest move of a control point, which is the bound returned (the basis
+/// functions, times the weights over their sum for a rational curve, are non-negative and
+/// sum to one). Moving the end control point alone confines the move to the last span,
+/// which a marcher's dense knots near a singular point make short: an end moved by 4.5e-5
+/// over a span of 2.6e-5 kinks the curve.
+///
+/// `None`, with `c` unchanged, for a curve that is not a B-spline, has no NURB form, is
+/// not clamped at both ends, or has a weight that is not finite and positive (no point of
+/// the curve is then bounded by its control points); `None` too when the bound is not
+/// finite, after the move (the caller then puts the parent curves back). A piece that
+/// [`Curve::create_by_split_curve`] cut is clamped at both ends: its `Trim` takes it out
+/// with `crv_trim`, which loads both end knots `p + 1` times.
+fn move_end(c: &mut Curve, start: bool, x: f64, y: f64, z: Option<f64>) -> Option<f64> {
+    let CurveKind::BSpline(b) = c.kind_mut() else {
+        return None;
+    };
+    let nurb = b.nurb.as_mut()?;
+    let p = nurb.degree();
+    let knots = nurb.knots().to_vec();
+    let (&lo, &hi) = (knots.first()?, knots.last()?);
+    let clamped = knots.iter().take_while(|&&t| t == lo).count() > p
+        && knots.iter().rev().take_while(|&&t| t == hi).count() > p;
+    let rational = nurb.cpts().iter().any(|cp| cp.w != NOW);
+    let weights_positive = nurb
+        .cpts()
+        .iter()
+        .all(|cp| cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0));
+    if !clamped || p == 0 || hi <= lo || (rational && !weights_positive) {
+        return None;
+    }
+    let before = nurb.cpts().to_vec();
+    let end = if start { before.first() } else { before.last() };
+    let end = *end?;
+    // the end's Euclidean point
+    let w_end = if rational { end.w } else { 1.0 };
+    let d = [
+        x - end.x / w_end,
+        y - end.y / w_end,
+        z.map_or(0.0, |z| z - end.z / w_end),
+    ];
+    let degree = p as f64;
+    let mut abscissae = Vec::new();
+    for i in 0..before.len() {
+        // the Greville abscissa of control point i
+        let span = knots.get(i + 1..=i + p)?;
+        abscissae.push(span.iter().sum::<f64>() / degree);
+    }
+    let last = before.len().checked_sub(1)?;
+    for (i, (cp, xi)) in nurb.cpts_mut().iter_mut().zip(abscissae).enumerate() {
+        let w = if rational { cp.w } else { 1.0 };
+        let along = ((xi - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let share = if start { 1.0 - along } else { along };
+        if (start && i == 0) || (!start && i == last) {
+            // the end itself exactly
+            cp.x = w * x;
+            cp.y = w * y;
+            if let Some(z) = z {
+                cp.z = w * z;
+            }
+            continue;
+        }
+        cp.x += w * d[0] * share;
+        cp.y += w * d[1] * share;
+        if z.is_some() {
+            cp.z += w * d[2] * share;
+        }
+    }
+    // the largest move of a control point, in rounded interval arithmetic
+    let mut worst = 0.0_f64;
+    for (old, new) in before.iter().zip(nurb.cpts()) {
+        let w = Ivl::from(if rational { old.w } else { 1.0 });
+        let part = |a: f64, b: f64| Ivl::from(b) / w - Ivl::from(a) / w;
+        let (dx, dy) = (part(old.x, new.x), part(old.y, new.y));
+        let dz = if z.is_some() {
+            part(old.z, new.z)
+        } else {
+            Ivl::from(0.0)
+        };
+        let moved = (dx * dx + dy * dy + dz * dz).sqrt().hi;
+        if !moved.is_finite() {
+            return None;
+        }
+        worst = worst.max(moved);
+    }
+    Some(worst)
 }
 
 fn at(v: &[f64], i: usize) -> Result<f64> {
@@ -129,10 +292,18 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// `s(t) = |n1 x n2|` is sampled 8 times per knot span, each sharp local minimum is
 /// refined by golden section, and the curve is split where `s < 1e-6`, the angle rises
 /// above `1e-3` again both between the previous split (or the start) and the point and
-/// after it, and the point lies more than `10 * tol_3d` from both ends. The leading part
+/// after it, and the point lies more than `10 * tol_3d` from both ends. Not the fork's
+/// (#19957): the split is at the singular point itself ([`singular_point`], solved in
+/// `uv_domains` by the tangent tracer of model size `size`), where both pieces' 3D and UV
+/// curves are made to end ([`move_end`]); a minimum where no such point solves is no
+/// singular point and is not split. The fork split at the sine's minimum, which is where
+/// this approximation of the curve passes closest to the singular point: two branches
+/// crossing there, each split at its own minimum, ended 1.5e-5 to 4.5e-5 apart, more
+/// than the tolerance, and the boolean found no vertex where they meet. The leading part
 /// stays in place; each tail is appended to the arrays with the curve's type. Every
 /// piece's deviation is `piece_deviation`'s: the parent's, grown by the certified move of
-/// any end-span cleanup (3D only; the UV curves' move is not recorded).
+/// its ends onto the singular point and of any end-span cleanup (3D only; the UV curves'
+/// move is not recorded).
 ///
 /// # Errors
 ///
@@ -144,6 +315,8 @@ pub(crate) fn split_curves_at_singular_points(
     srf1: &Surface,
     srf2: &Surface,
     tol_3d: f64,
+    uv_domains: [Extent2d; 2],
+    size: f64,
     curves_3d: &mut Vec<Curve>,
     uv1_curves: &mut Vec<Curve>,
     uv2_curves: &mut Vec<Curve>,
@@ -152,6 +325,8 @@ pub(crate) fn split_curves_at_singular_points(
 ) -> Result<()> {
     const SAMPLES_PER_SPAN: usize = 8;
     let golden = 0.5 * (sqrt(5.0) - 1.0);
+    let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
+    let reach = node_reach(tol_3d, size);
 
     let count = curves_3d.len();
     for ii in 0..count {
@@ -248,7 +423,12 @@ pub(crate) fn split_curves_at_singular_points(
                 && p.distance(start) > 10.0 * tol_3d
                 && p.distance(end) > 10.0 * tol_3d
             {
-                splits.push(t_star);
+                let Some(node) =
+                    singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
+                else {
+                    continue;
+                };
+                splits.push((t_star, node));
                 last_split_index = kk;
             }
         }
@@ -277,7 +457,10 @@ pub(crate) fn split_curves_at_singular_points(
         let parent_uv1 = core::mem::replace(uv1, work_uv1);
         let parent_uv2 = core::mem::replace(uv2, work_uv2);
         let mut tails = Vec::new();
-        for &split in splits.iter().rev() {
+        let mut ended = true;
+        // how far the moves onto the singular points may have moved the lead's 3D curve
+        let mut lead_moved = 0.0_f64;
+        for &(split, node) in splits.iter().rev() {
             let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
@@ -288,9 +471,30 @@ pub(crate) fn split_curves_at_singular_points(
             let Some(tail_3) = ignored(c3.create_by_split_curve(k, split))? else {
                 continue;
             };
-            let tail_uv1 = uv1.create_by_split_curve(k, split)?;
-            let tail_uv2 = uv2.create_by_split_curve(k, split)?;
-            tails.push((tail_3, tail_uv1, tail_uv2));
+            let mut tail_uv1 = uv1.create_by_split_curve(k, split)?;
+            let mut tail_uv2 = uv2.create_by_split_curve(k, split)?;
+            let mut tail_3 = tail_3;
+            // both pieces end at the singular point
+            let [u1, v1, u2, v2] = node.x;
+            let Point3 { x, y, z } = node.p;
+            let lead_move = move_end(c3, false, x, y, Some(z));
+            let tail_move = move_end(&mut tail_3, true, x, y, Some(z));
+            for (piece, start, (pu, pv)) in [
+                (&mut *uv1, false, (u1, v1)),
+                (&mut tail_uv1, true, (u1, v1)),
+                (&mut *uv2, false, (u2, v2)),
+                (&mut tail_uv2, true, (u2, v2)),
+            ] {
+                ended &= move_end(piece, start, pu, pv, None).is_some();
+            }
+            let (Some(lead_move), Some(tail_move)) = (lead_move, tail_move) else {
+                ended = false;
+                break;
+            };
+            // the tail carries the lead's earlier moves and its own start's
+            let tail_moved = (Ivl::from(lead_moved) + Ivl::from(tail_move)).hi;
+            lead_moved = (Ivl::from(lead_moved) + Ivl::from(lead_move)).hi;
+            tails.push((tail_3, tail_uv1, tail_uv2, tail_moved));
         }
         if tails.is_empty() {
             continue;
@@ -303,12 +507,12 @@ pub(crate) fn split_curves_at_singular_points(
         // fork's copy): `None` undoes this curve's splits
         let lead_dev = curves_3d
             .get(ii)
-            .and_then(|lead| piece_deviation(&parent_3, lead, deviation));
+            .and_then(|lead| piece_deviation(&parent_3, lead, deviation, lead_moved));
         let tail_devs: Option<Vec<f64>> = tails
             .iter()
-            .map(|(tail_3, _, _)| piece_deviation(&parent_3, tail_3, deviation))
+            .map(|(tail_3, _, _, moved)| piece_deviation(&parent_3, tail_3, deviation, *moved))
             .collect();
-        let (Some(lead_dev), Some(tail_devs)) = (lead_dev, tail_devs) else {
+        let (true, Some(lead_dev), Some(tail_devs)) = (ended, lead_dev, tail_devs) else {
             if let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
@@ -323,7 +527,7 @@ pub(crate) fn split_curves_at_singular_points(
         if let Some(d) = deviations.get_mut(ii) {
             *d = lead_dev;
         }
-        for ((tail_3, tail_uv1, tail_uv2), tail_dev) in tails.into_iter().zip(tail_devs) {
+        for ((tail_3, tail_uv1, tail_uv2, _), tail_dev) in tails.into_iter().zip(tail_devs) {
             curves_3d.push(tail_3);
             uv1_curves.push(tail_uv1);
             uv2_curves.push(tail_uv2);
@@ -391,8 +595,8 @@ mod tests {
         let mut lead = parent(false);
         let tail = lead.create_by_split_curve(&k, 1.7).unwrap();
         let whole = parent(false);
-        assert_eq!(piece_deviation(&whole, &lead, dev), Some(dev));
-        assert_eq!(piece_deviation(&whole, &tail, dev), Some(dev));
+        assert_eq!(piece_deviation(&whole, &lead, dev, 0.0), Some(dev));
+        assert_eq!(piece_deviation(&whole, &tail, dev, 0.0), Some(dev));
 
         let mut lead = parent(false);
         let tail = lead.create_by_split_curve(&k, 1.0 - 1e-7).unwrap();
@@ -400,7 +604,7 @@ mod tests {
         assert!(!knots_of(&tail).contains(&1.0), "{:?}", knots_of(&tail));
         let moved = sampled(&k, &whole, &tail);
         assert!(moved > 0.0, "the tail did not move");
-        let got = piece_deviation(&whole, &tail, dev).unwrap();
+        let got = piece_deviation(&whole, &tail, dev, 0.0).unwrap();
         assert!(
             got >= dev + moved && got <= dev + 1e-4,
             "{got} vs {dev} + {moved}"
@@ -417,8 +621,8 @@ mod tests {
         let whole = parent(true);
         let mut lead = parent(true);
         let tail = lead.create_by_split_curve(&k, 1.7).unwrap();
-        assert_eq!(piece_deviation(&whole, &lead, 0.25), Some(0.25));
-        assert_eq!(piece_deviation(&whole, &tail, 0.25), Some(0.25));
+        assert_eq!(piece_deviation(&whole, &lead, 0.25, 0.0), Some(0.25));
+        assert_eq!(piece_deviation(&whole, &tail, 0.25, 0.0), Some(0.25));
         // a rational piece over [1 - 1e-7, 2.5] without the parent's knot at 1, as a
         // cleanup would leave it
         let a = 1.0 - 1e-7;
@@ -430,7 +634,7 @@ mod tests {
         ];
         let u = vec![a, a, a, a, 2.5, 2.5, 2.5, 2.5];
         let cleaned = Curve::from(BSplineCurve::from_gw_nurb(3, &Nurb::new(pw, 3, u).unwrap()));
-        assert_eq!(piece_deviation(&whole, &cleaned, 0.25), None);
+        assert_eq!(piece_deviation(&whole, &cleaned, 0.25, 0.0), None);
     }
 
     /// A non-rational bilinear patch over `[0, 1]^2`: `x = u`, `y = v`, `z` from the rows
@@ -526,6 +730,8 @@ mod tests {
             &plane,
             &trough,
             1e-12,
+            [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
+            1.0,
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -538,8 +744,8 @@ mod tests {
         let mut lead = c3.clone_for_evaluation().unwrap();
         let tail = lead.create_by_split_curve(&k, 1.25).unwrap();
         assert!(!knots_of(&lead).contains(&1.0), "{:?}", knots_of(&lead));
-        assert_eq!(piece_deviation(&c3, &lead, 0.25), None);
-        assert_eq!(piece_deviation(&c3, &tail, 0.25), Some(0.25));
+        assert_eq!(piece_deviation(&c3, &lead, 0.25, 0.0), None);
+        assert_eq!(piece_deviation(&c3, &tail, 0.25, 0.0), Some(0.25));
 
         assert_eq!(
             (curves_3d.len(), uv1_curves.len(), uv2_curves.len()),
@@ -585,6 +791,8 @@ mod tests {
             &plane,
             &trough,
             1e-12,
+            [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
+            1.0,
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -596,5 +804,180 @@ mod tests {
         let (lead, tail) = (knots_of(&curves_3d[0]), knots_of(&curves_3d[1]));
         assert!((lead[lead.len() - 1] - 1.25).abs() < 1e-6, "{lead:?}");
         assert!((tail[0] - 1.25).abs() < 1e-6, "{tail:?}");
+    }
+
+    /// #19957: a crossing curve that passes a branch point a little off it, as a traced
+    /// approximation may, is split at the point, and both pieces end there. The surfaces are
+    /// the end faces of a 2 mm thickened ruled loft between a 100 mm line along x and one along
+    /// y 100 mm above it and of its copy turned -60 degrees about z, as bilinear patches (exact
+    /// saddles): z = -xy/100 over |x| <= 50, |y| <= 1, and the same turned. Both pass the origin
+    /// with the normal z and cross along two lines through it, at 15 and 105 degrees; within
+    /// about 0.02 of the origin they are within the tolerance 5e-6 of each other, so a traced
+    /// line may pass the origin anywhere in that disc. The curve is the line at 15 degrees
+    /// moved 1.2e-5 aside, as the marcher traced it in the strips' join. Split where the sine
+    /// of the normals is least along it, its pieces ended at the foot of the origin, 1.2e-5
+    /// away, and the other line's pieces elsewhere: no vertex held both and the join was
+    /// refused with the loop left open. Each end moves by its blend along its piece, so the
+    /// far ends stay. The 3D curve and the first UV curve are rational with the weights
+    /// `weight_3d` and `weight_uv1` on every control point (the same curves), or not
+    /// ([`NOW`]). Returns the pieces' deviations (the curve's was 1e-6).
+    fn split_beside_a_branch_point(weight_3d: f64, weight_uv1: f64) -> Vec<f64> {
+        use crate::math::det;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        let turn = (-60.0_f64).to_radians();
+        let (s, c) = det::sin_cos(turn);
+        let saddle = |s: f64, c: f64| {
+            let p = |x: f64, y: f64, z: f64| Vec3::new(c * x - s * y, s * x + c * y, z);
+            Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    p(-50.0, -1.0, -0.5),
+                    p(50.0, -1.0, 0.5),
+                    p(-50.0, 1.0, 0.5),
+                    p(50.0, 1.0, -0.5),
+                )
+                .unwrap(),
+            )
+        };
+        let (strip, turned) = (saddle(0.0, 1.0), saddle(s, c));
+        // the line at 15 degrees through the origin, moved 1.2e-5 aside, from r = 1 to r = -1
+        let (d, side) = (15.0_f64.to_radians(), 1.2e-5);
+        let at = |r: f64| {
+            Vec3::new(
+                r * det::cos(d) - side * det::sin(d),
+                r * det::sin(d) + side * det::cos(d),
+                0.0,
+            )
+        };
+        // the parameters of a point of the strip's patch, and of the turned one's
+        let uv = |p: Vec3| ((p.x + 50.0) / 100.0, (p.y + 1.0) / 2.0);
+        let unturned = |p: Vec3| Vec3::new(c * p.x + s * p.y, -s * p.x + c * p.y, p.z);
+        // a cubic with interior knots, parameter t from 0 to 2 for r from 1 to -1, on the
+        // strip's saddle: x and y are affine in t and z = -xy/100 quadratic, so each control
+        // point is the polar form at its three knots (the Greville abscissa for x and y)
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0];
+        let (p0, p1) = (at(1.0), at(0.0));
+        let (x1, y1) = (p1.x - p0.x, p1.y - p0.y);
+        let net = |f: &dyn Fn(Vec3) -> CPoint| {
+            let pw = knots
+                .windows(3)
+                .skip(1)
+                .take(7)
+                .map(|w| {
+                    let mean = (w[0] + w[1] + w[2]) / 3.0;
+                    let pairs = (w[0] * w[1] + w[0] * w[2] + w[1] * w[2]) / 3.0;
+                    let (x, y) = (p0.x + x1 * mean, p0.y + y1 * mean);
+                    let z =
+                        -(p0.x * p0.y + (p0.x * y1 + x1 * p0.y) * mean + x1 * y1 * pairs) / 100.0;
+                    f(Vec3::new(x, y, z))
+                })
+                .collect();
+            Curve::from(BSplineCurve::from_gw_nurb(
+                3,
+                &Nurb::new(pw, 3, knots.clone()).unwrap(),
+            ))
+        };
+        // homogeneous control points of weight `w` (none for `NOW`)
+        let weighted = |w: f64, x: f64, y: f64, z: f64| {
+            if w == NOW {
+                CPoint::new(x, y, z, NOW)
+            } else {
+                let z = if z == NOZ { NOZ } else { w * z };
+                CPoint::new(w * x, w * y, z, w)
+            }
+        };
+        let c3 = net(&|p| weighted(weight_3d, p.x, p.y, p.z));
+        let uv1 = net(&|p| {
+            let (u, v) = uv(p);
+            weighted(weight_uv1, u, v, NOZ)
+        });
+        let uv2 = net(&|p| {
+            let (u, v) = uv(unturned(p));
+            CPoint::new(u, v, NOZ, NOW)
+        });
+        // the UV curves are the 3D curve's, parameter for parameter
+        for t in [0.3, 1.0, 1.7] {
+            let p = c3.evaluate_point(&k, t).unwrap();
+            for (srf, uvc) in [(&strip, &uv1), (&turned, &uv2)] {
+                let q = uvc.evaluate_point(&k, t).unwrap();
+                let on = srf.evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                // on the strip exactly, within 3e-7 of the turned saddle (the line is aside)
+                assert!(on.distance(p) < 1e-6, "{on:?} {p:?}");
+            }
+        }
+        let (start, end) = (
+            c3.evaluate_point(&k, 0.0).unwrap(),
+            c3.evaluate_point(&k, 2.0).unwrap(),
+        );
+        let dom = strip.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut curves_3d = vec![c3];
+        let mut uv1_curves = vec![uv1];
+        let mut uv2_curves = vec![uv2];
+        let mut curve_types = vec![TsectCurveType::Crossing];
+        let mut deviations = vec![1e-6];
+        split_curves_at_singular_points(
+            &k,
+            &strip,
+            &turned,
+            5e-6,
+            [dom; 2],
+            100.0,
+            &mut curves_3d,
+            &mut uv1_curves,
+            &mut uv2_curves,
+            &mut curve_types,
+            &mut deviations,
+        )
+        .unwrap();
+        assert_eq!(curves_3d.len(), 2, "{curve_types:?}");
+        let ends = |c: &Curve| {
+            let ivl = c.natural_interval();
+            [
+                c.evaluate_point(&k, ivl.min()).unwrap(),
+                c.evaluate_point(&k, ivl.max()).unwrap(),
+            ]
+        };
+        let ([a0, a1], [b0, b1]) = (ends(&curves_3d[0]), ends(&curves_3d[1]));
+        // both pieces end at the branch point, the origin; the far ends stay
+        assert!(a1.length() < 1e-9 && b0.length() < 1e-9, "{a1:?} {b0:?}");
+        assert!(
+            a0.distance(start) < 1e-12 && b1.distance(end) < 1e-12,
+            "{a0:?} {b1:?}"
+        );
+        // and so do the UV curves, at the origin's parameters
+        for (uvs, (u, v)) in [(&uv1_curves, uv(Vec3::ZERO)), (&uv2_curves, uv(Vec3::ZERO))] {
+            let (l, t) = (ends(&uvs[0])[1], ends(&uvs[1])[0]);
+            for q in [l, t] {
+                assert!((q.x - u).abs() < 1e-9 && (q.y - v).abs() < 1e-9, "{q:?}");
+            }
+        }
+        deviations
+    }
+
+    /// The branch point split of `split_beside_a_branch_point` on non-rational curves: each
+    /// piece's deviation covers its move, 1.2e-5.
+    #[test]
+    fn a_crossing_curve_is_split_at_the_branch_point_it_passes() {
+        let deviations = split_beside_a_branch_point(NOW, NOW);
+        assert!(
+            deviations.iter().all(|&d| d >= 1e-6 + 1.2e-5 * 0.99),
+            "{deviations:?}"
+        );
+    }
+
+    /// The same split on a rational 3D curve (weight 2) and first UV curve (weight 3), the
+    /// same curves: each homogeneous control point moves by its weight times its share of
+    /// the move, so the pieces end at the branch point as well, and each piece's deviation,
+    /// which keeps the parent's without a certificate (a rational piece is not bounded
+    /// against it), grows by the largest move of a control point, the end's 1.2e-5, and by
+    /// no more.
+    #[test]
+    fn a_rational_crossing_curve_is_split_at_the_branch_point_it_passes() {
+        let deviations = split_beside_a_branch_point(2.0, 3.0);
+        let (low, high) = (1e-6 + 1.2e-5 * 0.99, 1e-6 + 1.2e-5 * 1.01);
+        assert!(
+            deviations.iter().all(|d| (low..=high).contains(d)),
+            "{deviations:?}"
+        );
     }
 }

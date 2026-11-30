@@ -52,6 +52,8 @@ const METHODS: &[&str] = &[
     "engine.commands",
     "document.inspect",
     "document.selection",
+    // Read only: the design's id and revision, which the agent's tools poll to see changes.
+    "document.revision",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -574,6 +576,7 @@ mod tests {
         assert_eq!(exec("inspect.measure", json!({})), Verdict::Run { change: false });
         assert_eq!(exec("selection.get", json!({})), Verdict::Run { change: false });
         assert_eq!(request("document.inspect", &json!({}), 0), Verdict::Run { change: false });
+        assert_eq!(request("document.revision", &json!({}), 0), Verdict::Run { change: false });
         assert_eq!(exec("engine.describe", json!({"command": "solid.box"})), Verdict::Run { change: false });
         assert_eq!(exec("doc.info", json!({})), Verdict::Run { change: false });
     }
