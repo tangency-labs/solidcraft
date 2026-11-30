@@ -1536,6 +1536,7 @@ impl SolveApp {
         let has_gpu = self.viewport.gpu.is_some();
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
@@ -1553,6 +1554,7 @@ impl SolveApp {
                 persist_design_present,
                 open_documents,
                 active_document_id,
+                start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),
@@ -1721,6 +1723,7 @@ impl SolveApp {
         let has_gpu = self.viewport.gpu.is_some();
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
         let apply_off_thread = self.apply_off_thread;
         #[cfg(test)]
@@ -1741,6 +1744,7 @@ impl SolveApp {
                 persist_design_present,
                 open_documents,
                 active_document_id,
+                start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),

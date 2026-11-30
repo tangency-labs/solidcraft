@@ -4489,6 +4489,12 @@ mod importers {
         assert!(refused.contains("configuration"), "{refused}");
         let refused = s.execute("component.insert_design", &json!({"path": "part.sc", "options": {}})).unwrap_err().to_string();
         assert!(refused.contains("options"), "{refused}");
+        // An importer's file has no components of its own to keep: it comes in as one component.
+        assert!(s.doc.links[&comp].tree.is_none());
+        for keep in [json!({"path": file, "structure": true}), json!({"path": file, "flexible": true})] {
+            let refused = s.execute("component.insert_design", &keep).unwrap_err().to_string();
+            assert!(refused.contains("one component"), "{refused}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4784,7 +4790,7 @@ mod importers {
         let mut manifest = importer_manifest("smp", &["smp"], false);
         manifest["capabilities"] = if capability { json!(["formats@0.2", "user-storage@0.1"]) } else { json!(["formats@0.2"]) };
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
-        let fixture = include_str!("../../../craft-plugin-wasm/src/importer_storage_fixture.wat");
+        let fixture = craft_plugin_wasm::IMPORTER_STORAGE_FIXTURE;
         std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(fixture.replace("__CODE__", code)).unwrap()).unwrap();
         s.plugin_state.user.user_settings_dir = Some(root.join("settings"));
         (s, root)
@@ -7331,12 +7337,8 @@ fn a_failed_batch_save_restores_a_formatted_record_so_the_batch_can_retry() {
 #[test]
 fn the_documented_shader_examples_compile() {
     for (folder, manifest_text, source) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json"), include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
-        (
-            "panorama",
-            include_str!("../../../../docs/plugin-examples/panorama/plugin.json"),
-            include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl"),
-        ),
+        ("dusk", crate::PLUGIN_DUSK_MANIFEST, include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
+        ("panorama", crate::PLUGIN_PANORAMA_MANIFEST, include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl")),
         (
             "trails",
             include_str!("../../../../docs/plugin-examples/trails/plugin.json"),
@@ -7361,10 +7363,7 @@ fn the_documented_tint_example_compiles() {
 /// did: no `choose`, the shipped `file` kept, nothing new in the manifest's JSON.
 #[test]
 fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
-    for (folder, text) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json")),
-        ("panorama", include_str!("../../../../docs/plugin-examples/panorama/plugin.json")),
-    ] {
+    for (folder, text) in [("dusk", crate::PLUGIN_DUSK_MANIFEST), ("panorama", crate::PLUGIN_PANORAMA_MANIFEST)] {
         let plugin = craft_plugin::parse_manifest(text.as_bytes(), folder).unwrap();
         craft_plugin::shader::validate(&plugin.shaders).unwrap();
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -7383,7 +7382,7 @@ fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
 /// bindings.
 #[test]
 fn a_plugin_without_a_state_grid_is_unchanged() {
-    let manifest_text = include_str!("../../../../docs/plugin-examples/dusk/plugin.json");
+    let manifest_text = crate::PLUGIN_DUSK_MANIFEST;
     let manifest = craft_plugin::parse_manifest(manifest_text.as_bytes(), "dusk").unwrap();
     let shader = &manifest.shaders[0];
     assert_eq!(shader.state, None);
