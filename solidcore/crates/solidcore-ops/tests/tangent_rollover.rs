@@ -4426,3 +4426,45 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
         b.volume(1e-10).unwrap()
     );
 }
+
+/// A concave round (r 3) at the foot of a counterbore wider than its floor rolls on the sharp rim
+/// of the narrower hole, whose faces are reversed to their surfaces: the hole's volume is the closed
+/// form (Pappus over the fill region).
+#[test]
+fn a_round_wider_than_a_counterbore_floor_rolls_on_the_hole_s_sharp_rim() {
+    fixes();
+    let (wall, rim, r) = (7.0_f64, 5.5_f64, 3.0_f64);
+    let blank = make_cylinder([0.0, 0.0, 0.0], 12.0, 20.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, 10.0], wall, 20.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -5.0], rim, 30.0).unwrap();
+    let b = boolean(
+        boolean(blank, bore, BooleanOp::Subtract).unwrap().unwrap(),
+        hole,
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let before = b.volume(1e-10).unwrap();
+    let on_wall = wall * std::f64::consts::FRAC_1_SQRT_2;
+    let e = edge_at(&b, [on_wall, on_wall, 10.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+
+    // The fill's section: the floor from the rim to the wall, the wall up to the ball's contact
+    // (height s), the ball's arc (centre (wall - r, 10 + s), s^2 + (wall - r - rim)^2 = r^2) down to
+    // the rim. Its first moment about the axis is the boundary integral of rho^2 / 2 dz.
+    let reach = wall - rim - r;
+    let s = (r * r - reach * reach).sqrt();
+    let c = wall - r;
+    let theta = (s / -reach).atan();
+    let arc = 0.5
+        * r
+        * (c * c * theta.sin()
+            + 2.0 * c * r * (theta / 2.0 + (2.0 * theta).sin() / 4.0)
+            + r * r * (theta.sin() - theta.sin().powi(3) / 3.0));
+    let moment = 0.5 * wall * wall * s - arc;
+    let expected = before + 2.0 * PI * moment;
+    let v = b.volume(1e-10).unwrap();
+    assert!((v - expected).abs() < 1e-9, "volume {v}, expected {expected}");
+}
