@@ -15,7 +15,7 @@ use solidcraft_geom::Vec3Geom;
 use super::check::whole;
 use super::component::OccurrencePath;
 use super::motion::require;
-use super::types::{AngleExpr, IdOrName, LengthExpr, present};
+use super::types::{AngleExpr, IdOrName, LengthExpr, Point3, present};
 use crate::cmd::joints::{MAX_FACE_NAME, MAX_REACH_JOINTS};
 use crate::params;
 
@@ -164,6 +164,13 @@ pub struct EditJointParams {
     /// The turn about that distance: an angle, or an expression the joint follows.
     #[serde(default, deserialize_with = "present")]
     pub angle: Option<AngleExpr>,
+    /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
+    /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
+    /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
+    /// the number.
+    #[serde(default, deserialize_with = "present")]
+    pub translate_world: Option<Point3>,
     /// Suppress the joint (true) or bring it back (false).
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
@@ -185,6 +192,87 @@ pub struct JointProblem {
     pub name: String,
     /// Why it conflicts or could not be applied.
     pub why: String,
+    /// For a conflict: what kind it is. Left out for an error, and in quiet replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ConflictKind>,
+    /// For a conflict: the joint's loop in words with the names of its joints and occurrences, and
+    /// why it conflicts (`why` as before). Left out for an error, and in quiet replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For a conflict: the joints of the loop it closes, around it, the conflicting joint last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<ConflictJoint>,
+    /// For a conflict: the occurrences of that loop, around it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<ConflictOccurrence>,
+    /// For a conflict: the origins of the loop's joints that hold persistent face or edge names,
+    /// with the feature that made each. Left out when they hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<ConflictOrigin>,
+}
+
+impl JointProblem {
+    /// A problem with no loop detail.
+    pub fn plain(joint: u64, name: String, why: String) -> Self {
+        JointProblem { joint, name, why, kind: None, message: None, joints: Vec::new(), occurrences: Vec::new(), origins: Vec::new() }
+    }
+}
+
+/// What a conflict is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    /// The joint joins two held parts (grounded, or the root): nothing can move to close it.
+    BothPartsHeld,
+    /// The joint closes a loop of joints that places its parts elsewhere: the loop is over-constrained.
+    OverConstrainedLoop,
+    /// The loop meets at the values but would have to come apart on the way to them.
+    LoopCannotStayClosed,
+}
+
+impl From<solidcraft_doc::joints::ConflictKind> for ConflictKind {
+    fn from(kind: solidcraft_doc::joints::ConflictKind) -> Self {
+        use solidcraft_doc::joints::ConflictKind as K;
+        match kind {
+            K::BothPartsHeld => ConflictKind::BothPartsHeld,
+            K::OverConstrainedLoop => ConflictKind::OverConstrainedLoop,
+            K::LoopCannotStayClosed => ConflictKind::LoopCannotStayClosed,
+        }
+    }
+}
+
+/// A joint of a conflicting loop.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictJoint {
+    /// The joint, by id.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+}
+
+/// An occurrence of a conflicting loop.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictOccurrence {
+    /// The occurrence, by id (0 is the root).
+    pub id: u64,
+    /// Its name (`root` for the root).
+    pub name: String,
+}
+
+/// An origin of a conflicting loop's joint, with the persistent names it holds.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictOrigin {
+    /// The joint the origin belongs to, by id.
+    pub joint: u64,
+    /// The joint's side: `a` or `b`.
+    pub side: String,
+    /// The occurrence the origin is on, by id (0 is the root).
+    pub occurrence: u64,
+    /// That occurrence's name.
+    pub occurrence_name: String,
+    /// The faces and edges the origin is made on, by persistent name with the feature that made
+    /// each: `Feature (F3:top)`.
+    pub references: Vec<String>,
 }
 
 /// The degrees of freedom one occurrence keeps (6 free, 0 fixed).
@@ -1442,6 +1530,9 @@ pub struct ListedJoint {
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost: a positive `offset` puts b that far along it (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// Side a's frame in the world, `null` when its origin is lost.
     pub frame_a: Option<JointFrame>,
     /// Side b's frame in the world, `null` when its origin is lost.
@@ -1884,6 +1975,9 @@ pub struct InspectedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// The turn about that distance, in degrees.
     pub angle: f64,
     /// Its values as the solver places them, as joint.list gives them.
@@ -1900,6 +1994,10 @@ pub struct InspectedJoint {
     pub errors: Vec<String>,
     /// Where it disagrees with the placement found through other joints.
     pub conflicts: Vec<String>,
+    /// The loop behind each of its conflicts: the joints and occurrences around it and the origins
+    /// that close it, by name. Left out when it has no conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_details: Vec<JointProblem>,
     /// The expressions it follows. Left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointExpressions")]
