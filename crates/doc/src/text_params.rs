@@ -303,11 +303,7 @@ pub fn eval(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>) -> Result<St
 }
 
 /// [`eval`], where `number(expression, decimals)` shows what `numbers` makes of the expression.
-pub fn eval_with_numbers(
-    s: &str,
-    lookup: &dyn Fn(&str, Show) -> Result<String>,
-    numbers: &dyn Fn(&str, Show) -> Result<String>,
-) -> Result<String> {
+pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>, numbers: &dyn Fn(&str, Show) -> Result<String>) -> Result<String> {
     let mut out = String::new();
     for (t, _, _) in terms(s)? {
         match t {
@@ -350,13 +346,17 @@ impl Document {
             .map_err(|error| DocError::Expr(format!("number({expr}): {error}")))?;
             show_number(value, &self.units, show)
         };
-        eval_with_numbers(e, &|n, show| match (self.text_param(n), vals.get(n)) {
-            (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-            (Some(p), _) => Ok(p.text.clone()),
-            (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
-            (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
-            (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
-        }, &number)
+        eval_with_numbers(
+            e,
+            &|n, show| match (self.text_param(n), vals.get(n)) {
+                (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
+                (Some(p), _) => Ok(p.text.clone()),
+                (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
+                (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
+                (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
+            },
+            &number,
+        )
     }
 
     /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
@@ -468,10 +468,7 @@ mod tests {
         }
         assert_eq!(references("number(Width, 1) + Count"), ["Width", "Count"]);
         assert_eq!(references("'M' + number(max(Width, 2 mm) / (1 mm), 0)"), ["Width"]);
-        assert_eq!(
-            rename_reference("number( max(Width, 2 mm) / (1 mm) , 0)", "Width", "W"),
-            "number( max(W, 2 mm) / (1 mm) , 0)"
-        );
+        assert_eq!(rename_reference("number( max(Width, 2 mm) / (1 mm) , 0)", "Width", "W"), "number( max(W, 2 mm) / (1 mm) , 0)");
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
         assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());

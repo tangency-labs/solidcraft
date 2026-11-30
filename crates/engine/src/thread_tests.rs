@@ -2750,10 +2750,8 @@ fn tapped_hole_designation_follows_a_text_expression() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name":"m_left", "expression":"5 mm"}));
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
-    let error = s
-        .execute("solid.hole", &json!({"position":[10,10,10],"thread":"'X' + number(m_left / (1 mm), 0)","depth":8}))
-        .unwrap_err()
-        .to_string();
+    let error =
+        s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"'X' + number(m_left / (1 mm), 0)","depth":8})).unwrap_err().to_string();
     assert!(error.contains("unknown tapped thread `X5`"), "{error}");
 }
 
