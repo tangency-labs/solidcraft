@@ -3187,6 +3187,15 @@ pub struct SimpleShell {
 /// it (`shell_seams`, solidcore#3353). A turn that fails leaves its face's seam where it
 /// was and is reported with its cause in [`SimpleShell::seams`]; it refuses nothing.
 ///
+/// Where that shell is refused, it is made again with the seams also turned clear of the
+/// features that break their faces' rims (a notch cut into a cylinder's rim), and with the
+/// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
+/// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
+/// A seam turn moves no point of the body, so either shell is the same solid; the shell
+/// that builds first is kept, and where neither builds, the first refusal stands (a
+/// cancellation of the second is passed on). The second is not tried where it would turn
+/// no seam the first did not.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -3196,15 +3205,68 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    let source_id = BrepId::from_index(0);
+    use crate::offset::shell_seams::Clearance;
+    kernel.work_counters.add_shell();
+    let (source, cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    match shell_of_cleared(kernel, source, cleared, options, faces) {
+        Err(refused) if !refused.is_unported_or_cancelled() => {
+            // the second shell only stands in for the first: a cancellation is passed on,
+            // every other failure of it leaves the first refusal
+            let (source, cleared) =
+                match cleared_source(kernel, original, faces, Clearance::Features) {
+                    Ok(cleared) => cleared,
+                    Err(again) if again.is_cancelled() => return Err(again),
+                    Err(_) => return Err(refused),
+                };
+            if cleared.features == 0 {
+                return Err(refused);
+            }
+            match shell_of_cleared(kernel, source, cleared, options, faces) {
+                Err(again) if !again.is_cancelled() => Err(refused),
+                r => r,
+            }
+        }
+        r => r,
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
+/// and cylinders turned clear of `clearance` (`faces` open), and the turns made.
+///
+/// # Errors
+///
+/// Those of copying `original`; a cancellation, or an unported step, of a seam's turn.
+fn cleared_source(
+    kernel: &mut Kernel,
+    original: &Brep,
+    faces: &[FaceId],
+    clearance: crate::offset::shell_seams::Clearance,
+) -> Result<(Brep, crate::offset::shell_seams::SeamsCleared)> {
     // The working copy keeps the faces' definitions (not upstream: an exact round's
     // definition rides beside its net, #2485), so that a round offsets by its definition
     // (#2487: the round of the moved radius on the offset supports), never by its net.
-    kernel.work_counters.add_shell();
     let mut source = original.clone_standing_for_self_keeping_definitions()?;
     // (not upstream, solidcore#3353) a cylinder's seam turned clear of the holes in it, so
     // that no hole's offset crosses it; turned back on the faces the shell keeps
-    let cleared = crate::offset::shell_seams::seams_clear_of_loops(kernel, &mut source)?;
+    let cleared =
+        crate::offset::shell_seams::seams_clear_of_loops(kernel, &mut source, faces, clearance)?;
+    Ok((source, cleared))
+}
+
+/// The shell of the working copy `source` ([`cleared_source`]), its seams turned back by
+/// `cleared` on the faces the shell keeps.
+///
+/// # Errors
+///
+/// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
+fn shell_of_cleared(
+    kernel: &mut Kernel,
+    mut source: Brep,
+    cleared: crate::offset::shell_seams::SeamsCleared,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
     let mut records = attributes::simple_records(&source);
     let mut store = AttributeStore::default();
