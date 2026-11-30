@@ -3633,6 +3633,44 @@ fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn remove_history_does_not_replace_import_in_place_when_intermediate_feature_reads_its_topology() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-midref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("box.step");
+    let box_body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let step_text = solidcraft_kernel::step_export(&[&box_body], "box").unwrap();
+    std::fs::write(&step_path, step_text).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let import_name = ins["name"].as_str().unwrap().to_string();
+    let comp_id = ins["component"].as_u64().unwrap();
+    let import_body = ins["created_bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Other"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Other"], "about": {"edge": [10, 5, 10], "body": import_body}, "axis": [0, 1, 0], "angle": 90}));
+    assert!(s.doc.features.iter().any(|f| serde_json::to_value(f).unwrap().to_string().contains(&format!("F{import_id}:"))));
+    let other_before = s.model.state().body("Other").unwrap().measure().unwrap();
+
+    run(&mut s, "solid.move", json!({"bodies": [import_body.clone()], "translate": [50, 0, 0]}));
+    let import_before = body_shape(&s, &import_body);
+
+    let out = run(&mut s, "body.remove_history", json!({"body": import_body}));
+    assert_ne!(out["feature"], import_id, "{out}");
+    assert_eq!(out["kept"], json!([import_name]), "import must stay fixed when an intermediate feature reads its edge: {out}");
+    assert!(out["remove"].is_string(), "{out}");
+    same_body_shape(import_before, body_shape(&s, &import_body));
+    let other_after = s.model.state().body("Other").unwrap().measure().unwrap();
+    assert!((other_after.centroid.x - other_before.centroid.x).abs() < 1e-5);
+    assert!((other_after.centroid.y - other_before.centroid.y).abs() < 1e-5);
+    assert!((other_after.centroid.z - other_before.centroid.z).abs() < 1e-5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design file holds at most `MAX_FEATURES` timeline folders, so `timeline.group` stops there
 /// instead of making a design that saves and does not open again.
 #[test]
