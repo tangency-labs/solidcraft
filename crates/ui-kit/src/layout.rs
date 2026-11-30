@@ -1011,6 +1011,21 @@ pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
     text_impl(ui, text, style, None)
 }
 
+/// A `Text::Report(key, false)` line followed by a weaker aside in the hint ink (Measure's
+/// second unit, #23600): one wrapping label, so the line still reads as one text.
+pub fn report_with_aside(ui: &mut Ui, text: &str, aside: &str, key: &str) -> Response {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(text, 0.0, egui::TextFormat::simple(font.clone(), t.form_ink));
+    job.append(&format!(" {aside}"), 0.0, egui::TextFormat::simple(font, t.form_dim));
+    let response = ui.add(egui::Label::new(job).wrap());
+    let id = format!("dialog:report:{key}");
+    solidcraft_ui_registry::publish_rect(&id, response.rect);
+    solidcraft_ui_registry::publish_handle(&id, response.rect.center());
+    response
+}
+
 /// One name-cell tooltip: the action hint, with the full name only if the cell clips it.
 pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) -> Response {
     text_impl(ui, name, Text::NameCell(strong), Some(hint))

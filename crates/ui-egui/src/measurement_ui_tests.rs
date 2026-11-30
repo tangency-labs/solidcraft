@@ -679,7 +679,46 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
 }
 
-/// #23600: the Dual units box is remembered: a new Measure, and one after a restart, opens with
+/// #23600: in the Measure panel the second unit is set apart from the first: the same line,
+/// painted in the weaker hint ink.
+#[test]
+fn dual_measure_panel_paints_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let time = h.ctx.input(|i| i.time) + 1e-4;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(raw, |ui| h.app.ui(ui));
+    output.textures_delta.clear();
+    let t = solidcraft_theme::Tokens::get();
+    let colour_of = |job: &egui::text::LayoutJob, part: &str| {
+        let at = egui::epaint::text::ByteIndex(job.text.find(part).unwrap());
+        job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
+    };
+    let lines: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text().contains("13.00 mm [0.5118 in]") && text.galley.job.sections.len() > 1 => {
+                Some(text.galley.job.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!lines.is_empty(), "the panel's distance line is painted in two parts");
+    for job in lines {
+        let (primary, secondary) = (colour_of(&job, "13.00 mm"), colour_of(&job, "[0.5118 in]"));
+        assert_ne!(primary, secondary, "{:?}", job.text);
+        assert_eq!((primary, secondary), (t.form_ink, t.form_dim), "{:?}", job.text);
+    }
+}
+
+/// #23600: the Dual units box is remembered:a new Measure, and one after a restart, opens with
 /// the choice last made, until it is unticked again.
 #[test]
 fn dual_measure_choice_is_remembered_across_restarts() {

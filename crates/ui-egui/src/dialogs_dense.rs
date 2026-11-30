@@ -2053,7 +2053,9 @@ fn measure_rows(
         measure_spacing_rows(app, ui, sp, *dual);
         return;
     }
-    let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    // Each value in its two parts: the design's unit, and with Dual units the second unit,
+    // drawn weaker than the first (#23600).
+    let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure_parts(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
         for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
@@ -2085,18 +2087,18 @@ fn measure_rows(
             rows.push((
                 "distance".to_owned(),
                 solidcraft_ui_text::tr_label("Distance").to_owned(),
-                crate::prefs::show_measure(app, distance, 1, *dual),
+                crate::prefs::show_measure_parts(app, distance, 1, *dual),
                 None,
                 true,
             ));
         }
         let delta = b - a;
         for (label, value) in [("ΔX", delta.x), ("ΔY", delta.y), ("ΔZ", delta.z)] {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value.abs(), 1, *dual), None, true));
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure_parts(app, value.abs(), 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, true));
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), (format!("{angle:.3}°"), None), None, true));
     }
     if rows.is_empty() {
         return;
@@ -2110,14 +2112,14 @@ fn measure_rows(
                 if ui_kit::list_picker(ui, key, name, Some(*choice) == current).clicked() {
                     *show = Some(*choice);
                 }
-                ui_kit::text(ui, value, ui_kit::Text::Report(&format!("measure_distance_{key}"), false));
+                measure_value_report(ui, "", value, &format!("measure_distance_{key}"));
             } else if *copy {
                 ui.horizontal_top(|ui| {
                     let size = solidcraft_theme::Tokens::get().form_close_size;
                     let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         let report = if key == "distance" { "measure_distance".to_owned() } else { format!("measure_value_{name}") };
-                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&report, false));
+                        let text = measure_value_report(ui, &format!("{name}  "), value, &report);
                         crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
                     });
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
@@ -2125,12 +2127,12 @@ fn measure_rows(
                     let copy = ui.push_id(key, |ui| ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
                     crate::scenario::publish_target(&format!("measure:copy:{key}"), copy.rect);
                     if copy.clicked() {
-                        ui.ctx().copy_text(value.clone());
+                        ui.ctx().copy_text(measure_value_text(value));
                     }
                 });
             } else {
                 let legacy = format!("measure_value_{name}");
-                let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&legacy, false));
+                let text = measure_value_report(ui, &format!("{name}  "), value, &legacy);
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
             }
             let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -2140,7 +2142,8 @@ fn measure_rows(
         }
         return;
     }
-    let width = rows.iter().map(|(_, _, value, _, _)| ui_kit::ContentWidth::label(ui, value)).fold(ui_kit::row_height(), f32::max);
+    let width =
+        rows.iter().map(|(_, _, value, _, _)| ui_kit::ContentWidth::label(ui, &measure_value_text(value))).fold(ui_kit::row_height(), f32::max);
     let columns = [
         ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0).flex(),
         ui_kit::Column::new(solidcraft_ui_text::tr_label("Value"), 2.0).flex().min_content_width(width),
@@ -2151,7 +2154,7 @@ fn measure_rows(
             let mut clicked = false;
             let response = table.row(ui, key, choice.is_some() && *choice == current, |row| {
                 clicked |= row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell)).clicked();
-                let cell = row.cell(|ui| ui_kit::text(ui, value, ui_kit::Text::Cell));
+                let cell = row.cell(|ui| ui_kit::text(ui, &measure_value_text(value), ui_kit::Text::Cell));
                 clicked |= cell.clicked();
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), cell.rect);
                 row.cell(|ui| {
@@ -2159,7 +2162,7 @@ fn measure_rows(
                         let button = ui.push_id(key, |ui| ui_kit::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
                         crate::scenario::publish_target(&format!("measure:copy:{key}"), button.rect);
                         if button.clicked() {
-                            ui.ctx().copy_text(value.clone());
+                            ui.ctx().copy_text(measure_value_text(value));
                         }
                     }
                 });
@@ -2176,6 +2179,23 @@ fn measure_rows(
             }
         }
     });
+}
+
+/// A Measure value as one text, both units in it: what is copied and what the table shows.
+fn measure_value_text((primary, secondary): &(String, Option<String>)) -> String {
+    match secondary {
+        Some(secondary) => format!("{primary} {secondary}"),
+        None => primary.clone(),
+    }
+}
+
+/// A dual-unit Measure line: `name` and the design's unit as a report, the second unit after
+/// it in the weaker hint ink (#23600).
+fn measure_value_report(ui: &mut egui::Ui, name: &str, (primary, secondary): &(String, Option<String>), report: &str) -> egui::Response {
+    match secondary {
+        Some(secondary) => ui_kit::report_with_aside(ui, &format!("{name}{primary}"), secondary, report),
+        None => ui_kit::text(ui, &format!("{name}{primary}"), ui_kit::Text::Report(report, false)),
+    }
 }
 
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.

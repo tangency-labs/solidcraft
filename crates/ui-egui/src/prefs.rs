@@ -2478,9 +2478,18 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
 /// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
 /// Conversion uses the original value, including the appropriate power for area and volume.
 pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
+    match show_measure_parts(app, v, power, dual) {
+        (primary, None) => primary,
+        (primary, Some(secondary)) => format!("{primary} {secondary}"),
+    }
+}
+
+/// [`show_measure`] in its two parts: the design's unit, and with `dual` the bracketed second
+/// unit, which the Measure panel draws weaker than the first.
+pub(crate) fn show_measure_parts(app: &SolveApp, v: f64, power: i32, dual: bool) -> (String, Option<String>) {
     let primary = show_mm(app, v, power);
     if !dual {
-        return primary;
+        return (primary, None);
     }
     let (_, unit) = unit_scale(&app.session.doc.units);
     let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
@@ -2492,7 +2501,7 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
         3 => "³",
         _ => "",
     };
-    format!("{primary} [{value:.precision$} {suffix}{sup}]")
+    (primary, Some(format!("[{value:.precision$} {suffix}{sup}]")))
 }
 
 /// Numbers in millimetres, in the design's units without the unit name.
