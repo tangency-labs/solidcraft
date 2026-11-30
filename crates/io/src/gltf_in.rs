@@ -36,6 +36,9 @@ const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 /// Most node placements followed (a node tree that shares or loops is cut off here).
 const MAX_PLACEMENTS: usize = 100_000;
+/// A key examines up to nine levels, counting both nodes and child references.
+/// Bound that work separately from the placements actually created.
+const MAX_KEY_WORK: usize = 18 * MAX_PLACEMENTS;
 /// Deepest nesting kept as components; deeper nodes are baked into their parent's.
 const MAX_COMPONENT_DEPTH: usize = 32;
 /// Deepest nesting followed at all.
@@ -159,6 +162,7 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         open: Vec::new(),
         slot_meshes: Vec::new(),
         placements: 0,
+        key_work: 0,
         vertices: 0,
         triangles: 0,
         skipped: Vec::new(),
@@ -499,6 +503,13 @@ fn clean_name(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(128).collect()
 }
 
+/// Refuse a key that cannot be completed within the aggregate traversal budget.
+/// A truncated key could make unrelated components appear identical.
+fn charge_key_work(work: &mut usize) -> Result<()> {
+    *work = work.checked_add(1).filter(|n| *n <= MAX_KEY_WORK).ok_or_else(|| IoError::Invalid("glTF component key work limit exceeded".into()))?;
+    Ok(())
+}
+
 struct Reader<'d, 'a, 'l> {
     doc: &'d gltf::Document,
     buffers: Buffers<'a, 'l>,
@@ -513,6 +524,7 @@ struct Reader<'d, 'a, 'l> {
     /// The components being filled (the current node's ancestors).
     open: Vec<usize>,
     placements: usize,
+    key_work: usize,
     vertices: usize,
     triangles: usize,
     /// What was left out, and why.
@@ -568,7 +580,7 @@ impl<'d> Reader<'d, '_, '_> {
             // No component of its own: built where its parent is.
             return self.walk_flat(index, parent, &local, depth);
         };
-        let key = self.key(index, &rest, 0);
+        let key = self.key(index, &rest, 0)?;
         if let Some(&slot) = self.keys.get(&key) {
             if self.open.contains(&slot) {
                 // A node inside itself (the file's tree loops): not followed.
@@ -626,23 +638,24 @@ impl<'d> Reader<'d, '_, '_> {
 
     /// What makes two placements the same component: the node's mesh, how it is baked, and the
     /// same children placed the same way below it.
-    fn key(&mut self, index: usize, rest: &Mat, depth: usize) -> u64 {
+    fn key(&mut self, index: usize, rest: &Mat, depth: usize) -> Result<u64> {
+        charge_key_work(&mut self.key_work)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        let Some(node) = self.node(index) else { return 0 };
+        let Some(node) = self.node(index) else { return Ok(0) };
         node.mesh().map(|m| m.index()).hash(&mut h);
         hash_mat(rest, &mut h);
         if depth < 8 {
-            let children: Vec<usize> = node.children().map(|c| c.index()).collect();
-            for c in children {
+            for child in node.children() {
+                charge_key_work(&mut self.key_work)?;
+                let c = child.index();
                 if !self.subtree_has_mesh(c, 0) {
                     continue;
                 }
-                let Some(child) = self.node(c) else { continue };
                 let local = mat_mul(rest, &node_matrix(&child));
                 match split_rigid(&local) {
                     Some((place, child_rest)) => {
                         hash_mat(&place, &mut h);
-                        self.key(c, &child_rest, depth + 1).hash(&mut h);
+                        self.key(c, &child_rest, depth + 1)?.hash(&mut h);
                     }
                     None => c.hash(&mut h),
                 }
@@ -651,7 +664,7 @@ impl<'d> Reader<'d, '_, '_> {
             // Too deep to compare: only the very same node is the same.
             index.hash(&mut h);
         }
-        h.finish()
+        Ok(h.finish())
     }
 
     /// Bodies of node `index`'s mesh, baked with `bake` (its frame in component `slot`).

@@ -625,3 +625,40 @@ fn a_disabled_part_lets_clicks_through_its_faces_but_not_its_edges() {
     h.settle();
     assert_eq!(face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0, plate_body);
 }
+
+/// `bodies` picks among the named bodies only, as headless `view.pick` does (#24499): a ray over
+/// two stacked boxes meets the lower one when only it is named, a name that is no body is
+/// refused with the headless words, and an empty list meets no body.
+#[test]
+fn bodies_picks_among_the_named_bodies_only() {
+    let mut h = Harness::new();
+    let made = |h: &mut Harness, name: &str, z: f64| {
+        let params = json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, z], "body_name": name, "operation": "new"});
+        let v = h.call("engine.execute", json!({"command": "solid.box", "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+    };
+    made(&mut h, "Low", 0.0);
+    made(&mut h, "High", 20.0);
+    let down = json!([{"origin": [5.0, 5.0, 50.0], "dir": [0.0, 0.0, -1.0]}]);
+    let top = |r: &serde_json::Value| r["hits"][0]["point"][2].as_f64().unwrap_or(f64::NAN);
+
+    let r = pick(&mut h, json!({"rays": down}));
+    assert!(r["hits"][0]["body"] == "High" && (top(&r) - 30.0).abs() < 1e-9, "{r}");
+    for only in [json!(["Low"]), json!("Low")] {
+        let r = pick(&mut h, json!({"rays": down, "bodies": only}));
+        assert!(r["hits"][0]["body"] == "Low" && (top(&r) - 10.0).abs() < 1e-9, "{only}: {r}");
+    }
+    let r = pick(&mut h, json!({"rays": down, "bodies": ["Low", "High"], "all": true}));
+    let met: Vec<_> = r["hits"][0].as_array().map(|l| l.iter().map(|hit| hit["body"].clone()).collect()).unwrap_or_default();
+    assert_eq!(met, vec![json!("High"), json!("Low")], "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": []}));
+    assert_eq!(r["hits"][0], serde_json::Value::Null, "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": null}));
+    assert_eq!(r["hits"][0]["body"], "High", "{r}");
+
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": ["Lwo"]}));
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v.to_string().contains("no body `Lwo`"), "{v}");
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
+    assert_eq!(v["ok"], false, "{v}");
+}

@@ -235,6 +235,13 @@ pub struct Body {
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
+    /// far a hit may stand off the exact box. Worked out on first use and shared by clones
+    /// because they share the record.
+    pub(crate) ray_tolerance: std::sync::Arc<std::sync::OnceLock<f64>>,
+    /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
+    /// shared by clones because they share the record (#24499).
+    pub(crate) ray_faces: std::sync::Arc<RayFaces>,
     /// The exact area of each face ([`Body::face_area`]) once measured, by face index (`None`:
     /// not measured yet), shared by clones because they share the record and by rigidly moved
     /// copies because a rigid motion keeps every face's area (#23681).
@@ -744,6 +751,19 @@ pub(crate) fn seam_extreme(
     })
 }
 
+/// The record's faces as a ray's hit reads them, with how far a hit may lie off a face's surface
+/// ([`Body::fire_rays`]): read at the first hit on the body and kept (#24499). The faces share
+/// the body's record rather than copy it, so what is kept beside it is each face's side in its
+/// shell and the distance. A failed read is not kept.
+#[derive(Default)]
+pub(crate) struct RayFaces(std::sync::Mutex<Option<std::sync::Arc<(crate::blend::Faces, f64)>>>);
+
+impl std::fmt::Debug for RayFaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RayFaces")
+    }
+}
+
 /// Where a ray first meets a body ([`Body::fire_ray`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayPick {
@@ -895,6 +915,8 @@ impl Body {
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ray_tolerance: std::sync::Arc::default(),
+            ray_faces: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
             color: None,
@@ -922,7 +944,7 @@ impl Body {
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
     pub(crate) fn from_record(record: Brep) -> Result<Body> {
-        Ok(Body::bare(solid_record(record)?, None))
+        Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
@@ -931,7 +953,20 @@ impl Body {
     /// record's import, and a body evaluated afresh would then differ from the same body read
     /// back from a file. Every operation starts from the record's import ([`Body::smlib`]).
     pub(crate) fn from_smlib_record(record: Brep) -> Result<Body> {
-        Ok(Body::bare(solid_record(record)?, None))
+        Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
+    /// when a build with it asks for it ([`crate::loopback`]).
+    #[cfg(feature = "backend-loopback")]
+    fn made(body: Body) -> Body {
+        crate::loopback::maybe_hold(body)
+    }
+
+    /// A body solidcore made, as the build keeps it: itself.
+    #[cfg(not(feature = "backend-loopback"))]
+    fn made(body: Body) -> Body {
+        body
     }
 
     /// A mesh body of `mesh`.
@@ -1881,6 +1916,8 @@ impl Body {
             volume: self.volume.clone(),
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ray_tolerance: std::sync::Arc::default(),
+            ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
             color: self.color,
@@ -2121,6 +2158,9 @@ impl Body {
                 let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?))?;
                 Ok(Mesh::clone(&kept))
             }
+            // The meshes made lately are kept by record (`mesh_cache`): a feature asks for its
+            // body's mesh at one tolerance several times, and the next feature for its result's.
+            None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?)),
             None => self.mesh_of(&*self.mesh_plan_shared_untimed(t)?),
         }
     }
@@ -3119,8 +3159,9 @@ impl Body {
     }
 
     /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
-    /// (with a conservative tolerance margin). Returns `true` when exact bounds are unavailable
-    /// or empty so callers using this for culling never skip a body prematurely.
+    /// (with a conservative tolerance margin, from the largest of the record's tolerance and its
+    /// edges', [`Body::ray_tolerance`]). Returns `true` when exact bounds are unavailable or empty
+    /// so callers using this for culling never skip a body prematurely.
     pub fn ray_meets_exact_bounds(&self, origin: Vec3, dir: Vec3) -> bool {
         let Ok(bb) = self.exact_bounds() else { return true };
         if bb.is_empty() {
@@ -3131,8 +3172,35 @@ impl Body {
             [bb.max.x, bb.max.y, bb.max.z],
             [origin.x, origin.y, origin.z],
             [dir.x, dir.y, dir.z],
-            self.record.tolerance,
+            self.ray_tolerance(),
         )
+    }
+
+    /// The largest of the record's own tolerance and its edges' tolerances: how far a hit on the
+    /// body (an edge of a STEP part may be far more tolerant than the part) may stand off its
+    /// exact box, as [`Body::fire_ray`] accepts a hit that far off a face. Worked out once and kept
+    /// with the body.
+    pub fn ray_tolerance(&self) -> f64 {
+        *self.ray_tolerance.get_or_init(|| {
+            let rec = self.record();
+            rec.edges.iter().map(|e| e.tolerance).fold(rec.tolerance, f64::max)
+        })
+    }
+
+    /// The record's faces as a ray's hit reads them, with how far a hit may lie off a face's
+    /// surface (the body's own tolerance and its edges', [`Body::ray_tolerance`]): read at the
+    /// first hit and kept with the body ([`RayFaces`], sharing its record), where each hit copied
+    /// the whole record again (#24499).
+    pub(crate) fn ray_faces(&self) -> Result<std::sync::Arc<(crate::blend::Faces, f64)>> {
+        let mut slot = self.ray_faces.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kept) = slot.as_ref() {
+            return Ok(kept.clone());
+        }
+        let read = crate::blend::Faces::of(self)?;
+        let accept = self.ray_tolerance().max(self.size() * 1e-9) * 10.0;
+        let kept = std::sync::Arc::new((read, accept));
+        *slot = Some(kept.clone());
+        Ok(kept)
     }
 
     /// Where the ray from `origin` along `dir` first meets the body, decided exactly on its faces'
@@ -3144,46 +3212,104 @@ impl Body {
     /// face there. A ray through an edge or a vertex names it, and the face is the one of its
     /// faces that turns most toward the ray.
     pub fn fire_ray(&self, origin: Vec3, dir: Vec3) -> Result<Option<RayPick>> {
+        self.fire_rays(&[(origin, dir)]).pop().unwrap_or(Ok(None))
+    }
+
+    /// [`Body::fire_ray`] for each of `rays` (`(origin, dir)`), in order: each ray's own answer
+    /// or error, as [`Body::fire_ray`] gives it for that ray alone, each ray fired at the body's
+    /// solidcore form in a call of its own ([`solidcore_ops::Body::fire_rays`]). The search
+    /// structure the rays' solves walk is the one the solidcore form keeps (made again only
+    /// after a ray's solve changed what it reads), and the record's faces a hit reads are the
+    /// ones the body keeps: made once for the body, not once a ray or a call (#24499). When a
+    /// ray's call is cancelled, every valid ray of the call answers with the cancellation, those
+    /// fired before it too (the rays after it are not fired); an invalid ray keeps its own error.
+    pub fn fire_rays(&self, rays: &[(Vec3, Vec3)]) -> Vec<Result<Option<RayPick>>> {
         let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-        let d = dir
-            .normalized()
-            .filter(|d| finite(origin) && finite(*d))
-            .ok_or_else(|| KernelError::Invalid(format!("ray: the origin {origin} and direction {dir} must be finite, the direction not zero")))?;
-        if let Some(m) = &self.mesh {
-            return Ok(crate::meshbody::mesh_ray(m, origin, d).map(|(t, normal)| RayPick {
-                face: 0,
-                edge: None,
-                vertex: None,
-                point: origin + d * t,
-                normal,
-                depth: t,
-            }));
-        }
-        let form = self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into()))?;
-        let (ops, order) = &*form;
-        let hit = ops.fire_ray(order, [origin.x, origin.y, origin.z], [d.x, d.y, d.z]).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
-        let Some(hit) = hit else { return Ok(None) };
-        let faces = crate::blend::Faces::of(self)?;
-        let point = origin + d * hit.distance;
-        let (edge, vertex, candidates): (_, _, Vec<usize>) = match hit.entity {
-            solidcore_ops::RayEntity::Face(f) => (None, None, vec![f]),
-            solidcore_ops::RayEntity::Edge(e) => (Some(e), None, faces.faces_of(e).into_iter().map(|f| f as usize).collect()),
-            solidcore_ops::RayEntity::Vertex(v) => {
-                let on: std::collections::BTreeSet<u32> = (0..faces.rec.edges.len())
-                    .filter(|e| faces.rec.edges.get(*e).is_some_and(|x| x.vertices.contains(&(v as u32))))
-                    .flat_map(|e| faces.faces_of(e))
-                    .collect();
-                (None, Some(v), on.into_iter().map(|f| f as usize).collect())
-            }
-        };
-        // How far the hit may lie off a face's surface: the body's own tolerance and its edges'.
-        let accept = faces.rec.edges.iter().map(|e| e.tolerance).fold(self.record.tolerance, f64::max).max(self.size() * 1e-9) * 10.0;
-        let best = candidates
+        let unit: Vec<Result<(Vec3, Vec3)>> = rays
             .iter()
-            .filter_map(|&f| faces.normal_at(f, point, accept).map(|n| (f, n)))
-            .min_by(|(_, a), (_, b)| a.dot(d).total_cmp(&b.dot(d)));
-        let (face, normal) = best.ok_or_else(|| KernelError::Failed("ray: no outward normal of the face it meets".into()))?;
-        Ok(Some(RayPick { face, edge, vertex, point, normal, depth: hit.distance }))
+            .map(|&(origin, dir)| {
+                dir.normalized().filter(|d| finite(origin) && finite(*d)).map(|d| (origin, d)).ok_or_else(|| {
+                    KernelError::Invalid(format!("ray: the origin {origin} and direction {dir} must be finite, the direction not zero"))
+                })
+            })
+            .collect();
+        if let Some(m) = &self.mesh {
+            return unit
+                .into_iter()
+                .map(|ray| {
+                    let (origin, d) = ray?;
+                    Ok(crate::meshbody::mesh_ray(m, origin, d).map(|(t, normal)| RayPick {
+                        face: 0,
+                        edge: None,
+                        vertex: None,
+                        point: origin + d * t,
+                        normal,
+                        depth: t,
+                    }))
+                })
+                .collect();
+        }
+        let form = match self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into())) {
+            Ok(form) => form,
+            Err(e) => return unit.into_iter().map(|ray| ray.and_then(|_| Err(e.clone()))).collect(),
+        };
+        let (ops, order) = &*form;
+        let at = |(o, d): &(Vec3, Vec3)| ([o.x, o.y, o.z], [d.x, d.y, d.z]);
+        let valid: Vec<([f64; 3], [f64; 3])> = unit.iter().filter_map(|ray| ray.as_ref().ok().map(at)).collect();
+        let fired = ops.fire_rays(order, &valid).unwrap_or_else(|e| valid.iter().map(|_| Err(e.clone())).collect());
+        let mut fired = fired.into_iter();
+        let mut faces: Option<std::sync::Arc<(crate::blend::Faces, f64)>> = None;
+        unit.into_iter()
+            .map(|ray| {
+                let (origin, d) = ray?;
+                let hit = fired.next().unwrap_or(Ok(None)).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
+                let Some(hit) = hit else { return Ok(None) };
+                if faces.is_none() {
+                    faces = Some(self.ray_faces()?);
+                }
+                let Some(kept) = faces.as_ref() else { return Ok(None) };
+                let (faces, accept) = &**kept;
+                let point = origin + d * hit.distance;
+                let (edge, vertex, candidates): (_, _, Vec<usize>) = match hit.entity {
+                    solidcore_ops::RayEntity::Face(f) => (None, None, vec![f]),
+                    solidcore_ops::RayEntity::Edge(e) => (Some(e), None, faces.faces_of(e).into_iter().map(|f| f as usize).collect()),
+                    solidcore_ops::RayEntity::Vertex(v) => {
+                        let on: std::collections::BTreeSet<u32> = (0..faces.rec.edges.len())
+                            .filter(|e| faces.rec.edges.get(*e).is_some_and(|x| x.vertices.contains(&(v as u32))))
+                            .flat_map(|e| faces.faces_of(e))
+                            .collect();
+                        (None, Some(v), on.into_iter().map(|f| f as usize).collect())
+                    }
+                };
+                let best = candidates
+                    .iter()
+                    .filter_map(|&f| faces.normal_at(f, point, *accept).map(|n| (f, n)))
+                    .min_by(|(_, a), (_, b)| a.dot(d).total_cmp(&b.dot(d)));
+                let (face, normal) = best.ok_or_else(|| KernelError::Failed("ray: no outward normal of the face it meets".into()))?;
+                Ok(Some(RayPick { face, edge, vertex, point, normal, depth: hit.distance }))
+            })
+            .collect()
+    }
+
+    /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
+    /// ([`Body::exact_bounds`], measured once and kept with the body), grown by the margin
+    /// [`Body::ray_meets_exact_bounds`] grows it by (from [`Body::ray_tolerance`]): the distance along the ray, 0 when it starts
+    /// inside, `None` exactly where [`Body::ray_meets_exact_bounds`] is `false`. No hit of the
+    /// ray on the body ([`Body::fire_ray`]) is nearer, so a caller fires at bodies nearest entry
+    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when the exact
+    /// bounds are unavailable or empty, so such a caller never skips a body it should fire at.
+    pub fn ray_bounds_entry(&self, origin: Vec3, dir: Vec3) -> Option<f64> {
+        let Ok(bb) = self.exact_bounds() else { return Some(0.0) };
+        if bb.is_empty() {
+            return Some(0.0);
+        }
+        solidcore_ops::affine::ray_box_entry(
+            [bb.min.x, bb.min.y, bb.min.z],
+            [bb.max.x, bb.max.y, bb.max.z],
+            [origin.x, origin.y, origin.z],
+            [dir.x, dir.y, dir.z],
+            self.ray_tolerance(),
+        )
     }
 
     /// B-rep faces (a mesh body is one face; [`crate::measure`] counts its triangles).
