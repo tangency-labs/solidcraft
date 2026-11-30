@@ -1925,11 +1925,16 @@ EOF
         {
             let out = s.execute("sketch.export_dxf", &params).unwrap();
             let (new, old) = (groups(out["dxf"].as_str().unwrap()), groups(old));
+            // The header now names the release, and the layers have their table (#5321); from the
+            // ENTITIES section on, the file is the old one.
+            assert_eq!(new[2..4], [(9, "$ACADVER".to_string()), (1, "AC1009".to_string())], "{params}");
+            let entities = |groups: &[(i32, String)]| groups.iter().position(|(c, v)| (*c, v.as_str()) == (2, "ENTITIES")).unwrap();
+            let (new, old) = (&new[entities(&new)..], &old[entities(&old)..]);
             assert_eq!(new.len(), old.len(), "{params}");
             assert_eq!(out["entities"], 6);
             // The same codes and words; numbers equal to the old nine decimals. Only the spelling
             // changes: padded codes, no trailing zeros, no `-0`.
-            for ((code, value), (old_code, old_value)) in new.iter().zip(&old) {
+            for ((code, value), (old_code, old_value)) in new.iter().zip(old) {
                 assert_eq!(code, old_code, "{params}");
                 match (value.parse::<f64>(), old_value.parse::<f64>()) {
                     (Ok(a), Ok(b)) => assert!((a - b).abs() <= 5e-10, "{params}: {code}: {value} vs {old_value}"),
