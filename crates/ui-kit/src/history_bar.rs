@@ -123,6 +123,17 @@ struct Head {
     inside: f32,
 }
 
+/// An open chip's tray end: its last slot is both inside the tray, right of what it holds, and
+/// after the tray, so it is a drop's place at either (#24332).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tail {
+    slot: usize,
+    /// Where the drop bar goes inside it: the gap after the tray's last chip.
+    inside: f32,
+    /// The tray's right edge: a drop at its last slot left of it is inside.
+    right: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Drag {
     Marker,
@@ -152,8 +163,11 @@ pub struct Strip<'u, 'b> {
     marker_rect: Option<Rect>,
     /// Each open chip holding steps: their first slot, its chip, and the place after it.
     heads: Vec<Head>,
-    /// Each open tray: where it starts, its place under the chips, its depth.
-    trays: Vec<(f32, egui::layers::ShapeIdx, usize)>,
+    /// Each open chip's tray end, innermost first where several end together.
+    tails: Vec<Tail>,
+    /// Each open tray: where it starts, its place under the chips, its depth, and the slot after
+    /// the steps it holds (none when it holds none).
+    trays: Vec<(f32, egui::layers::ShapeIdx, usize, Option<usize>)>,
     drag: Option<Drag>,
     hovered: Option<u64>,
     edit: Option<u64>,
@@ -204,6 +218,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         slot_space: None,
         marker_rect: None,
         heads: Vec::new(),
+        tails: Vec::new(),
         trays: Vec::new(),
         drag,
         hovered: None,
@@ -218,7 +233,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     if bar.marker >= bar.steps && strip.marker_rect.is_none() {
         strip.marker_rect = Some(end_marker);
     }
-    let Strip { ui, painter: p, x: end, xs, folded, heads, marker_rect, mut drag, hovered, edit, mut actions, .. } = strip;
+    let Strip { ui, painter: p, x: end, xs, folded, heads, tails, marker_rect, mut drag, hovered, edit, mut actions, .. } = strip;
     let marker = bar.marker;
     let drop_end = end_marker.center().x;
     // Between chips, only the four-point gap grabs the marker. The painted circle may
@@ -256,10 +271,10 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     let before_marker = |slot: usize, x: f32| slot < marker || (slot == marker && marker_rect.is_none_or(|mr| x < mr.center().x));
     // The marker dropped where it already is needs no bar: the marker shows the spot.
     if let (Some(dg), Some(pp)) = (drag.as_ref(), pointer)
-        && let (local, stop) = slot_at(&xs, &folded, &heads, drop_end, pp.x)
+        && let (local, stop) = slot_at(&xs, &folded, &heads, &tails, drop_end, pp.x)
         && !(matches!(dg, Drag::Marker) && local == marker)
     {
-        let sx = bar_x(local, stop, pp.x, marker_rect.filter(|_| local == marker), &heads);
+        let sx = bar_x(local, stop, pp.x, marker_rect.filter(|_| local == marker), &heads, &tails);
         // Kept inside the strip so the slot before the first step stays visible.
         let sx = sx.max(origin + t.space_2);
         crate::history_drop_bar(
@@ -275,7 +290,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         && let Some(dg) = drag.take()
         && let Some(pp) = pointer
     {
-        let (slot, _) = slot_at(&xs, &folded, &heads, drop_end, pp.x);
+        let (slot, _) = slot_at(&xs, &folded, &heads, &tails, drop_end, pp.x);
         let before = before_marker(slot, pp.x);
         actions.push(match dg {
             Drag::Marker => Action::Seek { slot, before },
@@ -301,9 +316,9 @@ fn marker_at(rect: Rect, x: f32) -> Rect {
 /// Where the drop bar for `slot`, whose place is `stop`, goes with the pointer at `x`: centred in
 /// the gap between two chips, or beside `marker`, the marker's rect when it is at that slot. On or
 /// past an open chip whose first slot it is, the drop is inside the chip's tray, after the marker
-/// before it, so the bar shows it there.
-fn bar_x(slot: usize, stop: f32, x: f32, marker: Option<Rect>, heads: &[Head]) -> f32 {
-    let inside = heads.iter().any(|h| h.slot == slot && h.chip.0 <= x);
+/// before it, so the bar shows it there; so is one in a tray whose last slot it is (#24332).
+fn bar_x(slot: usize, stop: f32, x: f32, marker: Option<Rect>, heads: &[Head], tails: &[Tail]) -> f32 {
+    let inside = heads.iter().any(|h| h.slot == slot && h.chip.0 <= x) || tails.iter().any(|t| t.slot == slot && x <= t.right);
     match marker {
         Some(mr) if !inside => {
             if x < mr.center().x {
@@ -319,15 +334,25 @@ fn bar_x(slot: usize, stop: f32, x: f32, marker: Option<Rect>, heads: &[Head]) -
 /// Slot index (0..=n) nearest to screen x, using the positions where the marker is drawn, and
 /// where its drop bar goes. A drop on a folded chip lands before it. An open chip's first slot is
 /// both before its tray (where its marker is drawn) and after the chip; on the chip itself it is
-/// after it, inside it (an app may take that as a drop into what the chip holds, #18471).
-fn slot_at(xs: &[f32], folded: &[(Rect, usize)], heads: &[Head], end: f32, x: f32) -> (usize, f32) {
+/// after it, inside it (an app may take that as a drop into what the chip holds, #18471). Its tray's
+/// last slot is both after the tray and inside it, right of what it holds: left of the tray's
+/// right edge, the drop is inside the innermost tray there (an app may take that as a drop at the
+/// end of what the chip holds, #24332).
+fn slot_at(xs: &[f32], folded: &[(Rect, usize)], heads: &[Head], tails: &[Tail], end: f32, x: f32) -> (usize, f32) {
     if let Some((_, slot)) = folded.iter().find(|(rect, _)| (rect.left()..=rect.right()).contains(&x)) {
         return (*slot, xs.get(*slot).copied().unwrap_or(end));
     }
     if let Some(head) = heads.iter().find(|h| h.chip.0 <= x && x <= h.chip.1) {
         return (head.slot, head.inside);
     }
-    let stops = xs.iter().copied().chain(std::iter::once(end)).enumerate().chain(heads.iter().map(|h| (h.slot, h.inside)));
+    // In a tray's right edge, past its last chip: inside the innermost tray there.
+    if let Some(tail) = tails.iter().filter(|t| t.inside <= x && x <= t.right).min_by(|a, b| a.right.total_cmp(&b.right)) {
+        return (tail.slot, tail.inside);
+    }
+    // A tray's own stop for its last slot counts only left of its right edge; right of it, the
+    // slot is after the tray.
+    let inner = tails.iter().filter(|t| x <= t.right).map(|t| (t.slot, t.inside));
+    let stops = xs.iter().copied().chain(std::iter::once(end)).enumerate().chain(heads.iter().map(|h| (h.slot, h.inside))).chain(inner);
     let mut best = (0usize, end, f32::INFINITY);
     for (i, sx) in stops {
         let d = (sx - x).abs();
@@ -468,7 +493,7 @@ impl Strip<'_, '_> {
             }
         }
         if open {
-            self.trays.push((self.x, self.painter.add(egui::Shape::Noop), depth));
+            self.trays.push((self.x, self.painter.add(egui::Shape::Noop), depth, (start < end).then_some(end)));
             self.x += crate::HISTORY_TRAY_PAD;
         }
         let at = pos2(self.x, self.rect.top() + 6.0);
@@ -494,13 +519,19 @@ impl Strip<'_, '_> {
         rect
     }
 
-    /// Ends the innermost open tray here.
-    pub fn end_tray(&mut self) {
-        if let Some((left, tray, depth)) = self.trays.pop() {
-            let right = self.x - 4.0 + crate::HISTORY_TRAY_PAD;
-            self.painter.set(tray, crate::history_tray(left, right, self.rect.top() + 6.0, depth, self.bar.accent));
-            self.x = right + 4.0;
+    /// Ends the innermost open tray here, returning its right edge: a drop at its last slot left
+    /// of that is inside it (#24332).
+    pub fn end_tray(&mut self) -> Option<f32> {
+        let (left, tray, depth, end) = self.trays.pop()?;
+        // The gap after the tray's last chip, where its last step's marker would be.
+        let inside = self.x - 2.0;
+        let right = self.x - 4.0 + crate::HISTORY_TRAY_PAD;
+        self.painter.set(tray, crate::history_tray(left, right, self.rect.top() + 6.0, depth, self.bar.accent));
+        self.x = right + 4.0;
+        if let Some(slot) = end {
+            self.tails.push(Tail { slot, inside, right });
         }
+        Some(right)
     }
 
     /// Something of the app's own that takes no slot, drawn by `draw` from x in the bar's rect,

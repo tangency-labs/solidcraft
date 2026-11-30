@@ -950,17 +950,15 @@ impl Expr<'_> {
     }
 
     fn unary(&mut self) -> Result<f64, String> {
-        match self.peek() {
-            Some('-') => {
-                self.k += 1;
-                Ok(-self.unary()?)
-            }
-            Some('+') => {
-                self.k += 1;
-                self.unary()
-            }
-            _ => self.atom(),
+        // Unary signs need no recursion: only the parity of the minus signs
+        // affects the result. Parenthesized expressions retain their depth limit.
+        let mut negative = false;
+        while let Some(sign @ ('+' | '-')) = self.peek() {
+            negative ^= sign == '-';
+            self.k += 1;
         }
+        let value = self.atom()?;
+        Ok(if negative { -value } else { value })
     }
 
     fn atom(&mut self) -> Result<f64, String> {
@@ -1001,5 +999,31 @@ impl Expr<'_> {
             }
             _ => Err(bad()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unary_signs_preserve_expression_semantics() {
+        let vars = HashMap::from([(1, 3.0)]);
+        for (expression, expected) in [("-+-2", 2.0), ("--$1", 3.0), ("2x-+-3", 6.0), ("1-(-2)", 3.0), ("-+(2+3x4)", -14.0)] {
+            assert_eq!(eval(expression, &vars).unwrap(), expected, "{expression}");
+        }
+        assert!(eval("-0", &vars).unwrap().is_sign_negative());
+        assert!(eval("--0", &vars).unwrap().is_sign_positive());
+        assert!(eval("+-", &vars).is_err());
+        assert!(eval("-(", &vars).is_err());
+        let too_deep = format!("{}1{}", "(".repeat(MAX_DEPTH + 1), ")".repeat(MAX_DEPTH + 1));
+        assert!(eval(&too_deep, &vars).is_err());
+    }
+
+    #[test]
+    fn long_unary_sign_sequence_is_iterative() {
+        let vars = HashMap::new();
+        let expression = format!("{}-2", "+-".repeat(100_000));
+        assert_eq!(eval(&expression, &vars).unwrap(), -2.0);
     }
 }
