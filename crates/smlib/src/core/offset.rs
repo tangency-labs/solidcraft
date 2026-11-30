@@ -4,8 +4,9 @@
 //! solidcore-ops' own ([`solidcore_ops::offset`]) on a copy of its body, its faces picked by
 //! point ([`solidcore_ops::pick::faces`]).
 //!
-//! The capi's argument checks stay here, so a call it refuses is refused before any kernel
-//! work; solidcore-ops' refusals are worded as this crate's errors ([`offset_error`]). A shell
+//! The capi's argument checks stay here, so a call they refuse is refused before any kernel
+//! work (a draft direction of some length but not longer than 1e-12 is the kernel's own check,
+//! after the pick); solidcore-ops' refusals are worded as this crate's errors ([`offset_error`]). A shell
 //! that fails without saying why names where a face's outline touches itself, where one does
 //! (#18568).
 
@@ -197,7 +198,7 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
 
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative: shrunk):
 /// the convex edges extended until the moved faces meet, or (`round`) rounded with `distance` as
-/// the radius, so every point of the result's surface is `distance` from the body's. A body that is
+/// the radius (then every point of the result's surface is `distance` from the body's). A body that is
 /// not a closed manifold solid is [`Error::Argument`]; a result that is not one is
 /// [`Error::NotSolid`].
 pub(crate) fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<Body> {

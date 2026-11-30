@@ -3727,8 +3727,8 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 /// neutral plane's, and the refusals.
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
-    use crate::offset::{draft, mark_moved, moved_faces};
-    use crate::{make_box, make_cone, make_cylinder, Error, Order};
+    use crate::offset::{draft, draft_with, mark_moved, moved_faces};
+    use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::EntityRef;
     use std::f64::consts::PI;
@@ -4164,7 +4164,7 @@ mod drafts {
         );
     }
 
-    /// A body facing in is no solid to draft: refused, as it came in.
+    /// A body facing in is no solid to draft under the proved contract: refused, as it came in.
     #[test]
     fn an_inside_out_body_is_not_drafted() {
         all_fixes();
@@ -4178,7 +4178,7 @@ mod drafts {
         let o = order(&b);
         let before = b.to_smb(false).unwrap();
         assert_eq!(
-            draft(&b, &o, &[0], [0.0; 3], Z, Z, 0.1),
+            draft_with(&b, &o, &[0], [0.0; 3], Z, Z, 0.1, Contract::Proved),
             Err(Error::Argument)
         );
         assert_eq!(b.to_smb(false).unwrap(), before);
@@ -4508,7 +4508,11 @@ mod drafts {
             let brep = c.lock();
             let check = |faces: &[usize]| {
                 let faces: Vec<_> = faces.iter().map(|&i| o.faces[i]).collect();
-                crate::offset::refuse_draft_closing_wall(&k, &brep, &faces, [0.0; 3], Z, Z, THREE)
+                let up = solidcore::Vec3::new(0.0, 0.0, 1.0);
+                let the_draft =
+                    solidcore::offset::draft::Draft::new(solidcore::Vec3::ZERO, up, up, THREE)
+                        .unwrap();
+                solidcore::offset::draft::refuse_closing_wall(&k, &brep, &faces, &the_draft)
             };
             assert!(check(&[side]).is_err());
             assert!(check(&[side, cavity]).is_ok());

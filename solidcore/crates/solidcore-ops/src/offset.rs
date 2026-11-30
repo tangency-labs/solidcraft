@@ -39,16 +39,13 @@ use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceM
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_closed, Body, Expect};
+use crate::body::{finish, finish_closed, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
-/// A face a draft of plane faces would cut through without meeting it (a hole's wall within the
-/// draft of the side), for a client that drafts through the kernel's local operation itself and
-/// names that face when the operation refuses ([`drafted_through`]).
-pub use solidcore::offset::draft::{drafted_through, DraftedThrough};
+use solidcore::offset::draft::drafted_through;
 
 /// The largest offset distance or wall the operations take.
 const MAX_DISTANCE: f64 = 1e6;
@@ -68,32 +65,6 @@ fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> E
 #[must_use]
 pub fn refusal(e: &SolidError) -> Option<Error> {
     typed(e, &|_| None)
-}
-
-/// (#20767) The wall check of a draft of `faces` of `b` by `angle` radians about the neutral
-/// plane through `neutral_origin` with normal `neutral_normal`, pulled along `pull`, as
-/// [`draft`] runs it before its local operation: a cone or cylinder about the pull whose
-/// drafted cone would reach another shell of the body (a cavity's wall) is refused with the
-/// largest angle that keeps the wall (the kernel's `OffsetFailure::DraftClosesWall`, which
-/// [`diagnostic`] gives as [`OffsetRefusal::DraftClosesWall`]). For a caller that drafts the
-/// faces itself (the kernel wrapper's `smlib_draft`).
-///
-/// # Errors
-///
-/// The kernel's `DraftClosesWall`; an invalid input for a neutral normal or pull not finite or
-/// not longer than 1e-12, or an origin or angle not finite; those of the kernel's check.
-pub fn refuse_draft_closing_wall(
-    k: &Kernel,
-    b: &Brep,
-    faces: &[FaceId],
-    neutral_origin: [f64; 3],
-    neutral_normal: [f64; 3],
-    pull: [f64; 3],
-    angle: f64,
-) -> solidcore::Result<()> {
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    let the_draft = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle)?;
-    refuse_closing_wall(k, b, faces, &the_draft)
 }
 
 impl Body {
@@ -464,8 +435,9 @@ fn replace(
 }
 
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
-/// ([`finish_closed`]: the topology test alone), for a result the volume's sign may not be
-/// decided for (an offset surface with no NURBS form).
+/// ([`finish_closed`]: the topology test alone): the proof's volume sign cannot be taken over
+/// an offset surface with no NURBS form (it errors), so a valid result with one is not refused
+/// for it.
 fn replace_closed(
     k: &mut Kernel,
     b: &mut Brep,
@@ -622,7 +594,7 @@ pub fn transform_face(
 /// own, to be mapped from its status): where the kernel says why the blends cannot follow,
 /// the refusal says it too.
 #[must_use]
-pub fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
+fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
     let why = exec.reason().trim();
     let not_followed = |exact: bool, bare: Error| {
         if why.is_empty() {
@@ -704,8 +676,8 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
 
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative:
 /// shrunk): the convex edges extended until the moved faces meet, or (`round`) rounded with
-/// `distance` as the radius, so every point of the result's surface is `distance` from the
-/// body's (`SmApiOffsetBrepFull` with the results merged). A solid gives a closed manifold solid
+/// `distance` as the radius, which leaves every point of the result's surface `distance` from
+/// the body's (`SmApiOffsetBrepFull` with the results merged). A solid gives a closed manifold solid
 /// (the plain call's contract, [`finish_closed`]: its faces are offset surfaces, as
 /// [`thicken`]'s are).
 ///
@@ -775,9 +747,8 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
 /// the draft's own argument ([`Error::Argument`]); a cone that would close within the face or a
 /// neutral plane at or past its apex is a geometric refusal ([`Error::OffsetRefused`]); any other
-/// refusal names what the face is ([`Error::Unsupported`]). The app's own draft words the same
-/// refusals with it.
-pub fn draft_refused(r: DraftRefusal) -> Error {
+/// refusal names what the face is ([`Error::Unsupported`]).
+fn draft_refused(r: DraftRefusal) -> Error {
     match r {
         DraftRefusal::PullInNeutralPlane => Error::Argument,
         DraftRefusal::ConeCloses => Error::OffsetRefused {
@@ -841,7 +812,7 @@ pub fn draft_refused(r: DraftRefusal) -> Error {
 /// [`Error::Argument`] for a neutral normal or pull not finite or not longer than 1e-12 (the
 /// kernel's [`Draft::new`]), an angle zero, not finite or not below 1.5697963267948966 across, a
 /// neutral origin past 1e9 on an axis, no faces, an index past the faces, repeated or naming a
-/// face the body does not have, a body that is not a valid solid facing out, or a pull in the
+/// face the body does not have, a body that is not a closed manifold solid, or a pull in the
 /// neutral plane for a plane face;
 /// [`Error::Unsupported`] for a face the kernel cannot draft (what it is), or a face drafted past
 /// where its neighbours meet; [`Error::NoEffect`] for a draft that moved no face; those of
@@ -853,7 +824,7 @@ pub fn draft_refused(r: DraftRefusal) -> Error {
 /// [`Error::DraftCutsThrough`] for a draft the kernel refuses whose drafted face would cut
 /// through a face it does not meet ([`drafted_through`]), whatever stage of the local operation
 /// then refuses; the kernel's other errors, its typed refusals passed on as they are;
-/// those of [`finish`].
+/// those of the plain call's result contract ([`Contract::Closed`]: [`finish_closed`]).
 pub fn draft(
     body: &Body,
     order: &Order,
@@ -862,6 +833,38 @@ pub fn draft(
     neutral_normal: [f64; 3],
     pull: [f64; 3],
     angle: f64,
+) -> Result<()> {
+    draft_with(
+        body,
+        order,
+        faces,
+        neutral_origin,
+        neutral_normal,
+        pull,
+        angle,
+        Contract::Closed,
+    )
+}
+
+/// [`draft`] under `contract`: [`Contract::Proved`] takes only a body proved valid and facing
+/// out ([`Error::Argument`] otherwise) and proves the result
+/// ([`Error::NotSolidBecause`] naming the test it fails).
+///
+/// # Errors
+/// Those of [`draft`], the result's under `contract`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the draft's own arguments and the contract every operation's _with call takes"
+)]
+pub fn draft_with(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+    contract: Contract,
 ) -> Result<()> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
@@ -879,7 +882,7 @@ pub fn draft(
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of(k, b)?;
+        let expect = Expect::under(k, b, Proof::default(), contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -927,7 +930,7 @@ pub fn draft(
             return Ok(Err(Error::NoEffect));
         }
         let drafted = std::mem::take(b);
-        replace(k, b, drafted, expect)
+        Ok(finish_under(k, drafted, expect, contract)?.map(|(r, _)| *b = r))
     })?
 }
 
