@@ -2622,7 +2622,7 @@ struct ImportLayout {
 
 impl ImportLayout {
     fn of(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, shared: u64, digests: &ImportDigests) -> Option<Self> {
-        let FeatureKind::Import { components, step, records: None, skip, .. } = &f.kind else { return None };
+        let FeatureKind::Import { components, step, records: None, skip, body_index: None, .. } = &f.kind else { return None };
         if components.is_empty() || step.is_empty() || digests.has_digest_only_heal(f.id) {
             return None;
         }
@@ -2713,7 +2713,8 @@ impl ImportHeal {
 /// removed features and never trusts an address without retaining and checking its Arc.
 #[derive(Clone, Debug, Default)]
 struct ImportDigests {
-    steps: std::collections::HashMap<u64, (Arc<str>, u64)>,
+    /// Each STEP import's text, its digest and the body occurrence it selects.
+    steps: std::collections::HashMap<u64, (Arc<str>, u64, Option<usize>)>,
     /// An import kept as records: its records and their digest, computed once per records.
     records: std::collections::HashMap<u64, (kernel::SharedRecords, u64)>,
     meshes: std::collections::HashMap<u64, Vec<MeshDigest>>,
@@ -2749,11 +2750,15 @@ impl ImportDigests {
         let mut out = ImportDigests { heal_off: !heal, ..ImportDigests::default() };
         for f in &doc.features {
             match &f.kind {
-                FeatureKind::Import { step, records, .. } => {
+                FeatureKind::Import { step, records, body_index, .. } => {
                     let digest = known.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-                    out.steps.insert(f.id, (step.clone(), digest));
-                    // Kept while the heal preference is on: off, the import is its parts as read.
-                    if let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest && heal) {
+                    out.steps.insert(f.id, (step.clone(), digest, *body_index));
+                    // Kept while the heal preference is on (off, the import is its parts as read)
+                    // and the import selects the same body: a heal is of the bodies it was read as.
+                    if heal
+                        && known.steps.get(&f.id).is_none_or(|(_, _, index)| index == body_index)
+                        && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest)
+                    {
                         out.heals.insert(f.id, heals.clone());
                     }
                     if let Some(r) = records {
@@ -2799,7 +2804,7 @@ impl ImportDigests {
     }
 
     fn get(&self, id: u64, step: &Arc<str>) -> Option<u64> {
-        self.steps.get(&id).filter(|(text, _)| Arc::ptr_eq(text, step)).map(|(_, digest)| *digest)
+        self.steps.get(&id).filter(|(text, _, _)| Arc::ptr_eq(text, step)).map(|(_, digest, _)| *digest)
     }
 
     fn records_digest(&self, id: u64, records: &kernel::SharedRecords) -> Option<u64> {
@@ -4566,6 +4571,13 @@ impl Feature {
                 // A face held by a 3D constraint is read even without a projected curve.
                 for plane in sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()) {
                     link_reads(st, &plane.source, &mut read)?;
+                }
+                // A Pierce constraint reads the sketch whose curve it pierces (the point follows
+                // that curve).
+                for c in &sketch.constraints {
+                    if let solidcraft_sketch::ConstraintKind::Pierce { sketch: pierced, .. } = c.kind {
+                        read.sketches.push(pierced);
+                    }
                 }
                 read.bodies.sort_unstable();
                 read.bodies.dedup();
@@ -6562,6 +6574,15 @@ fn now() -> web_time::Instant {
     web_time::Instant::now()
 }
 
+/// A feature may recover from a kernel call before failing for a different reason. Only
+/// associate a code when the returned kernel error matches the recorded failure.
+fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
+    match error {
+        DocError::Kernel(error) => kernel::failure::code_for(error),
+        _ => None,
+    }
+}
+
 impl Model {
     pub fn new() -> Self {
         Model::default()
@@ -6804,7 +6825,7 @@ impl Model {
             }
             if let Some(heals) = heals
                 && !known
-                && let Some((_, text)) = digests.steps.get(&r.id)
+                && let Some((_, text, _)) = digests.steps.get(&r.id)
             {
                 digests.heals.insert(r.id, (*text, ImportHeal::Bodies(heals)));
                 stale_from = Some(stale_from.map_or(i, |s| s.min(i)));
@@ -7798,9 +7819,9 @@ impl Model {
                 // The bodies whose check runs beside the features after this one.
                 let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(String, Body, bool)>)> = None;
                 let refused = checks.refused(i);
-                // The feature failed in the kernel (not for a parameter, a reference or a rule of
-                // the design's): its kernel call's code is the last that failed on this thread.
-                let kernel_failed = std::cell::Cell::new(false);
+                // Capture the code only if the returned error matches the failed call.
+                // A recovered failure earlier in this feature is not the feature's error.
+                let mut kernel_error_code = None;
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
@@ -7844,7 +7865,7 @@ impl Model {
                             // A panic the kernel caught stays one.
                             crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                             e => {
-                                kernel_failed.set(matches!(e, crate::DocError::Kernel(_)));
+                                kernel_error_code = feature_failure_code(&e);
                                 if let crate::DocError::LostProjections { links, .. } = &e {
                                     lost_projections = Some(Arc::new(links.clone()));
                                 }
@@ -8010,8 +8031,7 @@ impl Model {
                 // cache keeps the code it was made with.
                 let error_code = match (&cached, &error) {
                     (Some(c), Some(_)) => c.error_code.clone(),
-                    (None, Some(_)) if kernel_failed.get() => kernel::failure::last(),
-                    (None, Some(_)) => None,
+                    (None, Some(_)) => kernel_error_code,
                     (_, None) => None,
                 };
                 let lost_projections = lost_projections.filter(|_| error.is_some());
@@ -9520,8 +9540,20 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 /// a raised Cell Grid, which join with no operation to pick (#23673): a valid body in several
 /// pieces, but rarely what was meant
 /// when Join was left on by mistake. Says so when a feature's Join leaves the bodies it changed
-/// in more pieces than they had (#4434). Combine joins the bodies it is given, apart or not.
+/// in more pieces than they had (#4434). Combine also names the separate pieces it
+/// keeps under one body name, without changing the result (#18974).
 fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    if let FeatureKind::Combine { target, operation: Operation::Join | Operation::NewBody, .. } = &f.kind {
+        if let (Some(was), Some(now)) = (before.body(target), after.body(target))
+            && !now.body.same_shape(&was.body)
+            && now.body.shell_count() > 1
+            && let Ok(pieces) = now.body.lumps()
+            && pieces.len() > 1
+        {
+            append_warning(warning, format!("Combine Join keeps the {} separate pieces of `{}` in one body", pieces.len(), now.name));
+        }
+        return;
+    }
     let mirrored_join = matches!(&f.kind, FeatureKind::Mirror { features, bodies, .. }
     if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| {
         !source.suppressed && matches!(source.kind, FeatureKind::Extrude { operation: Operation::Join, .. })
@@ -14130,6 +14162,16 @@ fn feature_tools_with_constructor(
             // A vertex or an edge point where a plane the extrusion runs along meets another face:
             // its own level is the end (#12968), not the surface of one of the faces there.
             let to_end_face = to_face.filter(|face| !extent.to.is_some_and(|p| on_edge_without_cap(&tst, *face, p.0, n)));
+            // Extended, a pick on the edge between a wall the extrusion runs along and a face that can end
+            // it (the pick snaps onto the wall) takes that face, as the plain To does: its surface is the
+            // one carried on, not the wall's. A design saved before it keeps the face the pick snapped to.
+            let (to_face, to_end_face) = match (to_face, extent.to) {
+                (Some(face), Some(p)) if extent.extend_to_face && !extent.to_snapped_face => match edge_pick(&tst, face, p.0, n) {
+                    kernel::points::EdgeEnd::Face(end) => (Some((face.0, end)), Some((face.0, end))),
+                    kernel::points::EdgeEnd::NotEdge | kernel::points::EdgeEnd::Both => (to_face, to_end_face),
+                },
+                _ => (to_face, to_end_face),
+            };
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
@@ -20181,6 +20223,21 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
+/// What an extended To pick `p` on face `face` stands for when it is made on or near an edge
+/// between faces: the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the
+/// body's edges within the pick's own reach ([`crate::appearance::pick_tolerance`]), and from the
+/// faces' exact surfaces, which of them the extrusion along `n` runs along. A mesh body, or a
+/// record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
+/// did before edge picks took the face that ends the cut.
+fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel::points::EdgeEnd {
+    let Some(b) = st.bodies.get(face.0) else { return kernel::points::EdgeEnd::NotEdge };
+    if b.body.is_mesh() {
+        return kernel::points::EdgeEnd::NotEdge;
+    }
+    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], crate::appearance::pick_tolerance(b))
+        .unwrap_or(kernel::points::EdgeEnd::NotEdge)
+}
+
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
 /// Object must follow its shape.
 fn curved_face(st: &ModelState, face: Option<(usize, usize)>, n: Option<Vec3>) -> Option<usize> {
@@ -23230,13 +23287,14 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::MeshImport { meshes, .. } => {
+            let mut names = BodyNames::new(st);
             for (k, (name, b)) in mesh_bodies(meshes, prepared_meshes)?.into_iter().enumerate() {
-                let name = copy_body_name(st, f, k, &name);
+                let name = names.import_copy(&f.body_names, k, &name);
                 st.bodies.push(ModelBody::new(name, b, f.id));
             }
             Ok(())
         }
-        FeatureKind::Import { file, step, skip, records, .. } => {
+        FeatureKind::Import { file, step, skip, records, body_index, .. } => {
             if let Some((layout, old)) = previous_import
                 && layout.append_subset(old, f, skip, st)
             {
@@ -23254,9 +23312,12 @@ fn eval_feature_kind(
             }
             let (imp, digest) = match prepared_import {
                 Some((imp, digest)) => (imp.clone(), digest.clone()),
-                None => match records {
-                    Some(r) => (kernel::records_import_shared(r)?, r.digest()?.sha256.clone()),
-                    None => (kernel::step_import_shared(step)?, crate::config::payload_digest(step)),
+                None => match (records, body_index) {
+                    (Some(r), None) => (kernel::records_import_shared(r)?, r.digest()?.sha256.clone()),
+                    (None, index) => (kernel::step_import_selection_shared(step, *index)?, crate::config::payload_digest(step)),
+                    (Some(_), Some(_)) => {
+                        return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
+                    }
                 },
             };
             // Its check may heal parts after it shows: the model holds the read until then.
@@ -23553,6 +23614,12 @@ impl BodyNames {
     fn new(st: &ModelState) -> Self {
         BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
     }
+    /// A mesh import honours the stored names in the same order as copy_body_name.
+    fn import_copy(&mut self, stored: &[String], index: usize, source: &str) -> String {
+        let base = stored.get(index).filter(|name| !name.trim().is_empty()).map(String::as_str).unwrap_or(source);
+        self.unique(base)
+    }
+
     fn unique(&mut self, base: &str) -> String {
         let base = if base.trim().is_empty() { "Body" } else { base.trim() };
         if self.taken.insert(base.to_string()) {
@@ -24951,14 +25018,24 @@ mod world_placement_cache_tests {
     fn an_imports_body_is_asked_for_its_own_slots_name() {
         let mut doc = Document::new("names");
         let id = doc
-            .add_feature(FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: vec![0], records: None }, None)
+            .add_feature(
+                FeatureKind::Import {
+                    file: "x.step".into(),
+                    step: "".into(),
+                    components: Vec::new(),
+                    skip: vec![0],
+                    records: None,
+                    body_index: None,
+                },
+                None,
+            )
             .unwrap();
         doc.feature_mut(id).unwrap().body_names = vec!["A".into(), "B".into()];
         let mut state = ModelState::default();
         state.bodies.push(ModelBody::new("B (2)".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), id));
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("B"));
         doc.feature_mut(id).unwrap().kind =
-            FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: None };
+            FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("A"));
     }
 
@@ -25455,6 +25532,29 @@ mod body_name_tests {
         let last = (0..50_000).map(|_| names.unique("R_0603")).last().unwrap();
         assert_eq!(last, "R_0603 (50000)");
         assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn mesh_import_names_keep_saved_names_and_first_free_suffixes() {
+        let mut st = ModelState::default();
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        for name in ["Mesh", "Mesh (3)", "Saved", "Body"] {
+            st.bodies.push(ModelBody::new(name.into(), body.clone(), 1));
+        }
+        let mut names = BodyNames::new(&st);
+        let saved = vec!["".into(), " Saved ".into(), "  ".into(), "Mesh (2)".into()];
+        for (i, source) in ["Mesh", "Source", "Mesh", "Mesh", "", "Mesh"].into_iter().enumerate() {
+            let base = saved.get(i).filter(|n: &&String| !n.trim().is_empty()).map(String::as_str).unwrap_or(source);
+            let expected = unique_body_name(&st, base);
+            assert_eq!(names.import_copy(&saved, i, source), expected);
+            st.bodies.push(ModelBody::new(expected, body.clone(), 2));
+        }
+        let mut names = BodyNames::new(&ModelState::default());
+        for i in 0..50_000 {
+            let expected = if i == 0 { "Part".to_string() } else { format!("Part ({})", i + 1) };
+            assert_eq!(names.import_copy(&[], i, "Part"), expected);
+        }
+        assert_eq!(names.next.get("Part"), Some(&50_001));
     }
 
     /// Copies of a renamed pattern numbered after its highest stored name (#372) take the first

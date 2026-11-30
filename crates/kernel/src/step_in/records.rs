@@ -515,7 +515,7 @@ pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>>
 /// parallelism when multiple independent imports decode concurrently.
 pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
     let digest = records.digest()?;
-    let key = (digest.hash, digest.bytes);
+    let key = (digest.hash, digest.bytes, None);
     // Records are made into bodies as they are, whatever the heal preference
     // ([`crate::heals_tolerance_defects`]): never healed, so cached as a read that does not heal.
     if let Some(imp) = super::recent(key, false) {
@@ -609,7 +609,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         digest: OnceLock::new(),
     });
     let digest = records.digest()?;
-    let key = (digest.hash, digest.bytes);
+    let key = (digest.hash, digest.bytes, None);
     let imp = Arc::new(StepImport {
         tree,
         bodies: imported_bodies,
@@ -654,7 +654,7 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     records.invalidate_digest();
     let digest = records.digest()?;
     let noted = Arc::new(noted);
-    super::remember((digest.hash, digest.bytes), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
+    super::remember((digest.hash, digest.bytes, None), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
 }
 

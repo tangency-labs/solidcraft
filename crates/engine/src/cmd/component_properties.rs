@@ -225,6 +225,22 @@ fn measure_placed_body(body: &solidcraft_doc::ModelBody, transform: Mat) -> soli
     })
 }
 
+/// One placed body's base measurement. `pre` is the measurement already made on a worker thread,
+/// if any. An error is the body's own (it could not be measured); the caller leaves the body out.
+/// (A perforation refusal is not measured here: it still fails the command.)
+fn measure_base(body: &solidcraft_doc::ModelBody, transform: Mat, pre: Option<solidcraft_kernel::Result<Placed>>) -> Result<Placed> {
+    match pre {
+        Some(res) => {
+            if !proper_rotation(&transform) {
+                #[cfg(test)]
+                work::count(|w| w.placed_measures += 1);
+            }
+            Ok(res?)
+        }
+        None => measure_placed(body, transform),
+    }
+}
+
 pub(super) const BODY_COLLISION_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyCollisionParams> =
     crate::schema::TypedContract::new();
 
@@ -360,6 +376,11 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
     let mut skipped = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    // Bodies the kernel could not measure: left out, named here and in `warnings`.
+    let mut unmeasured: Vec<String> = Vec::new();
+    // Closed bodies whose inertia is unknown (their mesh does not close): they leave the total's null.
+    let mut inertia_omitted: Vec<String> = Vec::new();
     let selected_placements = if selected.is_empty() {
         subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
     } else {
@@ -498,15 +519,19 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         }
         done += 1;
         let BodyTask { component, path_index, body_index: index, body, transform } = task;
-        let mut measured = match pre {
-            Some(res) => {
-                if !proper_rotation(&transform) {
-                    #[cfg(test)]
-                    work::count(|w| w.placed_measures += 1);
+        // A body that cannot be measured (a degenerate or zero-volume import: "nonpositive mass
+        // or volume") is left out, as `assembly.mass_properties` leaves it out: it adds nothing
+        // to the totals and does not fail the others' measurement.
+        let mut measured = match measure_base(body, transform, pre) {
+            Ok(measured) => measured,
+            Err(err) => {
+                if watch.as_ref().is_some_and(|w| w.cancelled()) {
+                    return Err(bad(cmd, "cancelled"));
                 }
-                res?
+                unmeasured.push(body.name.to_string());
+                warnings.push(format!("body `{}` could not be measured ({err}): it adds no mass", body.name));
+                continue;
             }
-            None => measure_placed(body, transform)?,
         };
         // The volume the bill of materials weighs too, measured once for the model; the area,
         // the centre, the box and the counts are the placed body's.
@@ -539,6 +564,9 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             mass += body_mass;
             moment += measured.centroid * body_mass;
             parts.push((body_mass, measured.centroid, body_inertia));
+            if body_inertia.is_none() {
+                inertia_omitted.push(body.name.to_string());
+            }
         } else {
             skipped += 1;
         }
@@ -582,6 +610,19 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         })
     });
     let at_centre = at_centre.filter(|i| i.iter().flatten().all(|x| x.is_finite()));
+    // With some closed body's inertia unknown: the tensor of the others about the same centre of
+    // mass (that of all the closed bodies), each moved there by the parallel-axis theorem.
+    let partial_inertia = centroid.filter(|_| !inertia_omitted.is_empty()).and_then(|c| {
+        let mut sum = [[0.0f64; 3]; 3];
+        let mut any = false;
+        for (m, at, i) in &parts {
+            let Some(own) = i else { continue };
+            let moved = inertia::shifted(own, *m, *at - c);
+            sum = [0, 1, 2].map(|r| [0, 1, 2].map(|k| sum[r][k] + moved[r][k]));
+            any = true;
+        }
+        (any && sum.iter().flatten().all(|x| x.is_finite())).then_some(sum)
+    });
     let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
     let inertia_about = about.map(|point| {
@@ -596,6 +637,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         placement_count,
         body_count: bodies.len(),
         bodies,
+        warnings,
+        unmeasured_bodies: unmeasured,
         total: TotalProperties {
             open_bodies_skipped: skipped,
             volume_mm3: volume,
@@ -604,6 +647,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             center_of_mass: centroid,
             first_moment_g_mm: moment,
             inertia_g_mm2: at_centre,
+            partial_inertia_g_mm2: partial_inertia,
+            inertia_omitted_bodies: inertia_omitted,
             principal_moments_g_mm2: principal.map(|(moments, _)| moments),
             principal_axes: principal.map(|(_, axes)| axes),
             bbox,

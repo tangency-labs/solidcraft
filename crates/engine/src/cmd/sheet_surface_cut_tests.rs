@@ -2113,3 +2113,80 @@ fn holes_in_a_folded_spline_sheet_with_a_notch_a_hair_from_its_seam_are_cut() {
     run(&mut s, "solid.move", json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}));
     assert!((part(&s) - three).abs() < 1e-6, "moved: {} vs {three}", part(&s));
 }
+
+/// #22817: a small blind hole drilled into a flat 60 x 40 x 1.5 sheet is a pocket of its flat.
+/// The pocket's floor fills the hole in the face it is drilled from: the same circle, one of the
+/// two a rounding larger. Where the floor came out the smaller, the sheet took the two for faces
+/// apart and refused the cut ("the holes take all the material"). The first nine rows are the
+/// sizes and places the issue found refused, drilled from the top; two the issue found built,
+/// where the rounding goes the other way; two drilled from the bottom face.
+#[test]
+fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
+    let t = 1.5;
+    for (center, r, depth, top) in [
+        ([0.0, 0.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.3, true),
+        ([0.0, 0.0], 0.3, 0.2, true),
+        ([0.0, 0.0], 0.3, 0.15, true),
+        ([0.0, 0.0], 0.3, 0.1, true),
+        ([0.0, 0.0], 0.15, 0.6, true),
+        ([5.0, 3.0], 0.1, 0.6, true),
+        ([5.0, 3.0], 0.9, 0.6, true),
+        ([-18.0, -0.9], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.4, true),
+        ([5.0, 3.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.6, false),
+        ([-18.0, -0.9], 0.3, 0.6, false),
+    ] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.5 mm", "k_factor": 0.44, "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-30, -20], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+        let base = [center[0], center[1], if top { t - depth } else { 0.0 }];
+        let hole = json!({"radius": r, "height": depth, "base": base, "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+        let case = format!("centre {center:?}, radius {r}, depth {depth}, from the top {top}");
+        if let Err(e) = s.execute("solid.cylinder", &hole) {
+            panic!("{case}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{case}: {m}");
+        // The sheet less the hole. The bound is far above the rounding of the volume integral and
+        // far below the smallest hole here (0.0188 mm³).
+        let want = 60.0 * 40.0 * t - PI * r * r * depth;
+        assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{case}: {} vs {want}", volume(&mut s));
+        let p = pockets(&mut s);
+        assert!(
+            p.len() == 1
+                && p[0]["side"] == (if top { "top" } else { "bottom" })
+                && (p[0]["depth_mm"].as_f64().unwrap_or(f64::NAN) - depth).abs() < 1e-9
+                && p[0]["cutouts"].as_array().is_some_and(Vec::is_empty),
+            "{case}: {p:?}"
+        );
+        assert!(flat_circles(&mut s).is_empty(), "{case}");
+        // The pocket is the hole's circle where the hole is: its outline (a polyline whose
+        // corners lie on the circle, no more than 1e-3 from it between them) round its box's
+        // centre, which lies as far from the flat's centre along each side of the flat as the
+        // hole from the sheet's (the flat may lie turned or seen from its other face).
+        let (lo, hi) = pocket_box(&p[0]);
+        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        let outline: Vec<[f64; 2]> =
+            p[0]["outline"].as_array().into_iter().flatten().filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?])).collect();
+        assert!(!outline.is_empty() && outline.iter().all(|q| ((q[0] - c[0]).hypot(q[1] - c[1]) - r).abs() < 2e-3), "{case}: {outline:?}");
+        let corners: Vec<[f64; 2]> = flat(&mut s)["outline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?]))
+            .collect();
+        let mid = |i: usize| (corners.iter().map(|q| q[i]).fold(f64::MAX, f64::min) + corners.iter().map(|q| q[i]).fold(f64::MIN, f64::max)) / 2.0;
+        assert!(
+            ((c[0] - mid(0)).abs() - center[0].abs()).abs() < 2e-3 && ((c[1] - mid(1)).abs() - center[1].abs()).abs() < 2e-3,
+            "{case}: pocket at {c:?}, flat's centre at {:?}",
+            [mid(0), mid(1)]
+        );
+    }
+}

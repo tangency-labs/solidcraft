@@ -412,3 +412,21 @@ fn of_two_sheets_the_one_holding_the_whole_centreline_takes_the_bead() {
     let faces = |name: &str| s.model.state().bodies.iter().find(|b| b.name == name).map_or(0, |b| b.body.face_count());
     assert_eq!(faces("B"), 6 + 26);
 }
+
+/// #732: the holes of a perforation cut into the solid keep clear of a bead laid flat as folded:
+/// a field across a bead is refused on the sheet laid flat too, where the bead is not formed, as
+/// folding it again would refuse it.
+#[test]
+fn a_perforation_cut_into_the_solid_keeps_clear_of_a_bead_laid_flat_too() {
+    for unfolded in [false, true] {
+        let mut s = plate();
+        line(&mut s, "Bead", T, [50.0, 100.0], [50.0, 300.0]);
+        bead(&mut s, "Bead", false);
+        if unfolded {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let field = json!({"diameter": "4", "pitch": "8", "margin": "2", "cut": "model"});
+        let e = s.execute("sheet.perforate", &field).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("meets a bead"), "unfolded {unfolded}: {e}");
+    }
+}
