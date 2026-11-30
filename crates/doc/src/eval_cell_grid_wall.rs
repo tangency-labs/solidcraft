@@ -143,6 +143,10 @@ pub(crate) fn wall_tools(
             Some(e) => val(vals, e, Kind::Length)?,
             None => 0.0,
         },
+        // A wall grid has square cells only: the voronoi fields keep their defaults.
+        seed: defaults.seed,
+        irregularity: defaults.irregularity,
+        corner_radius: defaults.corner_radius,
     };
     // The anchor is a point of the body's space, unrolled onto the wall; without one, the
     // kernel's anchor keeps the wall's seam in the middle of a web.

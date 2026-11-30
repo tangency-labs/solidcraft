@@ -1820,6 +1820,229 @@ fn both_halves_of_a_cylinders_side_move_out_as_one() {
     moved_to(&b, &both, 4.0, PI * 2916.0 * 100.0, [4, 5, 3]);
 }
 
+/// A block 400 x 300 x 150 with a pocket 340 x 240 open at its top and its floor at z = 30,
+/// the floor edges through `edges` chamfered by their sizes (an equal-distance chamfer on
+/// each, its faces at 45° between the floor and the wall).
+fn chamfered_pocket(edges: &[([f64; 3], f64)]) -> Body {
+    let pocket = make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        pocket,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let picked: Vec<usize> = edges.iter().map(|&(p, _)| edge_at(&b, p)).collect();
+    let sizes: Vec<f64> = edges.iter().map(|&(_, c)| c).collect();
+    blend(&b, Blend::Chamfer, &picked, &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The pocket's floor raised 20 to z = 50, past every chamfer on it: each chamfer lies
+/// between the old floor and the new one, so the raise consumes it and the walls run down
+/// to the raised floor, as on a pocket that had no chamfer. V = 400 300 150 - 340 240 100
+/// = 9840000, with the plain pocket's 11 faces (the block's 6, the top holding the pocket's
+/// rim as its inner loop, 4 walls, the floor), 24 edges (the block's 12, the rim's 4, the
+/// pocket's 4 upright corners, the floor's 4) and 16 vertices.
+const RAISED_POCKET: f64 = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 100.0;
+
+/// tangency-labs/solidcore#3451: the four floor edges chamfered 10 and the floor raised 20.
+/// The chamfers close to nothing at a raise of 10, where their faces meet in a mitre at
+/// each corner; the rest of the raise is the unchamfered pocket's.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_consumes_them() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// One floor edge chamfered 10, its chamfer ending on the two upright walls beside it, and
+/// the floor raised 20: the chamfer is consumed and the pocket is the plain raised one.
+#[test]
+fn a_pocket_floor_raised_past_one_chamfered_edge_consumes_the_chamfer() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// Two opposite floor edges chamfered 5 and 10 and the floor raised 20: the chamfer of 5
+/// closes first, the one of 10 later, and both are consumed.
+#[test]
+fn a_pocket_floor_raised_past_two_chamfers_of_different_sizes_consumes_both() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 5.0), ([200.0, 270.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// A block 30 x 20 x 20 with its four top edges chamfered 5 and its top lowered 10: the
+/// chamfers lie between the top and z = 15, above the lowered top at z = 10, so the move
+/// cuts them away and the block is the plain one 30 x 20 x 10, V = 6000, with 6 faces,
+/// 12 edges and 8 vertices.
+#[test]
+fn a_block_top_lowered_past_its_chamfers_cuts_them_away() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap();
+    let rims = [
+        [15.0, 0.0, 20.0],
+        [15.0, 20.0, 20.0],
+        [0.0, 10.0, 20.0],
+        [30.0, 10.0, 20.0],
+    ];
+    let picked: Vec<usize> = rims.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(&b, Blend::Chamfer, &picked, &[5.0; 4], &[], Corners::Filled).unwrap();
+    moved_to(&b, &[[15.0, 10.0, 20.0]], -10.0, 6000.0, [6, 12, 8]);
+}
+
+/// The block 30 x 20 x 20 with its half x < 15 cut down to z = 10, and the lower top raised
+/// 15, past the upper top at z = 20. The step wall between them reaches the upper top's
+/// plane, a face that stays: that is not a face closing on the way, and moving to it first
+/// would merge the moved top with the upper top and carry both on. Raised, the lower half
+/// stands 25 high beside the upper half's 20, V = 15 20 25 + 15 20 20 = 13500, with the
+/// step's 8 faces, 18 edges and 12 vertices; refused, the call returns an error. Never
+/// another body.
+#[test]
+fn a_step_raised_past_its_upper_top_never_carries_the_upper_top() {
+    all_fixes();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap(),
+        make_box([-1.0, -1.0, 10.0], [16.0, 22.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let o = order(&b);
+    let lower = through(&b, &o, [7.0, 10.0, 10.0]);
+    if offset_faces(&b, &o, &[lower], 15.0).is_ok() {
+        let measured = volume(&b);
+        assert!(rel(measured, 13500.0) < 1e-9, "{measured} vs 13500");
+        assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    }
+}
+
+/// The chamfered pocket's floor raised 130, past its chamfers and past the block's top at
+/// z = 150: once the chamfers are consumed the walls reach the top, a face that stays, so
+/// the rest of the move is one step. Built, the pocket is filled and its floor stands 10
+/// above the top: V = 400 300 150 + 340 240 10 = 18816000, with 11 faces (the block's 6, its
+/// top holding the raised part's foot as its inner loop, the part's 4 walls and top), 24
+/// edges and 16 vertices; refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_and_its_rim_never_carries_the_top() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let o = order(&b);
+    let floor = through(&b, &o, [200.0, 150.0, 30.0]);
+    if offset_faces(&b, &o, &[floor], 130.0).is_ok() {
+        let measured = volume(&b);
+        let v = 400.0 * 300.0 * 150.0 + 340.0 * 240.0 * 10.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [11, 24, 16]);
+    }
+}
+
+/// The chamfered pocket in a block whose strip x < 15 is cut down to z = 140, and the
+/// pocket's floor and the strip's top raised 15 together. The chamfers close at a raise of
+/// 10, where the strip's top reaches the upper top at z = 150, a face that stays: moved
+/// there first, the strip's top would merge with the upper top and carry it on. Built,
+/// the floor is at z = 45 and the strip stands 5 above the upper top, which stays at
+/// z = 150: V = 385 300 150 + 15 300 155 - 340 240 105 = 9454500, with the step's 8 faces,
+/// 18 edges and 12 vertices and the plain pocket's 5 faces, 12 edges and 8 vertices;
+/// refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_and_a_step_raised_together_never_carry_the_upper_top() {
+    all_fixes();
+    let stepped = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        make_box([-1.0, -1.0, 140.0], [16.0, 302.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b = crate::boolean::boolean(
+        stepped,
+        make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let floor_edges = [
+        [200.0, 30.0, 30.0],
+        [200.0, 270.0, 30.0],
+        [30.0, 150.0, 30.0],
+        [370.0, 150.0, 30.0],
+    ];
+    let picked: Vec<usize> = floor_edges.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[10.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let o = order(&b);
+    let mut faces = vec![
+        through(&b, &o, [200.0, 150.0, 30.0]),
+        through(&b, &o, [7.0, 150.0, 140.0]),
+    ];
+    faces.sort_unstable();
+    if offset_faces(&b, &o, &faces, 15.0).is_ok() {
+        let measured = volume(&b);
+        let v = 385.0 * 300.0 * 150.0 + 15.0 * 300.0 * 155.0 - 340.0 * 240.0 * 105.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [13, 30, 20]);
+    }
+}
+
+/// The four chamfers of 10 with the floor raised 6, short of where they close: each keeps
+/// legs of t = 4 from z = 36 up to the wall at z = 40, mitred at the corners. A mitred ring
+/// of one cross-section is its area times the path of the section's centroid, here t / 3
+/// from the walls: (t² / 2)(2 (340 + 240) - 8 t / 3) = 9194.667 on the pocket of floor
+/// z = 36, V = 400 300 150 - 340 240 114 + 9194.667 = 8706794.667. The chamfered pocket's
+/// 15 faces, 32 edges and 20 vertices stay.
+#[test]
+fn a_pocket_floor_raised_short_of_its_chamfers_keeps_them_shorter() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let t = 4.0;
+    let ring = t * t / 2.0 * (2.0 * (340.0 + 240.0) - 8.0 * t / 3.0);
+    let v = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 114.0 + ring;
+    moved_to(&b, &[[200.0, 150.0, 30.0]], 6.0, v, [15, 32, 20]);
+}
+
 /// A sphere r 50's cap above z = 20 moved out 4: the sphere r 54 beside the sphere r 50
 /// never meets it, and the cone of normals through the cap's rim closes the step. The
 /// added shell sector is (2 pi / 3)(54³ - 50³)(1 - 20 / 50), so
@@ -2721,6 +2944,12 @@ fn every_other_offset_refusal_says_why_and_where() {
             O::LoopGapUncertified { face: None },
             None,
             R::LoopGapUncertified,
+        ),
+        // (#17882) the step between an open face and a round tangent to it
+        (
+            O::ShellTangentCurveUncertified,
+            None,
+            R::TangentGapUncertified,
         ),
         (
             O::Unsound {
@@ -5214,6 +5443,167 @@ fn shells_to(b: &Body, open: &[usize], t: f64, want: f64, what: &str) {
         0,
         "{what}, wall {t}"
     );
+}
+
+/// A cylinder of radius `r` and height `h` standing on `base` along z, its seam turned 0.6131 rad
+/// about its axis as SolidCraft's are.
+#[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
+fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
+    let c = make_cylinder([0.0; 3], r, h).unwrap();
+    let (s, k) = det::sin_cos(0.6131_f64);
+    c.transform(&[
+        [k, s, 0.0, 0.0],
+        [-s, k, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [base[0], base[1], base[2], 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// solidcraft#17882: the box 0 <= x <= 10, |y| <= 6, 0 <= z <= 14, its top edge at y = 6 rounded
+/// `r`, less the hole of radius 2.5 through it about x = 5, y = 0; with its top face (z = 14),
+/// by its record index.
+fn rounded_box_with_a_hole(r: f64) -> (Body, usize) {
+    let b = make_box([0.0, -6.0, 0.0], [10.0, 12.0, 14.0]).unwrap();
+    let edge = edge_at(&b, [5.0, 6.0, 14.0]);
+    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+    let hole = turned_cylinder([5.0, 0.0, -1.0], 2.5, 16.0);
+    let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 14.0).abs() < 1e-9 && (bx.max().z - 14.0).abs() < 1e-9
+    });
+    (b, top)
+}
+
+/// solidcraft#17882: [`rounded_box_with_a_hole`] shelled 1 inward, open at its top, for a round
+/// that keeps clear of the hole on the top face (r 3: its tangent edge y = 3 is past the hole's
+/// y = 2.5), touches it at one point (r 3.5: y = 2.5) or is cut into by the hole (r 4: y = 2).
+/// Each was refused before 0.52 (r 3.5 as "not a manifold solid", r 4 with status 1001); r 4 was
+/// still refused on main at d05069300b, its step wall's end found 0.014 off the round's tangent
+/// line (`OffsetRefusal::TangentGapUncertified`); it builds since #23976 (merge 1e85d38a58,
+/// "Shell: a cylinder with a notch on its top edge hollows at every angle around its axis").
+///
+/// Closed form, wall 1:
+/// - the part: 10 * 12 * 14 - 10 (1 - pi/4) r^2 less the hole, pi 2.5^2 14, where it is not in
+///   the round's corner already: for r > 3.5 the hole runs into the corner, and the part of the
+///   hole there, the integral over 6 - r <= y <= 2.5 of the hole's chord 2 sqrt(2.5^2 - y^2)
+///   times the corner's height r - sqrt(r^2 - (y - 6 + r)^2), is given back;
+/// - the cavity, in the section x = const between the walls (1 <= x <= 9): the rectangle
+///   |y| <= 5, 1 <= z <= 14 (open at the top), less the round's corner: for y > 6 - r the cavity
+///   stops at the inner round, the circle of radius r - 1 about (y, z) = (6 - r, 14 - r), and
+///   the plane y = 6 - r rises from it (z = 13) to the open top. That corner is r (r - 1) less the
+///   quarter disc pi (r - 1)^2 / 4, so the section is 10 * 13 - r (r - 1) + pi (r - 1)^2 / 4,
+///   8 long in x;
+/// - less the hole's wall, the tube of radius 3.5 from z = 1 to the top (it is clear of the walls
+///   x = 1, 9 and y = -5, 5), 13 pi 3.5^2, where it is inside that section: past y = 6 - r the
+///   tube also runs through the round's corner, which the section already left out, so that
+///   part, the integral over 6 - r <= y <= 3.5 of the tube's chord 2 sqrt(3.5^2 - y^2) times
+///   the corner's height r - sqrt((r - 1)^2 - (y - 6 + r)^2), is given back. (For r = 4 every
+///   point of the cavity past y = 2 drops onto the round's face, not onto the part the hole
+///   took: its foot is farther from the hole's axis than the point.)
+///
+/// SolidCraft 0.52.0's CLI and main's give 867.724484031 (r 3) and 866.317646007 (r 3.5);
+/// solidcore-ops on main at f5ee5283c5 gives 863.932065608 (r 4).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() {
+    all_fixes();
+    for r in [3.0, 3.5, 4.0] {
+        let a = 6.0 - r;
+        let hole_in_corner = if a < 2.5 {
+            integral(a, 2.5, |y| {
+                let chord = 2.0 * (2.5 * 2.5 - y * y).max(0.0).sqrt();
+                let below = (r * r - (y - a) * (y - a)).max(0.0).sqrt();
+                chord * (r - below)
+            })
+        } else {
+            0.0
+        };
+        let part =
+            1680.0 - 10.0 * (1.0 - PI / 4.0) * r * r - PI * 2.5 * 2.5 * 14.0 + hole_in_corner;
+        let section = 130.0 - r * (r - 1.0) + PI * (r - 1.0) * (r - 1.0) / 4.0;
+        let back = integral(a, 3.5, |y| {
+            let chord = 2.0 * (3.5 * 3.5 - y * y).max(0.0).sqrt();
+            let below = ((r - 1.0) * (r - 1.0) - (y - a) * (y - a)).max(0.0).sqrt();
+            chord * (r - below)
+        });
+        let cavity = 8.0 * section - 13.0 * PI * 3.5 * 3.5 + back;
+        let (b, top) = rounded_box_with_a_hole(r);
+        assert!(rel(volume(&b), part) < 1e-9, "r {r}: part {}", volume(&b));
+        shells_to(&b, &[top], 1.0, part - cavity, &format!("round r {r}"));
+    }
+}
+
+/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
+/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
+/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
+/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
+/// the inner round, so the edge between them has no offset, and the step wall's end there is
+/// found 0.93 off the round's tangent line: refused by name
+/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
+/// it is #17882's open part.
+#[test]
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
+    all_fixes();
+    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
+    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
+    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+    });
+    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::TangentGapUncertified,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("tangent to an open face"), "{e}");
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
+/// at y = 7 rounded 3, joined to the boss of radius 4 about x = 6, y = 0 from z = 10.5 to 19.5,
+/// which touches the round's tangent edge y = 4 on the top at one point, shelled 1 inward open at
+/// the top (z = 11). It was refused with status 1001 before 0.52.
+///
+/// Closed form: the part is the box 24 * 14 * 11 less the round, 24 (1 - pi/4) 3^2, plus the boss
+/// above the top, pi 4^2 8.5 (below it the boss is inside the box). The cavity is the box's,
+/// 22 long in x (1 <= x <= 23), its section |y| <= 6, 1 <= z <= 11 less the round's corner
+/// (3 * 2 - pi 2^2 / 4, as above), and the boss's, the cylinder of radius 3 from the open top to
+/// 1 under the boss's top, pi 3^2 7.5. SolidCraft 0.52.0's CLI and main's give 1287.730061686.
+#[test]
+fn a_boss_touching_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
+    all_fixes();
+    let b = make_box([0.0, -7.0, 0.0], [24.0, 14.0, 11.0]).unwrap();
+    let edge = edge_at(&b, [12.0, 7.0, 11.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let boss = turned_cylinder([6.0, 0.0, 10.5], 4.0, 9.0);
+    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let part = 24.0 * 14.0 * 11.0 - 24.0 * (1.0 - PI / 4.0) * 9.0 + PI * 16.0 * 8.5;
+    assert!(rel(volume(&b), part) < 1e-9, "part {}", volume(&b));
+    let cavity = 22.0 * (12.0 * 10.0 - (6.0 - PI)) + PI * 9.0 * 7.5;
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+    });
+    shells_to(&b, &[top], 1.0, part - cavity, "boss r 4 on round r 3");
 }
 
 /// solidcraft#22791 (stress corpus S4981, S6660, S2241, S1020, ...): a 4.8 pad on the top of a

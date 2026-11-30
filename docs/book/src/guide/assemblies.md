@@ -200,9 +200,16 @@ expression stops working out (say a parameter becomes an angle), the joint is le
 solve and `joint.solve` gives the reason, instead of placing the part from old numbers. Typing a
 plain number, or driving the value, drops that expression.
 
-**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. X and Y move along
-the saved first attachment's axes, and expressions typed for them follow their parameters just as
-Offset Z does; scripts use `offset_x` and `offset_y`. Older designs keep their saved attachment
+**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. In the dialog, X and Y
+are where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's
+plane (world Z takes the place of the one the plane faces, as the two arrows at Component 2's
+origin show); on a top or bottom face they are exactly world X and Y. Offset Z goes along the
+joint's axis. The joint keeps X and Y along its first attachment's own axes, which is what
+scripts give as `offset_x` and `offset_y`; the dialog turns one into the other, so designs saved
+before keep their parts where they were. Expressions typed for X and Y follow their parameters
+just as Offset Z does. Where the joint's axes don't line up with world X and Y (a part turned
+45 degrees, say), the joint keeps them as a mix such as `0.7071067811865476 * (gap)`, and Edit
+Joint shows their values. Older designs keep their saved attachment
 positions, with X and Y initially zero for additional shifts from those positions. Assembly
 constraints keep their existing controls and reference geometry until changed to a plain joint.
 
@@ -436,6 +443,11 @@ are drawn by the same renderer as `solidcraft-cli snapshot`, on a copy of the de
 changed. A GIF keeps one palette for all its frames, so colours don't flicker, and stores only
 what changed from one frame to the next. Frames are capped: at most 1000, and a GIF holds at most
 2^26 pixels of frames (about 160 frames of 800 × 500).
+An automatic exploded view moves the occupied sibling groups immediately below their common
+enclosing occurrence. If all the parts are inside one subassembly, the view separates those parts
+rather than moving the enclosing subassembly as a whole. Each group's centre moves away from the
+mean of their centres by the chosen scale times its offset. At least two occupied groups are needed.
+
 An exploded view animates the same way: give its name or id as `view` (instead of a `study` or a
 `joint`) and the parts come apart at a steady pace, from the assembled placement to where the view
 shows them; `back: true` brings them back together, exploded at the middle frame. That takes 41
@@ -617,6 +629,31 @@ the assembly last read them (`changed`). When a file can't be reached it also gi
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design.
+
+When a part changes, the designs that link it, and the ones that link those, are out of date.
+`inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of
+every `.sc` design under `root` (no geometry is opened), and answers each design that links `path`
+directly or through others once, with its depth, and the order that puts children before parents.
+`assembly.propagate` (same keys, and `dry_run?`, true by default) follows that order: a dry run
+opens each design in memory and reports what updating it would do (changes, joint conflicts,
+features that would fail), writing nothing; with `dry_run: false` each design is opened on its own, its
+links updated as `component.update_links` does, and saved, so the master reads the subassembly
+after the subassembly has read the part. The design open in the session is never replaced or
+changed; it is skipped when it is one of those to update, as is a design another tab or app has
+open or a newer SolidCraft saved (a dry run shows both as skipped). A design with a link read by
+an importer plugin is skipped too: the plugin's code runs only with your go, so update its links
+in the app (`component.update_links`). A design with a link it can't
+read, or whose update makes a feature fail that did not fail before, is not saved and is reported
+as failed; the designs that link a failed or skipped design are not updated either (they are
+reported as skipped and named in a warning). A dry run evaluates each parent against its children
+as they are on disk, not as the run would update them, so above the first level its `updated`
+list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
+`unreadable_count`), since one of them may link the changed design. A cancelled run
+may already have saved the first designs, which go in bottom-up order: a dry run shows what is
+left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders, 32
+folder levels, 10000 links a design and 100000 links in all, inside the folders the caller may use, and says when a cap cut it short. It skips
+folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
+drawing's sources, plain `.json` designs and drawings are not scanned.
 
 A linked design that has components of its own can come in as a **linked subassembly**. As
 shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its

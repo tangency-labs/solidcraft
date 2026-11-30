@@ -197,6 +197,7 @@ fn not_closing(spec: &CellGridSpec, c: f64, v1: Vec2, v2: Vec2) -> CellGridError
         CellShape::Triangle => "triangle",
         CellShape::Circle => "circle",
         CellShape::Polygon => "polygon",
+        CellShape::Voronoi => "voronoi",
     };
     let pitch = spec.lattice().map_or(spec.size + spec.web, |l| l.p);
     let lead = format!(

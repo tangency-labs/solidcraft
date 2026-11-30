@@ -846,6 +846,36 @@ pub enum CornerRecord {
     Setback(SetbackCornerRecord),
     /// A Mixed corner's face.
     Mixed(Box<MixedCornerRecord>),
+    /// A tight-corner bridge patch (#17346 / solidcore#2546).
+    TightCorner(Box<TightCornerRecord>),
+}
+
+/// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
+/// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
+/// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch
+/// derived from the four actual support faces (`base`, `cylinder`, `walls`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TightCornerRecord {
+    /// The base plane face (floor / top plane `F`).
+    pub base: SupportRecord,
+    /// The vertical corner cylinder face `Cr` of radius `r`.
+    pub cylinder: SupportRecord,
+    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    pub walls: [SupportRecord; 2],
+    /// Point `O_r` on the cylinder's axis, lying in the base plane.
+    pub axis_origin: [f64; 3],
+    /// Unit ball-side normal of the base plane.
+    pub base_normal: [f64; 3],
+    /// Unit ball-side normals `[n_1, n_2]` of the two flanking walls.
+    pub wall_normals: [[f64; 3]; 2],
+    /// Radius `r > 0` of the vertical corner cylinder.
+    pub corner_radius: f64,
+    /// Radius `R >= r` of the crossing round.
+    pub round_radius: f64,
+    /// The construction tolerance.
+    pub tol: f64,
+    /// The net, the exact `3 x 3` rational biquadratic patch.
+    pub net: NurbsSurfaceRecord,
 }
 
 /// A Swept turn (#2488): the end section of its two rounds revolved about the side edge,
@@ -1285,6 +1315,28 @@ impl CornerRecord {
                     return Err(refuse(
                         "tol",
                         "a mixed face's tolerance is finite and positive",
+                    ));
+                }
+                r.net.validate("net")
+            }
+            Self::TightCorner(r) => {
+                corner_surface(&r.base, "base")?;
+                corner_surface(&r.cylinder, "cylinder")?;
+                corner_surface(&r.walls[0], "walls")?;
+                corner_surface(&r.walls[1], "walls")?;
+                let [n0, n1] = r.wall_normals;
+                if !points_finite(&[r.axis_origin, r.base_normal, n0, n1])
+                    || !all_finite(&[r.corner_radius, r.round_radius, r.tol])
+                {
+                    return Err(refuse(
+                        "tight_corner",
+                        "a tight corner's numbers are finite",
+                    ));
+                }
+                if !(r.corner_radius > 0.0 && r.round_radius >= r.corner_radius && r.tol > 0.0) {
+                    return Err(refuse(
+                        "radius",
+                        "a tight corner requires 0 < corner_radius <= round_radius and positive tol",
                     ));
                 }
                 r.net.validate("net")

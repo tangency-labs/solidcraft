@@ -9,6 +9,7 @@
 
 pub mod agent_setup;
 pub mod agent_tools;
+pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
 pub mod browser_find;
@@ -644,6 +645,8 @@ pub struct DragPreview {
 pub(crate) struct SketchEntry {
     pub(crate) sketch: u64,
     pub(crate) doc: Arc<Document>,
+    /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
+    pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
     pub(crate) undo_len: usize,
     pub(crate) undo_top: Option<Arc<Document>>,
     /// A temporary editor rollback, restored by the engine even without a window.
@@ -1059,6 +1062,11 @@ pub struct Session {
     /// save leaves them out of the file and an opened design starts without them. The user's,
     /// like `param_check`, so it survives opening and starting designs.
     pub keep_print_faces: bool,
+    /// The local appearance library the user keeps (the Appearance panel's, a
+    /// `solidcraft-library` file): `appearance.assign` finds a look in it by name when the
+    /// built-in library has none (#23643). The app sets it from its preference before each
+    /// command; `None` in scripts and on the command line. The user's, like `keep_print_faces`.
+    pub appearance_library: Option<String>,
     /// Whether a save keeps the bodies of linked designs in the design's file. On for a new
     /// design. Off: `file.save` writes each link without its bodies, and opening the file reads
     /// them from the linked design files again (#8170). The design's own choice, set by
@@ -1275,8 +1283,8 @@ pub(crate) struct Checkpoint {
     form: Option<Arc<Option<Box<forms_prototype::Form>>>>,
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
-    /// Temporary editor position to finalize if its former view has since closed.
-    pub sketch_restore_marker: Option<Option<usize>>,
+    /// The edit to resume, including the timeline position to restore when it ends.
+    sketch_entry: Option<SketchEntry>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
@@ -1692,6 +1700,7 @@ impl Session {
             param_check: schema::ParamCheck::Off,
             easyprint_upload: None,
             keep_print_faces: true,
+            appearance_library: None,
             linked_bodies: true,
             live_links: None,
             active_component: 0,
@@ -1801,6 +1810,7 @@ impl Session {
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
+        let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
         let checkpoints = std::mem::take(&mut self.checkpoints);
@@ -1838,6 +1848,7 @@ impl Session {
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
+        self.appearance_library = appearance_library;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
         self.checkpoints = checkpoints;
@@ -2200,7 +2211,7 @@ impl Session {
         self.drawn(d, source).map(|on| (&*on.doc, on.model.state())).map_err(|why| why.to_string())
     }
 
-    /// Whether `object` can be selected in `drawing`: a view, dimension or balloon of the drawing open.
+    /// Whether `object` can be selected in `drawing`: an object of the drawing open.
     pub(crate) fn selectable_in_drawing(&self, drawing: u64, object: u64) -> bool {
         self.open_drawing == Some(drawing) && self.doc.drawing(drawing).is_some_and(|d| d.has_object(object))
     }
@@ -3670,6 +3681,15 @@ impl Session {
             }
         }
         spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+        // The normal refresh below evaluates both suppression and a restored sketch marker.
+        // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
+        let working_before = match spec.id {
+            "timeline.suppress" => Some(Arc::new(cmd::working_features(self))),
+            "sketch.finish" if !self.sheet_sketching() => {
+                self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).map(|entry| entry.working_features.clone())
+            }
+            _ => None,
+        };
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -3857,7 +3877,7 @@ impl Session {
         }
         let result = match r {
             Ok((v, live_edit)) => {
-                let v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
+                let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
                 if changed && *self.doc != *before.doc && self.replacements == replacements && !matches!(spec.id, "file.save" | "file.save_as") {
                     self.commit_design_token();
                 }
@@ -3931,6 +3951,12 @@ impl Session {
                         self.undo.remove(0);
                     }
                     self.redo.retain(|step| step.part != part);
+                }
+                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                    let failing = cmd::newly_failing_features(self, &worked);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
                 }
                 Ok(v)
             }
@@ -4146,7 +4172,7 @@ impl Session {
             form: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
-            sketch_restore_marker: self.sketch_restore_marker(),
+            sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             undo: self.undo.clone(),
@@ -4194,15 +4220,15 @@ impl Session {
         self.row_models.clear();
         self.sketching_view = self.historical_sketch_owner(c.active_sketch, c.sketching_view);
         self.active_sketch = c.active_sketch.filter(|_| self.sketching_view.is_some());
-        if c.active_sketch.is_some() && self.active_sketch.is_none() {
-            self.sketch_entry = None;
-            if let Some(marker) = c.sketch_restore_marker {
-                let marker = marker.filter(|position| *position < self.doc.features.len());
-                if self.doc.marker != marker {
-                    self.doc_mut().marker = marker;
-                }
+        if self.active_sketch.is_none()
+            && let Some(marker) = c.sketch_entry.as_ref().and_then(|entry| entry.restore_marker)
+        {
+            let marker = marker.filter(|position| *position < self.doc.features.len());
+            if self.doc.marker != marker {
+                self.doc_mut().marker = marker;
             }
         }
+        self.sketch_entry = c.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
@@ -4315,6 +4341,7 @@ impl Session {
             param_check: self.param_check,
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
+            appearance_library: self.appearance_library.clone(),
             linked_bodies: self.linked_bodies,
             live_links: None,
             active_component: self.active_component,
@@ -4983,13 +5010,30 @@ impl Session {
                 *touched |= replaces(*part);
             }
         }
+        let trimmed = (self.undo.len() + computed.undo.len()).saturating_sub(MAX_UNDO);
+        // The worker started with an empty history. Bind an edit it opened to the live steps
+        // that precede its history. Entries copied from the live edit already have that anchor.
+        for entry in
+            computed.undo.iter_mut().chain(&mut computed.redo).filter_map(|step| step.sketch_entry.as_mut()).chain(computed.sketch_entry.as_mut())
+        {
+            let copied = self.sketch_entry.as_ref().is_some_and(|live| Arc::ptr_eq(&entry.working_features, &live.working_features));
+            if !copied {
+                if entry.undo_len == 0 && entry.undo_top.is_none() {
+                    entry.undo_top = self.undo.last().map(|step| step.doc.clone());
+                }
+                entry.undo_len = entry.undo_len.saturating_add(self.undo.len());
+            }
+            entry.undo_len = entry.undo_len.saturating_sub(trimmed);
+        }
         self.redo.append(&mut computed.redo);
         self.undo.append(&mut computed.undo);
-        if self.undo.len() > MAX_UNDO {
-            self.undo.drain(..self.undo.len() - MAX_UNDO);
-        }
+        self.undo.drain(..trimmed);
         self.active_sketch = computed.active_sketch;
         self.sketching_view = computed.sketching_view;
+        self.sketch_entry = computed
+            .sketch_entry
+            .filter(|entry| Some(entry.sketch) == self.active_sketch)
+            .or_else(|| self.sketch_entry.take().filter(|entry| Some(entry.sketch) == self.active_sketch));
         self.active_sheet_sketch = computed.active_sheet_sketch;
         self.open_drawing = computed.open_drawing;
         self.prune_sheet_sketch_edit();

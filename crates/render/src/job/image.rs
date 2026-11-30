@@ -189,6 +189,8 @@ pub(crate) fn admit_raytrace_source(
         dimensions.1,
         request.raytrace.as_ref().map(super::RaytraceOptions::camera_sampling).transpose()?.flatten(),
     )?;
+    let defaults = super::RaytraceOptions::default();
+    budget.validate_camera_samples(dimensions.0, dimensions.1, request.raytrace.as_ref().unwrap_or(&defaults))?;
     validate_request(request)?;
     let limits = budget.limits();
     let source =

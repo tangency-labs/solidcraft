@@ -2998,6 +2998,63 @@ fn a_sloping_edge_that_runs_behind_a_left_out_face_is_uncertain() {
 }
 
 #[test]
+fn a_spline_on_a_double_cone_is_recognised_only_on_one_side_of_the_tip() {
+    // Scale a unit quarter circle at z=1 by (v - centre)^2 + minimum.
+    // For -0.01 the patch crosses the tip between the recognition nodes.
+    // For +0.01 it stays on one side despite a negative middle control.
+    let centre = 0.6085;
+    for (minimum, kind, clamped) in [
+        (0.01, "cone", true),
+        (-0.01, "other", true),
+        (1e-6, "cone", true),
+        (-1e-6, "other", true),
+        (0.01, "cone", false),
+        (-0.01, "other", false),
+    ] {
+        let start = centre * centre + minimum;
+        let [a, b, c] = [start, start - centre, start + 1.0 - 2.0 * centre];
+        // The ends of this uniform quadratic span are the averages of adjacent
+        // controls, so both knot vectors represent the same height polynomial.
+        let (v_knots, heights) = if clamped {
+            (vec![0., 0., 0., 1., 1., 1.], [a, b, c])
+        } else {
+            (vec![-2., -1., 0., 1., 2., 3.], [2. * a - b, b, 2. * c - b])
+        };
+        let arc = [
+            (1., 0., 1.),
+            (1., 1., std::f64::consts::FRAC_1_SQRT_2),
+            (0., 1., 1.),
+        ];
+        let homogeneous = arc
+            .into_iter()
+            .map(|(x, y, w)| heights.map(|h| [x * h * w, y * h * w, h * w, w]).to_vec())
+            .collect();
+        let body = k::Brep {
+            vertices: vec![],
+            edges: vec![],
+            faces: vec![k::Face {
+                surface: k::Surface::RationalSpline {
+                    u_knots: vec![0., 0., 0., 1., 1., 1.],
+                    v_knots,
+                    homogeneous,
+                },
+                nurbs: None,
+                domain: [[0., 1.], [0., 1.]],
+                loops: vec![],
+                bound: 0.,
+            }],
+        };
+        let patch = super::prepare(&body, &Options::default()).unwrap();
+        assert_eq!(
+            patch.report.surfaces.get(kind),
+            Some(&1),
+            "minimum {minimum}: {:?}",
+            patch.report
+        );
+    }
+}
+
+#[test]
 fn a_torus_stored_as_a_rational_spline_patch_is_recognised() {
     // The patch of a torus R 20, r 5 with longitude and meridian both from -pi/4 to pi/4, as a
     // degree (2, 2) rational spline, seen along the axis: a torus, not a freeform face, and the
