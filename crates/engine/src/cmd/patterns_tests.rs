@@ -3547,7 +3547,7 @@ fn copies_of_a_tapped_hole_are_threaded() {
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
 #[test]
 fn separate_body_pattern_copies_tapped_hole_markings() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::Vec3;
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
