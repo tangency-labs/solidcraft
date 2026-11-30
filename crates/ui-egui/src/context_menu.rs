@@ -474,7 +474,39 @@ fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     if let Some(isolate) = viewport_isolate_item(app, &bodies) {
         out.push(isolate);
     }
+    out.extend(enable_item(app, &viewport_selected_paths(app)));
     out
+}
+
+/// The placements the viewport's selection stands for: the placements selected, and the placement
+/// a click on each selected body, face, edge or vertex picks ([`crate::dialogs::occurrence_path_of_body`]).
+/// Bodies of the design itself have none.
+fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
+    let mut paths = sel_occurrence_paths(app);
+    for s in &app.session.selection {
+        let body = match s {
+            Sel::Body { name } => name,
+            Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+            _ => continue,
+        };
+        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body)
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Enable or Disable for the placements at `paths`: Enable when every one of them is turned off,
+/// else Disable. None without a placement (a body of the design itself can't be turned off).
+pub(crate) fn enable_item(app: &SolveApp, paths: &[Vec<u64>]) -> Option<Item> {
+    if paths.is_empty() {
+        return None;
+    }
+    let all_off = paths.iter().all(|p| app.session.occurrence_disabled(p));
+    let label = if all_off { "Enable" } else { "Disable" };
+    Some(cmd(app, "occurrence.enable", label).with(json!({ "paths": paths, "enabled": all_off })))
 }
 
 fn body_feature(app: &SolveApp, body: &str) -> Option<u64> {
@@ -1255,11 +1287,17 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 _ => {}
             }
         }
+        // Enable/Disable beside Isolate, as on a face or an edge.
+        if let Some(enable) = enable_item(app, &viewport_selected_paths(app)) {
+            let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+            items.insert(at, enable);
+        }
         v.extend(items);
     } else if !occ_paths.is_empty() {
         let all_hidden = occ_paths.iter().all(|path| app.session.occurrence_hidden(path));
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
+        v.extend(enable_item(app, &occ_paths));
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if has(|s| matches!(s, Sel::Profile { .. })) {
         v.push(cmd(app, "solid.extrude", "Extrude"));
@@ -1736,6 +1774,14 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
         entries.insert(at, isolate);
+    }
+    // Enable/Disable this placement (or every selected one) right after its Isolate.
+    if let Some(enable) = enable_item(app, &selected_paths) {
+        let at = entries
+            .iter()
+            .position(isolates)
+            .map_or_else(|| entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len()), |i| i + 1);
+        entries.insert(at, enable);
     }
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
