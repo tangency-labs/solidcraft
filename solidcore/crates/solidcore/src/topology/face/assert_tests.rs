@@ -671,7 +671,7 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
         if n < 4 {
             continue; // every pair is a pair of neighbours
         }
-        let mut ends = Vec::with_capacity(n);
+        let mut ends = Vec::new();
         for &eu in &trims.edgeuses {
             let e = eu1::edge(b, eu)?;
             let vs = match e {
