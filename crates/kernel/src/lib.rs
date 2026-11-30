@@ -1053,6 +1053,31 @@ mod trimmed_face_mesh_tests;
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
 
+/// The selected geometry backend for this process, including the opt-in measurement backend.
+pub fn active_backend() -> &'static str {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::kernel().name()
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        "solidcore"
+    }
+}
+
+/// The backend whose persistent geometry caches can be trusted. An experimental
+/// process that explicitly changes kernels cannot safely label older geometry.
+pub fn persistent_cache_backend() -> Option<&'static str> {
+    #[cfg(feature = "backend-occt")]
+    {
+        foreign::cache_kernel().map(|k| k.name())
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        Some("solidcore")
+    }
+}
+
 /// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
 pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =
     include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
