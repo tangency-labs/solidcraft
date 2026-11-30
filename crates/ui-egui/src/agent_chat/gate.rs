@@ -103,7 +103,7 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "root", "out", "output", "filename", "target_path", "output_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "root", "out", "output", "overlay", "filename", "target_path", "output_path"];
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
 /// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
@@ -135,7 +135,23 @@ const FILE_EXTENSIONS: &[&str] = &[
     "txt",
     "py",
     "toml",
+    "scdwg",
+    "hdr",
+    "exr",
+    "tif",
+    "tiff",
+    "webp",
+    "bmp",
+    "pdf",
+    "zip",
+    "blend",
+    "glb",
+    "gltf",
+    "ply",
 ];
+
+/// Commands that read or write the file their `path` names although their id has no file verb.
+const FILE_PATH_COMMANDS: &[&str] = &["assembly.bom", "motion.study", "inspect.compare_picture", "render.settings.capture_hdr", "render.hdr.inspect"];
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
 /// each change is an undo step.
@@ -169,7 +185,9 @@ fn is_file_verb(id: &str) -> bool {
     if id.eq_ignore_ascii_case("plugin.inspect") || id.eq_ignore_ascii_case("plugin.check") {
         return true;
     }
-    id.starts_with("library.") || ["export", "import", "save", "open", "insert", "load", "write", "recover"].iter().any(|v| id.contains(v))
+    FILE_PATH_COMMANDS.contains(&id)
+        || id.starts_with("library.")
+        || ["export", "import", "save", "open", "insert", "load", "write", "recover"].iter().any(|v| id.contains(v))
 }
 
 /// Whether `s` reads like a file or folder name: a path separator, `~`, a leading dot, or a known
@@ -182,6 +200,22 @@ fn looks_like_file(s: &str) -> bool {
         return true;
     }
     s.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Whether `s`, under a key that is not about files or inside a list, still reads as a file or
+/// folder: absolute (`/`, `\\`, `C:\\`), in the home folder (`~/`), relative from here (`./`,
+/// `../`), or a name with a file extension. A `/` inside is not enough there (`w/2` is an
+/// expression), nor a leading `~` (`~ 10 mm` is a note).
+fn reads_as_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 4096 {
+        return false;
+    }
+    let drive = matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let anchored = ["/", "\\", "~/", "~\\", "./", ".\\", "../", "..\\"].iter().any(|p| s.starts_with(p)) || s == "~";
+    drive
+        || anchored
+        || s.rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.trim().is_empty() && !ext.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Deepest nesting of parameters the gate reads; anything deeper is taken to name a file.
@@ -225,12 +259,15 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
                 _ => {}
             }
         }
-        /// Any other value: the file keys of the objects in it, at any depth.
+        /// Any other value: the file keys of the objects in it, and any text in it that reads as
+        /// a path ([`reads_as_path`]: a key the gate does not list, or a nested struct the engine
+        /// reads from a list of its fields in order), at any depth.
         fn any_value(&mut self, v: &Value, depth: usize) {
             if !self.step(depth) {
                 return;
             }
             match v {
+                Value::String(s) if reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
                 Value::Object(o) => {
                     for k in FILE_KEYS {
                         if let Some(x) = o.get(*k) {
@@ -243,12 +280,12 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
                         }
                     }
                     for (k, x) in o {
-                        if !FILE_KEYS.contains(&k.as_str()) && !AMBIGUOUS_KEYS.contains(&k.as_str()) && (x.is_object() || x.is_array()) {
+                        if !FILE_KEYS.contains(&k.as_str()) && !AMBIGUOUS_KEYS.contains(&k.as_str()) {
                             self.any_value(x, depth + 1);
                         }
                     }
                 }
-                Value::Array(a) => a.iter().filter(|x| x.is_object() || x.is_array()).for_each(|x| self.any_value(x, depth + 1)),
+                Value::Array(a) => a.iter().for_each(|x| self.any_value(x, depth + 1)),
                 _ => {}
             }
         }
@@ -376,7 +413,9 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
             }
         }
         // A picture saved to a file names it.
-        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", params) {
+        // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
+        // limits, added to every request, not files the picture is written to.
+        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params)) {
             Some(_) if is_scratch(params) => Verdict::Run { change: false },
             Some(p) => Verdict::Ask(format!("{method}: {p}")),
             None => Verdict::Run { change: false },
@@ -384,6 +423,20 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
         _ => Verdict::Run { change: false },
     }
 }
+
+/// A request's params without the folders it is limited to ([`REQUEST_LIMITS`]).
+fn without_limits(params: &Value) -> Value {
+    let mut p = params.clone();
+    if let Some(o) = p.as_object_mut() {
+        for k in REQUEST_LIMITS {
+            o.remove(*k);
+        }
+    }
+    p
+}
+
+/// Keys of a request (not of a command's params) that limit the folders it may use.
+const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders"];
 
 /// What "Always allow" remembers for a request: the command it runs (`batch` for a batch).
 pub fn tool_key(method: &str, params: &Value) -> String {
@@ -629,6 +682,43 @@ mod tests {
             deep = json!({"n": deep});
         }
         assert!(matches!(exec("solid.box", deep), Verdict::Ask(_)));
+    }
+
+    /// A file under a key the gate does not list, or inside a list (a nested struct the engine
+    /// reads from its fields in order), still asks.
+    #[test]
+    fn files_under_other_keys_and_in_lists_ask() {
+        for (id, p) in [
+            // Writes the overlay PNG.
+            ("inspect.compare_picture", json!({"reference": "/home/u/Documents/a.png", "overlay": "/home/u/Documents/victim.png"})),
+            // A nested struct read from a list of its fields: the engine never sees a key.
+            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png", null]}})),
+            ("solid.box", json!({"items": [["a", "C:\\Users\\u\\x"]]})),
+            // Reads a DXF profile file.
+            ("sheet.export_dxf", json!({"profile": "/home/u/Documents/profile.json"})),
+            // Write a file named by a plain word.
+            ("assembly.bom", json!({"path": "victim", "format": "csv"})),
+            ("motion.study", json!({"study": "a", "path": "victim"})),
+            // Copies an HDR file into the design.
+            ("render.settings.capture_hdr", json!({"name": "r", "path": "sky.hdr"})),
+        ] {
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
+        }
+        // A screenshot with the chat's folder limits and no file of its own takes no question.
+        let shot = json!({"allow_paths": ["/home/u/chat", "C:\\Users\\u\\designs"], "design_folders": ["/home/u/designs"]});
+        assert_eq!(request("ui.screenshot", &shot, 0), Verdict::Run { change: false });
+        assert_eq!(request("ui.render", &shot, 0), Verdict::Run { change: false });
+        // Expressions, notes, names and ids are not paths, in lists or under any key.
+        for (id, p) in [
+            ("sketch.line", json!({"points": [["w/2", 0], ["-w/2", "h/2"]], "closed": true})),
+            ("parameters.change", json!({"name": "d1", "expression": "width/2 + 1.5"})),
+            ("drawing.note.add", json!({"text": "~ 10 mm, M6/M8", "at": [1, 2]})),
+            ("solid.fillet", json!({"body": "Body1", "edges": ["edge-3", "e.12"], "radius": "r/4"})),
+            ("solid.extrude", json!({"profile": "S1", "distance": "10 mm"})),
+            ("construct.plane.along_path", json!({"path": "edge-3", "t": 0.5})),
+        ] {
+            assert_eq!(exec(id, p.clone()), Verdict::Run { change: true }, "{id} {p}");
+        }
     }
 
     /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
