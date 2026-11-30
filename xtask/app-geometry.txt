@@ -216,7 +216,6 @@ crates/doc/src/hole_reference.rs:ReferenceLine::distance dot
 crates/doc/src/hole_reference.rs:ReferenceLine::foot dot
 crates/doc/src/hole_reference.rs:face_side raycast
 crates/doc/src/hole_reference.rs:flat_face dot
-crates/doc/src/hole_reference.rs:on_reference_face closest_on_triangle,triangles
 crates/doc/src/hole_reference.rs:reference_frame cross,dot,normalized
 crates/doc/src/joints.rs:frame_with_x_policy cross,dot,normalized
 crates/doc/src/joints.rs:mismatch atan2
