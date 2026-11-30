@@ -1929,7 +1929,7 @@ fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     rows.extend(making.map(|id| (id, None)));
     rows.sort_unstable_by_key(|(id, _)| *id);
     let making_off = d.extra.get("plane_off").and_then(Value::as_bool) == Some(true);
-    let rename_key = ui.id().with("section_plane_rename");
+    let rename_key = ui.scope_id().with("section_plane_rename");
     let mut renaming: Option<(u64, String)> = ui.data(|m| m.get_temp(rename_key));
     ui_kit::text(ui, tr!("section.planes_title"), ui_kit::Text::Hint("section_planes"));
     let (mut act, mut load, mut quick, mut making_box, mut renamed) = (None, None, None, None, false);
@@ -1984,7 +1984,9 @@ fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         };
     }
     ui.data_mut(|m| match renaming {
-        Some(r) => m.insert_temp(rename_key, r),
+        Some(r) => {
+            m.insert_temp(rename_key, r);
+        }
         None => m.remove::<(u64, String)>(rename_key),
     });
     if let Some(shown) = making_box {
