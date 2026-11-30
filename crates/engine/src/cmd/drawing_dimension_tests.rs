@@ -3463,6 +3463,7 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+}
 
 /// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension
 /// numbers, `{value}` templates, layout boxes, undo/redo and saved drawings identically to `\u{b5}m`
