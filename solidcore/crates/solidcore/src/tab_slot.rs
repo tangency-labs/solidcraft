@@ -18,7 +18,7 @@
 //! | [`laser_g_min`]              | none     |
 //! | [`TabSkip`], [`tab_outline`] | none     |
 //! | [`slot_outline`], [`slot_outline_split`], [`slot_outline_along`] | none |
-//! | [`SlotRelief`], [`relieved_slot_outline`] | none |
+//! | [`SlotRelief`], [`relieved_slot_outline`], [`relieved_slot_outline_along`] | none |
 //! | [`apart`]                    | none     |
 //! | [`vary`], [`stretch_seed`]    | none     |
 
@@ -488,12 +488,53 @@ pub fn slot_outline_along(
     thickness_clearance: f64,
     d: crate::math::Vec2,
 ) -> Result<Region2> {
-    if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
-        return Err(invalid("the strip's direction is not unit"));
+    check_unit(d)?;
+    turn_along(
+        &slot_outline_split(start, width, faces, clearance, thickness_clearance)?,
+        d,
+    )
+}
+
+/// [`relieved_slot_outline`] for a strip running along `d` in P's frame `(x, y)`, turned as
+/// [`slot_outline_along`] turns the plain outline: each line's ends and each arc's centre turn,
+/// and each arc's start angle gains `atan2(d)` (relief design 8); radii and sweeps are kept, so
+/// the outline stays counter-clockwise.
+///
+/// # Errors
+///
+/// Those of [`relieved_slot_outline`], and [`SolidError::InvalidInput`] for a `d` that is not a
+/// finite unit vector.
+pub fn relieved_slot_outline_along(
+    start: f64,
+    width: f64,
+    faces: (f64, f64),
+    clearance: f64,
+    thickness_clearance: f64,
+    relief: &SlotRelief,
+    d: crate::math::Vec2,
+) -> Result<std::result::Result<Region2, SlotSkip>> {
+    check_unit(d)?;
+    match relieved_slot_outline(start, width, faces, clearance, thickness_clearance, relief)? {
+        Ok(region) => Ok(Ok(turn_along(&region, d)?)),
+        Err(skip) => Ok(Err(skip)),
     }
-    let r = slot_outline_split(start, width, faces, clearance, thickness_clearance)?;
+}
+
+/// Refuses a strip direction that is not a finite unit vector.
+fn check_unit(d: crate::math::Vec2) -> Result<()> {
+    if d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9 {
+        Ok(())
+    } else {
+        Err(invalid("the strip's direction is not unit"))
+    }
+}
+
+/// A slot outline laid out in a strip's `(u, w)` turned into P's frame by the unit `d` (`u` onto
+/// `d`): lines turn their ends, arcs their centre and their start angle (by `atan2(d)`).
+fn turn_along(region: &Region2, d: crate::math::Vec2) -> Result<Region2> {
     let turn = |p: Point2| Point2::new(p.x * d.x - p.y * d.y, p.x * d.y + p.y * d.x);
-    let segs = r
+    let angle = det::atan2(d.y, d.x);
+    let segs = region
         .outer
         .segs
         .iter()
@@ -502,7 +543,18 @@ pub fn slot_outline_along(
                 a: turn(a),
                 b: turn(b),
             }),
-            _ => Err(invalid("a slot outline has only lines")),
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Ok(Seg2::Arc {
+                center: turn(center),
+                radius,
+                start: start + angle,
+                sweep,
+            }),
+            _ => Err(invalid("a slot outline has only lines and arcs")),
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Region2 {

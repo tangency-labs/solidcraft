@@ -666,3 +666,60 @@ fn reliefs_whose_chords_meet_on_a_wall_skip_the_slot_as_reliefs_meet() {
     assert!(relieved(dogbone::Style::Normal, 2.15).unwrap().is_ok());
     assert_eq!(SlotSkip::ReliefsMeet.reason_id(), "reliefs_meet");
 }
+
+#[test]
+fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
+    // Relief design 8: an arc's centre turns and its start angle gains atan2(d); radius, sweep
+    // and the area are kept.
+    let r = relief(dogbone::Style::Normal, 1.5);
+    let flat = relieved_slot_outline(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r)
+        .unwrap()
+        .unwrap();
+    for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8), (-0.8, -0.6)] {
+        let d = crate::math::Vec2::new(dx, dy);
+        let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d)
+            .unwrap()
+            .unwrap();
+        let turn = |p: Point2| Point2::new(p.x * dx - p.y * dy, p.x * dy + p.y * dx);
+        let near = |p: Point2, q: Point2| (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12;
+        let gain = det::atan2(dy, dx);
+        assert_eq!(turned.outer.segs.len(), 8);
+        for (s, t) in flat.outer.segs.iter().zip(&turned.outer.segs) {
+            assert!(near(turn(s.start()), t.start()), "{d:?}: {s:?} -> {t:?}");
+            assert!(near(turn(s.end()), t.end()), "{d:?}: {s:?} -> {t:?}");
+            match (*s, *t) {
+                (
+                    Seg2::Arc {
+                        center: c0,
+                        radius: r0,
+                        start: a0,
+                        sweep: w0,
+                    },
+                    Seg2::Arc {
+                        center: c1,
+                        radius: r1,
+                        start: a1,
+                        sweep: w1,
+                    },
+                ) => {
+                    assert!(near(turn(c0), c1), "{d:?}: {c0:?} -> {c1:?}");
+                    assert!((a1 - (a0 + gain)).abs() < 1e-15, "{d:?}: {a0} -> {a1}");
+                    assert_eq!((r0, w0), (r1, w1));
+                }
+                (Seg2::Line { .. }, Seg2::Line { .. }) => {}
+                _ => panic!("{d:?}: {s:?} -> {t:?}"),
+            }
+        }
+        let area = turned.signed_area().unwrap().value;
+        assert!((area - shape_and_area(&flat)).abs() < 1e-9, "{d:?}: {area}");
+    }
+    // A skip comes through unturned, a direction that is not unit is refused.
+    let d = crate::math::Vec2::new(0.0, 1.0);
+    assert_eq!(
+        relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &relief(dogbone::Style::Normal, 3.15), d)
+            .unwrap(),
+        Err(SlotSkip::BitTooWide)
+    );
+    let skew = crate::math::Vec2::new(1.0, 1.0);
+    assert!(relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, skew).is_err());
+}
