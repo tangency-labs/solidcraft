@@ -1156,8 +1156,44 @@ fn piece(
     })
 }
 
-/// The joint lines `meetings` make among `sheets`: meetings on one line (within the angular and
-/// zone tolerances) are read together. The line is cut wherever a sheet's edge on it, or a
+/// Whether [`joint_lines`] takes this many: sheets with `corners` corners each, and meetings
+/// naming `named` sheets each. A caller that copies its sheets and meetings into the kernel's
+/// types checks this first, before it copies anything.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] sheets or meetings, a sheet with
+/// fewer than three or more than [`MAX_CORNERS`] corners, or a meeting naming more sheets than
+/// are given.
+pub fn joint_lines_counts(
+    corners: impl ExactSizeIterator<Item = usize>,
+    named: impl ExactSizeIterator<Item = usize>,
+) -> Result<()> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: LINES,
+        reason,
+    };
+    let sheets = corners.len();
+    if sheets > MAX_SHEETS || named.len() > MAX_SHEETS {
+        return Err(bad("too many sheets or meetings"));
+    }
+    for count in corners {
+        if !(3..=MAX_CORNERS).contains(&count) {
+            return Err(bad("a sheet has three corners or more, and not too many"));
+        }
+    }
+    for count in named {
+        if count > sheets {
+            return Err(bad(
+                "a meeting names more sheets than are given, or a sheet past them",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The joint lines `meetings` make among `sheets`: meetings on one line (within the angular
+/// tolerance, and within the zone tolerance all along the stretch their sheets reach) are read
+/// together. The line is cut wherever a sheet's edge on it, or a
 /// stretch of it inside a sheet, starts or ends, and each stretch between two cuts is read on
 /// its own. A sheet is on a stretch when one of its edges lies all along it (the sheet ends
 /// there, on the side its interior lies), or when the line crosses its interior all along it
@@ -1173,7 +1209,8 @@ fn piece(
 /// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] sheets or meetings, a meeting
 /// naming more sheets than are given or a sheet past them, a sheet with fewer than three or more
 /// than [`MAX_CORNERS`] corners, a corner, plane or line that is not finite, or a normal or
-/// direction of zero length.
+/// direction of zero length (every sheet's normal, whether a meeting names it or not).
+/// [`SolidError::Cancelled`] when the kernel's cancel token is set while it reads.
 pub fn joint_lines(
     kernel: &Kernel,
     sheets: &[SheetOnPlane],
@@ -1183,25 +1220,26 @@ pub fn joint_lines(
         operation: LINES,
         reason,
     };
-    if sheets.len() > MAX_SHEETS || meetings.len() > MAX_SHEETS {
-        return Err(bad("too many sheets or meetings"));
-    }
+    joint_lines_counts(
+        sheets.iter().map(|s| s.corners.len()),
+        meetings.iter().map(|m| m.sheets.len()),
+    )?;
     for s in sheets {
-        if !(3..=MAX_CORNERS).contains(&s.corners.len()) {
-            return Err(bad("a sheet has three corners or more, and not too many"));
-        }
         if !(s.corners.iter().all(|p| finite(*p))
             && finite(s.plane.point)
             && finite(s.plane.outward))
         {
             return Err(bad("corners and planes must be finite"));
         }
+        if s.plane.outward.unitize().is_err() {
+            return Err(bad("a sheet's plane has a normal of zero length"));
+        }
     }
     for m in meetings {
         if !(finite(m.line.point) && finite(m.line.direction)) {
             return Err(bad("a line must be finite"));
         }
-        if m.sheets.len() > sheets.len() || m.sheets.iter().any(|i| *i >= sheets.len()) {
+        if m.sheets.iter().any(|i| *i >= sheets.len()) {
             return Err(bad(
                 "a meeting names more sheets than are given, or a sheet past them",
             ));
@@ -1210,12 +1248,26 @@ pub fn joint_lines(
     let zone = kernel.tolerances.zone_tol_3d;
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
     // The meetings on one line, read together: the line (a point and its unit direction) and the
-    // sheets of every meeting on it.
+    // sheets of every meeting on it. A meeting joins a line found before when the two run within
+    // the angular tolerance and the meeting's line stays within the zone tolerance of it all along
+    // the stretch the meeting's sheets reach (the distance from a line of a point moving along
+    // another is largest at the ends of the stretch): two lines through one point a fraction of a
+    // degree apart drift apart along it, and each is read on its own.
     let mut lines: Vec<(Point3, Vec3, Vec<usize>)> = Vec::new();
     for m in meetings {
+        kernel.check_cancelled(LINES)?;
         let along = m.line.direction.unitize()?;
+        let (lo, hi) = m
+            .sheets
+            .iter()
+            .filter_map(|i| sheets.get(*i))
+            .flat_map(|s| s.corners.iter())
+            .map(|c| c.distance_along(m.line.point, along))
+            .fold((0.0_f64, 0.0_f64), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        let reach = [m.line.point + (along * lo), m.line.point + (along * hi)];
         let same = lines.iter_mut().find(|(p, d, _)| {
-            along.cross(*d).length() <= sine && (m.line.point - *p).cross(*d).length() <= zone
+            along.cross(*d).length() <= sine
+                && reach.iter().all(|q| (*q - *p).cross(*d).length() <= zone)
         });
         match same {
             Some((_, _, on)) => on.extend_from_slice(&m.sheets),
@@ -1224,6 +1276,7 @@ pub fn joint_lines(
     }
     let mut out = Vec::new();
     for (point, along, mut candidates) in lines {
+        kernel.check_cancelled(LINES)?;
         candidates.sort_unstable();
         candidates.dedup();
         let mut read: Vec<(usize, Reading)> = Vec::new();
@@ -1251,6 +1304,7 @@ pub fn joint_lines(
         // one joint line.
         let mut pieces: Vec<Piece> = Vec::new();
         for w in cuts.windows(2) {
+            kernel.check_cancelled(LINES)?;
             let [lo, hi] = w else { continue };
             let Some(p) = piece(sheets, &read, point, along, (*lo, *hi), zone, sine) else {
                 continue;
@@ -1283,7 +1337,7 @@ pub fn joint_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::KernelOptions;
+    use crate::kernel::{CancelToken, KernelOptions};
 
     fn kernel() -> Kernel {
         Kernel::new(&KernelOptions::default())
@@ -2594,6 +2648,135 @@ mod tests {
         assert!(joint_lines(&k, &[sheet], &[still]).is_err());
         // Nothing given, nothing found.
         assert!(joint_lines(&k, &[], &[]).unwrap().is_empty());
+        // A sheet whose plane has a normal of zero length is refused even when no meeting names
+        // it; with a good normal and no meeting, nothing is found.
+        let flat = SheetOnPlane {
+            corners: &corners,
+            plane: plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0)),
+        };
+        assert!(matches!(
+            joint_lines(&k, &[flat], &[]),
+            Err(SolidError::InvalidInput {
+                reason: "a sheet's plane has a normal of zero length",
+                ..
+            })
+        ));
+        assert!(joint_lines(&k, &[sheet], &[]).unwrap().is_empty());
+        // The counts alone, as a caller checks them before copying: one sheet of 4 corners and a
+        // meeting naming it fit; MAX_CORNERS + 1 corners, two corners, or a meeting naming two
+        // sheets of one do not.
+        assert!(joint_lines_counts([4].into_iter(), [1].into_iter()).is_ok());
+        assert!(joint_lines_counts([MAX_CORNERS].into_iter(), [1].into_iter()).is_ok());
+        assert!(joint_lines_counts([MAX_CORNERS + 1].into_iter(), [1].into_iter()).is_err());
+        assert!(joint_lines_counts([2].into_iter(), [1].into_iter()).is_err());
+        assert!(joint_lines_counts([4].into_iter(), [2].into_iter()).is_err());
+        assert!(
+            joint_lines_counts(core::iter::repeat_n(4, MAX_SHEETS + 1), core::iter::empty())
+                .is_err()
+        );
+        assert!(
+            joint_lines_counts([4].into_iter(), core::iter::repeat_n(1, MAX_SHEETS + 1)).is_err()
+        );
+    }
+
+    /// A floor at z = 2 (x, y -50 to 50) and a rib in the plane y = 0 from x = 0 to 40 standing on
+    /// it (z 2 to 24), the line y = 0, z = 2 their meeting.
+    fn floor_and_rib() -> [(Vec<Point3>, OutwardPlane); 2] {
+        [
+            (
+                quad(
+                    v(-50.0, -50.0, 2.0),
+                    v(50.0, -50.0, 2.0),
+                    v(50.0, 50.0, 2.0),
+                    v(-50.0, 50.0, 2.0),
+                ),
+                plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0)),
+            ),
+            rib_on_y0(0.0, 40.0, 2.0, 24.0),
+        ]
+    }
+
+    #[test]
+    fn two_ribs_a_fraction_of_a_degree_apart_through_one_point_are_two_joints() {
+        // The floor and rib of `floor_and_rib`, and a second rib from the origin the other way,
+        // along (-200, -1, 0): atan(1 / 200) = 0.29 degrees off the first rib's line, inside the
+        // 0.5 degree angular tolerance. Its edge on the floor runs from (0, 0, 2) to
+        // (-40, -0.2, 2), 0.2 off the first rib's line at its far end, far outside the zone
+        // tolerance, so the two meetings are two lines: a T of the floor and each rib, each from
+        // the origin to the rib's far end.
+        let [floor, rib] = floor_and_rib();
+        let other = (
+            quad(
+                v(0.0, 0.0, 2.0),
+                v(-40.0, -0.2, 2.0),
+                v(-40.0, -0.2, 24.0),
+                v(0.0, 0.0, 24.0),
+            ),
+            plane(v(0.0, 0.0, 0.0), v(1.0, -200.0, 0.0)),
+        );
+        let got = lines_of(&[floor, rib, other], &[[0, 1], [0, 2]]);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let find = |p: Point3, q: Point3| {
+            got.iter()
+                .find(|j| ends_are(j, p, q))
+                .map_or_else(|| panic!("{got:?}"), |j| (j.meet, j.sheets.clone()))
+        };
+        assert_eq!(
+            find(v(0.0, 0.0, 2.0), v(40.0, 0.0, 2.0)),
+            (WallsMeet::Tee, vec![0, 1])
+        );
+        assert_eq!(
+            find(v(0.0, 0.0, 2.0), v(-40.0, -0.2, 2.0)),
+            (WallsMeet::Tee, vec![0, 2])
+        );
+    }
+
+    #[test]
+    fn joint_lines_stops_when_cancelled_and_reads_the_same_when_not() {
+        // The floor and rib of `floor_and_rib`: one meeting, one line, cuts at x = -50, 0, 40 and
+        // 50. A token cancelled before the call stops it; one cancelled from its third poll (the
+        // meeting, the line, then the first stretch of it) stops it in the loop over the line's
+        // stretches; one that only counts gives the T from (0, 0, 2) to (40, 0, 2).
+        let sheets = floor_and_rib();
+        let on: Vec<SheetOnPlane> = sheets
+            .iter()
+            .map(|(c, p)| SheetOnPlane {
+                corners: c,
+                plane: *p,
+            })
+            .collect();
+        let read = |token: CancelToken| {
+            let mut k = kernel();
+            let line = planes_meeting(&k, &sheets[0].1, &sheets[1].1)
+                .unwrap()
+                .unwrap();
+            k.set_cancel_token(token);
+            joint_lines(
+                &k,
+                &on,
+                &[Meeting {
+                    line,
+                    sheets: vec![0, 1],
+                }],
+            )
+        };
+        let now = CancelToken::new();
+        now.cancel();
+        assert!(matches!(read(now), Err(SolidError::Cancelled { .. })));
+        assert!(matches!(
+            read(CancelToken::after_polls(3)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        let got = read(CancelToken::after_polls(u64::MAX)).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Tee, vec![0, 1])
+        );
+        assert!(
+            ends_are(&got[0], v(0.0, 0.0, 2.0), v(40.0, 0.0, 2.0)),
+            "{got:?}"
+        );
     }
 
     #[test]

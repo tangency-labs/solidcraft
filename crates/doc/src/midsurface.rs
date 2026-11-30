@@ -262,8 +262,8 @@ pub struct FlatJoint {
     /// The pairs, as indices into the analysis's pairs. For a joint made: every pair with a sheet
     /// on the joint line (a wall split by the others is several pairs), in increasing order. For
     /// one not made: two pairs; when the build names it in its warning, the pair whose sheet it
-    /// names first, then the pair it meets; when the build would fail, or the joints cannot be
-    /// read, the lower index first.
+    /// names first, then the pair it meets; when the build would fail, the joints cannot be read,
+    /// or the two sheets share no stretch of the line, the lower index first.
     pub pairs: Vec<usize>,
     /// How their sheets meet.
     pub kind: FlatJointKind,
@@ -277,7 +277,9 @@ pub enum FlatJointKind {
     /// past it on both sides. `meet` says how the walls meet: a corner (L), a wall ending on
     /// another (T), two walls crossing (X), or three walls or more. `warning` is what the build's
     /// warning still says about it (a sheet the line runs across has no edge of its own there, and
-    /// the build names the joint not made on that sheet), when it says anything.
+    /// the build names the joint not made on that sheet), when it says anything: "on the sheet of
+    /// faces [a, b]: " and then the build's note on that sheet word for word, several joined by
+    /// "; ". Every joint made that holds both pairs the note names carries it.
     Made { meet: WallsMeet, ends: [[f64; 3]; 2], warning: Option<String> },
     /// Not joined: why, in words (when the build's warning names it, it does on the first pair's
     /// sheet).
@@ -2057,12 +2059,63 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
     for (owner, other) in &joining.unjoined {
         let Some(theirs) = pairs.get(*other).map(|p| p.faces) else { continue };
         if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| i == owner && !s.curved && !s.collapsed) {
-            sheet.notes.push(format!(
-                "a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet"
-            ));
+            sheet.notes.push(unjoined_note(theirs));
         }
     }
     Ok((built, joining))
+}
+
+/// The build's note on a flat sheet joined along no edge to the sheet of faces `theirs` it meets
+/// ([`unjoined`]); [`flat_joints`] gives the same words as a joint's warning.
+fn unjoined_note(theirs: [usize; 2]) -> String {
+    format!("a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet")
+}
+
+/// Why [`flat_joints`] lists two flat pairs not joined when the build moved their sheets onto the
+/// line their halfway planes meet in, or tried to, and gives no warning, but the sheets share no
+/// stretch of that line.
+const NO_STRETCH: &str = "the two sheets share no stretch of the line their halfway planes meet in, so no joint is made there";
+
+/// Puts the build's note of each joint not made in `unjoined` (owner, other) on every joint made
+/// in `out` that holds both pairs, as its warning: the note word for word, after the faces of the
+/// owner's sheet it is on (`faces` gives a pair's faces). Returns the ones no joint made holds.
+fn warn_unjoined(out: &mut [FlatJoint], unjoined: &[(usize, usize)], faces: impl Fn(usize) -> Option<[usize; 2]>) -> Vec<(usize, usize)> {
+    let mut lone = Vec::new();
+    for (owner, other) in unjoined {
+        let (Some(mine), Some(theirs)) = (faces(*owner), faces(*other)) else {
+            lone.push((*owner, *other));
+            continue;
+        };
+        let said = format!("on the sheet of faces {mine:?}: {}", unjoined_note(theirs));
+        let mut on_line = false;
+        for j in out.iter_mut().filter(|j| j.pairs.contains(owner) && j.pairs.contains(other)) {
+            if let FlatJointKind::Made { warning, .. } = &mut j.kind {
+                on_line = true;
+                *warning = Some(match warning.take() {
+                    Some(before) => format!("{before}; {said}"),
+                    None => said.clone(),
+                });
+            }
+        }
+        if !on_line {
+            lone.push((*owner, *other));
+        }
+    }
+    lone
+}
+
+/// The two pairs of each joint in `tried`, the lower index first, each two once, whose sheets
+/// both stand (`stands`) but that no entry of `listed` holds both of: their sheets share no
+/// stretch of the line, and the build says nothing about them.
+fn unlisted(tried: &[(Line, usize, usize)], listed: &[FlatJoint], stands: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (_, a, b) in tried {
+        let (lo, hi) = ((*a).min(*b), (*a).max(*b));
+        if stands(lo) && stands(hi) && !out.contains(&(lo, hi)) && !listed.iter().any(|j| j.pairs.contains(&lo) && j.pairs.contains(&hi)) {
+            out.push((lo, hi));
+        }
+    }
+    out
 }
 
 /// The pairs whose sheets stand (a flat sheet the joints did not absorb) among `built`.
@@ -2196,7 +2249,9 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
 /// made, each two pairs once with the lower index first, the first refusal with the build's
 /// error. A joint the build makes is listed made whatever the angle between the walls; one it
 /// does not make between walls not square to each other says they meet at a slant (the build
-/// does not make every such joint yet, issue #24285). A build of fewer pairs makes only the
+/// does not make every such joint yet, issue #24285). The build's note of a joint not made is
+/// the warning of every joint made that holds both its pairs. Two standing sheets the build
+/// moved onto a line but that share no stretch of it are listed not made. A build of fewer pairs makes only the
 /// joints between the pairs it builds, and their ends may then lie elsewhere.
 pub fn flat_joints(body: &Body, analysis: &Analysis) -> Vec<FlatJoint> {
     let pairs = &analysis.pairs;
@@ -2276,27 +2331,20 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Vec<FlatJoint> {
             FlatJoint { pairs: on_line, kind: FlatJointKind::Made { meet: l.meet, ends: l.ends, warning: None } }
         })
         .collect();
-    // The build's notes of joints not made: on a joint line both pairs are on (a floor the line
-    // runs across, whose sheet has no edge there), the build's warning about it; otherwise a joint
-    // not made.
-    for (owner, other) in &joining.unjoined {
-        let said = format!(
-            "the build's warning names the joint of pair {owner}'s sheet with pair {other}'s not made: no edge of pair {owner}'s sheet was moved onto the line for it"
-        );
-        let line = out.iter_mut().find(|j| matches!(j.kind, FlatJointKind::Made { .. }) && j.pairs.contains(owner) && j.pairs.contains(other));
-        match line.map(|j| &mut j.kind) {
-            Some(FlatJointKind::Made { warning, .. }) => {
-                *warning = Some(match warning.take() {
-                    Some(before) => format!("{before}; {said}"),
-                    None => said,
-                });
-            }
-            _ => out.push(open(
-                *owner,
-                *other,
-                "no edge of the first pair's sheet lies along the second's, so the build leaves it its own edge there and says the joint was not made (the two sheets may not meet)".to_string(),
-            )),
-        }
+    // The build's notes of joints not made: on every joint line both pairs are on (a floor the
+    // line runs across, whose sheet has no edge there), the build's warning about it, word for
+    // word; otherwise a joint not made.
+    for (owner, other) in warn_unjoined(&mut out, &joining.unjoined, |i| pairs.get(i).map(|p| p.faces)) {
+        out.push(open(
+            owner,
+            other,
+            "no edge of the first pair's sheet lies along the second's, so the build leaves it its own edge there and says the joint was not made (the two sheets may not meet)".to_string(),
+        ));
+    }
+    // Two walls the build joined on both sides whose sheets share no stretch of the line: not
+    // joined, though the build says nothing.
+    for (a, b) in unlisted(&joining.tried, &out, |i| standing(&built, i)) {
+        out.push(open(a, b, NO_STRETCH.to_string()));
     }
     out
 }
@@ -4466,6 +4514,14 @@ mod tests {
                     let named = j.pairs.iter().any(|o| j.pairs.iter().any(|w| o != w && says_not_made(*o, *w)));
                     assert_eq!(warning.is_some(), named, "{j:?}");
                 }
+                // Two standing sheets the build joined on both sides that share no stretch of
+                // the line: listed though the build says nothing, the lower index first, and on
+                // no joint made.
+                FlatJointKind::Open(why) if why == NO_STRETCH => {
+                    let [lo, hi] = j.pairs[..] else { panic!("{j:?}") };
+                    assert!(lo < hi && standing(lo).next().is_some() && standing(hi).next().is_some(), "{j:?}");
+                    assert!(!says_not_made(lo, hi) && !says_not_made(hi, lo), "{j:?}");
+                }
                 FlatJointKind::Open(_) => {
                     let [owner, other] = j.pairs[..] else { panic!("{j:?}") };
                     assert!(says_not_made(owner, other), "{j:?}");
@@ -4627,8 +4683,65 @@ mod tests {
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(made_between(&listed, [-20.0, 0.0, 2.0], [20.0, 0.0, 2.0]), (WallsMeet::Tee, vec![0, 1]));
         let FlatJointKind::Made { warning: Some(warning), .. } = &listed[0].kind else { panic!("{listed:?}") };
+        // The build's own note on the floor's sheet, word for word, after the floor's faces.
         let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
-        assert!(warning.contains(&format!("the joint of pair {floor}'s sheet with pair {}'s not made", 1 - floor)), "{warning}");
+        let (mine, theirs) = (a.pairs[floor].faces, a.pairs[1 - floor].faces);
+        let note =
+            format!("a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet");
+        assert_eq!(warning, &format!("on the sheet of faces {mine:?}: {note}"));
+        let built = sheets(&part, &a.pairs).unwrap();
+        assert!(built.iter().any(|s| s.faces == mine && s.notes.contains(&note)), "{built:?}");
+    }
+
+    #[test]
+    fn the_builds_note_is_every_joint_lines_warning_that_holds_both_pairs() {
+        // Pairs 0 (faces [0, 1]) and 1 (faces [2, 3]) are on two joint lines, a T and an X (a
+        // floor under a short rib and a long one, all on one line); the build notes pair 0's
+        // sheet not joined to pair 1's. Both lines carry the note; a line without pair 1 does
+        // not. Pair 4 is on no joint made with pair 2: listed on its own.
+        let made = |pairs: Vec<usize>, meet: WallsMeet| FlatJoint {
+            pairs,
+            kind: FlatJointKind::Made { meet, ends: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], warning: None },
+        };
+        let mut out = vec![made(vec![0, 1, 2], WallsMeet::Tee), made(vec![0, 1, 2, 3], WallsMeet::Cross), made(vec![0, 2], WallsMeet::Corner)];
+        let lone = warn_unjoined(&mut out, &[(0, 1), (4, 2)], |i| Some([2 * i, 2 * i + 1]));
+        assert_eq!(lone, vec![(4, 2)]);
+        let note = "on the sheet of faces [0, 1]: a joint with the sheet of faces [2, 3] was not made: no edge of this sheet lies along it, so the two sheets may not meet";
+        let warnings: Vec<Option<&str>> = out
+            .iter()
+            .map(|j| match &j.kind {
+                FlatJointKind::Made { warning, .. } => warning.as_deref(),
+                FlatJointKind::Open(_) => None,
+            })
+            .collect();
+        assert_eq!(warnings, vec![Some(note), Some(note), None]);
+        // Two notes on one line are joined by "; ".
+        let mut one = vec![made(vec![0, 1], WallsMeet::Tee)];
+        assert!(warn_unjoined(&mut one, &[(0, 1), (1, 0)], |i| Some([2 * i, 2 * i + 1])).is_empty());
+        let FlatJointKind::Made { warning: Some(both), .. } = &one[0].kind else { panic!("{one:?}") };
+        assert_eq!(
+            both,
+            &format!(
+                "{note}; on the sheet of faces [2, 3]: a joint with the sheet of faces [0, 1] was not made: no edge of this sheet lies along it, so the two sheets may not meet"
+            )
+        );
+    }
+
+    #[test]
+    fn two_standing_sheets_tried_on_a_line_they_share_no_stretch_of_are_listed_not_joined() {
+        // Joints tried between pairs (2, 0), (0, 1), (1, 3) and (0, 2) again. Pairs 0 and 1 are on
+        // a joint made; 0 and 2 are on none, both standing: listed once, 0 first; 1 and 3 are on
+        // none, but pair 3's sheet does not stand (absorbed): not listed.
+        let line = Line { point: [0.0, 0.0, 0.0], direction: [1.0, 0.0, 0.0] };
+        let listed = vec![FlatJoint {
+            pairs: vec![0, 1],
+            kind: FlatJointKind::Made { meet: WallsMeet::Corner, ends: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], warning: None },
+        }];
+        let tried = [(line, 2, 0), (line, 0, 1), (line, 1, 3), (line, 0, 2)];
+        assert_eq!(unlisted(&tried, &listed, |i| i != 3), vec![(0, 2)]);
+        // A joint not made already listed for two pairs covers them.
+        let open = FlatJoint { pairs: vec![2, 0], kind: FlatJointKind::Open("no edge".into()) };
+        assert!(unlisted(&tried, &[listed[0].clone(), open], |i| i != 3).is_empty());
     }
 
     #[test]

@@ -205,7 +205,8 @@ pub struct MidsurfaceJoint {
     /// line on both sides (two ribs crossing). `star`: three walls or more on one line.
     /// A joint the build makes is listed made whatever the angle between the walls. `not_joined`
     /// (see `why`): the build leaves the first pair's sheet its own edge there and says so in its
-    /// warning; between walls meeting at a slant (not square to each other), `why` says so and
+    /// warning, or the build moved both sheets onto the line but they share no stretch of it (the
+    /// lower index first; the build says nothing about it); between walls meeting at a slant (not square to each other), `why` says so and
     /// gives the angle, as the build does not make every such joint yet. When the build would
     /// fail on one of these joints, every flat joint is `not_joined`, each two pairs once, and the
     /// first one's `why` holds the build's error. A build of fewer pairs makes only the joints
@@ -221,7 +222,9 @@ pub struct MidsurfaceJoint {
     pub ends: Option<[[f64; 3]; 2]>,
     /// For `l`, `t`, `x` and `star`: what the build's warning still says about this joint, when it
     /// says anything (a floor the line runs across has no edge of its own there, so the build
-    /// names the joint not made on the floor's sheet, though the rib's sheet ends on it).
+    /// names the joint not made on the floor's sheet, though the rib's sheet ends on it): "on the
+    /// sheet of faces [a, b]: " and then the build's note on that sheet word for word, several
+    /// joined by "; ". Every joint line that holds both pairs the note names carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// For `circle`: the proposed joint circle's centre, on the round wall's axis in the flat

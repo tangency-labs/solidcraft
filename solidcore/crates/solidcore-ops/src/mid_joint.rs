@@ -12,11 +12,11 @@ use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
     circle_joint_bands, circle_on_plane as kernel_circle_on_plane,
     ellipse_in_frame as kernel_ellipse_in_frame, joint_lines as kernel_joint_lines,
-    move_edge_onto_line as kernel_move_edge, onto_cylinder as kernel_onto_cylinder,
-    plane_meets_cylinder as kernel_plane_meets_cylinder, planes_angle as kernel_planes_angle,
-    planes_meeting as kernel_planes_meeting, Coverage, Ellipse3, JointCircle as KernelJointCircle,
-    Line3, Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder,
-    SheetOnPlane as KernelSheet,
+    joint_lines_counts, move_edge_onto_line as kernel_move_edge,
+    onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
+    planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting, Coverage,
+    Ellipse3, JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
+    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -226,29 +226,34 @@ pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
 /// many corners, a corner, plane or line that is not finite, or a normal or direction of zero
 /// length.
 pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<JointLine>> {
-    let corners: Vec<Vec<Vec3>> = sheets
-        .iter()
-        .map(|s| s.corners.iter().copied().map(vec).collect())
-        .collect();
-    let on: Vec<KernelSheet> = sheets
-        .iter()
-        .zip(&corners)
-        .map(|(s, c)| KernelSheet {
-            corners: c,
-            plane: plane(&s.plane),
-        })
-        .collect();
-    let meetings: Vec<KernelMeeting> = meetings
-        .iter()
-        .map(|m| KernelMeeting {
-            line: Line3 {
-                point: vec(m.line.point),
-                direction: vec(m.line.direction),
-            },
-            sheets: m.sheets.clone(),
-        })
-        .collect();
     run("mid_joint::joint_lines", |k| {
+        // The counts first: nothing too large is copied before the kernel would refuse it.
+        joint_lines_counts(
+            sheets.iter().map(|s| s.corners.len()),
+            meetings.iter().map(|m| m.sheets.len()),
+        )?;
+        let corners: Vec<Vec<Vec3>> = sheets
+            .iter()
+            .map(|s| s.corners.iter().copied().map(vec).collect())
+            .collect();
+        let on: Vec<KernelSheet> = sheets
+            .iter()
+            .zip(&corners)
+            .map(|(s, c)| KernelSheet {
+                corners: c,
+                plane: plane(&s.plane),
+            })
+            .collect();
+        let meetings: Vec<KernelMeeting> = meetings
+            .iter()
+            .map(|m| KernelMeeting {
+                line: Line3 {
+                    point: vec(m.line.point),
+                    direction: vec(m.line.direction),
+                },
+                sheets: m.sheets.clone(),
+            })
+            .collect();
         Ok(kernel_joint_lines(k, &on, &meetings)?
             .into_iter()
             .map(|j| {
@@ -612,6 +617,21 @@ mod tests {
             }]
         )
         .is_err());
+        // Too many corners (MAX_CORNERS + 1) or too many meetings (MAX_SHEETS + 1) are the
+        // kernel's refusal, read from the counts before anything is copied.
+        let big = SheetOnPlane {
+            corners: vec![[1.0, 1.0, 1.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1],
+            plane: floor,
+        };
+        assert!(joint_lines(&[big], &[]).is_err());
+        let many = vec![
+            Meeting {
+                line,
+                sheets: vec![0],
+            };
+            solidcore::surface::mid_joint::MAX_SHEETS + 1
+        ];
+        assert!(joint_lines(&sheets, &many).is_err());
         // A wall leaning so its normal is (3, 0, 4) / 5 from the floor's: not square.
         let lean = OutwardPlane {
             point: [0.0, 0.0, 0.0],
