@@ -259,7 +259,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "body_topology",
             "List edges and faces",
             "The edges (index, midpoint, length, endpoints) and faces (index, name, area, centroid, plane normal, a `point` that lies \
-             on the face, and for a cylindrical face its `cylinder`: origin, axis, radius) of a body. Use an edge midpoint as the \
+             on the face, and for a cylindrical face its `cylinder`: origin, axis, radius; `surface_type`: plane, cylinder, cone, \
+             sphere, torus, spline or other; for a cone, sphere or torus face its `cone` {apex, axis, half_angle_deg}, `sphere` \
+             {center, radius} or `torus` {center, axis, major, minor}) of a body. Use an edge midpoint as the \
              [x,y,z] point that picks the edge for fillet and chamfer; a face's point or its name picks the face for the face commands. \
              `faces: \"cylinders\"` lists only the cylindrical faces, as `cylinders`, with the halves the kernel splits one cylinder \
              into merged: {radius, origin, axis, extent, names}, `extent` the [min, max] distance along `axis` from `origin` that \
