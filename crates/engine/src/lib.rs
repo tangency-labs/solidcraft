@@ -1129,6 +1129,8 @@ pub struct Session {
     /// as the copy's are: what the copy changed since is adopted with it
     /// ([`Session::accept_computed`]).
     opacity_base: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
+    /// The bodies of disabled placements ([`Session::body_disabled`]).
+    disabled_cache: std::sync::Mutex<Option<occurrences::DisabledCache>>,
     /// [`Session::design_hidden`]'s last answer (#22107).
     design_hidden_cache: std::sync::Mutex<Option<occurrences::DesignHiddenCache>>,
     /// The hidden joints, folders and bodies of the view, as sets: the browser asks about every
@@ -1709,6 +1711,7 @@ impl Session {
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
+            disabled_cache: Default::default(),
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -4335,6 +4338,7 @@ impl Session {
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
+            disabled_cache: Default::default(),
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -4899,6 +4903,7 @@ impl Session {
                 }
             }
             rebase_hidden(&mut before.visibility.hidden_occurrences, &live.hidden_occurrences, &start.hidden_occurrences);
+            rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
         }
         // This session's hidden bodies, and the computation's start, follow its renames; then
@@ -4923,6 +4928,7 @@ impl Session {
         }
         self.visibility.opacity = std::mem::take(&mut computed.visibility.opacity);
         merge_hidden(&mut self.visibility.hidden_occurrences, &start.hidden_occurrences, &computed.visibility.hidden_occurrences);
+        merge_hidden(&mut self.visibility.disabled_occurrences, &start.disabled_occurrences, &computed.visibility.disabled_occurrences);
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
         self.body_renames = computed.body_renames;
         // Only committed source reads cross back from the worker. A no-op read must not
