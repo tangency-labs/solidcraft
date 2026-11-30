@@ -26020,3 +26020,109 @@ mod blend_failing_edge_diagnostic_tests {
         assert!(annotated.contains("[pick #2/3 at (40.000, 10.000, 10.000)]"), "{annotated}");
     }
 }
+
+/// Ends of a line through the sketch centre along the plane normal (#1680).
+/// The plane is `origin = 0`, `x = +X`, `y = +Y`, so the level is z.
+#[cfg(test)]
+mod height_at_far_pick {
+    use super::*;
+
+    fn xy() -> Plane {
+        Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y }
+    }
+
+    fn state_of(name: &str, body: kernel::Body) -> ModelState {
+        ModelState { bodies: vec![ModelBody::new(name.to_string(), body, 1)], ..ModelState::default() }
+    }
+
+    fn face_where(body: &kernel::Body, keep: impl Fn(&kernel::FaceSurface) -> bool) -> usize {
+        let found: Vec<usize> = (0..body.face_count()).filter(|&f| kernel::face_surface(body, f).as_ref().is_some_and(&keep)).collect();
+        assert_eq!(found.len(), 1, "expected one matching face, found {found:?}");
+        *found.first().expect("the matching face")
+    }
+
+    /// Sphere of radius 10 at the origin: one spherical face. Crossings of the z axis are z = ±10.
+    fn sphere() -> (ModelState, usize) {
+        let body = kernel::sphere(Vec3::ZERO, 10.0).expect("sphere of radius 10 at the origin");
+        let face = face_where(&body, |s| matches!(s, kernel::FaceSurface::Sphere { radius, .. } if (radius - 10.0).abs() < 1e-9));
+        (state_of("Sphere", body), face)
+    }
+
+    fn end_level(st: &ModelState, face: usize, centre: Vec3, pick: Vec3) -> f64 {
+        super::height_at(st, Some((0, face)), &xy(), centre, pick)
+    }
+
+    fn assert_level(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-9, "expected {want}, actual {got}");
+    }
+
+    #[test]
+    fn a_near_pick_outside_the_sphere_ends_at_the_near_crossing() {
+        let (st, face) = sphere();
+        // Line through (0, 0, −30) along +Z meets x² + y² + z² = 100 at z = −10 and z = +10; pick z = −10 is nearer −10.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -30.0), Vec3::new(0.0, 0.0, -10.0)), -10.0);
+    }
+
+    #[test]
+    fn an_off_axis_near_pick_on_the_sphere_ends_at_the_near_crossing() {
+        let (st, face) = sphere();
+        // Same crossings z = ±10; pick (6, 0, −8) has level −8 (6² + 8² = 100), which is 2 from −10 and 18 from +10.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -30.0), Vec3::new(6.0, 0.0, -8.0)), -10.0);
+    }
+
+    #[test]
+    fn an_interior_start_with_a_far_side_pick_ends_at_the_exit() {
+        let (st, face) = sphere();
+        // From the centre the first +Z hit is already the exit z = +10; the other way is z = −10, and the pick is at +10.
+        assert_level(end_level(&st, face, Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0)), 10.0);
+    }
+
+    #[test]
+    fn an_interior_start_with_an_off_axis_far_pick_ends_at_the_far_crossing() {
+        let (st, face) = sphere();
+        // Crossings z = ±10; pick (6, 0, 8) has level +8, which is 2 from +10 and 18 from −10.
+        assert_level(end_level(&st, face, Vec3::ZERO, Vec3::new(6.0, 0.0, 8.0)), 10.0);
+    }
+
+    #[test]
+    fn a_start_above_the_ball_with_a_near_pick_ends_at_the_near_pole() {
+        let (st, face) = sphere();
+        // Crossings z = ±10; pick z = +10 is on the upper crossing, so the end is +10.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 10.0)), 10.0);
+    }
+
+    #[test]
+    fn a_cylinder_keeps_the_first_crossing_when_the_pick_is_on_the_far_wall() {
+        // Axis +Y from y = −20, height 40, so y = 0 lies inside; the wall is x² + z² = 100.
+        let body = kernel::cylinder(Vec3::new(0.0, -20.0, 0.0), Vec3::Y, 10.0, 40.0).expect("cylinder of radius 10 along +Y");
+        let face = face_where(&body, |s| {
+            matches!(s, kernel::FaceSurface::Cylinder { radius, axis, .. } if (radius - 10.0).abs() < 1e-9 && axis.y.abs() > 0.9)
+        });
+        let st = state_of("Cylinder", body);
+        // From z = −30 the first +Z crossing is z = −10 (the far wall is z = +10); −Z does not meet the wall.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -30.0), Vec3::new(0.0, 0.0, 10.0)), -10.0);
+    }
+
+    #[test]
+    fn a_square_plane_ends_at_the_plane_itself() {
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).expect("box (0,0,0) to (10,10,10)");
+        let face = face_where(&body, |s| matches!(s, kernel::FaceSurface::Plane { normal, point } if normal.z > 0.9 && (point.z - 10.0).abs() < 1e-9));
+        let st = state_of("Box", body);
+        // The top face is the plane z = 10, so the end level is 10.
+        assert_level(end_level(&st, face, Vec3::new(5.0, 5.0, -5.0), Vec3::new(5.0, 5.0, 10.0)), 10.0);
+    }
+
+    #[test]
+    fn a_far_pick_on_the_sphere_ends_at_the_far_crossing() {
+        let (st, face) = sphere();
+        // Crossings z = ±10; pick z = +10 is the far one. The old first hit (z = −10) was the wrong side.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -30.0), Vec3::new(0.0, 0.0, 10.0)), 10.0);
+    }
+
+    #[test]
+    fn a_pick_on_the_near_pole_is_not_an_end_so_the_far_pole_is() {
+        let (st, face) = sphere();
+        // The line meets the face at the start z = −10, which is not an end, so the other crossing is z = +10. The old answer (the start itself) was not an end.
+        assert_level(end_level(&st, face, Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, -10.0)), 10.0);
+    }
+}
