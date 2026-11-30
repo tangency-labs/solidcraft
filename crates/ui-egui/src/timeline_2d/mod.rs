@@ -22,7 +22,7 @@ pub(crate) fn option_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::prefs::Timeline2dUnsuppressMode::{RestoreState, UnsuppressAll};
     use crate::ui_kit::Item;
     let p = &app.preferences;
-    let tr = solidcraft_ui_text::tr;
+    let tr = solidcraft_ui_text::tr_by_id;
     let mode = |mode: crate::prefs::Timeline2dUnsuppressMode, key: &str| {
         let item = Item::action("ui.timeline2dUnsuppress", tr(key), "suppress").with(json!({ "mode": mode }));
         if p.timeline_2d_unsuppress_mode == mode { item.key("current") } else { item }
@@ -105,6 +105,34 @@ mod tests {
         assert_eq!(state.focused_joint(), Some(2));
         state.selected_joints.clear();
         assert_eq!(state.focused_joint(), None);
+    }
+
+    /// Group Features asks for the new group's name, as in the 1D timeline.
+    #[test]
+    fn grouping_from_the_2d_timeline_asks_for_the_name() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"name": "Base", "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"name": "Lid", "length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "timeline_2d:Base"}})).unwrap();
+        // Past the double-click time: a double click opens the feature to edit.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "ctrl": true})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.frames(2);
+        let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
+        let rename = h.app.menu.rename.as_ref().expect("the name box opens");
+        assert!(matches!(rename.what, crate::context_menu::RenameWhat::TimelineGroup(g) if g == group));
+        h.step(&json!({"text": "Mounting"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
     }
 
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
@@ -231,12 +259,30 @@ mod tests {
     #[test]
     fn test_a_collapsed_track_title_fits_under_its_badge() {
         use super::assembly::collapsed_strip_title;
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
         let width = |s: &str| s.len() as f32 * 6.0;
         assert_eq!(collapsed_strip_title(false, 200.0, width), Some("Assembly & Joints"));
         assert_eq!(collapsed_strip_title(false, 60.0, width), Some("Assembly"));
         assert_eq!(collapsed_strip_title(true, 60.0, width), Some("Modeling"));
         assert_eq!(collapsed_strip_title(false, 30.0, width), None);
         assert_eq!(collapsed_strip_title(true, -5.0, width), None);
+    }
+
+    #[test]
+    fn timeline_track_titles_and_counts_use_the_selected_language() {
+        use super::assembly::collapsed_strip_title;
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("cs");
+        let width = |s: &str| s.chars().count() as f32 * 6.0;
+        assert_eq!(collapsed_strip_title(false, 200.0, width), Some("Sestava a spoje"));
+        assert_eq!(collapsed_strip_title(false, 60.0, width), Some("Sestava"));
+        assert_eq!(collapsed_strip_title(true, 200.0, width), Some("Modelovací prvky"));
+        assert_eq!(collapsed_strip_title(true, 60.0, width), Some("Modelování"));
+        assert_eq!(collapsed_strip_title(true, 30.0, width), None);
+        assert_eq!(tr!("ui.timeline_2d_steps_badge", count = "3"), "Kroky: 3");
+        assert_eq!(tr!("ui.timeline_2d_joints_badge", count = "2"), "Spoje: 2");
+        assert_eq!(tr!("ui.timeline_2d_active_summary", active = "2", total = "3"), "Aktivní: 2 / 3");
     }
 
     /// A corridor is checked outward from the feature and stops at the first move that fails,
@@ -384,6 +430,121 @@ mod tests {
         // Group and features are now removed
         assert!(!h.app.session.doc.timeline_groups.iter().any(|g| g.id == gid), "Group must be removed after confirmation");
         assert!(!h.app.session.doc.features.iter().any(|f| f.id == f0), "Feature must be removed after confirmation");
+    }
+
+    #[test]
+    fn repaints_reuse_history_until_the_design_changes() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "Base", "length": 10, "width": 10, "height": 10})).unwrap();
+        let base = h.app.session.doc.features[0].id;
+        let checked = || canvas::FEATURES_CHECKED.with(std::cell::Cell::get);
+        let start = checked();
+        h.frames(2);
+        assert_eq!(checked() - start, 1, "discover the box's tracks once");
+        h.app.run("select.set", json!({"items": [{"type": "feature", "id": base}]})).unwrap();
+        h.frames(3);
+        assert_eq!(checked() - start, 1, "selection and repaint reuse the analysis");
+
+        h.app.run("timeline.rename", json!({"feature": base, "name": "Frame"})).unwrap();
+        h.frames(2);
+        assert_eq!(checked() - start, 2);
+        assert!(crate::scenario::handle_at("timeline_2d:Frame").is_some());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(checked() - start, 3);
+        assert!(crate::scenario::handle_at("timeline_2d:Base").is_some());
+    }
+
+    #[test]
+    fn opening_or_scrolling_a_long_timeline_checks_the_visible_steps_first() {
+        use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+        use solidcraft_engine::panels::{ControlId, InstanceId};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..256 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        assert!(panel_rect(&h, "history").is_some());
+        assert!(crate::scenario::handle_at("timeline_2d:First").is_none());
+        let checked = || canvas::FEATURES_CHECKED.with(std::cell::Cell::get);
+        let start = checked();
+        let expand = HostPointerTarget::HeaderAction { instance: InstanceId("history".into()), action: ControlId("timeline-expand".into()) };
+        click_control(&mut h, &HostControlTarget::Pointer(expand));
+        assert!(crate::scenario::handle_at("timeline_2d:First").is_some());
+        assert!(checked() - start < 256, "opening the dock must not analyze the entire model");
+
+        let uid = Some(h.app.session.uid);
+        let mut state = state::Timeline2DState::load_scoped(&h.ctx, uid);
+        state.scroll_x = 256.0 * canvas::COL_WIDTH;
+        state.store_scoped(&h.ctx, uid);
+        h.frame();
+        assert!(crate::scenario::handle_at("timeline_2d:Step 255").is_some());
+        assert!(checked() - start < 256, "jumping to the last columns must not analyze the intervening steps");
+    }
+
+    /// A mouse wheel reports lines: one step pans the track by a line's points, not by one point.
+    #[test]
+    fn a_shift_wheel_step_pans_the_long_timeline_by_a_line() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..64 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let before = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(chip.x, chip.y))], shift);
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: shift,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel], shift);
+        let line = h.ctx.options(|o| o.input_options.line_scroll_speed);
+        let after = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        assert!(line > 1.0 && (after - before - line).abs() < 1e-3, "{before} -> {after}, a line is {line}");
+    }
+
+    #[test]
+    fn component_tracks_keep_changed_and_removed_bodies_after_a_reorder() {
+        use std::sync::Arc;
+        let mut h = Harness::new();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("solid.box", json!({"name": name, "length": 5, "width": 5, "height": 5, "corner": [x, 0, 0]})).unwrap();
+        }
+        let s = &mut h.app.session;
+        let previous = s.model.results[0].state.bodies[0].clone();
+        let current = s.model.results[1].state.bodies[1].clone();
+        let body = |source: &solidcraft_engine::doc::ModelBody, name: &str, owner| {
+            let mut b = source.clone();
+            b.name = name.into();
+            b.transferred = true;
+            b.component = owner;
+            b
+        };
+        // A saved state may have repeated names. A lookup by name still takes its first match.
+        Arc::make_mut(&mut s.model.results[0].state).bodies =
+            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)];
+        Arc::make_mut(&mut s.model.results[1].state).bodies =
+            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)];
+        let f = &s.doc.features[1];
+        assert_eq!(canvas::feature_affected_components(&s.doc, Some(&s.model), f), [0, 1, 2, 4, 6]);
+        let (rows, _) = canvas::discover_component_tracks(&h.app);
+        assert_eq!(rows, [0, 1, 2, 3, 4, 6], "undeclared rows appear in first-use order across both steps");
     }
 
     /// Verifies rendering of multi-component feature chips and vertical connector lines across tracks.

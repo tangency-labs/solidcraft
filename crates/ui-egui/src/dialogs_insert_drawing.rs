@@ -115,7 +115,7 @@ impl InsertRead {
 
 /// The name the operations panel shows for a drawing being read.
 pub fn reading_label(name: &str) -> String {
-    solidcraft_ui_text::format("operations.reading_drawing", &[("name", name)])
+    tr!("operations.reading_drawing", name = name)
 }
 
 /// Open the placement for `path`, picking it for `command` (`sketch.insert_svg` / `_dxf`), with
@@ -322,9 +322,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     });
     // What X and Y place: the drawing's middle, or the file's own origin so the drawing keeps the
     // coordinates it was drawn at (#22057).
-    form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.place_by"), |ui| {
+    form_row(ui, tr!("ui.insert_drawing.place_by"), |ui| {
         let mut selected = usize::from(p.align == Align::Origin);
-        let labels = [solidcraft_ui_text::tr("ui.insert_drawing.middle"), solidcraft_ui_text::tr("ui.insert_drawing.file_origin")];
+        let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
         let targets = ["dialog:insert:middle", "dialog:insert:origin"];
         if crate::ui_kit::segmented(ui, &mut selected, &labels, crate::ui_kit::Segments { targets: &targets, ..Default::default() }) {
             p.align = if selected == 1 { Align::Origin } else { Align::Middle };
@@ -339,7 +339,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     // An SVG's pixels are read at this resolution: a file drawn at 72 dpi comes in at the size it
     // was drawn at with 72 (#20240). The file's own size follows it.
     if !p.command.ends_with("dxf") {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.resolution"), |ui| {
+        form_row(ui, tr!("ui.insert_drawing.resolution"), |ui| {
             let r = crate::ui_kit::number_field(ui, &mut p.dpi, 1.0..=10000.0, 1.0, " dpi");
             crate::scenario::publish_handle("dialog:insert:dpi", r.rect.center());
         });
@@ -375,25 +375,25 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     });
     // The label sits beside the box: as a row label it would widen the label column for every row.
     form_row(ui, "", |ui| {
-        let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.insert_as_block"), &mut p.block)
-            .backing_on_hover_text(solidcraft_ui_text::tr("ui.insert_as_block_tip"));
+        let r = crate::ui_kit::checkbox(ui, tr!("ui.insert_as_block"), &mut p.block).backing_on_hover_text(tr!("ui.insert_as_block_tip"));
         crate::scenario::publish_handle("dialog:insert:block", r.rect.center());
     });
-    crate::ui_kit::with_row_label_tooltip(ui, solidcraft_ui_text::tr("ui.insert_simplify_tip"), |ui| {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_simplify"), |ui| {
+    crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.insert_simplify_tip"), |ui| {
+        form_row(ui, tr!("ui.insert_simplify"), |ui| {
             // Auto: the engine's smallest distance at which the drawing fits the sketch (worked
             // out with the file's size). It owns the number; turning it off keeps that number and
             // lets it be changed. A drawing no distance fits has no Auto to offer.
             let mut auto = p.auto;
-            let boxed =
-                ui.add_enabled(p.auto_value.is_some(), |ui: &mut egui::Ui| crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("Auto"), &mut auto));
+            let boxed = ui.add_enabled(p.auto_value.is_some(), |ui: &mut egui::Ui| {
+                crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_by_id("Auto"), &mut auto)
+            });
             if boxed.changed() {
                 p.auto = auto;
                 if auto {
                     p.simplify = p.auto_value.unwrap_or(0.0);
                 }
             }
-            let boxed = boxed.on_hover_text(solidcraft_ui_text::tr("ui.insert_simplify_auto_tip"));
+            let boxed = boxed.on_hover_text(tr!("ui.insert_simplify_auto_tip"));
             crate::scenario::publish_handle("dialog:insert:auto", boxed.rect.center());
             // The field stays editable, as it always was: a distance typed into it is the
             // person's, so Auto lets go of it (turn Auto back on for the fitted distance again).

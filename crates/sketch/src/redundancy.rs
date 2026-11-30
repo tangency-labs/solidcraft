@@ -88,12 +88,26 @@ impl Direction {
 /// Per block of `blocks` (in order, over the variables `vars`): whether every one of its rows
 /// is a combination of the rows before it. With `support`, also for the block at that index
 /// (when redundant) the earlier blocks its rows combine.
+///
+/// The blocks are judged in ONE basis, at ONE pose: the lifted one (see
+/// [`super::lifted_pose`]) where the sketch has it, because there the geometry is well posed.
+/// The radius of an arc that lies on its chord is at a turning point there and nowhere else, so
+/// a dimension on it is judged against a row that says something.
+///
+/// One pose, one basis: each block is judged against the rows of the blocks before it, so two
+/// poses would answer two different questions. The own pose and the lifted one disagree about
+/// an arc that lies on its chord: at the own pose its radius row is empty, and the block after
+/// it takes the rank the radius leaves; at the lifted one the radius takes that rank itself.
+/// Intersecting the two answers marks neither block redundant, and the constraint the radius
+/// and the arc's own geometry already imply (the centre on the chord) is not reported any
+/// more.
 pub(super) fn dependent_blocks(
     sk: &Sketch,
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
     x: &mut [f64],
+    lifted: Option<&mut [f64]>,
     support: Option<usize>,
 ) -> (Vec<bool>, Vec<usize>) {
     #[cfg(feature = "solver-profiling")]
@@ -103,10 +117,20 @@ pub(super) fn dependent_blocks(
     };
     let mut col = vec![usize::MAX; lay.n];
     columns(&mut col, vars, vars);
+    // The lifted pose: the arcs that lie on their chord have their centres off them there, so
+    // their radius rows are rows, and the dimension on such an arc drives the sketch.
+    let Some(lifted) = lifted else {
+        let (_, j, owner) = {
+            #[cfg(feature = "solver-profiling")]
+            let _timer = profiling::timer(Phase::RedundancyJacobian);
+            local_system(sk, lay, blocks, x, &col, vars.len())
+        };
+        return classify_rows(&j, &owner, blocks.len(), support);
+    };
     let (_, j, owner) = {
         #[cfg(feature = "solver-profiling")]
         let _timer = profiling::timer(Phase::RedundancyJacobian);
-        local_system(sk, lay, blocks, x, &col, vars.len())
+        local_system(sk, lay, blocks, lifted, &col, vars.len())
     };
     classify_rows(&j, &owner, blocks.len(), support)
 }
@@ -251,7 +275,8 @@ pub fn determined_by(sk: &Sketch, ci: usize) -> Vec<usize> {
         .collect();
     order.push(t);
     let sub: Vec<(Block, Vec<usize>)> = order.iter().filter_map(|bi| blocks.get(*bi).map(|(b, v)| (super::copy_block(b), v.clone()))).collect();
-    let (_, by) = dependent_blocks(sk, &lay, &sub, &vars, &mut x, Some(sub.len().saturating_sub(1)));
+    let mut lifted = super::lifted_pose(sk, &lay, &x);
+    let (_, by) = dependent_blocks(sk, &lay, &sub, &vars, &mut x, lifted.as_deref_mut(), Some(sub.len().saturating_sub(1)));
     let mut out: Vec<usize> = by.iter().filter_map(|k| sub.get(*k).and_then(|(b, _)| block_constraint(b))).collect();
     out.sort_unstable();
     out.dedup();

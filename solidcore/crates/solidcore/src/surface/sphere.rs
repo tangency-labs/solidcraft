@@ -87,8 +87,9 @@
 //!   upstream: a failure leaves the default-constructed `SmPoint3d`
 //!   ([`Vec3::UNDEF`], assuming the failing call does not write it).
 //! - **`GlobalSurfaceIntersect`.** The special cases switch on the other surface's
-//!   kind (plane, cone, sphere, surface of revolution); the fallback
-//!   `SmSurface::GlobalSurfaceIntersect` runs on the [`Surface`] holding the sphere
+//!   kind (plane, cone, sphere, surface of revolution); not upstream, a cylinder takes
+//!   the cone's case, as the cylinder's own dispatch does with the sphere second; the
+//!   fallback `SmSurface::GlobalSurfaceIntersect` runs on the [`Surface`] holding the sphere
 //!   ([`Sphere::global_surface_intersect_with`] takes it from the caller;
 //!   [`Sphere::global_surface_intersect`] wraps an unowned copy). `DropPointFast`
 //!   through [`SurfaceKind::Sphere`] runs the inherited body with the sphere's
@@ -98,7 +99,13 @@
 //!   written).
 //! - **Cone intersection.** The cone's iso circle through a point
 //!   (`SmCone::CreateIsoCircleFromPoint`) is [`Cone::create_iso_circle_from_point`];
-//!   the cone is taken without owner (its zone tolerance finds no face).
+//!   the cone is taken without owner (its zone tolerance finds no face). Not upstream:
+//!   where the cone's straight boundary touches the sphere's great circle (one point of
+//!   `smgu_LineCoPlanarCircleIntersect`), its circles are `Tangent`, not `Crossing`, as
+//!   the general intersector types that contact. Also not upstream: on a sphere closed about
+//!   its axis, a whole circle of the cone starts where it crosses the sphere's seam
+//!   (`seam_start_axes`), as the sphere's own iso circles do; upstream starts it
+//!   at the cone's x axis, which left a vertex of its own on a face's rim.
 //! - **Small circles** (WR-79, #396, #2412): `IntersectWithPlane` and
 //!   `IntersectWithSphere` return a touching point only when the intersection circle's
 //!   own radius is within the tolerance. Upstream returns one whenever the gap to
@@ -145,6 +152,7 @@ use crate::geom::tol::{are_same, are_same_to_tol, is_zero};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{asin, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{
     max2, min2, rad_to_deg, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
 };
@@ -821,10 +829,10 @@ impl Sphere {
         }
 
         // evaluate expensive trigonometric functions
-        let cos_u = (uv.x * PI / 180.0).cos();
-        let sin_u = (uv.x * PI / 180.0).sin();
-        let cos_v = (uv.y * PI / 180.0).cos();
-        let sin_v = (uv.y * PI / 180.0).sin();
+        let cos_u = det::cos(uv.x * PI / 180.0);
+        let sin_u = det::sin(uv.x * PI / 180.0);
+        let cos_v = det::cos(uv.y * PI / 180.0);
+        let sin_v = det::sin(uv.y * PI / 180.0);
 
         let n = (hu + 1) * (hv + 1);
         let d = d
@@ -1088,8 +1096,10 @@ impl Sphere {
                 need_nurb_intersection = more;
                 *out = found;
             }
-            // (an SmCylinder is not SmCone_TYPE: the default branch)
-            SurfaceKind::Cone(c) if c.type_code() == crate::surface::surface::p2::CONE_TYPE => {
+            // (not upstream: a cylinder too. An SmCylinder is not SmCone_TYPE there and
+            // goes to the general intersection, though the cylinder's own dispatch takes
+            // this case, so the order of the two surfaces chose the result.)
+            SurfaceKind::Cone(c) => {
                 need_nurb_intersection = self.intersect_with_cone_into(
                     k,
                     uv_domain,
@@ -1130,7 +1140,6 @@ impl Sphere {
             SurfaceKind::BSpline(_)
             | SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::BallPatch(_)
-            | SurfaceKind::Cone(_)
             | SurfaceKind::Torus(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
@@ -1621,7 +1630,7 @@ impl Sphere {
             let (center, x, y) = if ii == 0 || ii == 1 {
                 // min/max V boundaries - Varying U isoParam Circles
                 (
-                    sphere_origin + self.radius * sphere_z_axis * ang_rad.sin(),
+                    sphere_origin + self.radius * sphere_z_axis * det::sin(ang_rad),
                     sphere_x_axis,
                     sphere_y_axis,
                 )
@@ -1629,7 +1638,7 @@ impl Sphere {
                 // min/max U boundries - Varying V isoParam Circles
                 (
                     sphere_origin,
-                    ang_rad.cos() * sphere_x_axis + ang_rad.sin() * sphere_y_axis,
+                    det::cos(ang_rad) * sphere_x_axis + det::sin(ang_rad) * sphere_y_axis,
                     sphere_z_axis,
                 )
             };
@@ -1662,7 +1671,7 @@ impl Sphere {
                 let cir_vec = p - circle_center;
                 let d_x = cir_vec.dot(circle_x_axis);
                 let d_y = cir_vec.dot(circle_y_axis);
-                let angle_deg = d_y.atan2(d_x) * 180.0 / PI;
+                let angle_deg = det::atan2(d_y, d_x) * 180.0 / PI;
 
                 // accumulate angles
                 ang_degs.push(angle_deg);
@@ -1738,7 +1747,8 @@ impl Sphere {
                     let mut ang = at(&ang_degs, 0) + 42.0; // random...
                     ang = deg2rad(ang);
                     test_point = circle_center
-                        + circle_radius * (ang.cos() * circle_x_axis + ang.sin() * circle_y_axis);
+                        + circle_radius
+                            * (det::cos(ang) * circle_x_axis + det::sin(ang) * circle_y_axis);
                 }
 
                 // Test the point. Tol loosened [B661]
@@ -1796,7 +1806,8 @@ impl Sphere {
             let mid_angle_rad = (start_angle + arc_angle_deg / 2.0) * PI / 180.0;
             let mid_arc_point = circle_center
                 + circle_radius
-                    * (mid_angle_rad.cos() * circle_x_axis + mid_angle_rad.sin() * circle_y_axis);
+                    * (det::cos(mid_angle_rad) * circle_x_axis
+                        + det::sin(mid_angle_rad) * circle_y_axis);
 
             // when circle arcLength is shorter than tolerance
             if deg2rad(arc_angle_deg) * circle_radius < tol_3d {
@@ -1859,7 +1870,8 @@ impl Sphere {
             let arc_ang_rad = at(&ang_degs, ii) * PI / 180.0;
             let arc_point = circle_center
                 + circle_radius
-                    * (arc_ang_rad.cos() * circle_x_axis + arc_ang_rad.sin() * circle_y_axis);
+                    * (det::cos(arc_ang_rad) * circle_x_axis
+                        + det::sin(arc_ang_rad) * circle_y_axis);
 
             // Actually, check all circle-circle intersections.  There will be some
             // outside of the surface patch.
@@ -1884,7 +1896,8 @@ impl Sphere {
     /// `other_uv_domain` (`IntersectWithCone`), and whether the general intersector is
     /// needed (when the sphere centre is not on the cone's axis): the circles of the
     /// cone through the points where the cone's straight boundary meets the sphere's
-    /// great circle, trimmed to this sphere. A cone farther than the sphere's reach
+    /// great circle, trimmed to this sphere, `Tangent` where the boundary touches that
+    /// circle and `Crossing` where it crosses it. A cone farther than the sphere's reach
     /// (or enclosing it) gives nothing. The tolerance is `approx_tol_3d`, else
     /// `SM_EFF_ZERO_SQRT`.
     ///
@@ -2032,6 +2045,7 @@ impl Sphere {
             self.radius,
             tol,
         )?;
+        let tangent = line_int.len() == 1;
 
         // for every ConeLine/SphereCircle intersection
         for t in line_int {
@@ -2063,13 +2077,22 @@ impl Sphere {
                     // get Curve's analytic interval
                     let step_ivl = circle.step_interval();
                     let circle_position = circle.position;
+                    let (x_axis, y_axis) = if step_ivl.min() == 0.0 && step_ivl.max() == 360.0 {
+                        self.seam_start_axes(
+                            circle_position.origin(),
+                            circle_position.x_axis(),
+                            circle_position.y_axis(),
+                        )
+                    } else {
+                        (circle_position.x_axis(), circle_position.y_axis())
+                    };
 
                     // trim circle segment to Sphere
                     let trimmed = self.create_trimmed_circle_segments(
                         k,
                         circle_position.origin(),
-                        circle_position.x_axis(),
-                        circle_position.y_axis(),
+                        x_axis,
+                        y_axis,
                         &step_ivl,
                         tol,
                     )?;
@@ -2099,8 +2122,70 @@ impl Sphere {
         // set associated output for each trimmed intersection curve
         Self::associate_outputs(k, out)?;
 
+        // (not upstream) the line touches the great circle where it has one point on it
+        // (`line_coplanar_circle_intersect` merges the two crossings into one there): the
+        // cone touches the sphere along the circle through it, a tangent curve
+        if tangent {
+            for ty in &mut out.curve_types {
+                if *ty == TsectCurveType::Crossing {
+                    *ty = TsectCurveType::Tangent;
+                }
+            }
+        }
+
         // all done
         Ok(false)
+    }
+
+    /// The axes `(x, y)` of the whole circle about `center` with axes `x_axis` and `y_axis`,
+    /// turned in its plane to start where it crosses this sphere's seam, when the sphere is
+    /// closed about its axis and the circle crosses the seam's half plane (not upstream). A
+    /// whole circle is one edge from its start round to it, so a start off the seam left a
+    /// vertex of its own on the face's rim, besides the two where the circle crosses the
+    /// face's seam edge; the sphere's own iso circles start on the seam. Otherwise the axes
+    /// as given.
+    fn seam_start_axes(&self, center: Point3, x_axis: Vec3, y_axis: Vec3) -> (Vec3, Vec3) {
+        let unchanged = (x_axis, y_axis);
+        if !self.is_closed_u() {
+            return unchanged;
+        }
+        // the seam's half plane: the sphere's axis and the direction of its least sweep angle
+        let origin = self.base.position.origin();
+        let z_axis = self.base.position.z_axis();
+        let u_rad = deg2rad(self.base.anal_uv_domain.min().x);
+        let seam = det::cos(u_rad) * self.base.position.x_axis()
+            + det::sin(u_rad) * self.base.position.y_axis();
+        let normal = seam.cross(z_axis);
+        // the circle's points c + r (cos t x + sin t y) on that plane:
+        // a cos t + b sin t = -m / r
+        let radius_sq = self.radius * self.radius - (center - origin).length_squared();
+        if radius_sq <= 0.0 {
+            return unchanged;
+        }
+        let radius = sqrt(radius_sq);
+        let (a, b, m) = (
+            normal.dot(x_axis),
+            normal.dot(y_axis),
+            normal.dot(center - origin),
+        );
+        let reach = det::hypot(a, b) * radius;
+        if reach <= m.abs() {
+            return unchanged;
+        }
+        let phase = det::atan2(b, a);
+        let spread = det::acos(-m / reach);
+        let crossing = [phase - spread, phase + spread].into_iter().find(|&t| {
+            let p = center + radius * (det::cos(t) * x_axis + det::sin(t) * y_axis);
+            seam.dot(p - origin) > 0.0
+        });
+        let Some(t) = crossing else {
+            return unchanged;
+        };
+        let (cos_t, sin_t) = (det::cos(t), det::sin(t));
+        (
+            cos_t * x_axis + sin_t * y_axis,
+            cos_t * y_axis - sin_t * x_axis,
+        )
     }
 
     // ---- recognition ----------------------------------------------------------------
@@ -2825,7 +2910,7 @@ impl Sphere {
         let d_z = vec.dot(z_axis);
 
         // Get Spherical Coordinates (degrees)
-        let d_u = d_y.atan2(d_x) * 180.0 / PI; //  dU range:[-180 to 180]
+        let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
         let d_v = asin(d_z / self.radius) * 180.0 / PI; //  dV range:[-90 to 90]
 
         // set output
@@ -3319,7 +3404,7 @@ mod tests {
         fn quarter(u: f64) -> f64 {
             let w = 0.5_f64.sqrt();
             let b = [(1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u) * w, u * u];
-            (b[1] + b[2]).atan2(b[0] + b[1])
+            det::atan2(b[1] + b[2], b[0] + b[1])
         }
         fn rational(t: f64) -> f64 {
             if t <= 0.5 {
@@ -3356,7 +3441,7 @@ mod tests {
             ("uniform", uniform as fn(f64) -> f64, 6.02),
             ("rational", rational, 5.98),
         ] {
-            let at = |a: f64| c + Vec3::new(r * a.cos(), r * a.sin(), 0.0);
+            let at = |a: f64| c + Vec3::new(r * det::cos(a), r * det::sin(a), 0.0);
             let pts = params.map(|t| at(angle(t)));
             let (frame, base) = end(&pts);
             // the gradient of the end angle in each point, by central differences

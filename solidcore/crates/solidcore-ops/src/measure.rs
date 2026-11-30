@@ -24,10 +24,11 @@ pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
 use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
-    edge_face_gap_samples, face_internal_point, face_normal_at_edge,
+    edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects, Ray};
 use solidcore::query::face::p1 as face_p1;
+use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
@@ -552,6 +553,42 @@ pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance> {
     q::point_distance(a, b).map(Distance::from).map_err(status)
 }
 
+/// The centre of the tight 3D box around the finite input points.
+pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+    Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
+}
+
+/// The finite point where the line meets a plane.
+pub fn line_plane_point(
+    plane: &solidcore_record::Plane,
+    origin: solidcore_record::Vec3,
+    direction: solidcore_record::Vec3,
+) -> Option<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    solidcore::geom::geom_utility::line_plane_point(
+        vec3(origin),
+        vec3(direction),
+        vec3(plane.origin),
+        vec3(plane.x),
+        vec3(plane.y),
+    )
+    .map(record_vec3)
+}
+
+/// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
+pub fn simplify_polyline(
+    points: &[solidcore_record::Vec3],
+    tolerance: f64,
+    min_step: f64,
+) -> Vec<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    let points: Vec<_> = points.iter().copied().map(vec3).collect();
+    solidcore::geom::polyline::simplify(&points, tolerance, min_step)
+        .into_iter()
+        .map(record_vec3)
+        .collect()
+}
+
 /// A 2D point set's centroid and mean distance from that centroid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointSetSummary {
@@ -624,6 +661,20 @@ pub fn segment_2d_intersection(
             .map_err(status)?
             .map(solidcore::Point2::to_array),
     )
+}
+
+/// A point of the trace inside the axis's linearly varying radius, including its round caps.
+pub fn segment_band_contact(
+    trace: [[f64; 2]; 2],
+    axis: [[f64; 2]; 2],
+    radii: [f64; 2],
+) -> Option<[f64; 2]> {
+    solidcore::geom::segment_band::contact(
+        trace.map(solidcore::Vec2::from_array),
+        axis.map(solidcore::Vec2::from_array),
+        radii,
+    )
+    .map(solidcore::Vec2::to_array)
 }
 
 /// All segment-segment intersections between two 2D polylines within tolerance `tol`.
@@ -726,6 +777,26 @@ pub fn turn_to_parallel(
         return Err(ParallelTurnError::AlongAxis);
     }
     Ok(m.turn)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
+}
+
+/// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
+/// `(origin_shift_mm, z_angle_deg)`.
+#[must_use]
+pub fn frame_z_deviation(before: &[[f64; 4]; 4], after: &[[f64; 4]; 4]) -> (f64, f64) {
+    solidcore::query::edge_turn::frame_z_deviation(before, after)
+}
+
+/// How far two rigid column-major 4×4 transforms differ: `(translation_mm, rotation_deg)`.
+#[must_use]
+pub fn rigid_pose_delta(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> (f64, f64) {
+    solidcore::query::edge_turn::rigid_pose_delta(a, b)
 }
 
 /// Whether the endless line through `origin` along `dir` meets the box with corners `min` and
@@ -928,6 +999,26 @@ impl Body {
         } else {
             Err(refused("non-finite gap"))
         }
+    }
+
+    /// A proved bound on how far the trims of record edge `edge` (`order`) stand from it: for
+    /// every use of the edge that stores a trim, the use's face at the trim is within the
+    /// returned distance of the edge's curve at the same parameter, over the edge's whole
+    /// interval (enclosed, not sampled). `None` where a trim is not proved within `within` mm;
+    /// 0 for an edge whose uses store no trim.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges; the kernel's error.
+    pub fn edge_trim_gap_bound(
+        &self,
+        order: &Order,
+        edge: usize,
+        within: f64,
+    ) -> Result<Option<f64>> {
+        let e = order::edge(order, edge)?;
+        read_body("edge_trim_gap_bound", self, |k, b| {
+            edge_trim_gap_bound(k, b, e, within)
+        })
     }
 
     /// Where `p` lies against this body (`SmBrep::Point3DClassify` at the body's own zone
@@ -2171,6 +2262,37 @@ impl Body {
         read_body("face_straying", self, |k, b| {
             Ok(solidcore::prism::measure::face_straying(k, b, f, d))
         })
+    }
+
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
+    /// and record face `face`'s outward normal at every point of the face
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval`]: plane, cylinder, cone,
+    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets and
+    /// extrusions of B-spline generators over the face's proved UV box). An upper end below a
+    /// quarter turn makes the face's projection along `direction` a local diffeomorphism, not
+    /// a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
+    /// kind, a fitted net, a pole, a cone a quarter turn or wider, ...), or for a `direction`
+    /// of no length.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a `direction` that is not finite, or a
+    /// face without two uses; [`Error::Unsupported`] for a face with material on both sides;
+    /// the errors of the session.
+    pub fn face_normal_angle_interval(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
     }
 
     /// What record face `face` gives towards the direction a set of faces runs straight along
