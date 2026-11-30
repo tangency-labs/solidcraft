@@ -1235,6 +1235,20 @@ fn coincident_round_edges_of_two_parts_are_refused() {
     }
 }
 
+/// #21216: a loft's face sections on two parts placed apart, picked in the world without `body`.
+/// Base's top (z = 10) to Cap's bottom (z = 50), and to Cap's top (z = 60), which is the same
+/// point as Base's top in its part's frame: each section is the face under its own pick.
+#[test]
+fn loft_face_sections_on_two_parts_are_each_the_face_under_its_pick() {
+    for top in [50.0, 60.0] {
+        let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+        run(&mut s, "solid.loft", json!({"sections": [{"face": [20, 15, 10]}, {"face": [20, 15, top]}], "body_name": "Neck"}));
+        let (lo, hi) = world_bbox(&s, "Neck");
+        assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(40.0, 30.0, top)), "{top}: {lo:?} {hi:?}");
+        assert!((body_volume(&s, "Neck") - 1200.0 * (top - 10.0)).abs() < 1e-6, "{top}: {}", body_volume(&s, "Neck"));
+    }
+}
+
 /// Two picks at one point of their parts' frames, on two parts, in one command: each is looked
 /// up where it was picked, and as the feature keeps one body or none, it is refused.
 #[test]

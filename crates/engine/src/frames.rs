@@ -797,6 +797,12 @@ pub(crate) fn picked(point: Vec3) -> Option<Vec<String>> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.bodies.clone()))
 }
 
+/// The bodies whose faces meet at the running command's `nth` pick seen at `point` (counting from
+/// 0, as [`picked_world`] does), when it was picked on a face.
+pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.bodies.clone()))
+}
+
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {

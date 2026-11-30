@@ -6296,6 +6296,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "a loft needs 2…50 sections"));
     }
     let mut sections = Vec::new();
+    let mut face_points: Vec<Vec3> = Vec::new();
     for sec in list {
         // A planar body face is a section, as it is Extrude's profile: its boundary is projected
         // into a sketch on it, which follows the face (#21216).
@@ -6309,6 +6310,12 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Value::String(name)) => Some(name.as_str()),
                 Some(_) => return Err(bad(cmd, "`sections[].body` must be the name of the face's body")),
             };
+            // A later section seen at the same point as an earlier one (parts placed apart) is the
+            // face under its own pick.
+            let nth = face_points.iter().filter(|q| **q == at).count();
+            face_points.push(at);
+            let under = if body.is_none() && nth > 0 { super::face::body_under_pick(s, at, nth) } else { None };
+            let body = body.or(under.as_deref());
             // The face's refusals name Extrude's `face_body`, which a section calls `body`.
             let (sketch, inside, _) = super::face::sketch_of_face(s, at, cmd, body, false).map_err(|e| match e {
                 EngineError::BadParams { cmd, msg } => EngineError::BadParams { cmd, msg: msg.replace("`face_body`", "the section's `body`") },
