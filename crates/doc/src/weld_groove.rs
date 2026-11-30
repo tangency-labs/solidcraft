@@ -23,6 +23,8 @@
 //! | [`Seam`]          | Where the seam runs on one welded side                              |
 //! | [`groove_fillet_weld`] | The weld of a T joint's groove with a fillet over it            |
 //! | [`TFillet`]       | The legs of that fillet                                             |
+//! | [`groove_weld_on_backing`] | The weld of a groove on a backing strip (T50)              |
+//! | [`Backing`]       | The backing strip and its face under the root                       |
 //! | [`GrooveRefusal`] | Why a joint is refused                                              |
 //!
 //! # Not covered
@@ -47,6 +49,10 @@
 //! Q215). Butt plates not level are filled from toe to toe, a notice saying where the offset is
 //! past ISO 5817's level B ([`misalignment`]); square ends touching with a step between them are
 //! no groove, their mark following the step (T202, Q214).
+//!
+//! A groove on a backing strip ([`groove_weld_on_backing`], T50) is filled through to the strip's
+//! face and stops there: the strip's fusion zone is not modelled, and the strip is the same whether
+//! it stays on or comes off. Flare-V and flare-bevel grooves come later.
 //!
 //! A groove face whose end is not square to the joint (a plate end cut at an angle) is read where
 //! its whole section is present ([`groove_weld`]): past that the section shrinks, so the joint is
@@ -171,6 +177,12 @@ pub enum GrooveRefusal {
     /// joint may run straight, but no direction is proved. Not a fault of the picks.
     #[error("the joint's direction could not be decided for these faces")]
     DirectionUndecided,
+    /// A groove on a backing strip ([`groove_weld_on_backing`]) whose root is not on the strip's
+    /// face `face`: a root off the face (at either end too, where a groove face drifts), the face
+    /// not whole under the gap between the roots all along the joint (a strip too narrow or too
+    /// short, a hole in it), a face facing away from the groove, or a face that is not flat.
+    #[error("the backing strip's face {face} is not under the groove's root all along the joint")]
+    BackingNotUnderRoot { face: usize },
     /// A kernel call failed.
     #[error(transparent)]
     Kernel(#[from] KernelError),
@@ -641,6 +653,90 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
     let fill = fillet_fill(picks, parts, walls, &piece, options, fillet)?;
     let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
     Ok(GrooveWeld { body, frame: joint.frame, fill, zone, own: Vec::new() })
+}
+
+/// A backing strip under a groove (T50): the strip and its face that the groove's root lies on,
+/// a record face index of `part`. Whether it stays on (ISO 2553 `M`) or comes off after welding
+/// (`MR`) is the weld's `root` setting: the weld is the same.
+#[derive(Debug, Clone, Copy)]
+pub struct Backing<'a> {
+    /// The strip (only read).
+    pub part: &'a Body,
+    /// Its face under the root.
+    pub face: usize,
+}
+
+/// The weld of a groove on a backing strip (T50): as [`groove_weld`], the root filled through to
+/// the strip's face, which must be flat, face the groove, lie under both parts' roots (at both ends
+/// too, where a groove face drifts) and be whole under the gap between them all along the joint. The weld stops at the strip's face: it is not fused into it (a
+/// shortcut: the strip's fusion zone is not modelled). Nothing writes to a part or the strip.
+///
+/// # Errors
+/// [`GrooveRefusal::Invalid`] for a depth or a second face (the groove is filled whole from the
+/// strip), a face the strip does not have, or a T joint (no root on a strip);
+/// [`GrooveRefusal::BackingNotUnderRoot`] where a root is off the strip's face, the face is not
+/// whole under the gap, faces away from the groove or is not flat; otherwise as [`groove_weld`].
+pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions, backing: Backing<'_>) -> Result<GrooveWeld> {
+    let zone = zone_tolerance()?;
+    if options.depth.is_some() || options.second_face.is_some() {
+        return Err(GrooveRefusal::Invalid("a groove on a backing strip is filled whole from the strip: no depth or second face"));
+    }
+    if backing.face >= backing.part.record().faces.len() {
+        return Err(GrooveRefusal::Invalid("a backing face the strip does not have"));
+    }
+    let (picks, parts, through) = stem_first(picks)?;
+    if through {
+        return Err(GrooveRefusal::Invalid("a backing strip goes under a butt or corner joint's root, not a T joint's"));
+    }
+    let joint = cut(picks, parts, through, zone)?;
+    let (over, walls) = match joint.stretches.as_slice() {
+        [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => (*s, walls),
+        _ => return Err(joint.refusal()),
+    };
+    let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
+    let (Some(left), Some(right)) = (walls[0].last(), walls[1].last()) else {
+        return Err(GrooveRefusal::Invalid("no groove face picked"));
+    };
+    let roots = [ends(left).1, ends(right).1];
+    let strip = GroovePick { part: backing.part, faces: &[], outer: backing.face };
+    let not_under = GrooveRefusal::BackingNotUnderRoot { face: backing.face };
+    // a flat face facing the groove: its normal toward the left toe from the left root
+    // (CodeRabbit on #24131: a curved face, or one facing away, is not under the root)
+    let Some(n) = backing.part.face_plane_normal(backing.face)? else {
+        return Err(not_under);
+    };
+    let (out, toe) = (piece.in_frame_direction(n.value), walls[0].first().map_or(roots[0], |s| ends(s).0));
+    if affine::distance_along([roots[0].x, roots[0].y, 0.0], [out.x, out.y, 0.0], [toe.x, toe.y, 0.0]) <= 0.0 {
+        return Err(not_under);
+    }
+    for root in roots {
+        if !on_face_along(&strip, backing.face, root, &piece)? {
+            return Err(not_under);
+        }
+    }
+    if !near(roots[0], roots[1], zone * ALLOWANCE) && !whole_under(&strip, backing.face, roots[0], roots[1], &piece)? {
+        return Err(not_under);
+    }
+    // a groove face drifting past [`DRIFT`] is lofted between the walls at the joint's two ends
+    // ([`build`]): each end's roots on the face there too (CodeRabbit on #24131). shortcut: the
+    // face whole under the gap is checked between the middle's roots only
+    if joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT) {
+        for u in piece.along {
+            let end = Piece { frame: &joint.frame, d: joint.d, along: [u, u], zone };
+            let mut why = None;
+            let Some([l, r]) = piece_walls(picks, joint.parts, false, &joint.reads, &end, &mut why)? else {
+                continue;
+            };
+            for wall in [&l, &r] {
+                if let Some(last) = wall.last()
+                    && !on_face(&strip, backing.face, end.at(ends(last).1, u), zone * ALLOWANCE)?
+                {
+                    return Err(not_under);
+                }
+            }
+        }
+    }
+    build(picks, &joint, over, walls, options, zone)
 }
 
 /// The picks with a T joint's stem first, their parts as passed, and whether the second is a
@@ -1478,7 +1574,7 @@ pub(crate) fn zone_tolerance() -> Result<f64> {
 }
 
 /// Whether two stretches' walls are the same lines and arcs.
-fn same_walls(a: &[Vec<Seg2>; 2], b: &[Vec<Seg2>; 2], tol: f64) -> bool {
+pub(crate) fn same_walls(a: &[Vec<Seg2>; 2], b: &[Vec<Seg2>; 2], tol: f64) -> bool {
     a.iter().zip(b).all(|(p, q)| p.len() == q.len() && p.iter().zip(q).all(|(s, t)| same(s, t, tol)))
 }
 

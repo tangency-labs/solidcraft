@@ -13,13 +13,13 @@ use solidcraft_doc::{Document, Feature, FeatureKind};
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FailingFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged,
-    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
-    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
-    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
-    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
-    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
-    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
+    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
+    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
+    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
+    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
+    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
+    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectFilterParams,
@@ -231,7 +231,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "feature: id|name | features: [id|name] | groups: [timeline folder ids] (every feature and joint in those folders and their nested \
          folders; one undo step), suppressed?: bool (default toggles: features and joints are all \
-         suppressed unless all of them already are, then all are unsuppressed) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed",
+         suppressed unless all of them already are, then all are unsuppressed) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed, \
+         failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.edit", "Edit Feature", crate::checked!("timeline.edit", edit_feature))
         .icon("edit")
@@ -241,7 +242,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused",
+         expressions are text, or a number in mm or degrees} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
         .icon("inspect")
@@ -653,6 +655,8 @@ fn cleanup_capture_position_bases(doc: &mut solidcraft_doc::Document, removed_jo
     reset_joints
 }
 
+/// `timeline.delete`: deletes features, and timeline folders with the features, joints and
+/// folders in them, and reports the features that worked before and fail after it.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.delete";
     // Resolve every key against the same timeline. A cascade or a repeated key must never
@@ -666,10 +670,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // A folder goes with its features and nested folders, its features in timeline order.
     let (folders, contents) = group_tree(&s.doc, &groups);
     let joints = group_joint_ids(&s.doc, &groups);
+    if let Some(why) = joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint)) {
+        return Err(bad(cmd, why));
+    }
     ids.extend(s.doc.features.iter().filter(|f| contents.contains(&f.id)).map(|f| f.id));
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
-    let worked: std::collections::BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_none() && !r.skipped).map(|r| r.id).collect();
+    let worked = super::working_features(s);
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -720,13 +727,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing: Vec<FailingFeature> = s
-        .model
-        .results
-        .iter()
-        .filter(|r| worked.contains(&r.id))
-        .filter_map(|r| r.error.as_ref().map(|e| FailingFeature { feature: r.name.clone(), error: e.clone() }))
-        .collect();
+    let failing = super::newly_failing_features(s, &worked);
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -1348,7 +1349,7 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
         _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: want },
     };
-    reply(cmd, TimelineSuppressResult { changed, param_warnings: Vec::new() })
+    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 fn merge(dst: &mut Value, src: &Value, depth: usize) {
@@ -2054,6 +2055,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_level") {
         keep_from_level_on_the_same_face(s, &f, &mut nf);
     }
+    if !sets_path(set, "extent.from_curved_level") {
+        keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
+    }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
@@ -2158,6 +2162,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.pending_joint_bases = pending_bases;
     }
+    let worked = super::working_features(s);
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
     }
@@ -2174,7 +2179,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
     }
-    reply(cmd, TimelineEditResult { feature: id, recomputed: s.model.last_recomputed, restored: s.model.last_restored, param_warnings: Vec::new() })
+    reply(
+        cmd,
+        TimelineEditResult {
+            feature: id,
+            recomputed: s.model.last_recomputed,
+            restored: s.model.last_restored,
+            failing: super::newly_failing_features(s, &worked),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// Whether `set` sends the field at `path`, a dotted path into nested objects (`extent.to`).
@@ -3258,6 +3272,15 @@ fn keep_from_level_on_the_same_face(s: &Session, before: &Feature, after: &mut F
     }
 }
 
+/// Keep an older curved start through edits that keep the same From face.
+fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    let keep = was.from_curved_level && solidcraft_doc::same_extrude_from_face(&s.doc, &s.model.state_before(before.id), before, after);
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.from_curved_level = keep;
+    }
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -3676,6 +3699,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *after = *before;
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
+    keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).

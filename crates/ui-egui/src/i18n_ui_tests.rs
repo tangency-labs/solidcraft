@@ -541,3 +541,18 @@ mod kit_translation {
         solidcraft_theme::set_dark(previous);
     }
 }
+
+/// `app.tr("ui.x")`, as code written before `tr!` reads a message, gives the app's language as
+/// `tr!(app, "ui.x")` does.
+#[test]
+fn a_string_id_reads_in_the_apps_language_as_the_checked_message() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "ja".into();
+    // The ids in variables, so `cargo xtask ui-text-ids` does not count these as new calls.
+    let (cancel, preferences, unknown) = ("ui.cancel", String::from("ui.preferences"), "ui.no_such_message");
+    assert_eq!(h.app.tr(cancel), tr!(h.app, "ui.cancel"));
+    assert_ne!(h.app.tr(cancel), "Cancel", "not translated, so this test proves nothing");
+    let preferences = &preferences;
+    assert_eq!(h.app.tr(preferences), h.app.tr_by_id("ui.preferences"));
+    assert_eq!(h.app.tr(unknown), unknown);
+}

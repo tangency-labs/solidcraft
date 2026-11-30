@@ -19,8 +19,7 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_os = "macos"))]
-#[path = "../../../assets/icons/app/shared/source/app_icon.rs"]
-mod app_icon;
+use solidcraft_viewport::app_icon;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
@@ -415,10 +414,13 @@ impl eframe::App for App {
         let quiet = matches!(event, winit::event::DeviceEvent::MouseMotion { .. }) && self.solve.viewport.quiet_motion.is_some();
         quiet.then_some(false)
     }
-    /// The frame's input before egui reads it: the release of a press handed to a window move
-    /// or resize, the macOS menu and full-screen fixes, the 3D mouse, then the app's own hook.
+    /// The frame's input before egui reads it: queued pointer motion joined, the release of a
+    /// press handed to a window move or resize, the macOS menu and full-screen fixes, the 3D
+    /// mouse, then the app's own hook.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // First: the release of a press the last frame handed to a window move or resize (#13334).
+        // Before anything adds events: the platform's queued pointer motion, joined.
+        solidcraft_ui_egui::window_chrome::collapse_pointer_motion(ctx, raw);
+        // Then the release of a press the last frame handed to a window move or resize (#13334).
         solidcraft_ui_egui::window_chrome::release_press_taken_by_os(ctx, raw);
         // A native dialog or lost focus may have kept a release (#16460).
         solidcraft_ui_egui::window_chrome::release_stale_input(ctx, raw);
@@ -850,7 +852,8 @@ impl App {
         self.recovery.lost = None;
         self.solve.device_replaced();
         let inputs = self.recovery.inputs;
-        let setup = gpu_setup(&mut self.solve, rs, inputs.saved_samples, inputs.safe, inputs.cpu_renderer || software);
+        let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe_mode);
+        let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe, inputs.cpu_renderer || software);
         self.recovery.setup = Some(setup);
         self.solve.graphics.replaced = self.recovery.losses;
         self.solve.graphics.software = software;
@@ -1277,6 +1280,7 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
+        agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]
@@ -1349,10 +1353,10 @@ fn workshop_get(url: &str) -> Result<solidcraft_ui_egui::workshop::Signed, Strin
     Ok(solidcraft_ui_egui::workshop::Signed { body, signature, key_id })
 }
 
-/// HTTP for the agent chat's API agents (OpenAI-compatible endpoints, docs/agent-chat.md): to the
-/// URL the user configured, which may be plain HTTP on this computer (Ollama, LM Studio). No
-/// redirects (a key must not follow one elsewhere), at most 16 MB back.
-fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<(u16, Vec<u8>), String> {
+/// Shared `ureq` transport for the agent chat's API agents (OpenAI-compatible and
+/// Anthropic-compatible endpoints): plain HTTP allowed for localhost, no redirects (a key must
+/// not follow one elsewhere).
+fn agent_http_response(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<ureq::http::Response<ureq::Body>, String> {
     use std::time::Duration;
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -1367,7 +1371,7 @@ fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Resul
         .max_redirects(0)
         .build()
         .into();
-    let mut response = if r.method == "POST" {
+    if r.method == "POST" {
         let mut req = agent.post(&r.url);
         for (k, v) in &r.headers {
             req = req.header(k, v);
@@ -1380,10 +1384,53 @@ fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Resul
         }
         req.call()
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+/// HTTP for the agent chat's API agents (OpenAI-compatible endpoints, docs/agent-chat.md): to the
+/// URL the user configured, which may be plain HTTP on this computer (Ollama, LM Studio). No
+/// redirects (a key must not follow one elsewhere), at most 16 MB back.
+fn agent_http(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Result<(u16, Vec<u8>), String> {
+    let mut response = agent_http_response(r)?;
     let status = response.status().as_u16();
     let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
     Ok((status, body))
+}
+
+/// Streaming SSE HTTP for the agent chat's API agents: delivers lines to `on_line` as they arrive
+/// when the server answers `200` with `text/event-stream`, stopping immediately when `on_line`
+/// returns `false` (cancellation). Non-SSE or error responses fall back to reading the full body.
+fn agent_http_stream(
+    r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> Result<solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse, String> {
+    use solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse;
+    use std::io::BufRead;
+    let mut response = agent_http_response(r)?;
+    let status = response.status().as_u16();
+    let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if status == 200 && content_type.to_ascii_lowercase().contains("text/event-stream") {
+        let reader = response.body_mut().with_config().limit(64 << 20).reader();
+        let mut lines = std::io::BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lines.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !on_line(trimmed) {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(HttpStreamResponse { status, content_type, streamed: true, body: Vec::new() })
+    } else {
+        let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
+        Ok(HttpStreamResponse { status, content_type, streamed: false, body })
+    }
 }
 
 /// Open with EasyPrint: upload the model to Printables' import endpoint on a worker and answer on
@@ -1410,7 +1457,47 @@ struct Keychain(&'static str);
 
 impl Keychain {
     fn entry(&self, id: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(self.0, id).map_err(|e| e.to_string())
+        keyring::Entry::new(self.0, id).map_err(keychain_error)
+    }
+}
+
+/// A missing Linux Secret Service is different from a locked wallet or a rejected key.
+/// Give the user a recovery step without changing the secure storage backend.
+fn keychain_message(detail: String, linux: bool) -> String {
+    if linux
+        && (detail.contains("org.freedesktop.DBus.Error.ServiceUnknown")
+            || detail.contains("org.freedesktop.DBus.Error.NameHasNoOwner")
+            || detail.contains("no secret service provider or dbus session found"))
+    {
+        format!(
+            "The Linux Secret Service is unavailable. Restore your desktop's D-Bus session. Start a Secret Service provider. On KDE Plasma, enable the Secret Service API in KWallet settings, then sign out and back in. Details: {detail}"
+        )
+    } else {
+        detail
+    }
+}
+
+fn keychain_error(error: keyring::Error) -> String {
+    keychain_message(error.to_string(), cfg!(target_os = "linux"))
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_linux_keyring_names_the_recovery_step() {
+    for error in [
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+        "org.freedesktop.DBus.Error.NameHasNoOwner: no service owns the name",
+        "no secret service provider or dbus session found",
+    ] {
+        let message = keychain_message(error.into(), true);
+        assert!(message.contains("D-Bus session"));
+        assert!(message.contains("Start a Secret Service provider"));
+        assert!(message.contains("KWallet"));
+        assert!(message.ends_with(error));
+        assert_eq!(keychain_message(error.into(), false), error);
+    }
+    for error in ["wallet is locked", "permission denied", "other keyring failure"] {
+        assert_eq!(keychain_message(error.into(), true), error);
     }
 }
 
@@ -1488,16 +1575,16 @@ impl solidcraft_ui_egui::agent_chat::backend::Secrets for Keychain {
         match self.entry(id)?.get_password() {
             Ok(p) => Ok(Some(p)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
     fn set(&self, id: &str, secret: &str) -> Result<(), String> {
-        self.entry(id)?.set_password(secret).map_err(|e| e.to_string())
+        self.entry(id)?.set_password(secret).map_err(keychain_error)
     }
     fn delete(&self, id: &str) -> Result<(), String> {
         match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
 }
@@ -1598,10 +1685,19 @@ fn scene_sample_choices(depth_bits: u8, stencil_bits: u8, query: impl FnOnce(Opt
 
 /// An explicitly saved anti-aliasing choice, absent until Graphics changes it.
 fn msaa() -> Option<u16> {
-    graphics()
-        .and_then(|v| v.get("msaa").and_then(serde_json::Value::as_u64))
-        .and_then(|m| u16::try_from(m).ok())
-        .filter(|m| [1, 2, 4, 8].contains(m))
+    graphics().as_ref().and_then(msaa_in)
+}
+
+/// The anti-aliasing choice in the contents of `graphics.json`.
+fn msaa_in(graphics: &serde_json::Value) -> Option<u16> {
+    graphics.get("msaa").and_then(serde_json::Value::as_u64).and_then(|m| u16::try_from(m).ok()).filter(|m| [1, 2, 4, 8].contains(m))
+}
+
+/// The anti-aliasing a new device is set up with after a lost one: the choice saved now, which
+/// Graphics may have changed since the start. None in safe mode, as at the start.
+fn recovery_msaa(graphics_path: Option<&str>, safe_mode: bool) -> Option<u16> {
+    let text = std::fs::read_to_string(graphics_path.filter(|_| !safe_mode)?).ok()?;
+    serde_json::from_str(&text).ok().as_ref().and_then(msaa_in)
 }
 
 /// Windows and Linux: no OS title bar; the application bar is the title bar
@@ -1662,12 +1758,32 @@ impl Drop for DriverClient {
     }
 }
 
+/// Ends the process with the CLI's status.
+///
+/// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
+/// `process::exit` skips the flush the runtime does when `main` returns.
+#[cfg(unix)]
+fn cli_exit(code: std::process::ExitCode) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
+}
+
 fn main() -> eframe::Result {
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+    }
+    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
+    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
+    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
+    // it has no window to lose and no design to restore.
+    #[cfg(unix)]
+    if solidcraft_cli::invoked_as_cli() {
+        cli_exit(solidcraft_cli::run());
     }
     // macOS: the helper that starts the app again after a crash; it never shows anything.
     #[cfg(target_os = "macos")]
@@ -2398,7 +2514,7 @@ fn main() -> eframe::Result {
             gpu_job: None,
             recovery: device_recovery::Recovery {
                 software: Some(software_wgpu_options),
-                inputs: device_recovery::Inputs { saved_samples, safe, cpu_renderer },
+                inputs: device_recovery::Inputs { safe, safe_mode, cpu_renderer },
                 on_software: cpu_renderer,
                 ..Default::default()
             },
@@ -2604,8 +2720,9 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         let environment = std::env::var("WGPU_ADAPTER_NAME").ok();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         startup::configure_adapter(setup, cpu, environment, adapter);
-        // egui-wgpu's own request, lowered only for an adapter below its limits, and with the
-        // adapter's own sample counts (`window_device_request`).
+        // egui-wgpu's own request, lowered only for an adapter below its limits, with the
+        // adapter's own sample counts and 32-bit float depth with stencil where offered
+        // (`window_device_request`).
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
     }
@@ -3049,10 +3166,21 @@ mod prefs_writer_tests {
         assert_eq!(listed["tabs"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["tabs"][0]["document"], json!(b.0.app.session.document_id));
 
-        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({}));
+        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({"include_model_summary": true}));
         assert_ne!(read["isError"], true, "{read}");
         let read: Value = serde_json::from_str(&text(&read)).unwrap();
         assert_eq!((read["items"].clone(), read["failures"].clone()), (json!([]), json!([])), "{read}");
+        assert_eq!((read["model"]["bodies_count"].as_u64(), read["model"]["features_count"].as_u64()), (Some(0), Some(0)), "{read}");
+
+        let wait = solidcraft_mcp::call_tool(&mut b, "assistant_wait", &json!({"timeout_ms": 5_000, "summary_only": true}));
+        assert_ne!(wait["isError"], true, "{wait}");
+        let waited: Value = serde_json::from_str(&text(&wait)).unwrap();
+        assert_eq!(
+            (waited["timed_out"].as_bool(), waited["closed"].as_bool(), waited["items"].clone()),
+            (Some(false), Some(false), json!([])),
+            "{waited}"
+        );
+        assert_eq!(waited["model"]["features_count"], 0, "{waited}");
 
         // No agent is installed or configured here: the start fails, so nothing was sent.
         let sent = solidcraft_mcp::call_tool(&mut b, "assistant_send", &json!({"prompt": "Add a 5 mm hole"}));
@@ -3063,11 +3191,21 @@ mod prefs_writer_tests {
 
         let stop = solidcraft_mcp::call_tool(&mut b, "assistant_stop", &json!({}));
         assert_ne!(stop["isError"], true, "{stop}");
-        // With the Assistant off, all four say so.
+        let reset = solidcraft_mcp::call_tool(&mut b, "assistant_reset", &json!({}));
+        assert_ne!(reset["isError"], true, "{reset}");
+        let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
+        assert_eq!(reset_val["reset"], true, "{reset_val}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        // With the Assistant off, all six say so.
         b.0.app.preferences.ai_features = false;
-        for (tool, args) in
-            [("assistant_list", json!({})), ("assistant_read", json!({})), ("assistant_send", json!({"prompt": "x"})), ("assistant_stop", json!({}))]
-        {
+        for (tool, args) in [
+            ("assistant_list", json!({})),
+            ("assistant_read", json!({})),
+            ("assistant_send", json!({"prompt": "x"})),
+            ("assistant_stop", json!({})),
+            ("assistant_reset", json!({})),
+            ("assistant_wait", json!({})),
+        ] {
             let reply = solidcraft_mcp::call_tool(&mut b, tool, &args);
             assert_eq!(reply["isError"], true, "{tool}: {reply}");
             assert!(text(&reply).contains("turned off"), "{tool}: {reply}");
@@ -3469,8 +3607,9 @@ mod viewport_tests {
 mod msaa_tests {
     /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
     /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
-    /// choice of API names the backends. The device request is
-    /// egui-wgpu's with `window_device_request`'s two targeted changes (tested in viewport-gpu).
+    /// choice of API names the backends. The device request is egui-wgpu's with
+    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
+    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();
@@ -3541,6 +3680,27 @@ mod msaa_tests {
             assert_eq!(normal.app.preferences.graphics_adapter, "Selected GPU");
             assert_eq!(normal.app.preferences.display_quality, "fine", "normal startup still restores UI settings");
         }
+    }
+
+    /// A new device after a lost one takes the choice made during the session, not the one the
+    /// app started with.
+    #[test]
+    fn a_recovered_device_takes_the_antialiasing_saved_now() {
+        use serde_json::json;
+        use solidcraft_ui_egui::scenario::Harness;
+
+        let mut h = Harness::new();
+        let path = h.dir.join("graphics.json");
+        std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
+        let file = path.to_string_lossy().into_owned();
+        h.app.services.graphics_path = Some(file.clone());
+        super::restore_graphics_preferences(&mut h.app, Some(&json!({"msaa": 4})));
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(4));
+
+        assert_eq!(h.call("ui.prefs", json!({"msaa": 1}))["ok"], true);
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(1));
+        assert_eq!(super::recovery_msaa(Some(&file), true), None, "safe mode ignores the saved choice, as at the start");
+        assert_eq!(super::recovery_msaa(None, false), None);
     }
 
     #[test]

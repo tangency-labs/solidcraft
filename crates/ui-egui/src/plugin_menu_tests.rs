@@ -1433,6 +1433,26 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     assert!(message.contains("bracket.smp") && message.contains("export note"));
 }
 
+/// An exporter says where it wrote. A file named like an English engine sentence keeps its name in
+/// German, and the plugin's own note after it is still translated on its own.
+#[cfg(unix)]
+#[test]
+fn german_exporter_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut h = hook_dialog_harness();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let path = format!("/work/{sentence}smp");
+    h.app.plugin_menu.dialogs.last_mut().unwrap().writes = Some(vec!["smp".into()]);
+    deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path": path, "warnings":[sentence]}}));
+    poll(&mut h.app);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, format!("{} · {stitch}", tr!("plugin_export.done", path = &path)));
+}
+
 #[test]
 fn export_save_callback_queues_for_the_dialogs_original_session() {
     let mut h = hook_dialog_harness();
@@ -2197,6 +2217,39 @@ fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     assert!(ribbon_group_rows(&app, &buttons[0].id).is_empty());
     choose_ribbon(&mut app, "plugin_entry:gears:spur");
     assert!(app.plugin_menu.dialogs.is_empty(), "disabling applies to grouped entries too");
+}
+
+#[test]
+fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungrouped_entries_flat() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![grouped_gears()];
+    let menu = rows(&app);
+    assert_eq!(menu.len(), 4);
+    let plugin_rows = &menu[3].children;
+    assert_eq!(menu[3].label, "gears plugin");
+    assert_eq!(menu[3].id, "plugin:0");
+    assert_eq!(plugin_rows.len(), 2, "one nested group, one flat entry");
+    let group_rows = &plugin_rows[0].children;
+    assert_eq!(plugin_rows[0].label, "Gears");
+    assert_eq!(plugin_rows[0].id, "plugin:0:group:0");
+    let items: Vec<_> = group_rows.iter().map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Gear…"), ("entry:0:0", "Spur Gear…")], "the group's own order");
+    assert_eq!(plugin_rows[1].id, "entry:0:2");
+    assert_eq!(plugin_rows[1].label, "inspect…");
+    assert!(plugin_rows[1].children.is_empty(), "ungrouped entry stays flat");
+    assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
+}
+
+#[test]
+fn plugins_menu_without_ribbon_groups_is_unchanged() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups.clear();
+    app.plugin_menu.listed = vec![plugin];
+    let menu = rows(&app);
+    let plugin_rows = &menu[3].children;
+    let labels: Vec<_> = plugin_rows.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Spur Gear…", "Bevel Gear…", "inspect…"]);
 }
 
 #[test]

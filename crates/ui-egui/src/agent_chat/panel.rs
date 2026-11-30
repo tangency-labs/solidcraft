@@ -342,16 +342,40 @@ pub fn toggle_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Take a press of the toggle's keys out of this frame's input.
 fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
+    toggle_pressed_on(ctx, keys, cfg!(target_os = "windows"))
+}
+
+/// `windows`: a held AltGr is Ctrl+Alt ([`crate::keymap::with_altgr`]).
+fn toggle_pressed_on(ctx: &egui::Context, keys: &[String], windows: bool) -> bool {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
+        // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
+        let mut chords = crate::keymap::chord_keys_on(input, windows).into_iter();
         let mut pressed = false;
-        input.events.retain(|event| {
-            if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event {
-                if typing && !modifiers.command && !modifiers.ctrl && !modifiers.alt {
+        // A right Alt press taken here takes its release too: left alone, the release would read
+        // as AltGr held from the frame's start in the later shortcut pass.
+        let mut take_altgr_release = false;
+        input.events.retain_mut(|event| {
+            let egui::Event::Key { modifiers, .. } = event else { return true };
+            let Some(chord) = chords.next() else { return true };
+            if chord.key == egui::Key::AltRight && !chord.pressed && take_altgr_release {
+                take_altgr_release = false;
+                return false;
+            }
+            // Between a right Alt press and release taken here, the later pass can't see that
+            // AltGr is held: a key there keeps the chord it has now (AltGr+T stays Ctrl+Alt+T).
+            if take_altgr_release {
+                *modifiers = chord.modifiers;
+            }
+            if chord.pressed {
+                // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
+                let raw = chord.raw;
+                if typing && !raw.command && !raw.ctrl && !raw.alt {
                     return true;
                 }
-                if keys.contains(&crate::keymap::key_name(*key, *modifiers)) {
-                    pressed |= !repeat;
+                if keys.contains(&crate::keymap::key_name(chord.key, chord.modifiers)) {
+                    pressed |= !chord.repeat;
+                    take_altgr_release |= chord.key == egui::Key::AltRight;
                     return false;
                 }
             }
@@ -1433,6 +1457,13 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                             };
                             ui.label(RichText::new(count).color(Tokens::get().text_dim).size(Tokens::get().font_small));
                         }
+                        if let Some(usage) = chat.usage.filter(|u| !u.is_empty()) {
+                            let (short, tip) = format_usage(usage);
+                            let readout = ui
+                                .label(RichText::new(short).color(Tokens::get().text_dim).size(Tokens::get().font_small))
+                                .backing_on_hover_text(tip);
+                            solidcraft_ui_registry::publish_rect("agent_chat:usage", readout.rect);
+                        }
                     },
                 );
             });
@@ -1449,6 +1480,50 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
     ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc }
+}
+
+/// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
+#[cfg(not(target_arch = "wasm32"))]
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if n.is_multiple_of(1_000_000) || m >= 100.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if n.is_multiple_of(1_000) || k >= 100.0 { format!("{k:.0}k") } else { format!("{k:.1}k") }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Compact token/context readout and detailed hover tooltip for the composer footer.
+#[cfg(not(target_arch = "wasm32"))]
+fn format_usage(usage: backend::Usage) -> (String, String) {
+    let short = match (usage.input_tokens, usage.output_tokens, usage.context_window) {
+        (Some(inp), Some(out), Some(win)) if win > 0 => {
+            format!("{} / {} ({} out)", format_tokens(inp), format_tokens(win), format_tokens(out))
+        }
+        (Some(inp), None, Some(win)) if win > 0 => {
+            let pct = (inp.saturating_mul(100) / win).min(100);
+            format!("{} / {} ({pct}%)", format_tokens(inp), format_tokens(win))
+        }
+        (Some(inp), Some(out), _) => format!("{} in · {} out", format_tokens(inp), format_tokens(out)),
+        (Some(inp), None, _) => format!("{} in", format_tokens(inp)),
+        (None, Some(out), _) => format!("{} out", format_tokens(out)),
+        (None, None, Some(win)) => format!("{} ctx", format_tokens(win)),
+        (None, None, None) => String::new(),
+    };
+    let mut lines = Vec::new();
+    if let Some(inp) = usage.input_tokens {
+        lines.push(format!("Input tokens: {inp}"));
+    }
+    if let Some(out) = usage.output_tokens {
+        lines.push(format!("Output tokens: {out}"));
+    }
+    if let Some(win) = usage.context_window {
+        lines.push(format!("Context window: {win}"));
+    }
+    (short, lines.join("\n"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1753,10 +1828,29 @@ fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigCho
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_button_label<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> std::borrow::Cow<'a, str> {
-    let selected = current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice));
-    if is_service_tier_option(option) { tr!("ui.agent_chat_service_tier_value", tier = selected).into() } else { selected.into() }
+fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
+    current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn config_name(option: &acp::ConfigOption) -> &str {
+    if option.name.is_empty() { &option.id } else { &option.name }
+}
+
+/// "Name · value", so each picker says what it sets.
+#[cfg(not(target_arch = "wasm32"))]
+fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigChoice>) -> String {
+    let selected = config_value(option, current);
+    if is_service_tier_option(option) {
+        tr!("ui.agent_chat_service_tier_value", tier = selected)
+    } else {
+        format!("{} · {selected}", config_name(option))
+    }
+}
+
+/// The most characters of a picker's label that are shown.
+#[cfg(not(target_arch = "wasm32"))]
+const CONFIG_LABEL_CHARS: usize = 64;
 
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
@@ -1770,9 +1864,10 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     for option in options {
         let current = option.options.iter().find(|choice| choice.value == option.current_value);
         let label = config_button_label(option, current);
-        let preview = compact_text(&label, 32);
+        let preview = compact_text(&label, CONFIG_LABEL_CHARS);
         let preferred = ui.painter().layout_no_wrap(preview, egui::FontId::proportional(t.font_label), t.text).size().x + 34.0;
-        let width = preferred.clamp(76.0, strip_width.clamp(76.0, 200.0));
+        // A long label takes a row to itself before its value is cut.
+        let width = preferred.clamp(76.0, strip_width.max(76.0));
         let spacing = if row.is_empty() { 0.0 } else { ui.spacing().item_spacing.x };
         if !row.is_empty() && used + spacing + width > strip_width {
             ui.horizontal(|ui| {
@@ -1802,7 +1897,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     // Bound both the measurement and the visible label: agent-provided text may be huge.
     // Width follows the current value, leaving short choices room to sit on one line.
     let font = egui::FontId::proportional(t.font_label);
-    let mut chars = 32;
+    let mut chars = CONFIG_LABEL_CHARS;
     let displayed = loop {
         let text = compact_text(&label, chars);
         if chars == 1 || ui.painter().layout_no_wrap(text.clone(), font.clone(), t.text).size().x <= width - 36.0 {
@@ -1810,10 +1905,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
         }
         chars -= 1;
     };
-    let name = if option.name.is_empty() { &option.id } else { &option.name };
+    let name = config_name(option);
     let service_tier = is_service_tier_option(option);
-    let heading = if service_tier { label.as_ref() } else { name.as_str() };
-    let tip = [heading, option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
+    let tip = [label.as_str(), option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -1899,9 +1993,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     };
     response.widget_info(|| {
         if service_tier {
-            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label.as_ref())
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label.as_str())
         } else {
-            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, format!("{name}: {label}"))
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, format!("{name}: {}", config_value(option, current)))
         }
     });
     response.backing_on_hover_text(tip);
@@ -2022,6 +2116,19 @@ mod config_ui_tests {
         click_switcher_control(&mut app, &ctx, 280.0, "agent_chat:config:fast-mode");
         click_switcher_control(&mut app, &ctx, 280.0, "agent_chat:config:fast-mode:on");
         assert_eq!(app.agent_chat.actions, [PanelAction::SetConfigOption { id: "fast-mode".into(), value: "on".into() }]);
+    }
+
+    #[test]
+    fn config_pickers_say_what_they_set() {
+        let mut effort = option("effort", "thought_level", &[("medium", "Medium", None)]);
+        effort.name = "Effort".into();
+        assert_eq!(config_button_label(&effort, effort.options.first()), "Effort · Medium");
+        // An agent that sends no name, or a value it does not list.
+        effort.name.clear();
+        effort.current_value = "turbo".into();
+        assert_eq!(config_button_label(&effort, None), "effort · turbo");
+        let tier = option("service_tier", "service_tier", &[("fast", "Fast", None)]);
+        assert_eq!(config_button_label(&tier, tier.options.first()), tr!("ui.agent_chat_service_tier_value", tier = "Fast"));
     }
 
     #[test]
@@ -2252,16 +2359,39 @@ fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
 /// visible button, on the whole message area, beside the composer's own text menu.
 /// The area stays hover-only so partial text selection keeps working, so the menu opens on a
 /// right-click released over it rather than on a click the response itself would report.
+/// With text selected, the menu first offers Copy for just that text (#10882): the right-click
+/// keeps the selection, and the menu holds the text it opened with, since the press on its row
+/// ends the selection before the click is reported.
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str) {
     solidcraft_ui_registry::publish_rect(&format!("agent_chat:msg:{n}"), response.rect);
+    ui_kit::keep_selection_on_right_click(response);
+    let selection_id = response.id.with("selection");
+    let opening = !ui_kit::Menu::response_is_open(response);
     if !ui_kit::Menu::context_active(response) {
         return;
     }
+    if opening {
+        let selected = ui_kit::selected_label_text(ui.ctx());
+        ui.data_mut(|d| d.insert_temp(selection_id, selected));
+    }
+    let selected = ui.data(|d| d.get_temp::<Option<String>>(selection_id)).flatten();
+    let mut items = Vec::with_capacity(2);
+    if selected.is_some() {
+        let mut item = ui_kit::Item::action("copy_selection", tr!("ui.agent_chat_copy"), "copy");
+        item.aliases.push(format!("agent_chat:copy_selection_menu:{n}"));
+        items.push(item);
+    }
     let mut item = ui_kit::Item::action("copy_message", tr!("ui.agent_chat_copy_message"), "copy");
     item.aliases.push(format!("agent_chat:copy_menu:{n}"));
-    if ui_kit::Menu::context_items(response, &[item]).is_some() {
-        ui.ctx().copy_text(text.to_owned());
+    items.push(item);
+    let copy = match ui_kit::Menu::context_items(response, &items) {
+        Some(picked) if picked.id == "copy_selection" => selected,
+        Some(_) => Some(text.to_owned()),
+        None => None,
+    };
+    if let Some(copy) = copy {
+        ui.ctx().copy_text(copy);
     }
 }
 
@@ -3877,5 +4007,49 @@ mod tests {
         assert!(intro.height() > conversation.height(), "the introduction is taller than the conversation: {intro:?} in {conversation:?}");
         assert!(intro.bottom() <= conversation.bottom(), "the hint is not cut off: {intro:?} in {conversation:?}");
         assert!(intro.bottom() > conversation.top(), "the hint is not scrolled out of view: {intro:?} in {conversation:?}");
+    }
+
+    /// #23867: the assistant on bare Alt takes a right Alt press and its release, and a key the
+    /// later shortcut pass reads keeps the chord it had: Ctrl+Alt+T while AltGr was held, T before
+    /// it was pressed, in one frame or across two.
+    #[test]
+    fn the_assistant_on_alt_leaves_other_keys_their_altgr_chord() {
+        use egui::{Key, Modifiers};
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let ctx = crate::fonts::test_context();
+        let keys = ["Alt".to_string()];
+        for (frames, expected) in [
+            (
+                vec![vec![key(Key::AltRight, true), key(Key::T, true), key(Key::T, false), key(Key::AltRight, false)]],
+                vec![(true, vec!["Ctrl+Alt+T"])],
+            ),
+            (vec![vec![key(Key::T, true), key(Key::AltRight, true), key(Key::AltRight, false)]], vec![(true, vec!["T"])]),
+            (
+                vec![
+                    vec![key(Key::AltRight, true), key(Key::T, true)],
+                    vec![key(Key::T, false), key(Key::T, true), key(Key::AltRight, false), key(Key::T, true)],
+                ],
+                vec![(true, vec!["Ctrl+Alt+T"]), (false, vec!["Ctrl+Alt+T", "T"])],
+            ),
+        ] {
+            let mut seen = Vec::new();
+            for events in frames {
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let toggled = toggle_pressed_on(ui.ctx(), &keys, true);
+                    let names: Vec<String> = ui.input(|input| {
+                        crate::keymap::chord_keys_on(input, true)
+                            .into_iter()
+                            .filter(|c| c.pressed)
+                            .map(|c| crate::keymap::key_name(c.key, c.modifiers))
+                            .collect()
+                    });
+                    seen.push((toggled, names));
+                });
+                out.textures_delta.clear();
+            }
+            let expected: Vec<(bool, Vec<String>)> = expected.into_iter().map(|(t, n)| (t, n.into_iter().map(String::from).collect())).collect();
+            assert_eq!(seen, expected);
+        }
     }
 }

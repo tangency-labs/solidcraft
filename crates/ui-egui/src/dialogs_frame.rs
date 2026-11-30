@@ -19,7 +19,7 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, check, curves_sketch, form_row, input_rows_range, profile_indices, put, shown_expr};
 use crate::selection::{
-    BODIES, CONSTRUCTION_POINTS, EXTERNAL_POINTS, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
     SelectionExt as _, VERTICES, is_point,
 };
 use crate::ui_kit::{Button, button, choice_row, expr_row, hint_row, row_height, sized_row, text_row};
@@ -633,7 +633,7 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id == "frame.trim" {
         return Some((
             Kind::FrameTrim(Trim::default()),
-            vec![SelInput::new("Members", BODIES, true), SelInput::new("ui.frame_trim.to", BODIES | PLANAR_FACES | PLANES, true)],
+            vec![SelInput::new("Members", BODIES, true), SelInput::new("ui.frame_trim.to", TRIM_TO, true)],
         ));
     }
     (id == "frame.member").then(|| {
@@ -716,6 +716,15 @@ pub(crate) fn pick(app: &SolveApp, d: &mut Dialog, sel: Sel) {
 
 /// [`pick_hit`], a new point taking `given` as its lasting reference when there is one.
 fn pick_as(app: &SolveApp, d: &mut Dialog, sel: Sel, given: Option<Value>) {
+    // A Trim/Extend point target's reference is fixed as it is taken, as a path point's is.
+    if let Kind::FrameTrim(t) = &mut d.kind
+        && d.active == 1
+        && is_point(&sel)
+        && !t.point_refs.iter().any(|(s, _)| *s == sel)
+        && let Some(r) = given.clone().or_else(|| point_ref(app, &sel).ok())
+    {
+        t.point_refs.push((sel.clone(), r));
+    }
     let mut before = (matches!(d.kind, Kind::Frame(_)) && d.active == 0).then(|| crate::selection::items(&d.inputs, 0).to_vec());
     // What is kept for each entry goes back with the entries when the pick is refused.
     let back: Option<Back> = match (&before, &d.kind) {
@@ -1929,6 +1938,11 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     Some((Kind::Frame(m), inputs, extra))
 }
 
+/// What Trim/Extend's targets accept: members, planes and faces (flat or curved), bodies to cope
+/// to, and points and straight lines (edges, sketch lines, axes) to extend a member to.
+const TRIM_TO: crate::selection::Accept =
+    BODIES | FACES | PLANES | EDGES | AXES | SKETCH_LINES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+
 /// Which end of each member moves, as `frame.trim` names it, and its label.
 const ENDS: [(&str, &str); 3] = [("auto", "ui.frame_trim.nearer_end"), ("start", "ui.frame_trim.start"), ("end", "ui.frame_trim.end")];
 
@@ -1942,6 +1956,10 @@ pub struct Trim {
     /// face or plane kept as the design saved it), passed back as they are while kept.
     pub kept: Vec<Value>,
     pub keep: bool,
+    /// Each point target's reference, fixed as it was picked (or as the feature saved it): a
+    /// snap point is known only while it stays among the woken ones, and a component's origin
+    /// shows as the design's.
+    pub point_refs: Vec<(Sel, Value)>,
 }
 
 /// The Trim/Extend rows (after the selection inputs); true when Enter was pressed in a value.
@@ -1956,11 +1974,12 @@ pub fn trim_rows(ui: &mut egui::Ui, t: &mut Trim) -> bool {
     enter
 }
 
-/// The body a pick names, when it is a member's.
+/// The body a pick names, when it is a member's: the member, a face of it, or an edge or corner
+/// of it (a click near its edge, or a window over it, still butts the member).
 fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     let body = match pick {
         Sel::Body { name } => name,
-        Sel::Face { body, .. } => body,
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
         _ => return None,
     };
     app.session.model.state().frame_member(body).is_some().then(|| body.clone())
@@ -1983,7 +2002,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
         let member = member_body(app, pick).filter(|name| {
             // A face picked on a changed member follows that actual face, rather than using
             // a stale sketch/profile side. Picking the whole body still gives the refusal.
-            if !matches!(pick, Sel::Face { .. }) {
+            if !matches!(pick, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 return true;
             }
             let st = app.session.model.state();
@@ -1992,11 +2011,30 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.
             (Some(body), _) => json!(body),
+            // A curved face: the end coped to its surface.
+            (None, face @ Sel::Face { body, index, .. })
+                if app.session.world_state().ok().and_then(|st| st.body(body).map(|b| b.body.planar_face(*index).is_none())).unwrap_or(false) =>
+            {
+                json!({"surface": crate::dialogs::construct_ref(app, face)?})
+            }
+            // A body that isn't a member: the end coped to it.
+            (None, Sel::Body { name }) => json!({"body": name}),
             // The exact face (its body, index and path), as Start Sketch picks one.
             (None, face @ Sel::Face { point, .. }) => json!({
                 "plane": crate::sketch_attachment_ui::face_plane(app, face).unwrap_or_else(|| json!({"face": [point.x, point.y, point.z]}))
             }),
             (None, Sel::Plane { name }) => json!({"plane": name}),
+            // A point: the end square to the member through it.
+            (None, pick) if is_point(pick) => {
+                let fixed = t.point_refs.iter().find(|(s, _)| s == pick).map(|(_, r)| r.clone());
+                json!({"point": fixed.map_or_else(|| point_ref(app, pick), Ok)?})
+            }
+            // A sketch line picked with its sketch.
+            (None, Sel::ExternalSketchCurve { sketch, id }) => json!({"line": {"sketch": sketch, "curve": id}}),
+            // A straight edge, sketch line or axis: the end in the plane through it nearest square to the member.
+            (None, pick @ (Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::Axis { .. })) => {
+                json!({"line": crate::dialogs::construct_ref(app, pick)?})
+            }
             _ => return Err(tr!("ui.frame_trim.target_kinds").to_string()),
         };
         if !to.contains(&target) {
@@ -2050,6 +2088,18 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
                 t.kept.push(json!({"member": {"feature": member.feature.to_string(), "line": member.line}, "side": side}))
             }
             TrimTarget::Plane { plane } => t.kept.push(json!({"plane_ref": plane})),
+            // Shown as the point they stand for, as a pair's points are.
+            TrimTarget::Point { point } => {
+                let pick = crate::dialogs::point_pick(&app.session, &point.0);
+                if let Ok(r) = serde_json::to_value(&point.0) {
+                    t.point_refs.push((pick.clone(), r));
+                }
+                picks.push(pick);
+            }
+            // A line or face kept as saved until a new pick replaces it.
+            TrimTarget::Line { line } => t.kept.push(json!({"line": line.0})),
+            TrimTarget::Surface { surface } => t.kept.push(json!({"surface": surface.0})),
+            TrimTarget::Body { body } => picks.push(Sel::Body { name: body.0.clone() }),
         }
     }
     if let Some(i) = inputs.get_mut(1) {
