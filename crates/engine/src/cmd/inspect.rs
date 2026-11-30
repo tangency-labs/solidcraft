@@ -164,7 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<AppearanceAssignResult>)
         .params(
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
-             appearance?: library name or stable starter.* ID (appearance.library) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
+             appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
              name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
@@ -1152,7 +1152,7 @@ fn appearance_reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
 pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::appearance::FaceLook;
     let cmd = "appearance.assign";
-    let look = appearance_look(cmd, p)?;
+    let look = appearance_look_kept(cmd, p, s.appearance_library.as_deref())?;
     let bodies = string_list(cmd, p, "bodies")?;
     let st = s.model.state();
     if bodies.iter().any(|b| st.body(b).is_none()) {
@@ -1263,6 +1263,39 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Shared look parser for assignment and atomic replacement.
 pub(super) fn appearance_look(cmd: &str, p: &Value) -> Result<Option<solidcraft_doc::appearance::Look>> {
+    appearance_look_kept(cmd, p, None)
+}
+
+/// The look an `appearance` name gives in the local library at `path` (#23643): the one
+/// appearance entry with that name, or with that qualified entry ID. A name several of its
+/// looks share is refused rather than guessed. `Ok(None)`: the library has no such look.
+fn kept_library_look(cmd: &str, path: &str, name: &str) -> Result<Option<solidcraft_doc::appearance::Look>> {
+    use solidcraft_io::catalog::{Catalog, Definition};
+    let catalog = Catalog::read(path)
+        .map_err(|e| bad(cmd, format!("no appearance `{name}` in the library, and the kept local library could not be read: {e}")))?;
+    let looks = || {
+        catalog.entries.iter().filter_map(|entry| match &entry.definition {
+            Definition::Appearance(look) => Some((entry, look)),
+            Definition::Material(_) => None,
+        })
+    };
+    if let Some((_, look)) = looks().find(|(entry, _)| entry.id == name) {
+        return Ok(Some(look.to_look()));
+    }
+    let named: Vec<_> = looks().filter(|(_, look)| look.name == name).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [(_, look)] => Ok(Some(look.to_look())),
+        several => {
+            let ids = several.iter().map(|(entry, _)| format!("`{}`", entry.id)).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("{} looks in the kept local library are called `{name}` ({ids}); give one entry ID as `appearance`", several.len())))
+        }
+    }
+}
+
+/// [`appearance_look`], also finding a name in the local library at `kept`
+/// ([`crate::Session::appearance_library`]) when the built-in library has none.
+fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Option<solidcraft_doc::appearance::Look>> {
     use solidcraft_doc::appearance::{Look, library};
     // A saved label is data, not a request to resolve a recipe. Keep the explicit
     // appearance selector separate so an owned look may have any recipe's ID as its name.
@@ -1300,8 +1333,13 @@ pub(super) fn appearance_look(cmd: &str, p: &Value) -> Result<Option<solidcraft_
             (Some(n), _) => {
                 let mut l = if let Some(preset) = solidcraft_doc::appearance_pack::find(n) {
                     preset.opaque_look().map_err(|e| bad(cmd, e.to_string()))?
+                } else if let Some(l) = library(n) {
+                    l
+                } else if let Some(path) = kept {
+                    kept_library_look(cmd, path, n)?
+                        .ok_or_else(|| bad(cmd, format!("no appearance `{n}` in the library (appearance.library) or the kept local library")))?
                 } else {
-                    library(n).ok_or_else(|| bad(cmd, format!("no appearance `{n}` in the library (appearance.library)")))?
+                    return Err(bad(cmd, format!("no appearance `{n}` in the library (appearance.library)")));
                 };
                 if let Some(o) = p.get("opacity").and_then(Value::as_f64).filter(|x| x.is_finite()) {
                     l.opacity = o.clamp(0.0, 1.0);
