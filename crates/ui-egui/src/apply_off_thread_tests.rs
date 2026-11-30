@@ -120,8 +120,9 @@ fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_wor
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
     h.frames(4);
-    h.app.dialog.as_mut().unwrap().pattern_skip_selecting = true;
-    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
     h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
     let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
     assert_eq!(skips, [3]);
