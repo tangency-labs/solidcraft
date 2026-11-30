@@ -4833,7 +4833,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         if let Some(body_name) = &repair_operand {
                             let ready = solidcraft_engine::find_command(crate::refused_part::REPAIR).map(|c| c.info(&app.session));
                             let enabled = ready.as_ref().is_some_and(|i| i.enabled);
-                            let repair = crate::ui_kit::button(ui, solidcraft_ui_text::tr("refused.repair"), crate::ui_kit::Button::Enabled(enabled));
+                            let repair = crate::ui_kit::button(ui, tr!("refused.repair"), crate::ui_kit::Button::Enabled(enabled));
                             crate::scenario::publish_handle("dialog:repair_part", repair.rect.center());
                             if repair.clicked() {
                                 run_repair = Some(body_name.clone());
