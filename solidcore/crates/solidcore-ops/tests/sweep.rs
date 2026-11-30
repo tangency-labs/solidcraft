@@ -1479,6 +1479,121 @@ fn a_run_of_collinear_profile_lines_sweeps_as_one_line() {
     assert_eq!(split.counts().unwrap(), whole.counts().unwrap());
 }
 
+/// The profile of #24492's sweep where it reaches the last corner, square to +x in the plane
+/// x = -233.719: a 27 x 12.3 rectangle (y from -117 to -90, z from 248.7 to 261) with its corner
+/// at y = -90, z = 248.7 cut by a 45 degree side 10 x 10, from (-100, 248.7) to (-90, 258.7).
+fn slanted_profile() -> Vec<Curve> {
+    let x = -233.719;
+    polygon(&[
+        [x, -97.0, 261.0],
+        [x, -117.0, 261.0],
+        [x, -117.0, 248.7],
+        [x, -100.0, 248.7],
+        [x, -90.0, 258.7],
+        [x, -90.0, 261.0],
+    ])
+}
+
+/// The slanted profile swept along the path of #24492's last run, 1 mm above the profile's top
+/// at y = -97, z = 262: along +x from x = -233.719 to x = -204, drawn as one line or (`split`)
+/// as the 7.719 mm lead SolidCraft's sweep along edges adds before a corner and the 22 mm edge
+/// after it, then a quarter circle of radius 10 about (-204, -87, 262) as a rational B-spline (so
+/// the path is no chain of lines and arcs and takes the curve sweep). Then what lies behind the
+/// corner's mitre is taken away: the plane through the corner (-226, -97, 262) and the ends of
+/// the slanted wall's measured trim, (-233, -90, 258.7) and (-223, -100, 248.7), which crosses
+/// that wall across the split's joint at x = -226.
+fn slanted_sweep_cut_back(split: bool) -> Body {
+    let (y, z) = (-97.0, 262.0);
+    let quarter = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [-204.0, y, z, 1.0],
+            [-194.0, y, z, std::f64::consts::FRAC_1_SQRT_2],
+            [-194.0, y + 10.0, z, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let mut path = if split {
+        vec![
+            line([-233.719, y, z], [-226.0, y, z]),
+            line([-226.0, y, z], [-204.0, y, z]),
+        ]
+    } else {
+        vec![line([-233.719, y, z], [-204.0, y, z])]
+    };
+    path.push(quarter);
+    let (tool, _, route) =
+        sweep_placed(&slanted_profile(), &path, SweepFrame::Follow, true).unwrap();
+    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
+    // the mitre plane: through the corner c, spanned by e1 and e2 (unit, square to each other)
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let c = [-226.0, y, z];
+    let (p1, p2) = ([-233.0, -90.0, 258.7], [-223.0, -100.0, 248.7]);
+    let normal = unit(cross(sub(p2, p1), sub(c, p1)));
+    let e1 = unit(sub(p2, p1));
+    let e2 = cross(normal, e1);
+    let at = |s: f64, t: f64| {
+        [
+            c[0] + s * e1[0] + t * e2[0],
+            c[1] + s * e1[1] + t * e2[1],
+            c[2] + s * e1[2] + t * e2[2],
+        ]
+    };
+    // towards the side of the plane the path starts on
+    let to_start = sub([-233.719, y, z], c);
+    let side = normal[0] * to_start[0] + normal[1] * to_start[1] + normal[2] * to_start[2];
+    let behind = extrude(
+        &polygon(&[
+            at(-100.0, -100.0),
+            at(100.0, -100.0),
+            at(100.0, 100.0),
+            at(-100.0, 100.0),
+        ]),
+        normal.map(|n| n * side.signum()),
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(tool, behind, solidcore_ops::boolean::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// #24492: a path's run of collinear lines sweeps as one line. The curve sweep joins its path
+/// with one knot span per piece, so a 7.719 mm line and a 22 mm line in a row were one wall
+/// whose parameter speed jumped 2.85 times at the hidden knot: smooth in space, creased in its
+/// own UV.
+/// A plane crossing the slanted wall across that crease meets it in a straight line whose trim
+/// has a corner at the crease, and the boolean fitted it with a near-kink that SMLib's check
+/// refuses (test 13). Split or not, the path is the same line and curve, so the result is the
+/// same solid: it passes the check and has the volume and the counts of the unsplit path's.
+#[test]
+fn a_run_of_collinear_path_lines_sweeps_as_one_line() {
+    rig_fixes();
+    let split = slanted_sweep_cut_back(true);
+    let report = split.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let whole = slanted_sweep_cut_back(false);
+    let report = whole.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (v_split, v_whole) = (split.volume(1e-12).unwrap(), whole.volume(1e-12).unwrap());
+    assert!(rel(v_split, v_whole) < 1e-9, "{v_split} against {v_whole}");
+    assert_eq!(split.counts().unwrap(), whole.counts().unwrap());
+}
+
 /// The faces of a 10 mm box named by record index through its `Order`: the plane z = 5 (its
 /// normal at length 2) sections the four side faces in one curve each, at z = 5, and misses the
 /// top and bottom; an index past the record's faces and a normal of no length are refused.
