@@ -953,7 +953,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     };
     let step = |what: &str, t: Duration| println!("ok    {what} ({:.1}s)", t.as_secs_f64());
 
-    server.set(Mode::Serve(v1));
+    server.set(Mode::Serve(v1.clone()));
     let t = launch(&mut cdp, "v1")?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v1", keeps(0))?;
     // The worker kept the page's own download of the app's wasm instead of asking again.
@@ -995,8 +995,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
     // Only as many as the browser sends at once (less the page's connection) are sure to be
     // asked for: the page's failure cancels the download, and with it the files still waiting
-    // for a connection (a real build has more files than that).
-    let others = kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1));
+    // for a connection (a real build has more files than that). And only the files v1 doesn't
+    // have with the same bytes: the worker takes the others from the browser's HTTP cache, as a
+    // real build's copies share most files. All of them but `index.html`, which fails at once.
+    let others = changed_by(&v2, &v1)?.saturating_sub(1);
     server.wait_asked_slowly(asked + others.min(CONNECTIONS_PER_SERVER - 1))?;
     server.release();
     wait_for(&mut cdp, &state_js, "no download is left marked in progress", |s| s["caches"].get(&name2_).is_some() && s["filling"] == json!([]))?;
