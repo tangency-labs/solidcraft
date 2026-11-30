@@ -3716,6 +3716,45 @@ fn a_voronoi_grid_keeps_whole_cells_when_the_outline_cannot_move_in_by_the_web()
 }
 
 #[test]
+fn a_filled_voronoi_grid_keeps_whole_cells_a_web_clear_of_a_neck_narrower_than_two_webs() {
+    // Two squares joined by a neck one web wide: moved in by the web, the neck's sides swap and
+    // the moved outline crosses itself, leaving a strip that still counts as inside.
+    let field = [polygon(&[
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 9.4),
+        (40.0, 9.4),
+        (40.0, 0.0),
+        (60.0, 0.0),
+        (60.0, 20.0),
+        (40.0, 20.0),
+        (40.0, 10.6),
+        (20.0, 10.6),
+        (20.0, 20.0),
+        (0.0, 20.0),
+    ])];
+    for seed in 0..4 {
+        let plan = run(
+            &field,
+            &CellGridSpec {
+                size: 0.2,
+                ..voronoi(seed, 0.5, Clip::Snap)
+            },
+        );
+        assert!(plan.cells.iter().any(|c| c.kind == CellKind::Whole));
+        for cell in &plan.cells {
+            assert!(
+                rim_of(cell, &field) >= W - 1e-6,
+                "seed {seed}: cell ({}, {}) {:?}",
+                cell.i,
+                cell.j,
+                cell.kind
+            );
+        }
+    }
+}
+
+#[test]
 fn an_irregularity_outside_zero_to_one_or_a_negative_corner_radius_is_refused() {
     let field = [rect(0.0, 0.0, 20.0, 20.0)];
     for irregularity in [-0.1, 1.5, f64::NAN, f64::INFINITY] {

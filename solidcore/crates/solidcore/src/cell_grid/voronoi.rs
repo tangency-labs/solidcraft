@@ -45,8 +45,8 @@
 //! that would come within a web of that keep-out is left solid, with one warning for all of them.
 //! Only when the loops still cross with such keep-outs left as drawn does the grid keep whole cells
 //! only. Where the field is narrower than two webs the moved outline crosses itself, so every
-//! trimmed cell is measured against the outline as drawn and left solid when it comes nearer than
-//! a web.
+//! cell, whole or trimmed, is measured against the outline as drawn and left solid when it comes
+//! nearer than a web.
 
 use std::f64::consts::{PI, TAU};
 
@@ -680,6 +680,17 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                 let pieces: Vec<(Vec<Prim>, f64)> =
                     loops.iter().map(|l| (l.clone(), 0.0)).collect();
                 if !clear(&pieces) {
+                    continue;
+                }
+                // Inside the moved outline is a web clear of the outline as drawn only where the
+                // moved outline does not cross itself (a field narrower than two webs).
+                if rim
+                    .as_ref()
+                    .is_some_and(|o| !keeps_rim(o, fills, &pieces, lat.w))
+                {
+                    out.warnings.push(format!(
+                        "cell ({i}, {j}) would leave a rim thinner than the web and was left solid"
+                    ));
                     continue;
                 }
                 push(&mut out, spec, (i, j, c), CellKind::Whole, loops, area);
