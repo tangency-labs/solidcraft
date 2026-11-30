@@ -282,7 +282,7 @@ fn sound_wall(regions: &[solidcore_record::Region2], curves: &[Vec<Seg2>], thick
 fn a_closed_curve_with_slight_kinks_makes_one_ring() {
     // #15246: each side of the wall is one outline with one corner at each kink (cut where
     // the two offsets cross on the kink's inner side, mitred on its outer side), with no
-    // slivers, slits or notches where the curves meet.
+    // slivers, slits, or notches where the curves meet.
     let eye = eye();
     let length: f64 = eye.iter().flatten().map(|s| s.length()).sum();
     assert!((length - 35.19818).abs() < 1e-5, "{length}");
@@ -404,7 +404,7 @@ fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
 
 #[test]
 fn a_kinked_polyline_wall_has_one_corner_per_kink() {
-    // Six lines that turn by 0.01°, 1°, 13.5°, -5° and 60°: each side of the wall is six lines
+    // Six lines that turn by 0.01°, 1°, 13.5°, -5°, and 60°: each side of the wall is six lines
     // (every cut and every mitre ends on the lines themselves), whatever the angle.
     let mut curves = Vec::new();
     let (mut at, mut heading, mut tans) = (Vec2::ZERO, 0.0f64, 0.0);

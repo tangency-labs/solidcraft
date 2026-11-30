@@ -145,7 +145,7 @@ pub(crate) fn union_only_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64
 }
 
 /// The wall along `chains` as the union of a band along every segment and a mitred piece at
-/// every corner (see the module docs): for chains whose walls meet, cross or fold onto
+/// every corner (see the module docs): for chains whose walls meet, cross, or fold onto
 /// themselves. Each chain comes with its place among all the wall's chains, and (when `placed`)
 /// each region with the place of the chain that decides where it stands among the regions.
 ///
@@ -957,7 +957,7 @@ fn piece_crossings(a: &Seg2, b: &Seg2, joint: bool) -> Vec<(f64, f64, Vec2)> {
 }
 
 /// Where `a` near its parameter `u` meets `b` near its parameter `w` (either may lie past the
-/// piece's ends, on the line, circle or polynomial it is part of), by Newton's method on both
+/// piece's ends, on the line, circle, or polynomial it is part of), by Newton's method on both
 /// parameters: (the parameter on `a`, on `b`, the point). `None` where the two run parallel or
 /// the search does not settle.
 fn refine_crossing(a: &Seg2, b: &Seg2, mut u: f64, mut w: f64) -> Option<(f64, f64, Vec2)> {
@@ -1012,7 +1012,7 @@ fn carrier_crossing(a: &Seg2, b: &Seg2, mitre: Vec2) -> Option<(f64, f64, Vec2)>
     ok.then_some((u.max(1.0), w.min(0.0), x))
 }
 
-/// The part of `s` over the parameters `t0` to `t1`, on the line, circle or polynomial it is
+/// The part of `s` over the parameters `t0` to `t1`, on the line, circle, or polynomial it is
 /// part of: `t0` below 0 or `t1` above 1 runs it on past its ends.
 fn extended(s: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
     match *s {
@@ -1020,7 +1020,7 @@ fn extended(s: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
         Seg2::Arc { center, radius, start, sweep } => Some(Seg2::Arc { center, radius, start: start + sweep * t0, sweep: sweep * (t1 - t0) }),
         Seg2::Cubic { p0, p1, p2, p3 } => {
             // The cubic's blossom: its control points over [t0, t1] are its values at
-            // (t0, t0, t0), (t0, t0, t1), (t0, t1, t1) and (t1, t1, t1).
+            // (t0, t0, t0), (t0, t0, t1), (t0, t1, t1), and (t1, t1, t1).
             let blossom = |u: f64, v: f64, w: f64| {
                 let (q0, q1, q2) = (p0.lerp(p1, u), p1.lerp(p2, u), p2.lerp(p3, u));
                 q0.lerp(q1, v).lerp(q1.lerp(q2, v), w)
