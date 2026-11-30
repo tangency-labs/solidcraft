@@ -20,6 +20,9 @@ __pycache__/
 /plan/
 /dist/
 
+# pixi environments (pixi.toml; the lock file is committed)
+/.pixi/
+
 # OS files
 *~
 .DS_Store
