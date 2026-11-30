@@ -734,17 +734,9 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "group" => {
                                         let ordered_selected: Vec<u64> =
                                             dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
-                                        let group_name = format!("Group {}", app.session.doc.timeline_groups.len() + 1);
-                                        if let Ok(val) = app.run_heavy(
-                                            "timeline.group",
-                                            serde_json::json!({
-                                                "name": group_name,
-                                                "features": ordered_selected,
-                                            }),
-                                        ) && let Some(gid) = val.get("group").and_then(|v| v.as_u64())
-                                        {
+                                        // As the 1D timeline groups: folded, with its name to type.
+                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
                                             state.folded_groups.insert(gid);
-                                            app.tree.collapsed.insert(format!("timeline_group:{gid}"));
                                         }
                                     }
                                     "rename" => {
