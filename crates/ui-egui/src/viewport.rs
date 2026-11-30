@@ -4123,7 +4123,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let segs = sketch_segments(&pts, sketch_line_mode(col, cons), unit);
+            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
+            let segs = sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && col == colors::SKETCH_FIXED);
             let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
@@ -4151,7 +4152,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let guide_unit = grid_step(app.cam.half_height()).0;
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
-        for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15]) {
+        for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
             sc.line(a.to_f32(), b.to_f32(), warning, 1.5, true);
         }
     }
@@ -4448,23 +4449,34 @@ fn sketch_line_mode(col: Rgb, cons: bool) -> u8 {
     }
 }
 
-/// Sketch line types share the same world-space dash phase in the scene and overlays.
-pub(crate) fn sketch_segments(pts: &[Vec3], mode: u8, unit: f64) -> Vec<(Vec3, Vec3)> {
+/// Sketch line types share the same world-space dash phase in the scene and overlays. `phase`
+/// is where the pattern stands at the first point ([`crate::sketch_display::dash_phase`]), so a
+/// line cut to the view keeps its dashes in place while the view pans.
+pub(crate) fn sketch_segments(pts: &[Vec3], mode: u8, unit: f64, phase: f64) -> Vec<(Vec3, Vec3)> {
     match mode {
         // Construction, and infinite lines (#1359), which are construction too.
-        1 | 3 => dashes(pts, &[0.3 * unit, 0.2 * unit]),
-        2 => dashes(pts, &[0.6 * unit, 0.15 * unit, 0.05 * unit, 0.15 * unit]),
+        1 | 3 => dashes(pts, &[0.3 * unit, 0.2 * unit], phase),
+        2 => dashes(pts, &[0.6 * unit, 0.15 * unit, 0.05 * unit, 0.15 * unit], phase),
         _ => pts.windows(2).map(|w| (w[0], w[1])).collect(),
     }
 }
 
-/// The drawn pieces of a polyline in a dash pattern (on, off, on, off… lengths).
-pub(crate) fn dashes(pts: &[Vec3], pattern: &[f64]) -> Vec<(Vec3, Vec3)> {
+/// The drawn pieces of a polyline in a dash pattern (on, off, on, off… lengths), its first point
+/// `phase` along the pattern (any distance, wrapped to one period; 0 starts on a dash).
+pub(crate) fn dashes(pts: &[Vec3], pattern: &[f64], phase: f64) -> Vec<(Vec3, Vec3)> {
     let mut out = Vec::new();
     if pattern.is_empty() || pattern.iter().any(|l| !(l.is_finite() && *l > 0.0)) {
         return pts.windows(2).map(|w| (w[0], w[1])).collect();
     }
     let (mut k, mut left) = (0usize, pattern[0]);
+    let period: f64 = pattern.iter().sum();
+    let mut into = if phase.is_finite() { phase.rem_euclid(period) } else { 0.0 };
+    while into >= left {
+        into -= left;
+        k = (k + 1) % pattern.len();
+        left = pattern[k];
+    }
+    left -= into;
     for w in pts.windows(2) {
         let (mut a, b) = (w[0], w[1]);
         let mut len = (b - a).len();
@@ -8798,7 +8810,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0) {
+                        let phase = crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, pts);
+                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -8817,7 +8830,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                     let sel_edge = feedback.color(c4(t.sel_edge));
                     for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                         let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0) {
+                        let phase = crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, pts);
+                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -8859,10 +8873,15 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // the model, also while the sketch is hidden or inside a body, so it is easy to find.
     let sel_edge = feedback.color(c4(t.sel_edge));
     for ss in sketches.iter().filter_map(|id| st.sketch(*id)) {
-        for (pts, col, cons) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
-            crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone()
-        }) {
-            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit) {
+        let mut owners = Vec::new();
+        let lines = sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
+            let parts = crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone();
+            owners.extend(std::iter::repeat_n(index, parts.len()));
+            parts
+        });
+        for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
+            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
+            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
             }
         }
@@ -8871,10 +8890,15 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // types in the hover colour, unless already selected.
     if let Some(ss) = hover_sketch.and_then(|id| st.sketch(id)) {
         let hover_edge_col = feedback.color(c4(t.hover_profile_edge));
-        for (pts, col, cons) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
-            crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone()
-        }) {
-            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit) {
+        let mut owners = Vec::new();
+        let lines = sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
+            let parts = crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone();
+            owners.extend(std::iter::repeat_n(index, parts.len()));
+            parts
+        });
+        for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
+            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
+            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
             }
         }
@@ -12138,7 +12162,14 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             {
                 for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
                     let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                    crate::tools::paint_sketch_path(part, mode, painter, proj, Stroke::new(3.0, col));
+                    crate::tools::paint_sketch_path(
+                        part,
+                        mode,
+                        crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, part),
+                        painter,
+                        proj,
+                        Stroke::new(3.0, col),
+                    );
                 }
             }
         }
