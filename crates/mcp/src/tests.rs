@@ -1641,6 +1641,55 @@ fn batch_stops_at_first_error_and_rolls_back() {
     assert!(r.to_string().contains("\"definition\""), "{r}");
 }
 
+/// #24349: every step of a batch can go through and still leave a feature failing. A parameter
+/// change makes the shell's wall thicker than the box, and `parameters.change` only lists the
+/// shell in its own `errors`. The batch is an error that names the shell first, as an unmet
+/// `expect` is, and the design stays as built. A feature that failed before the batch is not
+/// reported again.
+#[test]
+fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
+    let mut s = server();
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+            {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+        ]}),
+    );
+    // 20 x 10 x 6 less the 18 x 8 x 5 cavity.
+    assert!(rel(volume(&mut s), 1200.0 - 720.0) < 1e-9);
+    let thick = json!([{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]);
+    let failing = |r: &Value| {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let content = r["result"]["content"].as_array().unwrap();
+        let first = content[0]["text"].as_str().unwrap().to_string();
+        assert!(first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"), "{first}");
+        let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true, "every step went through: {body}");
+        assert_eq!(body["completed"], 1, "{body}");
+        let listed = body["failing"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{body}");
+        assert_eq!((&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]), (&json!("Hollow"), &json!("ShellFeature"), &json!(false)), "{body}");
+        first
+    };
+    // A dry run says so too, and puts the design back.
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick.clone(), "dry_run": true})));
+    assert!(first.ends_with("The dry run was rolled back, so the design is unchanged."), "{first}");
+    assert!(rel(volume(&mut s), 480.0) < 1e-9);
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick})));
+    assert!(first.contains("kept as built"), "{first}");
+    // Kept as built: the shell fails and the box is whole.
+    assert!(rel(volume(&mut s), 1200.0) < 1e-9);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{d}");
+    // The shell failed before the next batch, which changes nothing it needs: no error.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+}
+
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
 /// later one with it, so the id an `edit.checkpoint` step returned was gone when the reply came.
 #[test]
