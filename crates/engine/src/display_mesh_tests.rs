@@ -174,7 +174,7 @@ fn a_torus_exports_a_closed_oriented_mesh_at_both_seams() {
     let surface = FaceSurface::Torus { center: Vec3::new(100.0, -40.0, 30.0), axis: solidcraft_geom::UnitVec3::Z, major: 20.0, minor: 2.0 };
     let mut mesh = Mesh::default();
     let mut facet = Mesh { positions: vec![Vec3::ZERO; 3], triangles: vec![[0, 1, 2]], ..Mesh::default() };
-    for tri in bytes[84..].chunks_exact(50) {
+    for tri in bytes[84..].as_chunks::<50>().0 {
         let mut points = [Vec3::ZERO; 3];
         let mut keys = [[0u32; 3]; 3];
         for i in 0..3 {
@@ -204,7 +204,7 @@ fn a_torus_exports_a_closed_oriented_mesh_at_both_seams() {
     }
     assert!(edges.values().all(|&edge| edge == (2, 0)), "every triangle side has one oppositely oriented neighbour");
     // Independent analytic volume 2π²Rr², with R = 20 and r = 2 mm.
-    let expected = 1579.136_704_174_297_2;
+    let expected = 1579.1367041742972;
     let volume = mesh.measure().volume;
     assert!((volume - expected).abs() < 0.01 * expected, "{volume} vs {expected}");
 }
