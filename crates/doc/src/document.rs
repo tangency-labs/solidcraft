@@ -19,6 +19,16 @@ pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
 
+/// How far (rad) a Plane at Angle may turn from the angle typed before it warns: a point 1 m
+/// (1000 mm) from the axis then moves less than the same-point tolerance `LINEAR_TOL` (1e-6 mm).
+pub const AT_ANGLE_TURN_TOL: f64 = solidcraft_geom::LINEAR_TOL / 1000.0;
+
+/// The largest angle (rad) whose stored value stays within [`AT_ANGLE_TURN_TOL`] of the angle
+/// typed: three roundings of at most half of `f64::EPSILON` each give an error of at most
+/// `1.5 * f64::EPSILON * |angle|` ([`Document::at_angle_precision_note`]). About 3.0e6 rad
+/// (1.72e8 deg, some 478 000 turns).
+pub const AT_ANGLE_EXACT_LIMIT: f64 = AT_ANGLE_TURN_TOL / (1.5 * f64::EPSILON);
+
 /// A named parameter. User parameters are created by the user; model parameters (`d1`, `d2`…)
 /// are created by dimensions and features.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -7433,6 +7443,47 @@ impl Document {
 
     pub fn eval_in(vals: &std::collections::BTreeMap<String, expr::Value>, e: &str, kind: Kind) -> Result<f64> {
         expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+    }
+
+    /// The warning for a plane turned by an angle (a Plane at Angle in `p` or in the chain of
+    /// planes it is built on) too large for its stored value to stand for the angle typed.
+    ///
+    /// The plane always turns by the stored angle: `sin` and `cos` reduce any finite value by
+    /// whole turns exactly, so a multi-turn angle builds the plane of its remainder, and only a
+    /// value that is not a finite number is refused (by the expression itself). What a large
+    /// angle loses is earlier: an expression holds angles in radians, so `D deg` is stored as
+    /// `D` times π/180, with up to three roundings (the decimal `D`, π/180 and the product), each
+    /// at most half of `f64::EPSILON` of the stored value. Once that error,
+    /// `1.5 * f64::EPSILON * |angle|`, can pass [`AT_ANGLE_TURN_TOL`], the plane may face away
+    /// from the typed angle by more than that, so it says so and names the angle; it still builds
+    /// as it always did, and older designs keep their planes.
+    pub fn at_angle_precision_note(vals: &std::collections::BTreeMap<String, expr::Value>, p: &PlaneRef) -> Option<String> {
+        let mut p = p;
+        for _ in 0..=32 {
+            p = match p {
+                PlaneRef::AtAngle { base, angle, .. } => {
+                    if let Ok(a) = Self::eval_in(vals, angle, Kind::Angle)
+                        && a.abs() > AT_ANGLE_EXACT_LIMIT
+                    {
+                        // An angle past about 3e306 rad has no finite value in degrees.
+                        let shown = match a.to_degrees() {
+                            d if d.is_finite() => format!("{d:.3e} deg"),
+                            _ => format!("{a:.3e} rad"),
+                        };
+                        return Some(format!(
+                            "the plane's angle, {shown}, is too large to be held exactly: past {:.3e} deg the stored angle can be \
+                             off the typed one by more than {AT_ANGLE_TURN_TOL:.0e} rad, so the plane may not face the way you meant; \
+                             take whole turns (360 deg) off the angle",
+                            AT_ANGLE_EXACT_LIMIT.to_degrees(),
+                        ));
+                    }
+                    base
+                }
+                PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => base,
+                _ => return None,
+            };
+        }
+        None
     }
 
     /// Resolve a plane reference (in the world: the root's frame).

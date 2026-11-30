@@ -22311,6 +22311,9 @@ fn eval_feature_kind(
                     Some(&*construction_state(doc, st, f.component)?),
                 )?,
             };
+            if let Some(note) = Document::at_angle_precision_note(vals, plane) {
+                append_warning(warning, note);
+            }
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
                 name: f.name.clone(),
