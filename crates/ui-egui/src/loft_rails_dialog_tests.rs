@@ -515,15 +515,16 @@ fn a_rail_picked_from_two_sketches_is_one_rail_kept_through_an_edit() {
     let mut h = Harness::new();
     let (base, top, _) = setup(&mut h);
     let x = -27.5 + (42.5_f64 * 42.5 - 100.0).sqrt();
-    for (name, id, start, end, through) in [("Lo", "lo", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("Up", "up", [15.0, -20.0], [10.0, -40.0], [x, -30.0])] {
+    for (name, id, start, end, through) in
+        [("Lo", "lo", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("Up", "up", [15.0, -20.0], [10.0, -40.0], [x, -30.0])]
+    {
         h.app.run("sketch.create", json!({"plane": "XZ", "name": name})).unwrap();
         h.app.run("sketch.arc.three_point", json!({"start": start, "end": end, "through": through, "id": id})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
     }
     let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
     let (lo, up) = (id(&h, "Lo"), id(&h, "Up"));
-    let hit =
-        |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: Default::default(), ink_frame: None };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();

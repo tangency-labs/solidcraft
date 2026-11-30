@@ -260,7 +260,8 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
             pieces.push((id, sketch));
         }
         let Some(&(_, sketch)) = pieces.first() else { continue };
-        let curves: Vec<Value> = pieces.into_iter().map(|(id, sk)| if sk == sketch { json!(id) } else { json!({"sketch": sk, "curve": id}) }).collect();
+        let curves: Vec<Value> =
+            pieces.into_iter().map(|(id, sk)| if sk == sketch { json!(id) } else { json!({"sketch": sk, "curve": id}) }).collect();
         given.push(json!({"sketch": sketch, "curves": curves}));
     }
     if given.is_empty() {
