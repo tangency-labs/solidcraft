@@ -929,6 +929,12 @@ fn sides_wholly_off(
             });
         }
     }
+    // a face with a smooth far edge rolls over it; a sharp one is rolled onto only where it has none
+    for found in &mut candidates {
+        if found.iter().any(|r| !r.onto_edge) {
+            found.retain(|r| !r.onto_edge);
+        }
+    }
     if candidates.iter().all(Vec::is_empty) {
         return Ok(None);
     }
