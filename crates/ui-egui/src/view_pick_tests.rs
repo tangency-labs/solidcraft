@@ -21,6 +21,8 @@ fn top_view() -> Harness {
         distance: 100.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     h
 }
@@ -228,7 +230,7 @@ fn raw_call(h: &mut Harness, method: &str, params: serde_json::Value) -> serde_j
     let (req, _rx) = crate::control::ControlRequest::new(method, params);
     match crate::control::handle(&mut h.app, &h.ctx, &req) {
         crate::control::Outcome::Done(v) => v,
-        crate::control::Outcome::Screenshot { .. } => json!({"ok": true}),
+        crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": true}),
     }
 }
 
@@ -330,6 +332,60 @@ fn a_profile_on_the_section_plane_stays_pickable() {
     assert!(!lies_on_section(&h.app, Vec3::new(0.0, 0.0, 5.0), Vec3::new(1.0, 0.0, 0.0)));
 }
 
+/// A sketch on a plane through a part: where the part's top face hides the lower half of the
+/// rectangle, a click there still takes the profile into Extrude's Profiles, not the face in front
+/// of it (before, only a click right beside the sketch's lines reached it). Select Other still
+/// offers the face, nearest first.
+#[test]
+fn a_profile_hidden_by_a_face_is_still_the_profiles_pick() {
+    use crate::viewport::{Hit, candidate, candidates, pick, projection};
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 10})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Upright"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, -5], "p1": [30, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Upright").unwrap().id;
+    h.app.cam = Camera {
+        target: Vec3::new(40.0, 25.0, 5.0),
+        yaw: -std::f64::consts::FRAC_PI_4,
+        pitch: 0.6,
+        roll: 0.0,
+        distance: 200.0,
+        fov: 0.0,
+        up: Default::default(),
+        frame: None,
+    };
+    h.app.start("solid.extrude");
+    h.settle();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items.clear();
+    d.active = 0;
+    h.frames(2);
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let proj = projection(&h.app, rect);
+    // Inside the slab, under its top face: the face is nearer along the ray.
+    let hidden = proj.to_screen(Vec3::new(30.0, 25.0, 5.0)).unwrap();
+    let hits = pick(&h.app, &proj, hidden);
+    assert!(matches!(hits.iter().find(|x| matches!(x, Hit::Face { .. } | Hit::Profile { .. })), Some(Hit::Face { .. })), "{hits:?}");
+    assert_eq!(candidate(&h.app, &hits).map(|(_, s)| s), Some(Sel::Profile { sketch, index: 0 }), "{hits:?}");
+    let all = candidates(&h.app, &crate::viewport::pick_all(&h.app, &proj, hidden));
+    assert!(matches!(all.first(), Some((_, Sel::Face { .. }))), "{all:?}");
+    // Off the profile, the face is the pick as before.
+    let beside = proj.to_screen(Vec3::new(60.0, 25.0, 10.0)).unwrap();
+    assert!(matches!(candidate(&h.app, &pick(&h.app, &proj, beside)), Some((_, Sel::Face { .. }))));
+    // A profile that is not shown is not taken through the face: the face is the pick, whether the
+    // Browser hides the sketch's profiles or the sketch's own Show Profile is off.
+    h.app.session.visibility.hidden_profiles.push(sketch);
+    h.frames(2);
+    assert!(matches!(candidate(&h.app, &pick(&h.app, &proj, hidden)), Some((_, Sel::Face { .. }))));
+    h.app.session.visibility.hidden_profiles.retain(|&s| s != sketch);
+    h.app.run("sketch.options", json!({"sketch": sketch, "show_profile": false})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.active == 0), "Extrude stays open on its Profiles");
+    assert!(matches!(candidate(&h.app, &pick(&h.app, &proj, hidden)), Some((_, Sel::Face { .. }))));
+}
+
 /// With a Section Analysis on, `view.pick` must not answer with edges or vertices in the
 /// half the section removes: the mouse picker has skipped them since #6722, and an agent
 /// must not get an answer the user cannot see (#10704).
@@ -345,6 +401,8 @@ fn a_section_pick_skips_edges_and_vertices_in_the_removed_half() {
         distance: 200.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     // Section XZ at 15 mm: keeps y 0..15, removes y 15..30.
     h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}}));
@@ -411,6 +469,8 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         distance: 100.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 600.0));
     let cam = h.app.cam;
@@ -498,4 +558,107 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     assert_eq!(list.len(), 2, "{r}");
     assert_eq!(list[0]["body"], "Cover", "{r}");
     assert_eq!(list[1]["cloud"], 1, "{r}");
+}
+
+/// #23999: a disabled placement's faces let a click through to an enabled part behind them, and
+/// are picked as any face where nothing enabled is behind; its edges and vertices stay pickable in
+/// front of the enabled part, so a sketch or a reference can snap to them. `view.pick` agrees.
+#[test]
+fn a_disabled_part_lets_clicks_through_its_faces_but_not_its_edges() {
+    use crate::viewport::{Hit, pick as mouse_pick, projection};
+    let mut h = top_view();
+    // An 8 × 8 × 2 plate on top of the 10 mm box, overhanging its +X side from x = 10 to 14.
+    let made = h.call("engine.execute", json!({"command": "component.create", "params": {"name": "Plate", "grounded": false}}));
+    let plate = made["result"]["occurrence"].as_u64().unwrap();
+    h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 8, "width": 8, "height": 2, "corner": [6, 1, 10]}}));
+    h.call("engine.execute", json!({"command": "component.activate", "params": {"component": 0}}));
+    h.settle();
+    let plate_body = h.app.session.occurrence_bodies(&[plate], false).unwrap()[0].clone();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let proj = projection(&h.app, rect);
+    let at = |x: f64, y: f64, z: f64| proj.to_screen(Vec3::new(x, y, z)).unwrap();
+    let face = |hits: &[Hit]| hits.iter().find_map(|x| if let Hit::Face { body, point, .. } = x { Some((body.clone(), point.z)) } else { None });
+    let near_edge = |hits: &[Hit]| {
+        hits.iter().find_map(|x| match x {
+            Hit::Edge { body, .. } | Hit::Vertex { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+    };
+    let over_box = at(8.0, 5.0, 12.0);
+    let overhang = at(12.0, 5.0, 12.0);
+    let (plate_face, box_face) = (face(&mouse_pick(&h.app, &proj, over_box)).unwrap(), face(&mouse_pick(&h.app, &proj, overhang)).unwrap());
+    assert_eq!((plate_face.0.as_str(), plate_face.1), (plate_body.as_str(), 12.0), "enabled: the plate is on top");
+    assert_eq!(box_face.0, plate_body);
+
+    let r = h.call("engine.execute", json!({"command": "occurrence.enable", "params": {"paths": [[plate]], "enabled": false}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle();
+    // Through the plate to the box's top face behind it.
+    let (body, z) = face(&mouse_pick(&h.app, &proj, over_box)).unwrap();
+    assert!(body != plate_body && (z - 10.0).abs() < 1e-6, "{body} at {z}");
+    // Nothing enabled behind the overhang: the plate's own face, as if it were enabled.
+    let (body, z) = face(&mouse_pick(&h.app, &proj, overhang)).unwrap();
+    assert_eq!((body.as_str(), z), (plate_body.as_str(), 12.0));
+    // Right over the plate's edge (x = 6) and corner (6, 1), above the box: the plate's.
+    assert_eq!(near_edge(&mouse_pick(&h.app, &proj, at(6.0, 5.0, 12.0))).as_deref(), Some(plate_body.as_str()));
+    match mouse_pick(&h.app, &proj, at(6.0, 1.0, 12.0)).first() {
+        Some(Hit::Vertex { body, point }) => assert!(body == &plate_body && (point.z - 12.0).abs() < 1e-6, "{point:?}"),
+        other => panic!("the plate's corner: {other:?}"),
+    }
+    // The box's own edge at x = 10, just past it under the overhang: the disabled plate in front
+    // hides no enabled edge.
+    let box_body = face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0;
+    assert_eq!(near_edge(&mouse_pick(&h.app, &proj, at(10.2, 5.0, 12.0))).as_deref(), Some(box_body.as_str()));
+    // `view.pick` takes the same face along a ray.
+    let r = pick(&mut h, json!({"rays": [{"origin": [8.0, 5.0, 50.0], "dir": [0.0, 0.0, -1.0]}]}));
+    assert!(r["hits"][0]["body"] != json!(plate_body) && (r["hits"][0]["point"][2].as_f64().unwrap() - 10.0).abs() < 1e-9, "{}", r["hits"][0]);
+    // And by pixel over the plate's edge above the box: just inside it, the plate's face carrying
+    // that edge; right on its outline, the edge on its own.
+    let px = |p: egui::Pos2| json!({"pixels": [[p.x, p.y]], "width": 600, "height": 600});
+    for x in [6.1, 6.0] {
+        let r = pick(&mut h, px(at(x, 5.0, 12.0)));
+        assert!(r["hits"][0]["body"] == json!(plate_body) && r["hits"][0]["edge"].get("index").is_some(), "{x}: {}", r["hits"][0]);
+    }
+
+    // Enabled again: the plate is on top once more.
+    h.call("engine.execute", json!({"command": "occurrence.enable", "params": {"paths": [[plate]], "enabled": true}}));
+    h.settle();
+    assert_eq!(face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0, plate_body);
+}
+
+/// `bodies` picks among the named bodies only, as headless `view.pick` does (#24499): a ray over
+/// two stacked boxes meets the lower one when only it is named, a name that is no body is
+/// refused with the headless words, and an empty list meets no body.
+#[test]
+fn bodies_picks_among_the_named_bodies_only() {
+    let mut h = Harness::new();
+    let made = |h: &mut Harness, name: &str, z: f64| {
+        let params = json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, z], "body_name": name, "operation": "new"});
+        let v = h.call("engine.execute", json!({"command": "solid.box", "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+    };
+    made(&mut h, "Low", 0.0);
+    made(&mut h, "High", 20.0);
+    let down = json!([{"origin": [5.0, 5.0, 50.0], "dir": [0.0, 0.0, -1.0]}]);
+    let top = |r: &serde_json::Value| r["hits"][0]["point"][2].as_f64().unwrap_or(f64::NAN);
+
+    let r = pick(&mut h, json!({"rays": down}));
+    assert!(r["hits"][0]["body"] == "High" && (top(&r) - 30.0).abs() < 1e-9, "{r}");
+    for only in [json!(["Low"]), json!("Low")] {
+        let r = pick(&mut h, json!({"rays": down, "bodies": only}));
+        assert!(r["hits"][0]["body"] == "Low" && (top(&r) - 10.0).abs() < 1e-9, "{only}: {r}");
+    }
+    let r = pick(&mut h, json!({"rays": down, "bodies": ["Low", "High"], "all": true}));
+    let met: Vec<_> = r["hits"][0].as_array().map(|l| l.iter().map(|hit| hit["body"].clone()).collect()).unwrap_or_default();
+    assert_eq!(met, vec![json!("High"), json!("Low")], "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": []}));
+    assert_eq!(r["hits"][0], serde_json::Value::Null, "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": null}));
+    assert_eq!(r["hits"][0]["body"], "High", "{r}");
+
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": ["Lwo"]}));
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v.to_string().contains("no body `Lwo`"), "{v}");
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
+    assert_eq!(v["ok"], false, "{v}");
 }
