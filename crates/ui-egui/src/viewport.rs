@@ -1233,6 +1233,7 @@ fn base_scene_key(app: &SolveApp) -> u64 {
     (app.preferences.isolate_others, app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies)).hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
+    app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
@@ -2106,7 +2107,8 @@ fn plan_class(app: &SolveApp, faces: &[crate::gpu::TriClass]) -> Option<crate::g
 /// The classes [`build_scene`] gives `b`'s faces: faded outside the active component, else
 /// see-through below full opacity (the body's, or a face's own look).
 fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> Vec<crate::gpu::TriClass> {
-    if body_faded(app, b, active_bodies) {
+    // A disabled placement's bodies are drawn faded too ([`build_scene`]).
+    if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
     if frame_ghosted(app, b) {
@@ -3411,7 +3413,8 @@ fn body_scene(
     let keyed: Vec<_> = shown
         .iter()
         .map(|b| {
-            let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some();
+            // A disabled placement's bodies are drawn see-through, as faded ones are.
+            let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
             let display = app.display_opacity(&b.name);
             let identity = match appearance.keys.get(&b.name).copied() {
                 Some(key) => key,
@@ -5295,6 +5298,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
+    app.session.visibility.disabled_occurrences.hash(&mut h);
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
@@ -5816,6 +5820,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Nearest face along the ray (hides what is behind it); with `all`, every body's nearest.
     let mut bestf: Option<(f64, Hit)> = None;
+    // The nearest face of a disabled placement's bodies: it neither hides nor is picked while an
+    // enabled face lies along the ray, and is picked as any face when none does.
+    let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
@@ -5832,12 +5839,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         if (!through && !crate::viewport::body_shown(app, &b.name)) || frame_ghosted(app, b) || wire_ghost(app, b) {
             continue;
         }
+        let best = if app.session.body_disabled(&b.name) { &mut bestd } else { &mut bestf };
         // Bodies whose box the ray misses (or enters behind the best hit so far) are skipped.
         if let Some(bb) = body_box(i, b) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
             match ray_box(o, d, &bb, pad) {
                 None => continue,
-                Some(t0) if !all && bestf.as_ref().is_some_and(|(bt, _)| t0 > *bt) => continue,
+                Some(t0) if !all && best.as_ref().is_some_and(|(bt, _)| t0 > *bt) => continue,
                 _ => {}
             }
         }
@@ -5854,8 +5862,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     let point = motion.as_ref().map_or(crossing.point, |m| solidcraft_kernel::affine::apply_point(m, crossing.point)).into();
                     if kept(point) {
                         let hit = Hit::Face { body: b.name.clone(), index: crossing.face, point };
-                        if bestf.as_ref().is_none_or(|(depth, _)| t < *depth) {
-                            bestf = Some((t, hit.clone()));
+                        if best.as_ref().is_none_or(|(depth, _)| t < *depth) {
+                            *best = Some((t, hit.clone()));
                         }
                         faces.offer(t, hit);
                     }
@@ -5886,13 +5894,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         if let Some((t, ti)) = nearest {
             let fi = m.tri_face.get(ti).copied().unwrap_or(0) as usize;
             let hit = Hit::Face { body: b.name.clone(), index: fi, point: o + d * t };
-            if bestf.as_ref().is_none_or(|(bt, _)| t < *bt) {
-                bestf = Some((t, hit.clone()));
+            if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
+                *best = Some((t, hit.clone()));
             }
             if all {
                 faces.offer(t, hit);
             }
         }
+    }
+    // Only an enabled face hides edges and vertices behind it: a disabled placement is see-through.
+    let enabled_t = bestf.as_ref().map(|(t, _)| *t);
+    // A disabled placement's face is picked only when no enabled face lies along the ray.
+    if bestf.is_none() {
+        bestf = bestd;
     }
     if crate::render_workspace::active(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
@@ -5911,7 +5925,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         faces.v.retain(|(t, _)| *t <= t_cap);
     }
-    let hidden_from = bestf.as_ref().map(|(t, _)| *t).or(cap);
+    let hidden_from = enabled_t.filter(|t| cap.is_none_or(|c| *t <= c)).or(cap);
     let slack = scene_pick_slack(app);
     // Wireframe draws no faces, so nothing hides an edge or a vertex. `slack` is the body's own:
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
@@ -7710,6 +7724,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
+    app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
     // How strongly print faces are tinted (Preferences › General › Slicer).
@@ -7888,7 +7903,10 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let doc = &app.session.doc;
     let faces_opaque = app.ui.visual_style == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
-    !body_faded(app, b, active_bodies) && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999 && faces_opaque
+    !body_faded(app, b, active_bodies)
+        && !app.session.body_disabled(&b.name)
+        && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
+        && faces_opaque
 }
 
 /// Whole highlighted bodies the model draws as placements of shared triangles, collected as one
@@ -11700,6 +11718,7 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.ui.visual_style.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
+    app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     for c in section_planes(app) {

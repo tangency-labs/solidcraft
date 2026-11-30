@@ -660,6 +660,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     if !s.visibility.opacity.is_empty() {
         std::sync::Arc::make_mut(&mut s.visibility.opacity).retain_placements(|p| !p.iter().any(|o| inner.contains(o)));
     }
+    s.visibility.disabled_occurrences.retain(|p| !p.iter().any(|o| inner.contains(o)));
     if children.contains(&s.active_component) {
         s.active_component = 0;
         s.active_occurrence_path = None;
@@ -837,6 +838,16 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     part.visibility.opacity = opacity.into();
+    // So do the placements turned off inside it (#23999).
+    for path in &s.visibility.disabled_occurrences {
+        let mut path = path.clone();
+        if path.iter().any(|o| sc.own.contains(o)) {
+            local_path(&mut path, &sc.own);
+            if !path.is_empty() && !part.visibility.disabled_occurrences.contains(&path) {
+                part.visibility.disabled_occurrences.push(path);
+            }
+        }
+    }
 
     // This design: the component's history becomes an Import feature of the new design's bodies
     let shown = file.display().to_string();
@@ -1365,6 +1376,21 @@ mod tests {
         run(&mut part, "doc.open", json!({"path": dir.join("plate.solidcraft")}));
         let opacity = &part.visibility.opacity;
         assert_eq!((opacity.placement(&[inner]), opacity.len()), (40, 1), "in the new design: {opacity:?}");
+    }
+
+    /// A placement disabled inside the extracted component stays disabled in the new design.
+    #[test]
+    fn extract_keeps_disabled_placements_disabled() {
+        let dir = folder("disabled");
+        let (mut s, plate, _) = assembly();
+        let outer = s.doc.occurrence_of(plate).unwrap().id;
+        let inner = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        run(&mut s, "file.save", json!({"path": dir.join("asm.solidcraft")}));
+        run(&mut s, "occurrence.enable", json!({"paths": [[outer, inner]], "enabled": false}));
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("plate.solidcraft")}));
+        assert_eq!(part.visibility.disabled_occurrences, vec![vec![inner]], "in the new design");
     }
 
     #[test]
