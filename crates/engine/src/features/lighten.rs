@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn test_eval_lighten_directly() {
-        let mut body = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(50.0, 50.0, 20.0)).unwrap();
+        let mut body = solidcraft_kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(50.0, 50.0, 20.0)).unwrap();
         let top =
             body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99 && (f.centroid.z - 20.0).abs() < 1e-3)).unwrap();
         let feat = LightenFeature {
