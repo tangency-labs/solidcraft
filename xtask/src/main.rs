@@ -41,6 +41,7 @@ mod ui_containers;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
+mod web_size;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -180,6 +181,11 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  web-size [--site DIR] [--budget FILE]
+                  the web build's wasm files (default: dist/web): raw, gzip and code-section sizes,
+                  code by crate when a name section is left, against xtask/web-size-budget.toml;
+                  fails on a wasm over its budget and prints the table to commit. Pages runs it on
+                  the release build it publishes
   perf-big [-- TEST ARGS]
                   the big-design benchmark: a generated robot of about 2,500 bodies opened in
                   the headless app, each common interaction timed frame by frame (stalls over
@@ -269,6 +275,7 @@ fn main() -> ExitCode {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("web-size") => web_size::run(&root(), &rest),
         Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
