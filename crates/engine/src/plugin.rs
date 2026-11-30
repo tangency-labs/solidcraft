@@ -3,9 +3,9 @@
 use crate::{EngineError, Result, Session};
 pub use craft_plugin::ui;
 pub use craft_plugin::{
-    API, DesignToken, Effect, Entry, EntryKind, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity, MAX_APPROVED_FUEL,
-    MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot, check_input, conditions,
-    dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
+    MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
+    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
 use serde_json::{Value, json};
@@ -78,6 +78,8 @@ pub struct Grants {
 pub struct UserState {
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
+    /// Trusted interactive open only; never populated from command parameters.
+    pub import_prompt: Option<import_consent::Prompt>,
     /// Settings location supplied by the app or tests; otherwise the user's native settings folder.
     pub user_settings_dir: Option<PathBuf>,
     /// The authenticated command plugin for this run, only when it requests user-storage.
@@ -104,6 +106,13 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Window-owned set of plugins with an open panel or workspace.
+    pub listener_open_plugins: Option<BTreeSet<String>>,
+    /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
+    pub http: Option<github::Client>,
+    /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
+    /// refused and no folder is writable, whatever the grant store says. Never guest-visible.
+    pub(crate) workspace_hook: bool,
     pub packages: BTreeMap<String, String>,
     /// Transient, host-drawn panel state. Never serialised into a design.
     pub panels: BTreeMap<String, PanelPackage>,
@@ -114,6 +123,9 @@ pub struct AppState {
     pub file_grants: Vec<FileGrant>,
     /// Legacy embedding state. Runtime permissions come exclusively from grants bound to package hashes.
     pub command_groups: BTreeSet<String>,
+    /// This session runs a plugin dialog's live preview, whose result is thrown away: what
+    /// `plugin.preview` answers to the plugin.
+    pub preview: bool,
     /// Where `plugin.install` writes and `plugin.list` looks; `None`: the per-user
     /// `plugins` folder ([`crate::recovery::data_dir`]).
     pub plugins_dir: Option<PathBuf>,
@@ -137,9 +149,57 @@ pub struct AppState {
     /// line and headless MCP with `--keep-plugin-approvals`): what this session last read from or wrote to it. `None`: the
     /// grants live only in this session, or the app keeps them itself (the desktop app).
     pub stored: Option<grant_store::Synced>,
+    /// Tests only: see [`AppState::set_time_limit_clock_stopped`]. Scratch sessions copy it, so it
+    /// follows a call onto the worker thread that runs it.
+    #[cfg(any(test, feature = "test-support"))]
+    time_limit_clock_stopped: ClockStopped,
+}
+
+/// Whether a test's plugin calls read a stopped time-limit clock. A session made inside this
+/// crate's own tests starts with it stopped (so how busy the machine is cannot change a test's
+/// result), and a test of the time limit itself sets it running. Every other session, the app's
+/// included, starts running.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), derive(Default))]
+struct ClockStopped(bool);
+
+#[cfg(test)]
+impl Default for ClockStopped {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 impl AppState {
+    /// Tests only (feature `test-support`): `true` stops the clock the time limit (`deadline_ms`)
+    /// of each plugin call from this session reads, so how busy the machine is cannot change a
+    /// test's result. Fuel, memory and call counts still stop a plugin. A test of the time limit
+    /// itself leaves it running (`false`, the default), as the app always does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {
+        self.time_limit_clock_stopped = ClockStopped(stopped);
+    }
+
+    /// Tests only: whether this session's plugin calls read a stopped time-limit clock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn time_limit_clock_stopped(&self) -> bool {
+        self.time_limit_clock_stopped.0
+    }
+
+    /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
+    /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
+    /// Built only where the importers that call it are.
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.time_limit_clock_stopped = caller.time_limit_clock_stopped;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = caller;
+    }
+
     /// Compute without publishing settings. Dropping the candidate discards its changes.
     pub fn defer_user_settings(&mut self) {
         self.user.defer_user_settings = true;
@@ -248,6 +308,43 @@ impl AppState {
 
 pub fn parse_manifest(text: &[u8], folder: &str) -> Result<Manifest> {
     let manifest = craft_plugin::parse_manifest_for_version(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"))?;
+    validate_manifest(manifest)
+}
+
+/// Parse a manifest with its package's layout files, through the caller's file scope.
+pub fn parse_package_manifest(text: &[u8], folder: &str, dir: &Path) -> Result<Manifest> {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let check = |at: &Path| -> craft_plugin::Result<()> {
+                solidcraft_io::vfs::check(&at.to_string_lossy()).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                let meta = std::fs::symlink_metadata(at).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(layout_file_error(file, "links are not allowed"));
+                }
+                Ok(())
+            };
+            check(dir)?;
+            let mut at = dir.to_path_buf();
+            for part in file.split('/') {
+                at.push(part);
+                check(&at)?;
+            }
+        }
+        solidcraft_io::vfs::read(&dir.join(file).to_string_lossy(), craft_plugin::ui::MAX_LAYOUT_FILE_BYTES)
+            .map_err(|e| layout_file_error(file, &e.to_string()))
+    })?;
+    validate_manifest(manifest)
+}
+
+fn layout_file_error(file: &str, reason: &str) -> HostError {
+    HostError::InvalidManifest {
+        field: format!("layout {file}"),
+        reason: messages::say("plugin_error.layout_file", &[("file", file), ("reason", reason)]),
+    }
+}
+
+fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
     let refuse = |field: &str, reason: String| -> EngineError { HostError::InvalidManifest { field: field.into(), reason }.into() };
     if let Some(runtime) = &manifest.runtime {
         for entry in &runtime.entries {
@@ -296,8 +393,14 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
+    "component.links",
+    "component.relink",
+    "component.replace_with_link",
+    "component.update_links",
+    "inspect.where_used",
     "motion.export",
     "motion.export_animation",
     "parameters.export",
@@ -313,12 +416,46 @@ const FILE_COMMANDS: &[&str] = &[
     "timeline.export_script",
 ];
 
+/// The linked designs plugins brought in (inserted, relinked, replaced with a link, or in a design
+/// a plugin opened; the app adds those a model that reaches files only through it brings in), by
+/// the file each link names, with the folders that plugin could read then: the app's own later
+/// reads of those links stay within them. Process wide; the newest entry for
+/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out: once it
+/// holds [`MAX_LINK_SCOPES`], plugins' file and design commands are refused instead.
+static LINK_SCOPES: std::sync::Mutex<Vec<(String, solidcraft_io::vfs::PathScope)>> = std::sync::Mutex::new(Vec::new());
+const MAX_LINK_SCOPES: usize = 4096;
+
+/// Remember that a plugin brought in a link to `file` (a link path as the design keeps it in
+/// memory) while it could read only within `scope`.
+pub fn remember_link_scope(file: &str, scope: solidcraft_io::vfs::PathScope) {
+    let Ok(mut scopes) = LINK_SCOPES.lock() else { return };
+    match scopes.iter_mut().find(|(f, _)| f == file) {
+        Some(entry) => entry.1 = scope,
+        None => scopes.push((file.to_string(), scope)),
+    }
+}
+
+/// Whether plugins have brought in as many links as are remembered ([`remember_link_scope`]).
+fn link_scopes_full() -> bool {
+    LINK_SCOPES.lock().map_or(true, |scopes| scopes.len() >= MAX_LINK_SCOPES)
+}
+
+/// The folders a plugin could read when it inserted the link to `file`, if one did.
+pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
+    LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
+}
+
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
         "component.insert_design"
+            | "component.links"
+            | "component.relink"
+            | "component.replace_with_link"
+            | "component.update_links"
+            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
@@ -328,10 +465,7 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Both the manifest and the user must approve a folder for the intended access.
-/// Writers retain the existing requirement that both read and write are approved.
-/// Whether a plugin run's scratch session `computed` changed what [`Session::accept_computed`]
-/// takes into `live`: the design, the sketch being edited, pending moves or what is shown (#22153).
+/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -342,6 +476,27 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || live.visibility != computed.visibility
 }
 
+/// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
+fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
+    live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    if changed_by(live, &computed) {
+        return live.accept_computed(computed);
+    }
+    if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
+        live.selection = computed.selection;
+        live.selection_all_bodies = computed.selection_all_bodies;
+        live.refresh_display();
+    }
+    live.plugin_state.link_changes = computed.plugin_state.link_changes;
+    std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
+    for message in computed.log {
+        live.echo(message);
+    }
+    Ok(())
+}
+
+/// Both the manifest and the user must approve a folder for the intended access.
+/// Writers retain the existing requirement that both read and write are approved.
 fn approved_file_folders(granted: &[FileGrant], requested: &[craft_plugin::FilePermission], write: bool) -> Vec<PathBuf> {
     granted
         .iter()
@@ -370,6 +525,14 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 
 /// The sensitive group of a command, or `None` when it acts on the open design alone.
 pub fn command_group(id: &str) -> Option<&'static str> {
+    // Whether the run is a preview: it reads nothing past the run itself.
+    if id == "plugin.preview" {
+        return None;
+    }
+    // Closing a design blanks the host session and drops its path, like `doc.new`.
+    if id == "document.close" {
+        return Some("doc");
+    }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
         "plugin" => Some("plugin"),
@@ -387,6 +550,8 @@ fn catalog_command(id: &str) -> Option<&'static crate::CommandSpec> {
 }
 
 pub struct Package {
+    /// Limits explicitly present in the manifest, before defaults are applied.
+    pub requested_limits: Option<Value>,
     pub manifest: Manifest,
     pub approval: String,
     pub component: Vec<u8>,
@@ -398,14 +563,16 @@ pub fn read_package(path: &str) -> Result<Package> {
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
     let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
-    let manifest = parse_manifest(&bytes, folder)?;
+    let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
         solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
     } else {
         Vec::new()
     };
-    Ok(Package { manifest, approval: package_hash(&bytes, &component), component })
+    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
+    let approval = resolved_package_hash(&bytes, &component, &manifest);
+    Ok(Package { requested_limits, manifest, approval, component })
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -454,6 +621,26 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
 
 /// The most files and folders one plugin folder holds; install and removal both stop there.
 pub(super) const MAX_FILES: usize = 1024;
+
+// Keep inline approvals unchanged. File layouts are part of the reviewed package too.
+pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
+    let external = serde_json::from_slice::<Value>(text).ok().is_some_and(|v| {
+        v.pointer("/runtime/ui/panels")
+            .and_then(Value::as_array)
+            .is_some_and(|panels| panels.iter().any(|panel| panel.pointer("/layout/file").is_some()))
+    });
+    if external {
+        let mut bytes = text.to_vec();
+        if let Some(ui) = manifest.runtime.as_ref().and_then(|r| r.ui.as_ref())
+            && let Ok(layouts) = serde_json::to_vec(ui)
+        {
+            bytes.extend_from_slice(&layouts);
+        }
+        package_hash(&bytes, component)
+    } else {
+        package_hash(text, component)
+    }
+}
 
 pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
     let mut digest = Sha256::new();
@@ -575,7 +762,137 @@ pub fn run_with_ui_event(
     ui_event: Option<&ui::UiEvent>,
 ) -> Result<crate::schema::plugin::RunResult> {
     let name = package.manifest.name.clone();
-    run_package(session, package, entry, params, ui_event).map_err(messages::named(&name, None))
+    let requested_limits = package.requested_limits.clone();
+    run_package(session, package, entry, params, ui_event, false).map_err(messages::named_with_limits(&name, None, false, requested_limits))
+}
+
+/// What a workspace hook changed in its own plugin's panels. Nothing else leaves a hook.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PanelUpdates {
+    pub plugin: String,
+    /// The package approval the hook ran against; updates for another approval are dropped.
+    pub approval: String,
+    pub data: BTreeMap<String, ui::PanelData>,
+    /// Panels the hook asked to show or hide.
+    pub visible: BTreeMap<String, bool>,
+}
+
+impl PanelUpdates {
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty() && self.visible.is_empty()
+    }
+}
+
+/// Run a workspace's optional enter or exit entry against a discarded snapshot.
+///
+/// The window calls this on its worker, so switching never waits for guest code. Hooks have
+/// at most one second, one million fuel and 32 MiB, or the package's or user's lower budget.
+/// The execution copy retains the original approval hash: narrowing a call's limits never
+/// changes which exact package the user approved. A hook is read-only: no folder is writable
+/// and no command that reaches files runs. It adopts no computed state, camera or history, even
+/// if a host command classified as read changes transient session state. Its panel updates are
+/// returned as [`PanelUpdates`]; [`adopt_panel_updates`] applies them to the live session.
+pub fn run_workspace_hook(
+    session: &mut Session,
+    mut package: Package,
+    workspace: &str,
+    entering: bool,
+) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
+    let name = package.manifest.name.clone();
+    let requested_limits = package.requested_limits.clone();
+    let result = (|| {
+        let mut scratch = session.scratch();
+        scratch.plugin_state.refresh_stored();
+        if scratch.disabled_plugins.contains(&package.manifest.id) {
+            return Err(error("plugin is disabled"));
+        }
+        let declarations = package
+            .manifest
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.ui.as_ref())
+            .filter(|_| package.manifest.capabilities.iter().any(|capability| capability.starts_with("ui@")))
+            .ok_or_else(|| error("workspace hooks require ui@0.1"))?;
+        let workspace_spec = declarations.workspaces.iter().find(|spec| spec.id == workspace).ok_or_else(|| error("unknown workspace"))?;
+        let hook = if entering { &workspace_spec.on_enter } else { &workspace_spec.on_exit };
+        let hook = hook.clone();
+        let plugin = package.manifest.id.clone();
+        let approval = package.approval.clone();
+        let Some(entry) = hook else {
+            return Ok((
+                crate::schema::plugin::RunResult {
+                    forms: vec![],
+                    form_validation: None,
+                    result: json!({}),
+                    sketch_exits: vec![],
+                    view: None,
+                    param_warnings: vec![],
+                    messages: vec![],
+                },
+                PanelUpdates { plugin, approval, ..Default::default() },
+            ));
+        };
+        let ceilings = host_limits_for(&scratch, &package.manifest.id, &package.approval);
+        let runtime = package.manifest.runtime.as_mut().ok_or_else(|| error("no executable runtime"))?;
+        let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown workspace hook entry"))?;
+        if declared.kind != EntryKind::Command || declared.effect != Effect::Read {
+            return Err(error("workspace hooks must be read-only command entries"));
+        }
+        let params = json!({"workspace": workspace});
+        craft_plugin::check_input(&declared.input_schema, &params)
+            .map_err(|reason| error(format!("the hook entry {entry} must accept {{\"workspace\": <id>}}: {reason}")))?;
+        runtime.limits = workspace_hook_limits(&runtime.limits, ceilings);
+        let before = scratch.plugin_state.panels.get(&plugin).cloned();
+        let result = run_package(&mut scratch, package, &entry, &params, None, true)?;
+        let mut updates = PanelUpdates { plugin: plugin.clone(), approval, ..Default::default() };
+        if let Some(after) = scratch.plugin_state.panels.get(&plugin) {
+            for (id, data) in &after.data {
+                if before.as_ref().and_then(|b| b.data.get(id)).unwrap_or(&ui::PanelData::default()) != data {
+                    updates.data.insert(id.clone(), data.clone());
+                }
+            }
+            for (id, revision) in &after.visibility_revision {
+                if before.as_ref().and_then(|b| b.visibility_revision.get(id)).copied().unwrap_or(0) != *revision {
+                    updates.visible.insert(id.clone(), after.visible.get(id).copied().unwrap_or(true));
+                }
+            }
+        }
+        // A hook is observational: it adopts no form, sketch exit or camera move.
+        let mut result = result;
+        result.forms.clear();
+        result.form_validation = None;
+        result.sketch_exits.clear();
+        result.view = None;
+        Ok((result, updates))
+    })();
+    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
+}
+
+/// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
+/// panels change, and only when the package is the one the hook ran against.
+pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
+    let Some(package) = session.plugin_state.panels.get_mut(&updates.plugin).filter(|package| package.approval == updates.approval) else { return };
+    for (id, data) in updates.data {
+        if let Some(slot) = package.data.get_mut(&id) {
+            *slot = data;
+        }
+    }
+    for (id, visible) in updates.visible {
+        if let Some(revision) = package.visibility_revision.get_mut(&id) {
+            *revision = revision.saturating_add(1);
+            package.visible.insert(id, visible);
+        }
+    }
+}
+
+fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
+    Limits {
+        fuel: requested.fuel.min(1_000_000).min(ceilings.max_fuel),
+        memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
+        deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
+        host_calls: requested.host_calls.min(ceilings.max_host_calls),
+        stack_kib: requested.stack_kib.map(|kib| kib.min(256)),
+    }
 }
 
 fn run_package(
@@ -584,6 +901,7 @@ fn run_package(
     entry: &str,
     params: &serde_json::Value,
     ui_event: Option<&ui::UiEvent>,
+    read_only: bool,
 ) -> Result<crate::schema::plugin::RunResult> {
     let consent = session.plugin_state.user.dialog_folders.take();
     session.plugin_state.refresh_stored();
@@ -620,10 +938,17 @@ fn run_package(
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
-        let grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
+        let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
+        if read_only {
+            // After the last grant-store refresh, so nothing can restore write access.
+            for folder in &mut grants.folders {
+                folder.write = false;
+            }
+        }
         let groups: BTreeSet<String> = rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect();
         let mut scratch = session.scratch();
         panels::register_package(&mut scratch, &package)?;
+        scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
@@ -657,16 +982,7 @@ fn run_package(
         };
         let value = result?;
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
-        session.plugin_state.panels.clone_from(&host.session.plugin_state.panels);
-        if changed_by(session, &host.session) {
-            session.accept_computed(host.session)?;
-        } else {
-            session.plugin_state.link_changes = host.session.plugin_state.link_changes;
-            std::sync::Arc::make_mut(&mut session.plugin_state.link_reads).extend(host.session.plugin_state.link_reads.iter().copied());
-            for message in host.session.log {
-                session.echo(message);
-            }
-        }
+        accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
             result: value,
             forms: host.forms,
@@ -679,7 +995,7 @@ fn run_package(
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (params, input_folders, ui_event);
+        let _ = (params, input_folders, ui_event, read_only);
         Err(error("plugin execution requires an x86-64 or AArch64 native build with the plugins feature"))
     }
 }
@@ -691,15 +1007,19 @@ pub use events::{LinkChange, design_changed, design_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
+pub mod github;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;
 mod import;
+pub mod import_consent;
 pub mod install;
 pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -799,6 +1119,10 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn importer_stage(&mut self, plugin: &str, preparing: bool) {
+        solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
+    }
+
     fn open_form(&mut self, entry: &str, params: &Value) -> craft_plugin::Result<()> {
         self.request_form(entry, params)
     }
@@ -885,6 +1209,13 @@ impl PluginHost for SolidCraftHost {
         {
             return Err(HostError::PermissionDenied { permission: format!("edit command {name} from read entry") });
         }
+        // A workspace hook may not reach files: only the input readers, which are confined to
+        // read-only folders, and no other grouped command, whatever its declared effect.
+        if self.session.plugin_state.workspace_hook
+            && command_group(name).is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name)))
+        {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} from a workspace hook") });
+        }
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
@@ -913,6 +1244,11 @@ impl PluginHost for SolidCraftHost {
             }
             _ => (Default::default(), None),
         };
+        // A file or design command may bring in links, and the folders of each are remembered.
+        let brings_links = matches!(group, Some("file" | "doc"));
+        if brings_links && link_scopes_full() {
+            return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
+        }
         let params = granted_params.as_ref().unwrap_or(params);
         let s = self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
         let finish_sequence = s.sketch_finish_sequence;
@@ -921,11 +1257,22 @@ impl PluginHost for SolidCraftHost {
         let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
+        let link_scope = scope.clone();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
         let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
+        // A linked design the plugin brought in (any link its file or design command added or
+        // pointed elsewhere, those of a design it opened too) is read again later, by the app,
+        // within the folders the plugin could read then (`link_read_scope`).
+        if brings_links {
+            for (c, link) in &s.doc.links {
+                if before.links.get(c).is_none_or(|was| was.path != link.path) {
+                    remember_link_scope(&link.path, link_scope.clone());
+                }
+            }
+        }
         if let Some(failed) = s
             .model
             .results
@@ -992,20 +1339,9 @@ impl PluginHost for SolidCraftHost {
         computed.plugin_state.user.pending_user_settings = merged;
         computed.undo.clear();
         computed.redo.clear();
-        self.session.plugin_state.panels.clone_from(&computed.plugin_state.panels);
         // Session::execute(plugin.run) owns the one outer undo step.
-        if changed_by(&self.session, &computed) {
-            self.session
-                .accept_computed(computed)
-                .map_err(|error| HostError::InvalidInput { field: "transaction".into(), reason: error.to_string() })?;
-        } else {
-            self.session.plugin_state.link_changes = computed.plugin_state.link_changes;
-            std::sync::Arc::make_mut(&mut self.session.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
-            for message in computed.log {
-                self.session.echo(message);
-            }
-        }
-        Ok(())
+        accept_plugin_session(&mut self.session, computed)
+            .map_err(|error| HostError::InvalidInput { field: "transaction".into(), reason: error.to_string() })
     }
     fn publish_committed(&mut self) -> craft_plugin::Result<()> {
         if let Some(data) = self.user_data.take() {
@@ -1029,13 +1365,25 @@ impl PluginHost for SolidCraftHost {
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.clear-data from listener".into() });
+        }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
+        }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         self.groups.clone()
+    }
+    fn request_import_folder(&mut self) -> craft_plugin::Result<bool> {
+        match self.session.plugin_state.user.import_prompt.as_ref() {
+            Some(prompt) => prompt.ask(),
+            None => Ok(false),
+        }
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
@@ -1091,6 +1439,10 @@ impl PluginHost for SolidCraftHost {
     fn is_cancelled(&self) -> bool {
         solidcraft_doc::progress::cancelled()
     }
+    #[cfg(any(test, feature = "test-support"))]
+    fn time_limit_clock_stopped(&self) -> bool {
+        self.session.plugin_state.time_limit_clock_stopped.0
+    }
 }
 
 /// Whether `path` is covered by a folder grant, for reading or for writing.
@@ -1100,16 +1452,20 @@ pub fn require_folder_grant(grants: &[FileGrant], path: &Path) -> craft_plugin::
     if grant_covers(grants, path, false).is_ok() || grant_covers(grants, path, true).is_ok() { Ok(()) } else { grant_covers(grants, path, false) }
 }
 
+fn grant_covers(grants: &[FileGrant], path: &Path, write: bool) -> craft_plugin::Result<()> {
+    grant_covers_or(grants, path, write, || "file path has no applicable folder grant".into())
+}
+
 /// The approved root and its ancestors are explicit, even in AppData or a hidden folder.
 /// Inspect only names beneath the most specific grant for this operation.
-fn grant_covers(grants: &[FileGrant], path: &Path, write: bool) -> craft_plugin::Result<()> {
+fn grant_covers_or(grants: &[FileGrant], path: &Path, write: bool, missing: impl FnOnce() -> String) -> craft_plugin::Result<()> {
     let relative = grants
         .iter()
         .filter(|grant| if write { grant.write } else { grant.read })
         .filter_map(|grant| path.strip_prefix(&grant.folder).ok().map(|relative| (grant.folder.components().count(), relative)))
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, relative)| relative)
-        .ok_or_else(|| HostError::PermissionDenied { permission: "file path has no applicable folder grant".into() })?;
+        .ok_or_else(|| HostError::PermissionDenied { permission: missing() })?;
     if relative.components().any(|c| {
         let name = c.as_os_str().to_string_lossy();
         name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData"))

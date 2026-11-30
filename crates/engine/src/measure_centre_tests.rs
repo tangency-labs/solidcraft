@@ -523,6 +523,38 @@ fn a_vertex_measures_to_the_exact_curved_face() {
     }
 }
 
+/// At y = 10 the radius-20 cylinder crosses the sketch line at z = √300. When the
+/// segment starts at z = 25, its closest point is that endpoint, at radius √725.
+#[test]
+fn sketch_lines_measure_to_the_exact_cylinder_face() {
+    let face = json!({"type": "face", "body": "Bar", "point": [0, 10, 17.3205]});
+    for (z, line_3d) in [(0.0_f64, false), (25.0, false), (25.0, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [-30, 0, 0], "axis": "X", "body_name": "Bar"}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+        let id = if line_3d {
+            run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+            run(&mut s, "sketch.line3d", json!({"points": [[0, 10, z], [0, 10, 50]]}));
+            "w1"
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[10, z], [10, 50]]}));
+            "l1"
+        };
+        let line = json!({"type": "sketch_curve", "id": id});
+        let on_line = Vec3::new(0.0, 10.0, z.max(300f64.sqrt()));
+        let radius = 10f64.hypot(on_line.z);
+        let on_face = on_line * (20.0 / radius);
+        for (items, from, to) in [(vec![line.clone(), face.clone()], on_line, on_face), (vec![face.clone(), line.clone()], on_face, on_line)] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["min"], radius - 20.0, 1e-9), "{r}");
+            assert!(close(&r["distance_mm"], radius - 20.0, 1e-9), "{r}");
+            let p: Vec3 = serde_json::from_value(r["from"].clone()).unwrap();
+            let q: Vec3 = serde_json::from_value(r["to"].clone()).unwrap();
+            assert!(p.dist(from) < 1e-9 && q.dist(to) < 1e-9, "{r}");
+        }
+    }
+}
+
 /// Where the kernel's exact solve can't answer for two edges, they still measure, on the display
 /// mesh, and the reply says the distance is approximate: the issue's concentric arcs (#17823),
 /// whose mesh chords run up to the chord tolerance inside the arcs, so a little under 15.
@@ -851,4 +883,28 @@ fn a_watertight_mesh_keeps_its_volume_and_an_open_mesh_has_none() {
     assert!(by("Open")["volume_mm3"].is_null() && by("Open")["mass_g"].is_null(), "{r}");
     assert_eq!(r["total"]["open_bodies_skipped"], 1);
     assert!(close(&r["total"]["volume_mm3"], 1000.0 / 6.0, 1e-6), "{r}");
+}
+
+/// #2668: a translated plate with an off-centre bore has a mass centre that moves away
+/// from the removed cylinder. Its volume, surface area and first moments are analytic.
+#[test]
+fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [100, -70, 20], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [115, -40, 19], "operation": "cut"}));
+    let r = run(&mut s, "inspect.measure", json!({}));
+    let b = &r["bodies"][0];
+    let hole = PI * 25.0 * 10.0;
+    let volume = 24000.0 - hole;
+    let area = 2.0 * (60.0 * 40.0 + 60.0 * 10.0 + 40.0 * 10.0) - 2.0 * PI * 25.0 + TAU * 5.0 * 10.0;
+    let center = [(24000.0 * 130.0 - hole * 115.0) / volume, (24000.0 * -50.0 + hole * 40.0) / volume, 25.0];
+    assert_eq!(r["body_count"], 1, "{r}");
+    assert_eq!(b["closed"], true, "{r}");
+    assert!(close(&b["volume_mm3"], volume, 1e-6), "{r}");
+    assert!(close(&b["area_mm2"], area, 1e-6), "{r}");
+    for (i, (lo, hi)) in [(100.0, 160.0), (-70.0, -30.0), (20.0, 30.0)].into_iter().enumerate() {
+        assert!(close(&b["center_of_mass"][i], center[i], 1e-6), "{r}");
+        assert!(close(&b["bbox"]["min"][i], lo, 1e-6), "{r}");
+        assert!(close(&b["bbox"]["max"][i], hi, 1e-6), "{r}");
+    }
 }

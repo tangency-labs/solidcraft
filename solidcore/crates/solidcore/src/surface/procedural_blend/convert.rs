@@ -15,15 +15,18 @@ use super::chamfer::{ChamferDefinition, ChamferSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
+    BeadEndRecord, EndOrderRecord, FootBlendRecord, MotionRecord, SectionBlendRecord,
+    SectionFrameRecord,
+};
+use super::record::{
     BezierCurveRecord, BlendDefinitionRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord,
     ClassInputsRecord, CornerRecord, DraftRecord, EndCornerRecord, ExactClassRecord,
     ExactNetKindRecord, ExactNetRecord, ExactRoundDefinition, ExactRoundRecord, FaceDefinition,
     LeaderMapRecord, MixedCornerRecord, MixedSideRecord, NurbsCurveRecord, NurbsSurfaceRecord,
     ParameterMapRecord, PlaneRecord, ProceduralBlendRecord, QuadricKindRecord, QuadricRecord,
     RadiusRecord, RevolutionRecord, SetbackCornerRecord, SetbackRoundRecord, SupportKindRecord,
-    SupportRecord, SweptCornerRecord,
+    SupportRecord, SweptCornerRecord, TightCornerRecord,
 };
-use super::record::{EndOrderRecord, MotionRecord, SectionBlendRecord, SectionFrameRecord};
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
@@ -45,6 +48,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::implicit::{AnalyticSupport, LeaderMap, SupportKind};
+use crate::surface::offset_definition::OffsetDefinition;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::FaceId;
 
@@ -305,7 +309,7 @@ fn to_u32(x: usize) -> Result<u32> {
 }
 
 /// A NURBS curve's stored numbers.
-fn curve_record(c: &BSplineCurve) -> Result<NurbsCurveRecord> {
+pub(crate) fn curve_record(c: &BSplineCurve) -> Result<NurbsCurveRecord> {
     let nurb = c
         .nurb
         .as_ref()
@@ -328,7 +332,7 @@ fn curve_record(c: &BSplineCurve) -> Result<NurbsCurveRecord> {
 }
 
 /// A NURBS surface's stored numbers.
-fn surface_record(s: &BSplineSurface) -> Result<NurbsSurfaceRecord> {
+pub(crate) fn surface_record(s: &BSplineSurface) -> Result<NurbsSurfaceRecord> {
     let nurb = s.gw_nurb().ok_or_else(|| {
         Failure::new(OP_TO, SurfaceFailure::NoNurb)
             .with_status(SM_ERR)
@@ -556,7 +560,7 @@ fn stored_point(
 }
 
 /// The curve a record holds, its NURB as stored (no knot fix-up).
-fn curve_of(r: &NurbsCurveRecord) -> Result<BSplineCurve> {
+pub(crate) fn curve_of(r: &NurbsCurveRecord) -> Result<BSplineCurve> {
     let p = degree_of(r.degree)?;
     non_decreasing(&r.knots)?;
     let mut pw = Vec::new();
@@ -572,7 +576,7 @@ fn curve_of(r: &NurbsCurveRecord) -> Result<BSplineCurve> {
 }
 
 /// The surface a record holds, its NURB as stored (no knot fix-up).
-fn surface_of(r: &NurbsSurfaceRecord) -> Result<BSplineSurface> {
+pub(crate) fn surface_of(r: &NurbsSurfaceRecord) -> Result<BSplineSurface> {
     let p = degree_of(r.u_degree)?;
     let q = degree_of(r.v_degree)?;
     non_decreasing(&r.u_knots)?;
@@ -820,6 +824,13 @@ const OP_ADOPT: &str = "surface::procedural_blend::convert::adopt_definitions";
 ///
 /// Those of [`to_record`] and [`exact_to_record`] other than `Unsupported`.
 pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefinition>> {
+    if let (Some(offset), SurfaceKind::BSpline(net)) = (surface.offset_definition(), surface.kind())
+    {
+        // the bound written is the one proved from the numbers written, so a reader proves the same
+        let mut record = offset.to_record(k)?;
+        record.bound = offset.recertify(k, net)?;
+        return Ok(Some(FaceDefinition::Offset(Box::new(record))));
+    }
     let unrecorded = |e: SolidError| match e {
         SolidError::Unsupported { .. } => Ok(None),
         other => Err(other),
@@ -916,6 +927,26 @@ pub fn definition_surface(
             };
             proved.map(|()| made)
         }
+        FaceDefinition::Offset(d) => {
+            let definition = OffsetDefinition::from_record(k, d)?;
+            let sheet = form.into_owned();
+            // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
+            // proved past the stored bound is not certified within it
+            let proved = definition.recertify(k, &sheet)?;
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !(proved <= d.bound) {
+                return Ok(Err(proved));
+            }
+            let mut surface = Surface::from(sheet);
+            surface.set_offset_definition(definition);
+            Ok(surface)
+        }
+        FaceDefinition::BlendOffset(_) => {
+            return Err(SolidError::Unsupported {
+                operation: OP_ADOPT,
+                reason: "an offset of a blend by its definition needs the first-order certificate, which this kernel does not have",
+            });
+        }
     })
 }
 
@@ -956,7 +987,7 @@ impl RecertifyMemo {
     /// starts again empty. A key larger than the cap on its own is not kept, and the memo is
     /// left as it was, since emptying it would not make room for that key.
     fn remember(&mut self, key: String, bound: f64, cap: usize) {
-        if key.len() > cap {
+        if key.len() > cap || self.bounds.contains_key(key.as_str()) {
             return;
         }
         if self.bytes + key.len() > cap {
@@ -988,13 +1019,20 @@ fn recertify_remembered(
     }
     // (writing to a `String` never fails)
     let _ = write!(key, "\n{record:?}");
-    if let Some(&hit) = k.recertify_memo.borrow().bounds.get(key.as_str()) {
+    if let Some(&hit) = k
+        .recertify_memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bounds
+        .get(key.as_str())
+    {
         return Ok(hit);
     }
     k.work_counters.add_blend_recertified();
     let bound = pb.recertify(k)?;
     k.recertify_memo
-        .borrow_mut()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remember(key, bound, RECERTIFY_MEMO_BYTES);
     Ok(bound)
 }
@@ -1196,6 +1234,28 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 net: surface_record(&form)?,
             }))
         }
+        CornerDefinition::TightCorner(d) => {
+            let Some(form) = as_b_spline(k, surface)? else {
+                return Err(SolidError::surface(
+                    OP_CORNER_TO,
+                    SurfaceFailure::NoBSplineForm,
+                ));
+            };
+            let s = d.spec();
+            let [w0, w1] = d.walls();
+            CornerRecord::TightCorner(Box::new(TightCornerRecord {
+                base: support_record(k, d.base(), 1)?,
+                cylinder: support_record(k, d.cylinder(), 1)?,
+                walls: [support_record(k, w0, 1)?, support_record(k, w1, 1)?],
+                axis_origin: xyz(s.axis_origin),
+                base_normal: xyz(s.base_normal),
+                wall_normals: [xyz(s.wall_normals[0]), xyz(s.wall_normals[1])],
+                corner_radius: s.corner_radius,
+                round_radius: s.round_radius,
+                tol: d.tol(),
+                net: surface_record(&form)?,
+            }))
+        }
     })
 }
 
@@ -1315,6 +1375,31 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                     bezier_of(&r.trim_uv),
                 ),
                 r.conic_side as usize,
+                r.tol,
+            )?);
+            return Ok(net);
+        }
+        CornerRecord::TightCorner(r) => {
+            use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            let base = corner_surface_of(k, &r.base)?;
+            let cylinder = corner_surface_of(k, &r.cylinder)?;
+            let w0 = corner_surface_of(k, &r.walls[0])?;
+            let w1 = corner_surface_of(k, &r.walls[1])?;
+            let spec = TightCornerSpec {
+                axis_origin: p(r.axis_origin),
+                base_normal: p(r.base_normal),
+                wall_normals: [p(r.wall_normals[0]), p(r.wall_normals[1])],
+                corner_radius: r.corner_radius,
+                round_radius: r.round_radius,
+            }
+            .from_stored()?;
+            let mut net = Surface::from(surface_of(&r.net)?);
+            net.set_corner_definition(CornerDefinition::tight_corner(
+                k,
+                &base,
+                &cylinder,
+                [&w0, &w1],
+                spec,
                 r.tol,
             )?);
             return Ok(net);
@@ -1620,6 +1705,168 @@ pub fn section_blend_rebuild(rec: &SectionBlendRecord) -> Result<Surface> {
     let net = section_blend_from_record(rec)?;
     if let Some(BlendRef::SectionBlend { blend, net: n }) = net.procedural_blend() {
         blend.recertify(n)?;
+    }
+    Ok(net)
+}
+
+const OP_FOOT_TO: &str = "surface::procedural_blend::convert::foot_blend_to_record";
+const OP_FOOT_FROM: &str = "surface::procedural_blend::convert::foot_blend_from_record";
+
+/// The record of a foot blend's section face (`blend::foot_blend`, a weld bead's, #15129): its
+/// definition and its net, every number as the kernel stores it.
+///
+/// # Errors
+///
+/// `InvalidInput` for a surface that is not a foot blend's, a net that is neither a B-spline
+/// surface nor a plane, or a plane whose NURBS form does not read back as a plane;
+/// `Unsupported` for a support with no NURBS form; those of the forms.
+pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRecord> {
+    use crate::blend::weld_bead::BeadEnd;
+    let Some(BlendRef::FootBlend { blend, net }) = surface.procedural_blend() else {
+        return Err(SolidError::invalid_input(
+            OP_FOOT_TO,
+            "the surface is not a foot blend's",
+        ));
+    };
+    // the net as it is: a B-spline surface, or a plane by its NURBS form with the label,
+    // written only where reading derives the plane back from the form
+    let (net_kind, form) = match net.kind() {
+        SurfaceKind::BSpline(form) => (SupportKindRecord::Free, surface_record(form)?),
+        SurfaceKind::Plane(_) => {
+            let SupportRecord::Nurbs {
+                kind: SupportKindRecord::Plane,
+                form,
+                ..
+            } = support_record(k, net, 1)?
+            else {
+                return Err(SolidError::invalid_input(
+                    OP_FOOT_TO,
+                    "a foot blend's plane does not read back from its NURBS form as a plane",
+                ));
+            };
+            (SupportKindRecord::Plane, form)
+        }
+        _ => {
+            return Err(SolidError::invalid_input(
+                OP_FOOT_TO,
+                "a foot blend's net is a B-spline surface or a plane",
+            ))
+        }
+    };
+    let parts = blend.parts();
+    let [s1, s2] = &parts.supports;
+    let end = |e: BeadEnd| match e {
+        BeadEnd::Square => BeadEndRecord::Square,
+        BeadEnd::Taper => BeadEndRecord::Taper,
+        BeadEnd::Round => BeadEndRecord::Round,
+    };
+    let [e0, e1] = parts.ends;
+    let xyz = |p: Point3| [p.x, p.y, p.z];
+    Ok(FootBlendRecord {
+        supports: [support_record(k, s1, 1)?, support_record(k, s2, 1)?],
+        sides: parts.sides,
+        leader: curve_record(&parts.leader)?,
+        interval: parts.interval,
+        legs: parts.legs,
+        sagitta: parts.sagitta,
+        spans: parts.spans,
+        ends: [end(e0), end(e1)],
+        tol: parts.tol,
+        motions: parts
+            .motions
+            .iter()
+            .map(|m| MotionRecord {
+                origin: xyz(m.rotate_n_move.origin()),
+                x_axis: xyz(m.rotate_n_move.x_axis()),
+                y_axis: xyz(m.rotate_n_move.y_axis()),
+                scale: m.scale.map(xyz),
+            })
+            .collect(),
+        net: form,
+        net_kind,
+    })
+}
+
+/// A face's surface a record holds as a support: read back as every record's support is
+/// ([`surface_of_support`]: its stored cone or cylinder, else derived from its label), or the
+/// form.
+fn face_surface_of(k: &Kernel, s: &SupportRecord) -> Result<Surface> {
+    match s {
+        SupportRecord::Nurbs {
+            kind,
+            form,
+            revolution,
+        } => surface_of_support(k, *kind, surface_of(form)?, revolution.as_ref()),
+        SupportRecord::Blend(_) => Err(SolidError::invalid_input(
+            OP_FOOT_FROM,
+            "a foot blend's supports are faces",
+        )),
+    }
+}
+
+/// The foot blend's section face a record holds, its definition kept on it, not yet checked
+/// against it: [`foot_blend_rebuild`] does that.
+///
+/// # Errors
+///
+/// `InvalidInput` for a record its structural check refuses ([`FootBlendRecord::validate`]) or
+/// a support form, or the net's, not of its label's kind; those of making the supports, the
+/// leader and the net.
+pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surface> {
+    use crate::blend::foot_blend::{FootBlendDefinition, FootBlendParts};
+    use crate::blend::weld_bead::BeadEnd;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::sweep::section_blend::Motion;
+    rec.validate()
+        .map_err(|e| SolidError::invalid_input(OP_FOOT_FROM, e.reason))?;
+    let p = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
+    let end = |e: BeadEndRecord| match e {
+        BeadEndRecord::Square => BeadEnd::Square,
+        BeadEndRecord::Taper => BeadEnd::Taper,
+        BeadEndRecord::Round => BeadEnd::Round,
+    };
+    let [s1, s2] = &rec.supports;
+    let [e0, e1] = rec.ends;
+    let definition = FootBlendDefinition::from_parts(FootBlendParts {
+        supports: [face_surface_of(k, s1)?, face_surface_of(k, s2)?],
+        sides: rec.sides,
+        leader: curve_of(&rec.leader)?,
+        interval: rec.interval,
+        legs: rec.legs,
+        sagitta: rec.sagitta,
+        spans: rec.spans.clone(),
+        ends: [end(e0), end(e1)],
+        tol: rec.tol,
+        motions: rec
+            .motions
+            .iter()
+            .map(|m| Motion {
+                rotate_n_move: Axis2Placement::from_stored(p(m.origin), p(m.x_axis), p(m.y_axis)),
+                scale: m.scale.map(p),
+            })
+            .collect(),
+    });
+    let form = surface_of(&rec.net)?;
+    let mut net = if rec.net_kind == SupportKindRecord::Plane {
+        labelled(k, SupportKind::Plane, form)?
+    } else {
+        Surface::from(form)
+    };
+    net.set_foot_blend_definition(definition);
+    Ok(net)
+}
+
+/// [`foot_blend_from_record`] and the net checked against the definition
+/// ([`crate::blend::foot_blend::FootBlendDefinition::recertify`]): refused unless the
+/// definition rebuilds it, to rounding.
+///
+/// # Errors
+///
+/// Those of [`foot_blend_from_record`] and of the check.
+pub fn foot_blend_rebuild(k: &Kernel, rec: &FootBlendRecord) -> Result<Surface> {
+    let net = foot_blend_from_record(k, rec)?;
+    if let Some(blend) = net.procedural_blend() {
+        blend.recertify(k)?;
     }
     Ok(net)
 }

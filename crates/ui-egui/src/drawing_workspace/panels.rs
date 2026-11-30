@@ -1,9 +1,14 @@
 use serde_json::{Value, json};
+use solidcraft_engine::doc::drawing::view::SetBy;
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     table::{Kind, MassFormat, PartsList},
 };
+use solidcraft_engine::doc::drawing_view::{HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::drawing_view::Filter;
+
+use super::view_bodies::{Bodies, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
@@ -56,20 +61,20 @@ impl Tool {
 
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Base => tr("ui.drawing_panel.base"),
-            Self::Projected => tr("ui.drawing_panel.projected"),
-            Self::Edit(_) => tr("ui.drawing_panel.edit"),
-            Self::Dimension(_) => tr("ui.drawing_panel.dimension"),
-            Self::Note(_) => tr("ui.drawing_panel.note"),
-            Self::PartsList(_) => tr("ui.drawing_panel.parts_list"),
-            Self::Export => tr("ui.drawing_export.title"),
-            Self::Detail => tr("ui.drawing_detail.title"),
+            Self::Base => tr!("ui.drawing_panel.base"),
+            Self::Projected => tr!("ui.drawing_panel.projected"),
+            Self::Edit(_) => tr!("ui.drawing_panel.edit"),
+            Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
+            Self::Note(_) => tr!("ui.drawing_panel.note"),
+            Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
+            Self::Export => tr!("ui.drawing_export.title"),
+            Self::Detail => tr!("ui.drawing_detail.title"),
         }
     }
 }
 
 fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 fn text(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -87,7 +92,7 @@ fn segments(ui: &mut egui::Ui, label: &str, mut selected: usize, options: &[&str
 }
 
 pub(super) fn pending(ui: &mut egui::Ui, label: &str) {
-    ui_kit::button(ui, label, ui_kit::Button::Enabled(false)).backing_on_disabled_hover_text(tr("ui.drawing_panel.planned"));
+    ui_kit::button(ui, label, ui_kit::Button::Enabled(false)).backing_on_disabled_hover_text(tr!("ui.drawing_panel.planned"));
 }
 
 fn caption(ui: &mut egui::Ui, id: &'static str) {
@@ -98,7 +103,7 @@ pub(super) fn finish_placement(ui: &mut egui::Ui) -> bool {
     ui.separator();
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui_kit::button(ui, tr("ui.drawing_panel.finish"), Button::Normal).clicked()
+            ui_kit::button(ui, tr!("ui.drawing_panel.finish"), Button::Normal).clicked()
         })
         .inner
     })
@@ -111,11 +116,11 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if matches!(tool, Tool::Base | Tool::Projected) {
-                pending(ui, tr("ui.drawing_panel.finish"));
+                pending(ui, tr!("ui.drawing_panel.finish"));
             } else {
-                pending(ui, tr("ui.heading_ok"));
-                pending(ui, tr("ui.apply"));
-                close = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
+                pending(ui, tr!("ui.heading_ok"));
+                pending(ui, tr!("ui.apply"));
+                close = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
             }
         });
     });
@@ -137,22 +142,22 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
 }
 
 fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
-    ui_kit::section_heading(ui, tr("ui.drawing_panel.orientation"));
+    ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
     ui.add_enabled_ui(false, |ui| {
         if projected {
-            choice(ui, tr("ui.drawing_panel.parent"), 0, &[tr("ui.drawing_panel.none")]);
-            choice(ui, tr("ui.drawing_panel.direction"), 0, &[tr("ui.right"), tr("ui.top"), tr("ui.drawing_panel.left"), tr("ui.bottom")]);
+            choice(ui, tr!("ui.drawing_panel.parent"), 0, &[tr!("ui.drawing_panel.none")]);
+            choice(ui, tr!("ui.drawing_panel.direction"), 0, &[tr!("ui.right"), tr!("ui.top"), tr!("ui.drawing_panel.left"), tr!("ui.bottom")]);
         } else {
             caption(ui, "ui.drawing_panel.face_pick");
             ui.horizontal_wrapped(|ui| {
                 for (index, label) in [
-                    tr("ui.front"),
-                    tr("ui.top"),
-                    tr("ui.right"),
-                    tr("ui.drawing_panel.left"),
-                    tr("ui.bottom"),
-                    tr("ui.back"),
-                    tr("ui.drawing_panel.iso"),
+                    tr!("ui.front"),
+                    tr!("ui.top"),
+                    tr!("ui.right"),
+                    tr!("ui.drawing_panel.left"),
+                    tr!("ui.bottom"),
+                    tr!("ui.back"),
+                    tr!("ui.drawing_panel.iso"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -160,26 +165,26 @@ fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
                     ui_kit::button(ui, label, if index == 0 { Button::SmallSelected } else { Button::Small });
                 }
             });
-            choice(ui, tr("ui.drawing_panel.saved_view"), 0, &[tr("ui.drawing_panel.none")]);
+            choice(ui, tr!("ui.drawing_panel.saved_view"), 0, &[tr!("ui.drawing_panel.none")]);
         }
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.view"));
-        choice(ui, tr("ui.drawing_panel.model"), 0, &[source]);
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.view"));
+        choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
         scale(ui, None);
-        visual_style(ui, tr("ui.drawing_panel.visual_style"), VisualStyle::VisibleHidden);
+        visual_style(ui, tr!("ui.drawing_panel.visual_style"), VisualStyle::VisibleHidden);
     });
     if !projected {
-        pending(ui, tr("ui.drawing_panel.standard_views"));
+        pending(ui, tr!("ui.drawing_panel.standard_views"));
     }
 }
 
 fn scale(ui: &mut egui::Ui, scale: Option<String>) {
-    let auto = tr("ui.drawing_panel.auto_fit");
+    let auto = tr!("ui.drawing_panel.auto_fit");
     let presets = [auto, "1:4", "1:2", "1:1", "2:1", "4:1"];
     let shown = scale.as_deref().unwrap_or(auto);
     if let Some(index) = presets.iter().position(|preset| *preset == shown) {
-        choice(ui, tr("ui.scale"), index, &presets);
+        choice(ui, tr!("ui.scale"), index, &presets);
     } else {
-        choice(ui, tr("ui.scale"), 0, &[shown]);
+        choice(ui, tr!("ui.scale"), 0, &[shown]);
     }
 }
 
@@ -200,6 +205,113 @@ pub(super) struct ViewEdit {
     view: u64,
     scale: String,
     style: VisualStyle,
+    /// The components and bodies the view's source places, each ticked when the view draws it
+    /// (#22107). Read once as the panel opens, and again when what it was read from changes.
+    bodies: Option<Bodies>,
+    /// The view's lists are its parent's, not its own.
+    inherited: bool,
+    /// What the view draws, as Shows offers it: all bodies, as shown in the design, or the bodies
+    /// chosen in the list ([`ShowsChoice`]).
+    shows: ShowsChoice,
+    /// What the list was read from: the model's revision and the view's source, `hide`,
+    /// `hide_bodies` and `shows`. Hide in This View, Undo or a model change under the open panel
+    /// reads it again.
+    read_from: Option<ReadFrom>,
+}
+
+#[derive(PartialEq)]
+struct ReadFrom {
+    revision: u64,
+    source: Option<OccurrencePaths>,
+    hide: Option<OccurrencePaths>,
+    hide_bodies: Option<HiddenBodies>,
+    shows: Shows,
+}
+
+/// Edit View's Shows (#22107). As shown in the design is `shows: "design"`; All bodies and Chosen
+/// are both `shows: "all"`, Chosen with the view's own list of what it leaves out. The list also
+/// applies as shown in the design, on top of what the Browser hides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShowsChoice {
+    All,
+    Design,
+    Chosen,
+}
+
+impl ShowsChoice {
+    const ALL: [ShowsChoice; 3] = [ShowsChoice::All, ShowsChoice::Design, ShowsChoice::Chosen];
+
+    /// What a view's settings show: following the design, or else Chosen when its lists leave
+    /// something out.
+    fn of(shows: Shows, list: Option<&Bodies>) -> ShowsChoice {
+        match shows {
+            Shows::Design => ShowsChoice::Design,
+            Shows::All if list.is_some_and(Bodies::leaves_out) => ShowsChoice::Chosen,
+            Shows::All => ShowsChoice::All,
+        }
+    }
+
+    fn shows(self) -> Shows {
+        if self == ShowsChoice::Design { Shows::Design } else { Shows::All }
+    }
+}
+
+/// The list for view `view`: the bodies `drawing.view.inspect` says its design places, those its
+/// source keeps, ticked as its `hide` and `hide_bodies` leave them. A component is named as the
+/// Browser names its occurrence.
+fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies> {
+    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
+    let source = Filter::new(from.source.as_deref(), &[], &[]);
+    let listed: Vec<(Vec<u64>, String)> = read["bodies"]
+        .as_array()?
+        .iter()
+        .filter_map(|body| Some((serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?, body["body"].as_str()?.to_owned())))
+        .filter(|(path, body)| source.keeps(path, body))
+        .collect();
+    let session = &app.session;
+    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
+    Some(Bodies::new(listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default(), name))
+}
+
+/// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
+/// indented under its component. A long list scrolls in about eight rows, so Apply and OK stay in
+/// a small window; only the rows in sight are laid out.
+fn bodies_list(ui: &mut egui::Ui, view: u64, list: &mut Bodies, inherited: bool, design: bool) {
+    let t = Tokens::get();
+    if inherited {
+        ui_kit::text(ui, &format!("ⓘ {}", tr!("ui.drawing_panel.from_parent")), ui_kit::Text::Note("ui.drawing_panel.from_parent"));
+    }
+    let hint = if design { "ui.drawing_panel.bodies_in_view_hint_design" } else { "ui.drawing_panel.bodies_in_view_hint" };
+    ui_kit::text(ui, tr(hint), ui_kit::Text::Hint(hint));
+    let height = t.control_height;
+    let rows = list.rows.clone();
+    egui::ScrollArea::vertical().id_salt(("drawing:edit:bodies", view)).max_height(height * 8.0).show_rows(ui, height, rows.len(), |ui, range| {
+        for row in rows.get(range).unwrap_or_default() {
+            ui.horizontal(|ui| {
+                ui.set_height(height);
+                match row {
+                    Row::Component { path, label, depth } => {
+                        ui.add_space(t.space_12 * *depth as f32);
+                        let (all, any) = list.component(path);
+                        let mut drawn = all;
+                        if ui_kit::checkbox_indeterminate(ui, label, &mut drawn, any && !all).changed() {
+                            list.set_component(path, drawn);
+                        }
+                    }
+                    Row::Body { index, depth } => {
+                        ui.add_space(t.space_12 * *depth as f32);
+                        if let Some(body) = list.bodies.get_mut(*index) {
+                            ui_kit::checkbox(ui, &body.body, &mut body.drawn);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    for gone in &list.unmatched {
+        let text = tr!("ui.drawing_panel.not_found", body = &gone.body);
+        ui_kit::text(ui, &format!("⚠ {text}"), ui_kit::Text::Note("ui.drawing_panel.not_found"));
+    }
 }
 
 pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) -> bool {
@@ -212,10 +324,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .and_then(|id| available.iter().position(|view| *view == id))
         .unwrap_or_default();
     if selected.is_none() && available.len() > 1 {
-        let labels: Vec<_> =
-            (1..=available.len()).map(|number| solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", &number.to_string())])).collect();
+        let labels: Vec<_> = (1..=available.len()).map(|number| tr!("ui.drawing_browser_view", number = &number.to_string())).collect();
         let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-        ui_kit::choice_row(ui, tr("ui.drawing_panel.view"), "drawing:edit:view", &mut index, &labels);
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.view"), "drawing:edit:view", &mut index, &labels);
     }
     let selected = selected.or_else(|| available.get(index).copied());
     let resolved = drawing.and_then(|drawing| {
@@ -223,37 +334,87 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             Some(id) => drawing.view(id).filter(|view| Some(view.sheet) == sheet),
             None => drawing.views.iter().find(|view| Some(view.sheet) == sheet).map(|view| view.as_ref()),
         }?;
-        drawing.resolve_view(view.id).ok().map(|settings| (view.id, settings.scale.value, settings.visual_style.value))
+        drawing.resolve_view(view.id).ok().map(|settings| {
+            // A list the view takes from its parent says so, but one the drawing's default gives (none) doesn't.
+            let inherited = [settings.hide.set_by, settings.hide_bodies.set_by].iter().any(|by| matches!(by, SetBy::Parent(_)));
+            let from = ReadFrom {
+                revision: app.session.revision,
+                source: settings.occurrences.value,
+                hide: settings.hide.value,
+                hide_bodies: settings.hide_bodies.value,
+                shows: settings.shows.value,
+            };
+            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some())
+        })
     });
-    let Some((view, scale, style)) = resolved else {
-        return ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
+    // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
+    let Some((view, scale, style, from, inherited, flat)) = resolved else {
+        return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
-    let mut edit =
-        app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit { view, scale: scale.to_string(), style });
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
+        view,
+        scale: scale.to_string(),
+        style,
+        bodies: None,
+        inherited: false,
+        shows: ShowsChoice::All,
+        read_from: None,
+    });
+    if edit.read_from.as_ref() != Some(&from) {
+        edit.bodies = if flat { None } else { read_bodies(app, view, &from) };
+        edit.inherited = inherited;
+        edit.shows = ShowsChoice::of(from.shows, edit.bodies.as_ref());
+        edit.read_from = Some(from);
+    }
     let styles = VisualStyle::ALL;
     let labels = [
-        tr("ui.drawing_panel.visible"),
-        tr("ui.drawing_panel.hidden"),
-        tr("ui.drawing_panel.shaded"),
-        tr("ui.drawing_panel.shaded_visible"),
-        tr("ui.drawing_panel.shaded_hidden"),
+        tr!("ui.drawing_panel.visible"),
+        tr!("ui.drawing_panel.hidden"),
+        tr!("ui.drawing_panel.shaded"),
+        tr!("ui.drawing_panel.shaded_visible"),
+        tr!("ui.drawing_panel.shaded_hidden"),
     ];
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.display"));
-        let row = ui_kit::choice_row(ui, tr("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
+        let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
         if let Some(value) = styles.get(index) {
             edit.style = *value;
         }
-        ui_kit::section_heading(ui, tr("ui.scale"));
-        ui_kit::text_row(ui, tr("ui.scale"), &mut edit.scale, "1:1");
-        let valid = edit.scale.trim().parse::<Scale>().is_ok();
+        ui_kit::section_heading(ui, tr!("ui.scale"));
+        ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
+        let mut valid = edit.scale.trim().parse::<Scale>().is_ok();
+        if !flat {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
+            let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
+            let mut chosen = ShowsChoice::ALL.iter().position(|choice| *choice == edit.shows).unwrap_or_default();
+            let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.shows"), "drawing:edit:shows", &mut chosen, &options);
+            crate::scenario::publish_handle("drawing:edit:shows", row.rect.right_center() - egui::vec2(12.0, 0.0));
+            if let Some(choice) = ShowsChoice::ALL.get(chosen) {
+                edit.shows = *choice;
+            }
+        }
+        // The list shows as chosen and as shown in the design, where it leaves out more than the
+        // Browser does.
+        if !flat
+            && edit.shows != ShowsChoice::All
+            && let Some(list) = edit.bodies.as_mut()
+        {
+            bodies_list(ui, view, list, edit.inherited, edit.shows == ShowsChoice::Design);
+            if list.none_drawn() {
+                valid = false;
+                ui_kit::text(ui, tr!("ui.drawing_panel.tick_one"), ui_kit::Text::Error("ui.drawing_panel.tick_one"));
+            } else if list.too_many() {
+                valid = false;
+                ui_kit::text(ui, tr!("ui.drawing_panel.too_many"), ui_kit::Text::Error("ui.drawing_panel.too_many"));
+            }
+        }
         ui.separator();
         ui.horizontal(|ui| {
-            let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
-            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.apply"), Button::Normal)).inner.clicked();
-            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.heading_ok"), Button::Normal)).inner.clicked();
+            let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
+            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.apply"), Button::Normal)).inner.clicked();
+            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal)).inner.clicked();
             (cancel, apply, ok)
         })
         .inner
@@ -270,11 +431,34 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
     }
+    if let Some(from) = edit.read_from.as_ref().filter(|_| !flat) {
+        if edit.shows.shows() != from.shows {
+            settings.insert("shows".into(), json!(edit.shows.shows()));
+        }
+        if edit.shows == ShowsChoice::All {
+            // All bodies: the view leaves nothing out, its parent's lists included.
+            if from.hide.as_deref().is_some_and(|paths| !paths.is_empty()) {
+                settings.insert("hide".into(), json!([]));
+            }
+            if from.hide_bodies.as_deref().is_some_and(|bodies| !bodies.is_empty()) {
+                settings.insert("hide_bodies".into(), json!([]));
+            }
+        } else if let Some(list) = &edit.bodies {
+            let (hide, hide_bodies) = list.changes();
+            if let Some(hide) = hide {
+                settings.insert("hide".into(), json!(hide));
+            }
+            if let Some(hide_bodies) = hide_bodies {
+                settings.insert("hide_bodies".into(), json!(hide_bodies));
+            }
+        }
+    }
     app.drawing_workspace.view_edit = Some(edit);
     if (!apply && !ok) || settings.is_empty() {
         return ok;
     }
     match app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": settings})) {
+        // The view's list changed, so the next frame reads the rows again.
         Ok(_) => ok,
         Err(error) => {
             app.set_status(error, true);
@@ -309,7 +493,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default()))
     });
     let Some((kind, offset, decimals, text)) = placed else {
-        return super::inset(ui, |ui| ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked());
+        return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
         dimension: selected,
@@ -321,23 +505,23 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         ui.add_enabled_ui(false, |ui| {
             segments(
                 ui,
-                tr("ui.drawing_panel.type"),
+                tr!("ui.drawing_panel.type"),
                 kind,
-                &[tr("ui.drawing_panel.linear"), tr("ui.drawing_panel.length"), tr("ui.drawing_panel.angle")],
+                &[tr!("ui.drawing_panel.linear"), tr!("ui.drawing_panel.length"), tr!("ui.drawing_panel.angle")],
             );
         });
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.layout"));
-        ui_kit::text_row(ui, tr("ui.drawing_panel.offset"), &mut edit.offset, "mm");
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
+        ui_kit::text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
-        ui_kit::choice_row(ui, tr("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
-        ui_kit::text_row(ui, tr("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
+        ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
         let valid = offset_mm(&edit.offset).is_some();
         ui.separator();
         ui.horizontal(|ui| {
-            let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
-            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.apply"), Button::Normal)).inner.clicked();
-            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.heading_ok"), Button::Normal)).inner.clicked();
+            let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
+            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.apply"), Button::Normal)).inner.clicked();
+            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal)).inner.clicked();
             (cancel, apply, ok)
         })
         .inner
@@ -383,28 +567,28 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
     ui.add_enabled_ui(false, |ui| {
         segments(
             ui,
-            tr("ui.drawing_panel.type"),
+            tr!("ui.drawing_panel.type"),
             kind,
-            &[tr("ui.drawing_panel.linear"), tr("ui.drawing_panel.length"), tr("ui.drawing_panel.angle")],
+            &[tr!("ui.drawing_panel.linear"), tr!("ui.drawing_panel.length"), tr!("ui.drawing_panel.angle")],
         );
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.references"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.references"));
         caption(ui, "ui.drawing_panel.pick_references");
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.layout"));
-        text(ui, tr("ui.drawing_panel.offset"), &format!("{} mm", selected.map_or(0.0, |item| item.offset_mm)));
-        let decimals = [tr("ui.drawing_panel.default"), "0", "1", "2", "3", "4", "5", "6"];
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
+        text(ui, tr!("ui.drawing_panel.offset"), &format!("{} mm", selected.map_or(0.0, |item| item.offset_mm)));
+        let decimals = [tr!("ui.drawing_panel.default"), "0", "1", "2", "3", "4", "5", "6"];
         let precision = selected.map_or(0, |item| usize::from(item.decimals).saturating_add(1).min(decimals.len() - 1));
-        choice(ui, tr("ui.drawing_panel.decimals"), precision, &decimals);
+        choice(ui, tr!("ui.drawing_panel.decimals"), precision, &decimals);
         text(
             ui,
-            tr("ui.drawing_panel.text"),
+            tr!("ui.drawing_panel.text"),
             selected.and_then(|item| item.override_text.as_deref()).unwrap_or(solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN),
         );
     });
     if let Some(drawing) = drawing {
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.dimensions"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.dimensions"));
         for item in drawing.dimensions.iter().filter(|item| drawing.view(item.view).is_some_and(|view| Some(view.sheet) == sheet)) {
             if let Some(value) = item.override_text.as_deref() {
-                ui.label(format!("{value} · ⓘ {}", tr("ui.drawing_panel.overridden")));
+                ui.label(format!("{value} · ⓘ {}", tr!("ui.drawing_panel.overridden")));
             } else if let Some(value) = item.last_good {
                 ui.label(format!("{value:.precision$}", precision = usize::from(item.decimals)));
             }
@@ -438,18 +622,18 @@ fn parts_list(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, 
     });
     let table = stored.map(|stored| &stored.table).or(fallback.as_ref());
     ui.add_enabled_ui(false, |ui| {
-        choice(ui, tr("ui.drawing_panel.model"), 0, &[source]);
+        choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
         segments(
             ui,
-            tr("ui.drawing_panel.heading"),
+            tr!("ui.drawing_panel.heading"),
             usize::from(table.is_some_and(|table| table.heading == Heading::Bottom)),
-            &[tr("ui.top"), tr("ui.bottom")],
+            &[tr!("ui.top"), tr!("ui.bottom")],
         );
-        text(ui, tr("ui.drawing_panel.row_height"), &format!("{} mm", table.map_or(7.0, |table| table.row_height_mm)));
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.columns"));
+        text(ui, tr!("ui.drawing_panel.row_height"), &format!("{} mm", table.map_or(7.0, |table| table.row_height_mm)));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
         if let Some(table) = table {
             for column in &table.columns {
-                let mut width = column.width_mm.map_or_else(|| tr("ui.drawing_panel.auto").to_owned(), |value| format!("{value} mm"));
+                let mut width = column.width_mm.map_or_else(|| tr!("ui.drawing_panel.auto").to_owned(), |value| format!("{value} mm"));
                 ui_kit::row(ui, &column.heading, |ui| {
                     ui.horizontal(|ui| {
                         let mut printed = column.printed;
@@ -460,8 +644,8 @@ fn parts_list(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, 
             }
         }
     });
-    ui_kit::section_heading(ui, tr("ui.drawing_panel.items"));
-    pending(ui, tr("ui.drawing_panel.renumber"));
+    ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
+    pending(ui, tr!("ui.drawing_panel.renumber"));
 }
 
 #[derive(Clone)]
@@ -485,9 +669,9 @@ pub(super) fn valid_sheet_name(name: &str) -> bool {
 
 fn size_name(size: PaperSize) -> String {
     match size {
-        PaperSize::AnsiB => tr("ui.drawing_first.tabloid").to_owned(),
-        PaperSize::Letter => tr("ui.drawing_panel.letter").to_owned(),
-        PaperSize::Legal => tr("ui.drawing_panel.legal").to_owned(),
+        PaperSize::AnsiB => tr!("ui.drawing_first.tabloid").to_owned(),
+        PaperSize::Letter => tr!("ui.drawing_panel.letter").to_owned(),
+        PaperSize::Legal => tr!("ui.drawing_panel.legal").to_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -527,10 +711,10 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
     let default_name =
         (drawing.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| drawing.sheets.iter().all(|sheet| sheet.name != *name))?;
     let ready = valid_sheet_name(&form.name) && form.paper.selected().is_some();
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_drawing_add_sheet"), "plus", tr("ui.drawing_sheets.add"))
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_drawing_add_sheet"), "plus", tr!("ui.drawing_sheets.add"))
         .cards(2.5)
         .fields()
-        .actions(tr("ui.drawing_sheets.add"), tr("ui.cancel"), None)
+        .actions(tr!("ui.drawing_sheets.add"), tr!("ui.cancel"), None)
         .show(ctx, ready, |ui| {
             sheet_columns(ui, &mut form.paper, |fields, paper| {
                 let block = match form.title_block {
@@ -539,10 +723,14 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     _ => false,
                 };
                 paper_preview(fields, paper, after.border.is_some(), block);
-                ui_kit::text_row(fields, tr("ui.drawing_panel.name"), &mut form.name, &default_name);
+                ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, &default_name);
                 paper_border(fields, paper, after.border.as_ref());
-                let choices =
-                    [tr("ui.drawing_panel.inherit"), tr("ui.drawing_panel.built_in"), tr("ui.drawing_panel.none"), tr("ui.drawing_panel.compact")];
+                let choices = [
+                    tr!("ui.drawing_panel.inherit"),
+                    tr!("ui.drawing_panel.built_in"),
+                    tr!("ui.drawing_panel.none"),
+                    tr!("ui.drawing_panel.compact"),
+                ];
                 let inherited = match &after.title_block {
                     Some(block) if *block == *STANDARD_TITLE_BLOCK => choices[1],
                     Some(block) if *block == *COMPACT_TITLE_BLOCK => choices[3],
@@ -550,7 +738,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     None => choices[2],
                 };
                 let current = [inherited, choices[1], choices[2], choices[3]].get(form.title_block).copied().unwrap_or(inherited);
-                ui_kit::row(fields, tr("ui.drawing_panel.title_block"), |ui| {
+                ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_add_sheet_block", current, |ui| {
                         for (index, label) in choices.into_iter().enumerate() {
                             if ui_kit::list_picker(ui, &format!("drawing_add_sheet_block_{index}"), label, form.title_block == index).clicked() {
@@ -560,9 +748,9 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                         }
                     })
                 });
-                let names = drawing.sheets.iter().map(|sheet| tr("ui.drawing_first.after_named").replace("{name}", &sheet.name)).collect::<Vec<_>>();
+                let names = drawing.sheets.iter().map(|sheet| tr!("ui.drawing_first.after_named", name = &sheet.name)).collect::<Vec<_>>();
                 let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-                ui_kit::choice_row(fields, tr("ui.drawing_first.position"), "drawing_add_sheet_after", &mut form.after, &names);
+                ui_kit::choice_row(fields, tr!("ui.drawing_first.position"), "drawing_add_sheet_after", &mut form.after, &names);
             });
         });
     if closed || action == ui_kit::Action::Cancel {
@@ -634,9 +822,9 @@ impl PaperChoice {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) {
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.paper_size"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.paper_size"));
         let mut labels = SIZES.iter().map(|&size| size_name(size)).collect::<Vec<_>>();
-        labels.push(tr("ui.graphics_custom").to_owned());
+        labels.push(tr!("ui.graphics_custom").to_owned());
         let mut ids = SIZES.iter().map(|size| format!("drawing:paper-size:{size:?}")).collect::<Vec<_>>();
         ids.push("drawing:paper-size:custom".into());
         let mut captions = Vec::with_capacity(labels.len());
@@ -654,7 +842,7 @@ impl PaperChoice {
                     });
                     long / short
                 } else {
-                    captions.push(tr("ui.drawing_first.any_size").to_owned());
+                    captions.push(tr!("ui.drawing_first.any_size").to_owned());
                     1.0
                 };
                 ui_kit::AspectTile { id, label, aspect, selected: self.size == index }
@@ -664,11 +852,11 @@ impl PaperChoice {
             self.size = index;
         }
         ui.add_space(Tokens::get().space_16);
-        ui_kit::section_heading(ui, tr("ui.orientation"));
+        ui_kit::section_heading(ui, tr!("ui.orientation"));
         ui_kit::segmented(
             ui,
             &mut self.orientation,
-            &[tr("ui.drawing_first.landscape"), tr("ui.drawing_first.portrait")],
+            &[tr!("ui.drawing_first.landscape"), tr!("ui.drawing_first.portrait")],
             ui_kit::Segments {
                 workspace_accent: true,
                 targets: &["drawing:orientation:landscape", "drawing:orientation:portrait"],
@@ -676,8 +864,8 @@ impl PaperChoice {
             },
         );
         if self.size == SIZES.len() {
-            ui_kit::text_row(ui, tr("ui.drawing_first.short_side"), &mut self.short, "");
-            ui_kit::text_row(ui, tr("ui.drawing_first.long_side"), &mut self.long, "");
+            ui_kit::text_row(ui, tr!("ui.drawing_first.short_side"), &mut self.short, "");
+            ui_kit::text_row(ui, tr!("ui.drawing_first.long_side"), &mut self.long, "");
         }
     }
 }
@@ -739,10 +927,10 @@ pub(super) fn paper_border(ui: &mut egui::Ui, paper: Option<Paper>, border: Opti
             Some(SheetSize::Standard(size)) => format!("ISO 5457 · {}", size_name(size)),
             _ => "ISO 5457".to_owned(),
         },
-        Some(_) => tr("ui.graphics_custom").to_owned(),
-        None => tr("ui.drawing_panel.none").to_owned(),
+        Some(_) => tr!("ui.graphics_custom").to_owned(),
+        None => tr!("ui.drawing_panel.none").to_owned(),
     };
-    ui.add_enabled_ui(false, |ui| choice(ui, tr("ui.drawing_panel.border"), 0, &[&label]));
+    ui.add_enabled_ui(false, |ui| choice(ui, tr!("ui.drawing_panel.border"), 0, &[&label]));
 }
 
 pub(super) struct SheetNotice {
@@ -773,7 +961,7 @@ fn sheet_notice(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet:
         return;
     }
     let t = Tokens::get();
-    let message = solidcraft_ui_text::format("ui.drawing_settings.outside", &[("count", &notice.views.len().to_string())]);
+    let message = tr!("ui.drawing_settings.outside", count = &notice.views.len().to_string());
     let container = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Panel);
     let frame =
         container.edge_frame(t.pref_note_fill).stroke(t.control_border_stroke(t.pref_note)).corner_radius(t.radius_md).inner_margin(t.space_12);
@@ -782,12 +970,12 @@ fn sheet_notice(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet:
         .show_frame(ui, frame, area, |ui| {
             ui.set_width((area.width() - 2.0 * t.space_12).max(0.0));
             ui.label(egui::RichText::new(message).strong().color(t.pref_note));
-            ui.label(tr("ui.drawing_settings.unmoved"));
+            ui.label(tr!("ui.drawing_settings.unmoved"));
             ui.horizontal_wrapped(|ui| {
                 let mut picked = None;
                 for (index, view) in drawing.views.iter().filter(|view| view.sheet == sheet.id).enumerate() {
                     if notice.views.contains(&view.id) {
-                        let label = solidcraft_ui_text::format("ui.drawing_settings.view", &[("number", &(index + 1).to_string())]);
+                        let label = tr!("ui.drawing_settings.view", number = &(index + 1).to_string());
                         if ui_kit::button(ui, label, Button::Small).clicked() {
                             picked = Some(view.id);
                         }
@@ -818,7 +1006,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_fields(app, ui, sheet);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
-            ui_kit::row(ui, tr("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
+            ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
         });
         ui.add_space(t.space_8);
         ui.separator();
@@ -840,8 +1028,8 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
     let mut name = context.data(|data| data.get_temp::<String>(name_id)).unwrap_or_else(|| sheet.name.clone());
-    ui_kit::section_heading(ui, tr("ui.drawing_panel.sheet"));
-    let (enter, response) = ui_kit::row(ui, tr("ui.drawing_panel.name"), |ui| ui_kit::text_field_reserving(ui, &mut name, "", 0.0));
+    ui_kit::section_heading(ui, tr!("ui.drawing_panel.sheet"));
+    let (enter, response) = ui_kit::row(ui, tr!("ui.drawing_panel.name"), |ui| ui_kit::text_field_reserving(ui, &mut name, "", 0.0));
     if app.drawing_workspace.rename_sheet.take() == Some(sheet.id) {
         response.request_focus();
     }
@@ -860,7 +1048,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         SheetSize::Custom { sides_mm: [a, b] } => format!("{a} × {b} mm"),
     };
     let mut new_size = None;
-    let picker = ui_kit::row(ui, tr("ui.drawing_panel.size"), |ui| {
+    let picker = ui_kit::row(ui, tr!("ui.drawing_panel.size"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_size", &selected, |ui| {
             for size in PaperSize::ALL {
                 let caption = size_caption(size);
@@ -878,11 +1066,11 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         change_sheet(app, sheet.id, "size", json!(SheetSize::Standard(size)));
     }
     let mut orientation = usize::from(sheet.sheet.orientation == Orientation::Portrait);
-    let changed = ui_kit::row(ui, tr("ui.drawing_panel.orientation"), |ui| {
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.orientation"), |ui| {
         ui_kit::segmented(
             ui,
             &mut orientation,
-            &[tr("ui.drawing_panel.landscape"), tr("ui.drawing_panel.portrait")],
+            &[tr!("ui.drawing_panel.landscape"), tr!("ui.drawing_panel.portrait")],
             ui_kit::Segments { workspace_accent: true, ..Default::default() },
         )
     });
@@ -892,7 +1080,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
     let dpi_id = ui.make_persistent_id(("sheet_settings_dpi", app.session.uid, sheet.id));
     let mut dpi = context.data(|data| data.get_temp::<String>(dpi_id)).unwrap_or_else(|| sheet.dpi.to_string());
-    let picture = tr("ui.drawing_settings.picture");
+    let picture = tr!("ui.drawing_settings.picture");
     let (enter, response) = ui_kit::row(ui, picture, |ui| {
         let t = Tokens::get();
         let (enter, response) = ui_kit::text_field_reserving(ui, &mut dpi, "", t.space_24);
@@ -921,17 +1109,17 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
-    let built_in = tr("ui.drawing_panel.built_in");
-    let none = tr("ui.drawing_panel.none");
-    let compact = tr("ui.drawing_panel.compact");
+    let built_in = tr!("ui.drawing_panel.built_in");
+    let none = tr!("ui.drawing_panel.none");
+    let compact = tr!("ui.drawing_panel.compact");
     let current = match sheet.title_block.as_ref() {
         Some(block) if *block == *STANDARD_TITLE_BLOCK => built_in,
         Some(block) if *block == *COMPACT_TITLE_BLOCK => compact,
-        Some(_) => tr("ui.graphics_custom"),
+        Some(_) => tr!("ui.graphics_custom"),
         None => none,
     };
     let mut replacement = None;
-    ui_kit::row(ui, tr("ui.drawing_panel.title_block"), |ui| {
+    ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
             for (label, value) in [(built_in, json!("built-in")), (compact, json!("compact")), (none, Value::Null)] {
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
@@ -946,18 +1134,18 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     if let Some(value) = replacement {
         change_sheet(app, sheet.id, "title_block", value);
     }
-    let template = tr("ui.drawing_panel.template");
+    let template = tr!("ui.drawing_panel.template");
     ui.add_enabled_ui(false, |ui| choice(ui, template, 0, &[none]));
     ui_kit::below_row_control(ui, template, ui.available_width(), |ui| {
         settings_note(ui, "ui.drawing_settings.template_help");
     });
     next_sheet_section(ui, "ui.drawing_panel.counting");
     let mut count = !sheet.excluded.count;
-    if ui_kit::checkbox(ui, tr("ui.drawing_panel.count_sheet"), &mut count).changed() {
+    if ui_kit::checkbox(ui, tr!("ui.drawing_panel.count_sheet"), &mut count).changed() {
         change_sheet(app, sheet.id, "excluded", json!({"count": !count}));
     }
     let mut print = !sheet.excluded.print;
-    if ui_kit::checkbox(ui, tr("ui.drawing_panel.print_sheet"), &mut print).changed() {
+    if ui_kit::checkbox(ui, tr!("ui.drawing_panel.print_sheet"), &mut print).changed() {
         change_sheet(app, sheet.id, "excluded", json!({"print": !print}));
     }
 }

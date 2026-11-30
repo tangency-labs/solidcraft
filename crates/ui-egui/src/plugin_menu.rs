@@ -72,7 +72,21 @@ pub(crate) struct State {
     /// Trusted folder consent keyed by an internal request serial, never by JSON arguments.
     folder_consents: std::collections::BTreeMap<u64, solidcraft_engine::plugin::folders::DialogFolders>,
     panel_pick: Option<PanelPick>,
-    panel_runs: Vec<std::sync::mpsc::Receiver<Value>>,
+    panel_runs: Vec<PanelRun>,
+    /// The dialog the viewport previews this pass, found before the dialogs are taken out of
+    /// `dialogs` to be drawn (`preview_commands` cannot find a dialog that is out of the list).
+    previewed: Option<u64>,
+}
+
+/// A docked panel's action in the control queue (#22032): the design it was queued on, and that
+/// design's revision when it ran, which a form the action asks for with `forms.open` opens against.
+struct PanelRun {
+    serial: u64,
+    session: u64,
+    reply: std::sync::mpsc::Receiver<Value>,
+    source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
+    /// A successful reply held until its design is in front again.
+    received: Option<Value>,
 }
 
 #[cfg(test)]
@@ -137,7 +151,10 @@ pub(crate) fn start_panel_picking(
 pub(crate) struct Field {
     pub(crate) key: String,
     pub(crate) label: String,
+    /// The schema's `description`: the row label's hover text.
     pub(crate) tip: Option<String>,
+    /// A dialog hook's `hint`, drawn under the field while its reply stands (#23623).
+    pub(crate) hint: Option<String>,
     pub(crate) required: bool,
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
@@ -471,6 +488,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             key: key.to_owned(),
             label,
             tip: text("description"),
+            hint: None,
             required,
             kind,
             font,
@@ -555,6 +573,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             key: key.to_owned(),
             label: title.unwrap_or_else(|| key.to_owned()),
             tip,
+            hint: None,
             required,
             kind,
             font: false,
@@ -887,15 +906,31 @@ pub(crate) fn command_icon<'a>(plugin: &'a Listed, entry: &solidcraft_engine::pl
         .map_or(crate::plugin_images::GENERIC, String::as_str)
 }
 
-/// A plugin command's title, in the menu, on its ribbon button and on its dialog: the entry's
-/// `menu` slot name when it declares one, else the plugin's name when the plugin has this one
-/// command, else the entry's own name.
+/// A plugin command's title: its schema title, its declared label or slot name, then the
+/// existing plugin or entry name fallback. The entry id still identifies the command.
 pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
+    schema_text(entry, "title")
+        .map(str::to_owned)
+        .or_else(|| slot_label_or_name(entry, "menu"))
+        .or_else(|| slot_label_or_name(entry, "ribbon"))
+        .unwrap_or_else(|| standalone_ribbon_title(plugin, entry))
+}
+
+// Standalone ribbon buttons retain their existing label and hover-name fallback.
+fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
     match slot_name(entry, "menu") {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
         None => entry.name.clone(),
     }
+}
+
+fn schema_text<'a>(entry: &'a solidcraft_engine::plugin::Entry, key: &str) -> Option<&'a str> {
+    entry.input_schema.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn command_description<'a>(plugin: &'a Listed, name: &str) -> &'a str {
+    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description")).unwrap_or(plugin.description.as_str())
 }
 
 /// The name of the entry's first slot of `kind` (`menu` or `ribbon`).
@@ -941,6 +976,13 @@ pub(crate) fn entry_shows_in_model_group(entry: &solidcraft_engine::plugin::Entr
         }
     }
     true
+}
+
+/// Whether the Plugins menu and the Model tab's Plugins group list `entry`. An entry that only a
+/// docked panel of the plugin runs (a panel helper) stays out, unless it also declares a `menu` or
+/// `ribbon` slot (#22060). It remains a `<plugin>.<entry>` command for panels, scripts and MCP.
+fn listed_in_menus(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
+    !plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some()
 }
 
 /// Whether the user has `plugin` turned on in Preferences › Plugins (read live, so turning it off
@@ -989,10 +1031,10 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
-            if (grouped || !entry_shows_in_model_group(entry)) && !individually_pinned(app, plugin, entry) {
+            if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
-            let title = command_title(plugin, entry);
+            let title = standalone_ribbon_title(plugin, entry);
             let name = if title == plugin.name { title.clone() } else { format!("{}: {title}", plugin.name) };
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name),
@@ -1014,8 +1056,7 @@ fn ribbon_group<'a>(app: &'a SolveApp, id: &str) -> Option<(usize, &'a solidcraf
 }
 
 /// The group's rows reuse the Plugins menu actions and dialog path, in declared order.
-fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::app_bar::FileRow> {
-    use crate::app_bar::{FileItem, FileRow};
+fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
     let Some((p, group)) = ribbon_group(app, id) else { return Vec::new() };
     let Some(plugin) = app.plugin_menu.listed.get(p) else { return Vec::new() };
     group
@@ -1023,13 +1064,7 @@ fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::app_bar::FileRow> {
         .iter()
         .filter_map(|name| {
             let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
-            Some(FileRow::Item(FileItem {
-                id: format!("entry:{p}:{e}"),
-                label: command_title(plugin, entry),
-                key: String::new(),
-                icon: command_icon(plugin, entry).to_owned(),
-                enabled: true,
-            }))
+            Some(crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry)))
         })
         .collect()
 }
@@ -1095,43 +1130,58 @@ pub(crate) fn list(app: &SolveApp, dir: Option<&Path>) -> Vec<Listed> {
 }
 
 /// The menu's rows: Install plugin…, Last import report…, a separator, then each plugin's entries.
-pub(crate) fn rows(app: &SolveApp) -> Vec<crate::app_bar::FileRow> {
-    use crate::app_bar::{FileItem, FileRow};
-    let item = |id: String, label: String, enabled: bool| FileRow::Item(FileItem { id, label, key: String::new(), icon: String::new(), enabled });
+pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
     let mut rows = vec![
-        item(INSTALL.into(), app.tr("ui.plugin_menu_install").into(), true),
-        item(LAST_REPORT.into(), app.tr("ui.plugin_menu_last_report").into(), app.import_report.is_some()),
-        FileRow::Separator,
+        Item::action(INSTALL, tr!(app, "ui.plugin_menu_install"), ""),
+        Item::action(LAST_REPORT, tr!(app, "ui.plugin_menu_last_report"), "").on_if(app.import_report.is_some()),
+        Item::sep(),
     ];
     if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty()) {
-        rows.push(item("empty".into(), app.tr("ui.plugin_menu_empty").into(), false));
+        rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_empty"), "").on_if(false));
     } else if !app.plugin_menu.listed.iter().any(|p| shown(app, p)) {
-        rows.push(item("empty".into(), app.tr("ui.plugin_menu_all_off").into(), false));
+        rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_all_off"), "").on_if(false));
     }
     // A plugin turned off in Preferences › Plugins is left out; the others keep their index.
+    // Entries only a docked panel runs are left out (`listed_in_menus`), and so is a plugin that
+    // has no other entry.
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
-        let entries: Vec<FileRow> = plugin
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(e, entry)| {
-                FileRow::Item(FileItem {
-                    id: format!("entry:{p}:{e}"),
-                    label: format!("{}…", command_title(plugin, entry)),
-                    key: String::new(),
-                    // Keep the menu's unillustrated rows for entries without an annotation.
-                    icon: if entry.input_schema.get(crate::plugin_images::KEY).is_some() {
-                        command_icon(plugin, entry).to_owned()
-                    } else {
-                        String::new()
-                    },
-                    enabled: true,
-                })
-            })
-            .collect();
-        match <[FileRow; 1]>::try_from(entries) {
-            Ok([one]) => rows.push(one),
-            Err(entries) => rows.push(FileRow::Sub { label: plugin.name.clone(), rows: entries }),
+        let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
+            // Keep the menu's unillustrated rows for entries without an annotation.
+            let icon = if entry.input_schema.get(crate::plugin_images::KEY).is_some() { command_icon(plugin, entry) } else { "" };
+            Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon)
+        };
+        // Like the ribbon, the declared groups come first, each a nested submenu named after the
+        // group with its entries in the group's order; entries in no group follow, flat.
+        let mut entries: Vec<Item> = Vec::new();
+        for (g, group) in plugin.ribbon_groups.iter().enumerate() {
+            let children: Vec<Item> = group
+                .entries
+                .iter()
+                .filter_map(|name| plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name))
+                .filter(|(_, entry)| listed_in_menus(plugin, entry))
+                .map(|(e, entry)| row(e, entry))
+                .collect();
+            if !children.is_empty() {
+                entries.push(Item::submenu(&format!("plugin:{p}:group:{g}"), group.label.trim(), "", children));
+            }
+        }
+        entries.extend(
+            plugin
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name)))
+                .filter(|(_, entry)| listed_in_menus(plugin, entry))
+                .map(|(e, entry)| row(e, entry)),
+        );
+        if entries.is_empty() {
+            continue;
+        }
+        match <[Item; 1]>::try_from(entries) {
+            Ok([one]) if one.children.is_empty() => rows.push(one),
+            Ok([one]) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", vec![one])),
+            Err(entries) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", entries)),
         }
     }
     rows
@@ -1214,12 +1264,12 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     let over_group_button =
         app.plugin_menu.ribbon_group_anchor.is_some_and(|rect| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p))));
     let just_opened = app.plugin_menu.opened_pass == ctx.cumulative_pass_nr() || over_group_button;
-    let out = crate::app_bar::file_menu(ctx, &rows, at, egui::Id::unique("sc_plugins_area"), just_opened);
+    let out = crate::ui_kit::Menu::popup(ctx, egui::Id::unique("sc_plugins_area"), crate::ui_kit::MenuAnchor::Point(at), &rows, just_opened);
     if out.close {
         app.plugin_menu.open = false;
     }
-    if let Some(id) = out.chosen {
-        choose(app, &id);
+    if let Some(picked) = out.picked {
+        choose(app, &picked.id);
     }
 }
 
@@ -1340,6 +1390,11 @@ pub(crate) struct EntryDialog {
     /// An export slot's extensions: its button chooses where to save, then exports the design
     /// with these options.
     pub(crate) writes: Option<Vec<String>>,
+    /// A multi-file exporter offers a folder and the original zip.
+    pub(crate) files_output: bool,
+    pub(crate) zip_target: bool,
+    /// The folder export's **Replace files** checkbox: the request carries `overwrite: true`.
+    pub(crate) replace_existing: bool,
     /// The design the selection fields' picks were made on. A change to it (an edit, an undo, an
     /// update) clears them: a reference into an older model never stands for another item.
     pub(crate) picked_on: Option<Arc<solidcraft_engine::doc::Document>>,
@@ -1415,13 +1470,9 @@ fn apply_hook_reply(dialog: &mut EntryDialog, generation: u64, update: solidcraf
     hook.submitted = Some(generation);
     for (field, input) in fields.iter_mut() {
         field.hook = update.fields.get(&field.key).cloned();
-        field.tip = field
-            .hook
-            .as_ref()
-            .and_then(|f| f.get("hint"))
-            .and_then(Value::as_str)
-            .or_else(|| hook.schema.get("properties")?.get(&field.key)?.get("description")?.as_str())
-            .map(str::to_owned);
+        // The hint is the reply's own line under the field; the description stays the tooltip.
+        field.hint =
+            field.hook.as_ref().and_then(|f| f.get("hint")).and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned);
         if field.edited {
             continue;
         }
@@ -1475,13 +1526,7 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
                 {
                     *input = baseline;
                 }
-                field.tip = hook
-                    .schema
-                    .get("properties")
-                    .and_then(|p| p.get(&field.key))
-                    .and_then(|p| p.get("description"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                field.hint = None;
             }
             refresh_conditions(fields);
             hook.observed = fields.iter().map(|(_, i)| i.clone()).collect();
@@ -1671,6 +1716,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
     {
         refresh_with_memory(fields, Some(saved));
     }
+    let files_output = entry.output == solidcraft_engine::plugin::ExportOutput::Files;
     let writes = (entry.kind == solidcraft_engine::plugin::EntryKind::Exporter).then(|| entry.extensions.clone());
     let id = app.plugin_menu.next_dialog;
     app.plugin_menu.next_dialog += 1;
@@ -1718,6 +1764,9 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         has_hook: false,
         hook_values: None,
         writes,
+        files_output,
+        zip_target: false,
+        replace_existing: false,
         picked_on: prefilled.then(|| app.session.doc.clone()),
         picks_cleared: false,
         preview: true,
@@ -1782,17 +1831,17 @@ fn open_form_with_guard(
                 })
                 .flatten()
         })
-        .ok_or_else(|| app.tr("ui.plugin_edit_unknown").to_owned())?;
+        .ok_or_else(|| tr!(app, "ui.plugin_edit_unknown").to_owned())?;
     if serde_json::to_vec(values).map_err(|e| e.to_string())?.len() > solidcraft_engine::plugin::MAX_JSON_BYTES {
-        return Err(app.tr("ui.plugin_edit_unknown").into());
+        return Err(tr!(app, "ui.plugin_edit_unknown").into());
     }
     // An explicit edit request must never overwrite somebody's unsubmitted form.
     if app.plugin_menu.dialogs.iter().any(|d| d.plugin.id == plugin_id && d.entry == entry_name && d.session == app.session.uid) {
-        return Err(app.tr("ui.plugin_edit_already_open").into());
+        return Err(tr!(app, "ui.plugin_edit_already_open").into());
     }
     open_entry(app, p, e);
     let changed = guard.document_id != app.session.document_id || guard.revision != app.session.design_revision();
-    let Some(dialog) = app.plugin_menu.dialogs.last_mut() else { return Err(app.tr("ui.plugin_edit_unknown").into()) };
+    let Some(dialog) = app.plugin_menu.dialogs.last_mut() else { return Err(tr!(app, "ui.plugin_edit_unknown").into()) };
     dialog.form_guard = Some(guard);
     dialog.changed = changed;
     // Opening a populated form only validates inputs. Preview is an explicit request.
@@ -2011,19 +2060,19 @@ impl EntryDialog {
             )
         });
         let Some(checked) = checked else {
-            return [("params".into(), app.tr("ui.plugin_edit_checking").to_owned())].into();
+            return [("params".into(), tr!(app, "ui.plugin_edit_checking").to_owned())].into();
         };
         let mut errors: std::collections::BTreeMap<String, String> = checked
             .into_iter()
             .map(|(key, error)| {
                 let text = match error {
-                    solidcraft_engine::schema::plugin::FormFieldError::MissingPick => app.tr("ui.plugin_edit_missing_pick").to_owned(),
+                    solidcraft_engine::schema::plugin::FormFieldError::MissingPick => tr!(app, "ui.plugin_edit_missing_pick").to_owned(),
                     solidcraft_engine::schema::plugin::FormFieldError::InvalidValue { reason } if reason == "validation worker stopped" => {
-                        app.tr("ui.plugin_start_failed").to_owned()
+                        tr!(app, "ui.plugin_start_failed").to_owned()
                     }
                     solidcraft_engine::schema::plugin::FormFieldError::InvalidValue { .. } => {
                         let label = fields.iter().find(|(field, _)| field.key == key).map(|(field, _)| field.label.as_str()).unwrap_or(&key);
-                        solidcraft_ui_text::format("ui.plugin_dialog_invalid", &[("field", label)])
+                        tr!("ui.plugin_dialog_invalid", field = label)
                     }
                 };
                 (key, text)
@@ -2031,7 +2080,7 @@ impl EntryDialog {
             .collect();
         for (field, input) in fields.iter().filter(|(f, _)| sends_field(f)) {
             if params(&[(field.clone(), input.clone())]).is_err() {
-                errors.entry(field.key.clone()).or_insert_with(|| solidcraft_ui_text::format("ui.plugin_dialog_invalid", &[("field", &field.label)]));
+                errors.entry(field.key.clone()).or_insert_with(|| tr!("ui.plugin_dialog_invalid", field = &field.label));
             }
         }
         errors
@@ -2150,7 +2199,7 @@ fn poll_file(dialog: &mut EntryDialog) {
     let reply = match job.reply.try_recv() {
         Ok(reply) => reply,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(solidcraft_ui_text::tr("ui.plugin_no_result").into()),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("ui.plugin_no_result").into()),
     };
     dialog.file_job = None;
     if generation != dialog.file_generation {
@@ -2167,7 +2216,7 @@ fn poll_file(dialog: &mut EntryDialog) {
     };
     let Some(mut fields) = form(&result.schema) else {
         dialog.file_failed = true;
-        dialog.error = Some(solidcraft_ui_text::tr("ui.plugin_dialog_unsupported").into());
+        dialog.error = Some(tr!("ui.plugin_dialog_unsupported").into());
         return;
     };
     // An edited value survives an update if the new choices still offer it. Header defaults
@@ -2403,34 +2452,34 @@ impl EntryDialog {
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
         if self.session != app.session.uid {
-            return Err(app.tr("ui.plugin_dialog_other_design").into());
+            return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
         if !shown(app, &self.plugin) {
-            return Err(app.tr("ui.plugin_dialog_disabled").into());
+            return Err(tr!(app, "ui.plugin_dialog_disabled").into());
         }
         let missing = missing_groups(app, &self.plugin);
         if !missing.is_empty() {
-            return Err(solidcraft_ui_text::format("ui.plugin_dialog_needs_groups", &[("groups", &missing.join(", "))]));
+            return Err(tr!("ui.plugin_dialog_needs_groups", groups = &missing.join(", ")));
         }
         if self.file_job.is_some()
             || (self.source.is_some()
                 && !self.file_failed
                 && (self.file.is_none() || (self.has_hook && self.hook_values.as_ref() != Some(&dialog_values(self)))))
         {
-            return Err(app.tr("ui.plugin_dialog_reading_file").into());
+            return Err(app.tr_by_id("ui.plugin_dialog_reading_file").into());
         }
         if self.file_failed {
             return Err(self.error.clone().unwrap_or_default());
         }
-        let Some(fields) = &self.fields else { return Err(app.tr("ui.plugin_dialog_unsupported").into()) };
+        let Some(fields) = &self.fields else { return Err(tr!(app, "ui.plugin_dialog_unsupported").into()) };
         if self.form_guard.is_some()
             && let Some(error) = self.field_errors(app).values().next()
         {
             return Err(error.clone());
         }
         let mut values = params(fields).map_err(|problem| match problem {
-            Problem::Missing(label) => solidcraft_ui_text::format("ui.plugin_dialog_missing", &[("field", &label)]),
-            Problem::Invalid(label) => solidcraft_ui_text::format("ui.plugin_dialog_invalid", &[("field", &label)]),
+            Problem::Missing(label) => tr!("ui.plugin_dialog_missing", field = &label),
+            Problem::Invalid(label) => tr!("ui.plugin_dialog_invalid", field = &label),
         })?;
         if let (Some(values), Some(extra)) = (values.as_object_mut(), self.prefill_extra.as_ref().and_then(Value::as_object)) {
             values.extend(extra.clone());
@@ -2514,6 +2563,14 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
 
+/// Why the preview of `dialog` failed: the error of the run for its current inputs, while the
+/// viewport previews this dialog and it is not running.
+pub(crate) fn preview_error<'a>(app: &'a SolveApp, dialog: &EntryDialog) -> Option<&'a str> {
+    let editable = dialog.running.is_none() && dialog.file_job.is_none();
+    (dialog.preview && editable && app.plugin_menu.previewed == Some(dialog.id)).then_some(())?;
+    app.preview.error.as_deref()
+}
+
 /// The first result drawn by this dialog follows its run's last Fit/Home command, as OK does.
 /// Even a run with no view command consumes the first preview: later edits never move the view.
 pub(crate) fn preview_drawn(app: &mut SolveApp, id: u64, view: Option<Value>) {
@@ -2536,6 +2593,8 @@ pub(crate) fn dry_run(scratch: &mut solidcraft_engine::Session, id: &str) {
     // Requests stay in the preview reply, which is discarded with the scratch design.
     // No preview reply goes through poll_dialog, the only place that opens requested forms.
     scratch.plugin_forms_interactive = true;
+    // The entry can ask (`plugin.preview`) and leave out what the preview does not need.
+    scratch.plugin_state.preview = true;
     if let Some(grants) = scratch.plugin_state.grants.get_mut(id) {
         grants.folders.clear();
         grants.command_groups.clear();
@@ -2610,6 +2669,16 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     // with the options from this dialog. The dialog stays open with any error until it is done.
     if let Some(extensions) = dialog.writes.clone() {
         let format = std::format!("{}.{}", dialog.plugin.id, dialog.entry);
+        if dialog.files_output && !dialog.zip_target {
+            let overwrite = dialog.replace_existing;
+            app.pick_folder("", move |app, path| {
+                let Some(path) = path else { return };
+                let request = json!({"command":"file.export","params":{"path":path,"format":format,"options":params,"overwrite":overwrite}});
+                queue(app, id, request, None);
+            });
+            return Ok(());
+        }
+        let extensions = if dialog.files_output { vec!["zip".to_string()] } else { extensions };
         let extension = extensions.first().cloned().unwrap_or_default();
         let name = std::format!("{}.{extension}", crate::export_name::offered(app, None, &app.session.doc.name));
         let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
@@ -2648,11 +2717,11 @@ fn queue(app: &mut SolveApp, id: u64, request: Value, consent: Option<solidcraft
 /// Panel actions enter the same namespaced command queue as the control channel.
 pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> Result<(), String> {
     if app.plugin_menu.panel_runs.len() >= 16 {
-        return Err(app.tr("prefs.plugin_busy").into());
+        return Err(tr!(app, "prefs.plugin_busy").into());
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
-    app.plugin_menu.panel_runs.push(reply);
+    app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
     app.control_held.push_back(request);
     Ok(())
 }
@@ -2667,6 +2736,9 @@ pub(crate) fn check_dispatch(app: &mut SolveApp, req: &solidcraft_control::Contr
         // validation and the unchanged live design share the same revision token.
         let guard =
             solidcraft_engine::schema::plugin::FormGuard { document_id: app.session.document_id.clone(), revision: app.session.design_revision() };
+        if let Some(run) = app.plugin_menu.panel_runs.iter_mut().find(|run| run.serial == req.serial) {
+            run.source_guard = Some(guard.clone());
+        }
         if let Some(running) = app.plugin_menu.dialogs.iter_mut().filter_map(|d| d.running.as_mut()).find(|r| Arc::ptr_eq(&r.ticket, &req.ticket)) {
             running.source_guard = Some(guard);
         }
@@ -2674,7 +2746,7 @@ pub(crate) fn check_dispatch(app: &mut SolveApp, req: &solidcraft_control::Contr
     } else {
         app.plugin_menu.pending.remove(at);
         app.plugin_menu.folder_consents.remove(&req.serial);
-        Err(app.tr("ui.plugin_dialog_other_design").into())
+        Err(tr!(app, "ui.plugin_dialog_other_design").into())
     }
 }
 
@@ -2684,19 +2756,38 @@ pub(crate) fn take_folder_consent(app: &mut SolveApp, serial: u64) -> Option<sol
 }
 
 /// Take the finished runs' replies: an edit closes its dialog, a read shows its result, an error
-/// stays in its dialog.
+/// stays in its dialog. A panel action's run opens the forms it asked for, as a dialog's does.
 pub(crate) fn poll(app: &mut SolveApp) {
-    for reply in std::mem::take(&mut app.plugin_menu.panel_runs) {
-        match reply.try_recv() {
-            Ok(value) => {
-                if value.get("ok") != Some(&Value::Bool(true)) {
-                    let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| solidcraft_ui_text::tr("ui.plugin_no_result"));
-                    app.set_status(solidcraft_ui_text::format("ui.plugin_dialog_failed", &[("error", error)]), true);
+    for mut run in std::mem::take(&mut app.plugin_menu.panel_runs) {
+        let value = match run.received.take() {
+            Some(value) => value,
+            None => match run.reply.try_recv() {
+                Ok(value) => value,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    app.plugin_menu.panel_runs.push(run);
+                    continue;
                 }
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => app.plugin_menu.panel_runs.push(reply),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.set_status(app.tr("ui.plugin_no_result").to_owned(), true),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    app.set_status(tr!(app, "ui.plugin_no_result").to_owned(), true);
+                    continue;
+                }
+            },
+        };
+        if value.get("ok") != Some(&Value::Bool(true)) {
+            let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
+            app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            continue;
         }
+        // A requested form can hold picks from the action's own design: it opens once that design
+        // is in front, and not at all once that design is closed.
+        if run.session != app.session.uid {
+            if crate::documents::render_owner(app, run.session).is_some() {
+                run.received = Some(value);
+                app.plugin_menu.panel_runs.push(run);
+            }
+            continue;
+        }
+        open_requested_forms(app, &value, run.source_guard.take());
     }
     let ids: Vec<u64> = app.plugin_menu.dialogs.iter().map(|d| d.id).collect();
     for id in ids {
@@ -2726,7 +2817,7 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         None => match running.reply.try_recv() {
             Ok(reply) => reply,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => json!({"ok":false,"error":solidcraft_ui_text::tr("ui.plugin_no_result")}),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => json!({"ok":false,"error":tr!("ui.plugin_no_result")}),
         },
     };
     app.plugin_menu.folder_consents.remove(&running.serial);
@@ -2734,7 +2825,7 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         dialog.running = None;
         let error = reply["error"].as_str().unwrap_or_default();
         let error = error.strip_prefix("plugin: ").unwrap_or(error);
-        dialog.error = Some(solidcraft_ui_text::format("ui.plugin_dialog_failed", &[("error", error)]));
+        dialog.error = Some(tr!("ui.plugin_dialog_failed", error = error));
         return;
     }
     // A successful entry can request forms containing picks from its own design. Hold
@@ -2768,11 +2859,11 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         let notes: Vec<String> =
             reply.pointer("/result/warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         app.plugin_menu.dialogs.remove(at);
-        let mut done = solidcraft_ui_text::format("plugin_export.done", &[("path", &path)]);
+        let mut done = tr!("plugin_export.done", path = crate::display_user_path(&path));
         for note in notes {
-            done = std::format!("{done} · {note}");
+            done = std::format!("{done} · {}", crate::i18n::tr_diagnostic(&note));
         }
-        app.set_status(done, false);
+        app.set_localized_status(done, false);
         return;
     }
     if dialog.read {
@@ -2790,7 +2881,7 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         open_requested_forms(app, &reply, source_guard);
         return;
     }
-    let mut done = solidcraft_ui_text::format("ui.plugin_dialog_done", &[("entry", &dialog.label)]);
+    let mut done = tr!("ui.plugin_dialog_done", entry = &dialog.label);
     if let Some(last_warn) = reply
         .pointer("/result/messages")
         .and_then(Value::as_array)
@@ -2810,7 +2901,7 @@ fn open_requested_forms(app: &mut SolveApp, reply: &Value, source_guard: Option<
     if let Some(forms) = reply.pointer("/result/forms").and_then(Value::as_array) {
         let Some(guard) = source_guard else {
             if !forms.is_empty() {
-                app.set_status(app.tr("ui.plugin_no_result").to_owned(), true);
+                app.set_status(tr!(app, "ui.plugin_no_result").to_owned(), true);
             }
             return;
         };
@@ -2830,6 +2921,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     poll(app);
     sync_picks(app);
     poll_hooks(app, ctx);
+    app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         let id = dialog.id;
         let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog);
@@ -2841,7 +2933,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((field, listed)) = claim
             && !start_picking_listed(app, id, field, listed)
         {
-            app.set_status(app.tr("ui.plugin_dialog_finish_tool").to_owned(), true);
+            app.set_status(tr!(app, "ui.plugin_dialog_finish_tool").to_owned(), true);
         }
         if run_it
             && let Err(error) = run_dialog(app, id)
@@ -2898,6 +2990,8 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     let title = dialog.label.clone();
     let run_key = if dialog.opens.is_some() {
         if dialog.source.is_some() { "ui.plugin_dialog_open_file" } else { "ui.plugin_dialog_choose_file" }
+    } else if dialog.files_output {
+        "plugin_export.folder"
     } else if dialog.writes.is_some() {
         "plugin_export.button"
     } else if dialog.form_guard.is_some() {
@@ -2905,16 +2999,19 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     } else {
         "ui.plugin_dialog_run"
     };
-    let (run_label, close_label) = (app.tr(run_key).to_owned(), app.tr(if dialog.read { "ui.close" } else { "ui.cancel" }).to_owned());
+    let (run_label, close_label) =
+        (app.tr_by_id(run_key).to_owned(), (if dialog.read { tr!(app, "ui.close") } else { tr!(app, "ui.cancel") }).to_owned());
     let mut browse = None;
     let mut choose_file = false;
     // This dialog's picker, when the viewport picks into its fields: drawn here, then put back.
     let mut picker = if picking(app) == Some(dialog.id) { app.dialog.take() } else { None };
     let mut claim = None;
     let icon = dialog.icon.clone();
+    let zip_label = tr!(app, "plugin_export.zip").to_owned();
     let (closed, action) = ui_kit::Window::new(dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position), &icon, &title)
         .fields()
-        .actions(&run_label, &close_label, None)
+        .actions(&run_label, &close_label, dialog.files_output.then_some(zip_label.as_str()))
+        .apply_enabled(ready.is_ok() && !running)
         .show(ctx, ready.is_ok() && !running, |ui| {
             if let Some(source) = &dialog.source {
                 let name = dialog
@@ -2923,25 +3020,32 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     .map(|f| f.name.as_str())
                     .unwrap_or_else(|| Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or_default());
                 ui_kit::text(ui, name, ui_kit::Text::Note("plugin_file"));
-                let change = ui_kit::button(ui, app.tr("ui.plugin_dialog_change_file"), ui_kit::Button::Normal);
+                let change = ui_kit::button(ui, app.tr_by_id("ui.plugin_dialog_change_file"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("plugin_dialog:change_file", change.rect);
                 choose_file = change.clicked();
                 if dialog.file_job.is_some() {
-                    ui_kit::status_line(ui, app.tr("ui.plugin_dialog_reading_file"), ui_kit::StatusTone::Dim);
+                    ui_kit::status_line(ui, app.tr_by_id("ui.plugin_dialog_reading_file"), ui_kit::StatusTone::Dim);
                 }
             }
             browse = body(app, ui, dialog, ready.as_ref().err(), &mut picker, &mut claim);
+            if dialog.files_output {
+                // Without it an export that would replace a file in the folder is refused and
+                // changes nothing; with it only the files the export writes are replaced.
+                let replace =
+                    ui.add_enabled_ui(!running, |ui| ui_kit::checkbox(ui, tr!(app, "plugin_export.replace"), &mut dialog.replace_existing)).inner;
+                crate::scenario::publish_target("plugin_dialog:replace", replace.rect);
+            }
             if dialog.opens.is_some() && dialog.fields.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     let reset = ui
-                        .add_enabled_ui(!running, |ui| ui_kit::button(ui, app.tr("ui.plugin_importer_restore_defaults"), ui_kit::Button::Normal))
+                        .add_enabled_ui(!running, |ui| ui_kit::button(ui, tr!(app, "ui.plugin_importer_restore_defaults"), ui_kit::Button::Normal))
                         .inner;
                     crate::scenario::publish_target("plugin_dialog:defaults", reset.rect);
                     if reset.clicked() {
                         restore_defaults(dialog);
                     }
                     let remember =
-                        ui.add_enabled_ui(!running, |ui| ui_kit::checkbox(ui, app.tr("ui.plugin_importer_remember"), &mut dialog.remember)).inner;
+                        ui.add_enabled_ui(!running, |ui| ui_kit::checkbox(ui, tr!(app, "ui.plugin_importer_remember"), &mut dialog.remember)).inner;
                     crate::scenario::publish_target("plugin_dialog:remember", remember.rect);
                 });
             }
@@ -2982,7 +3086,11 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             }
         });
     }
-    (true, action == ui_kit::Action::Ok, claim)
+    let run = action == ui_kit::Action::Ok || (dialog.files_output && action == ui_kit::Action::Apply);
+    if run && dialog.files_output {
+        dialog.zip_target = action == ui_kit::Action::Apply;
+    }
+    (true, run, claim)
 }
 
 /// Resets the values to the schema's; the **Remember these options** checkbox keeps its state. A
@@ -3043,7 +3151,7 @@ fn follow_units(fields: &mut [(Field, Input)]) {
 /// A field's help link, under its row: opens the plugin's `https` page in the browser.
 fn help_link(app: &SolveApp, ui: &mut egui::Ui, key: &str, url: &str) {
     let t = solidcraft_theme::Tokens::get();
-    let link = ui_kit::row(ui, "", |ui| ui.hyperlink_to(egui::RichText::new(app.tr("ui.plugin_dialog_help")).size(t.font_small), url));
+    let link = ui_kit::row(ui, "", |ui| ui.hyperlink_to(egui::RichText::new(tr!(app, "ui.plugin_dialog_help")).size(t.font_small), url));
     crate::scenario::publish_target(&format!("plugin_dialog:help:{key}"), link.rect);
 }
 
@@ -3058,30 +3166,35 @@ fn body(
     let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
     let id = dialog.id;
     let plugin = &dialog.plugin;
-    let about = if plugin.description.is_empty() {
+    let description = command_description(plugin, &dialog.entry);
+    let about = if description.is_empty() {
         format!("{} {}", plugin.name, plugin.version)
     } else {
-        format!("{} {} · {}", plugin.name, plugin.version, plugin.description)
+        format!("{} {} · {}", plugin.name, plugin.version, description)
     };
     ui_kit::text(ui, &about, ui_kit::Text::Note("plugin_about"));
     let missing = missing_groups(app, plugin);
     let other_design = dialog.session != app.session.uid;
     if other_design {
-        ui_kit::status_line(ui, app.tr("ui.plugin_dialog_other_design"), ui_kit::StatusTone::Warning);
+        ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_other_design"), ui_kit::StatusTone::Warning);
     } else if !shown(app, plugin) {
-        ui_kit::status_line(ui, app.tr("ui.plugin_dialog_disabled"), ui_kit::StatusTone::Warning);
+        ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_disabled"), ui_kit::StatusTone::Warning);
     } else if !missing.is_empty() {
-        let asks = solidcraft_ui_text::format("ui.plugin_dialog_needs_groups", &[("groups", &missing.join(", "))]);
+        let asks = tr!("ui.plugin_dialog_needs_groups", groups = &missing.join(", "));
         ui_kit::status_line(ui, &asks, ui_kit::StatusTone::Warning);
     }
     let editable = dialog.running.is_none() && dialog.file_job.is_none();
+    // A failed preview says why at the top, above the fields, where it is seen without scrolling.
+    if let Some(error) = preview_error(app, dialog) {
+        ui_kit::status_line(ui, &tr!("ui.plugin_dialog_preview_failed", error = error), ui_kit::StatusTone::Error);
+    }
     let mut browse = None;
     match dialog.fields.as_mut() {
         None => {
-            ui_kit::status_line(ui, app.tr("ui.plugin_dialog_unsupported"), ui_kit::StatusTone::Warning);
+            ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_unsupported"), ui_kit::StatusTone::Warning);
         }
         Some(fields) if fields.is_empty() => {
-            ui_kit::text(ui, app.tr("ui.plugin_dialog_no_inputs"), ui_kit::Text::Note("plugin_no_inputs"));
+            ui_kit::text(ui, tr!(app, "ui.plugin_dialog_no_inputs"), ui_kit::Text::Note("plugin_no_inputs"));
         }
         Some(fields) => {
             follow_units(fields);
@@ -3141,11 +3254,14 @@ fn body(
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
                     }
+                    if let Some(hint) = &field.hint {
+                        ui_kit::status_line(ui, hint, ui_kit::StatusTone::Dim);
+                    }
                     if let Some(error) = field_errors.get(&field.key) {
                         ui_kit::status_line(ui, error, ui_kit::StatusTone::Error);
                     }
                     if field.grant_read {
-                        ui_kit::text(ui, app.tr("ui.plugin_dialog_folder_read_once"), ui_kit::Text::Note("plugin_folder_read_once"));
+                        ui_kit::text(ui, tr!(app, "ui.plugin_dialog_folder_read_once"), ui_kit::Text::Note("plugin_folder_read_once"));
                     }
                     if let Some(url) = field.layout.help.as_deref() {
                         help_link(app, ui, &field.key, url);
@@ -3158,32 +3274,24 @@ fn body(
     // Preview: a command that edits the design, as the native tools have it.
     if !dialog.read && !dialog.job && dialog.opens.is_none() && dialog.fields.is_some() {
         ui.add_enabled_ui(editable, |ui| ui_kit::checkbox(ui, app.tr_label("Preview"), &mut dialog.preview));
-        if dialog.preview
-            && editable
-            && app.preview.error.is_some()
-            && preview_commands(app).is_some_and(|(id, _, _)| id == dialog.id)
-            && let Some(error) = &app.preview.error
-        {
-            ui_kit::status_line(ui, &solidcraft_ui_text::format("ui.plugin_dialog_preview_failed", &[("error", error)]), ui_kit::StatusTone::Dim);
-        }
     }
     if dialog.changed {
         let key = if dialog.revalidated { "ui.plugin_edit_revalidated" } else { "ui.plugin_edit_changed" };
-        ui_kit::status_line(ui, app.tr(key), ui_kit::StatusTone::Warning);
+        ui_kit::status_line(ui, app.tr_by_id(key), ui_kit::StatusTone::Warning);
     }
     if let Some(hook) = &dialog.hook {
         if hook.note {
-            ui_kit::status_line(ui, app.tr("ui.plugin_hook_unavailable"), ui_kit::StatusTone::Dim);
+            ui_kit::status_line(ui, tr!(app, "ui.plugin_hook_unavailable"), ui_kit::StatusTone::Dim);
         } else if hook.pending.is_some() && crate::now_ms() - hook.changed_at >= 500.0 {
             // A fast hook shows no status line, so the rows under the fields do not move.
-            ui_kit::status_line(ui, app.tr("ui.plugin_hook_waiting"), ui_kit::StatusTone::Dim);
+            ui_kit::status_line(ui, tr!(app, "ui.plugin_hook_waiting"), ui_kit::StatusTone::Dim);
         }
     }
     if dialog.picks_cleared {
-        ui_kit::status_line(ui, app.tr("ui.plugin_dialog_picks_cleared"), ui_kit::StatusTone::Warning);
+        ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_picks_cleared"), ui_kit::StatusTone::Warning);
     }
     if dialog.running.as_ref().is_some_and(|running| running.received.is_none()) {
-        ui_kit::status_line(ui, app.tr("ui.plugin_dialog_running"), ui_kit::StatusTone::Dim);
+        ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_running"), ui_kit::StatusTone::Dim);
     } else if let Some(error) = &dialog.error {
         ui_kit::status_line(ui, error, ui_kit::StatusTone::Error);
     } else if let Some(why) = why_not
@@ -3195,7 +3303,7 @@ fn body(
         ui_kit::status_line(ui, why, ui_kit::StatusTone::Dim);
     }
     if let Some(result) = &dialog.result {
-        ui_kit::text(ui, app.tr("ui.plugin_dialog_result"), ui_kit::Text::Note("plugin_result"));
+        ui_kit::text(ui, tr!(app, "ui.plugin_dialog_result"), ui_kit::Text::Note("plugin_result"));
         ui_kit::read_only_text(ui, result);
     }
     browse
@@ -3235,7 +3343,7 @@ fn selection_row(
         }
     }
     if !field.required && field.prefilled {
-        let unset = ui_kit::button(ui, app.tr("ui.plugin_edit_unset"), ui_kit::Button::Normal);
+        let unset = ui_kit::button(ui, tr!(app, "ui.plugin_edit_unset"), ui_kit::Button::Normal);
         crate::scenario::publish_handle(&format!("plugin_dialog:unset:{}", field.key), unset.rect.center());
         if unset.clicked() {
             picks.clear();
@@ -3280,8 +3388,8 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
         }
         (Kind::Number { unit, .. } | Kind::Integer { unit, .. }, Input::Typed(text)) => {
             let hint = match (field.required, unit) {
-                (true, Some(unit)) => format!("{} ({unit})", app.tr("ui.plugin_dialog_required_hint")),
-                (true, None) => app.tr("ui.plugin_dialog_required_hint").to_owned(),
+                (true, Some(unit)) => format!("{} ({unit})", tr!(app, "ui.plugin_dialog_required_hint")),
+                (true, None) => tr!(app, "ui.plugin_dialog_required_hint").to_owned(),
                 (false, Some(unit)) => unit.clone(),
                 (false, None) => String::new(),
             };
@@ -3292,9 +3400,9 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
             // Until something is chosen the dropdown leads with "Choose…", which is not a value.
             let invalid = chosen.is_some_and(|i| !field.available.contains(&i));
             let choose = if invalid {
-                chosen.and_then(|i| titles.get(i)).cloned().unwrap_or_else(|| app.tr("ui.plugin_dialog_choose").to_owned())
+                chosen.and_then(|i| titles.get(i)).cloned().unwrap_or_else(|| tr!(app, "ui.plugin_dialog_choose").to_owned())
             } else {
-                app.tr("ui.plugin_dialog_choose").to_owned()
+                tr!(app, "ui.plugin_dialog_choose").to_owned()
             };
             let lead = chosen.is_none() || invalid;
             let shown: Vec<&str> = lead
@@ -3342,7 +3450,8 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
                             titles: &titles,
                             textures: &tiles,
                             choose: &choose,
-                            search_hint: app.tr("ui.plugin_swatch_search"),
+                            // Pictured parts are not finishes: their search says just that (#23596).
+                            search_hint: if field.pictured { app.tr_by_id("Search") } else { tr!(app, "ui.plugin_swatch_search") },
                             preview: field.pictured,
                         },
                     )
@@ -3370,12 +3479,12 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
         }
         (Kind::Text { .. }, Input::Text(text)) if field.font => ui_kit::row(ui, &label, |ui| font_field_row(ui, field, text)),
         (Kind::Text { directory: true, .. }, Input::Text(text)) => {
-            let hint = if field.required { app.tr("ui.plugin_dialog_required_hint") } else { "" };
+            let hint = if field.required { tr!(app, "ui.plugin_dialog_required_hint") } else { "" };
             // The browser build has no folder picker, so Browse is not offered there.
             let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
             ui_kit::row(ui, &label, |ui| {
                 if can_browse {
-                    let browse_label = app.tr("ui.plugin_dialog_browse");
+                    let browse_label = tr!(app, "ui.plugin_dialog_browse");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let button = ui_kit::button(ui, browse_label, ui_kit::Button::Normal);
                         browse = button.clicked();
@@ -3389,7 +3498,7 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
             })
         }
         (Kind::Text { .. }, Input::Text(text)) => {
-            let hint = if field.required { app.tr("ui.plugin_dialog_required_hint") } else { "" };
+            let hint = if field.required { tr!(app, "ui.plugin_dialog_required_hint") } else { "" };
             ui_kit::row(ui, &label, |ui| ui_kit::text_field_reserving(ui, text, hint, 0.0).1)
         }
         _ => ui.response(),
@@ -3419,14 +3528,14 @@ fn font_field_row(ui: &mut egui::Ui, field: &Field, text: &mut String) -> egui::
     let id = format!("plugin_font_{}", field.key);
     let state = ui.make_persistent_id(egui::IdSalt::new(&id)).with("filter");
     let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
-    let current = if text.is_empty() { solidcraft_ui_text::tr("ui.plugin_dialog_choose") } else { text.as_str() };
+    let current = if text.is_empty() { tr!("ui.plugin_dialog_choose") } else { text.as_str() };
     if let Some(chosen) = ui_kit::searchable_dropdown_fitting(
         ui,
         &id,
         current,
         &mut filter,
         &options,
-        families.is_none().then(|| solidcraft_ui_text::tr("sketch_text.loading_fonts")),
+        families.is_none().then(|| tr!("sketch_text.loading_fonts")),
         true, // Keep font selection keys inside the popup.
     ) {
         *text = chosen;

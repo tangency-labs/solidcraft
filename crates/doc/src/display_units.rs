@@ -17,6 +17,7 @@ use crate::{DocError, Result, expr};
 /// Units per millimetre and the unit's name, for a length unit of [`UNITS`]. Other names use
 /// millimetres.
 pub fn unit_scale(units: &str) -> (f64, &'static str) {
+    let units = expr::canonical_unit(units);
     match UNITS.iter().find(|(name, kind, _)| *name == units && *kind == Kind::Length) {
         Some(&(name, _, mm)) => (1.0 / mm, name),
         None => (1.0, "mm"),
@@ -174,8 +175,8 @@ pub fn dimension_unit_mark(kind: expr::Kind, unit: &str, drawing_unit: &str, alt
             if !alternate && unit_scale == drawing_scale {
                 return Ok(None);
             }
-            // Use the SI symbol for micrometres even when the ASCII input alias was used.
-            let name = if matches!(unit.trim(), "um" | "µm") {
+            // Use the SI symbol for micrometres even when the ASCII or Greek input alias was used.
+            let name = if matches!(expr::canonical_unit(unit.trim()), "um" | "µm") {
                 Some("µm")
             } else {
                 expr::UNITS.iter().find(|(_, k, scale)| *k == kind && *scale == unit_scale).map(|(name, _, _)| *name)
@@ -184,7 +185,9 @@ pub fn dimension_unit_mark(kind: expr::Kind, unit: &str, drawing_unit: &str, alt
         }
         expr::Kind::Angle if unit_scale == std::f64::consts::PI / 180.0 && !alternate => Ok(Some("°")),
         expr::Kind::Angle => Err(DocError::Invalid("drawing angles must use degrees and cannot have an alternate length unit".into())),
-        expr::Kind::Unitless => Err(DocError::Invalid("drawing dimensions must have a length or angle unit".into())),
+        expr::Kind::Unitless | expr::Kind::Mass | expr::Kind::Volume | expr::Kind::Area => {
+            Err(DocError::Invalid("drawing dimensions must have a length or angle unit".into()))
+        }
     }
 }
 
@@ -847,6 +850,18 @@ mod tests {
     }
 
     #[test]
+    fn greek_mu_micrometres_match_micro_sign_and_um() {
+        assert_eq!(unit_scale("\u{3bc}m"), (1000.0, "\u{b5}m"));
+        assert_eq!(unit_scale("\u{3bc}m"), unit_scale("\u{b5}m"));
+        assert_eq!(length_precision(25_400.0, "\u{3bc}m", 2), 2);
+        for units in ["\u{3bc}m", "\u{b5}m", "um"] {
+            assert_eq!(length_number(25.4, units, 2), "25400.00", "{units}");
+        }
+        assert_eq!(format_length(25.4, "\u{3bc}m", 2), "25400.00 \u{b5}m");
+        assert_eq!(format_length(25.4, "\u{3bc}m", 2), format_length(25.4, "\u{b5}m", 2));
+    }
+
+    #[test]
     fn non_finite_text_is_preserved_without_claiming_validation() {
         assert_eq!(length_number(f64::NAN, "mm", 2), "NaN");
         assert_eq!(format_length(f64::INFINITY, "in", u8::MAX), "inf in");
@@ -1072,6 +1087,50 @@ mod number_tests {
         number.trailing_zeros = true;
         presentation.alternate.as_mut().unwrap().decimals = 2;
         assert_eq!(format_alternate_length(25.4 * 2.675, "mm", &presentation, &number).unwrap().unwrap().number.text, "2,68");
+    }
+
+    #[test]
+    fn dimension_marks_and_alternate_units_accept_greek_mu() {
+        let number = NumberFormat::default();
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "mm", false).unwrap(), Some("\u{b5}m"));
+        assert_eq!(dimension_unit_mark(Length, " \u{3bc}m ", "mm", false).unwrap(), Some("\u{b5}m"));
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "um", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{b5}m", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{3bc}m", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "mm", "\u{3bc}m", false).unwrap(), Some("mm"));
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{3bc}m", true).unwrap(), Some("\u{b5}m"));
+
+        let shown = format_value(25.4, Length, "\u{3bc}m", 2, &number).unwrap();
+        assert_eq!((shown.text.as_str(), shown.value), ("25400.00", 25_400.0));
+
+        let to_greek_mu = DimensionPresentation {
+            alternate: Some(AlternateUnit { unit: "\u{3bc}m".into(), decimals: 2, place: AlternatePlacement::Brackets }),
+            ..DimensionPresentation::default()
+        };
+        let alternate = format_alternate_length(25.4, "mm", &to_greek_mu, &number).unwrap().unwrap();
+        assert_eq!((alternate.number.text.as_str(), alternate.number.value, alternate.unit), ("25400.00", 25_400.0, "\u{b5}m"));
+
+        let mut style = DimensionStyle { unit: "mm".into(), number, decimals: 2, tolerance_decimals: 2, repeat: crate::tolerance::Repeat::Times };
+        let value = DimensionValue {
+            nominal: 25.4,
+            kind: Length,
+            tolerance: Tolerance::None,
+            presentation: TolerancePresentation::Deviations,
+            role: crate::tolerance::Role::Normal,
+            indicator: None,
+            count: 1,
+            not_to_scale: false,
+        };
+        let presented = format_presented_dimension(&value, &style, &to_greek_mu, "mm").unwrap();
+        assert_eq!(presented.plain(), "25.40 [25400.00 \u{b5}m]");
+
+        style.unit = "\u{3bc}m".into();
+        let to_mm = DimensionPresentation {
+            alternate: Some(AlternateUnit { unit: "mm".into(), decimals: 2, place: AlternatePlacement::Brackets }),
+            ..DimensionPresentation::default()
+        };
+        let presented = format_presented_dimension(&value, &style, &to_mm, "\u{3bc}m").unwrap();
+        assert_eq!(presented.plain(), "25400.00 [25.40 mm]");
     }
 
     #[test]

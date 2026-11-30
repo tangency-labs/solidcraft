@@ -13,10 +13,13 @@
 //! [`fit_aspect`], [`offset_quad`], [`parallelogram_point`]), and a direction turned to the
 //! sense of another ([`same_sense`]).
 
+use solidcore::geom::affine_fit;
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::AxisRefusal;
 use solidcore::{Transform, Vec3};
+use solidcore_convert::{record_vec3, vec3 as kernel_vec3};
+use solidcore_record::Vec3 as RecordVec3;
 
 use crate::body::REGULAR_RATIO;
 use crate::{Error, Result};
@@ -37,6 +40,32 @@ fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
 /// The kernel's map, or [`Error::Argument`] for the numbers it refused.
 fn taken(map: solidcore::Result<Transform>) -> Result<Matrix> {
     map.map(|t| t.m).map_err(|_| Error::Argument)
+}
+
+/// Signed volume scale, ignoring translation.
+pub fn linear_determinant(matrix: &Matrix) -> f64 {
+    Transform { m: *matrix }.linear_determinant()
+}
+
+/// Unit direction with the input's sense, even for very large or very small axes.
+pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
+    vec3(axis).length_and_unit().map(|(_, v)| v.to_array())
+}
+
+/// Point carried by a displacement in the same frame.
+pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+    (vec3(point) + vec3(by)).to_array()
+}
+
+/// Compose the two axis-angle turns in application order.
+pub fn compose_turn(
+    first: [f64; 3],
+    radians: f64,
+    world: [f64; 3],
+    turn: f64,
+) -> Option<([f64; 3], f64)> {
+    solidcore::math::compose_turn(vec3(first), radians, vec3(world), turn)
+        .map(|(axis, angle)| (axis.to_array(), angle))
 }
 
 /// The move by `by`.
@@ -96,6 +125,21 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2]> {
     Ok([[x.x, x.y, x.z], [y.x, y.y, y.z]])
 }
 
+/// The axes `x` and `y` of a frame whose normal runs along `d`, through the kernel's
+/// [`Transform::frame_axes`]: `x` is the unit cross product of `v`'s part square to `d` with `d`
+/// and `y = d × x`, so both are unit and square to `d` within a few ulps, `x × y` runs along `d`,
+/// and `y` along `v`'s part square to `d`. Any finite lengths are taken.
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite, a `d` or `v` of no length, or a `v` whose part
+/// square to `d` is no longer than its own rounding ([`solidcore::math::FRAME_LEAN`], 16 ulps):
+/// `y` would follow the rounding and not `v`. Past that, `y`'s direction is off `v`'s part square
+/// to `d` by about `4ε / sin`; a caller that needs it closer compares that sine itself.
+pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2]> {
+    let [x, y] = Transform::frame_axes(vec3(d), vec3(v)).ok_or(Error::Argument)?;
+    Ok([[x.x, x.y, x.z], [y.x, y.y, y.z]])
+}
+
 /// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit
 /// again, through [`Transform::axis_squared_frame`]: a flat face's plane, tilted only by
 /// rounding, made exactly square to the world axes it lies along. `None` when the kernel finds
@@ -148,6 +192,24 @@ pub fn rigid_plane_through(
     Ok(([o.x, o.y, o.z], [[u.x, u.y, u.z], [v.x, v.y, v.z]]))
 }
 
+/// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
+/// through `at` along the unit direction `dir`, through [`solidcore::math::plane_onto_line`]:
+/// tilted by the least turn that makes it parallel to the line, then moved along its normal until
+/// it holds the line; a plane that already holds it comes back unchanged. The new origin and axes;
+/// `None` for a number not finite or a line square to the plane (within
+/// [`solidcore::math::PLANE_ONTO_LINE_SQUARE_SIN`] of its normal).
+pub fn plane_onto_line(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    at: [f64; 3],
+    dir: [f64; 3],
+) -> Option<([f64; 3], [[f64; 3]; 2])> {
+    let (o, x, y) =
+        solidcore::math::plane_onto_line(vec3(origin), vec3(x), vec3(y), vec3(at), vec3(dir))?;
+    Some(([o.x, o.y, o.z], [[x.x, x.y, x.z], [y.x, y.y, y.z]]))
+}
+
 /// The scale by `factor` in every direction about `centre`, which it keeps.
 ///
 /// # Errors
@@ -195,6 +257,95 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
         return Err(Error::Argument);
     }
     taken(map.inverse())
+}
+
+/// The rigid or affine map that takes every source point to its supplied target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// A translation or rotation preserves all pair distances.
+    Rigid(Matrix),
+    /// A proper affine map includes a non-rigid stretch.
+    Affine(Matrix),
+}
+
+/// Match ordered points to a proper rigid or affine map, when one fits all the pairs.
+pub fn fit_between(from: &[RecordVec3], to: &[RecordVec3]) -> Option<Fit> {
+    if from.len() != to.len() {
+        return None;
+    }
+    let pairs = from
+        .iter()
+        .zip(to)
+        .map(|(&p, &q)| (kernel_vec3(p), kernel_vec3(q)));
+    Some(match affine_fit::between(pairs)? {
+        affine_fit::Fit::Rigid(map) => Fit::Rigid(map.m),
+        affine_fit::Fit::Affine(map) => Fit::Affine(map.m),
+    })
+}
+
+/// Rotate about the line through `origin`, then translate, with editor axis tolerances.
+pub fn rigid_motion(
+    translation: RecordVec3,
+    origin: RecordVec3,
+    axis: RecordVec3,
+    angle: f64,
+) -> Result<Matrix> {
+    affine_fit::rigid_motion(
+        kernel_vec3(translation),
+        kernel_vec3(origin),
+        kernel_vec3(axis),
+        angle,
+        1e-12,
+    )
+    .map(|map| map.m)
+    .ok_or(Error::Argument)
+}
+
+/// Check the axes of a proper orthonormal frame at a caller's tolerance.
+pub fn proper_axes(axes: [RecordVec3; 3], tolerance: f64) -> bool {
+    affine_fit::proper_axes(axes.map(kernel_vec3), tolerance)
+}
+
+/// Orthonormalise the first two directions of an affine image of a frame.
+pub fn mapped_axes(matrix: &Matrix, axes: [RecordVec3; 3]) -> Option<[RecordVec3; 3]> {
+    affine_fit::mapped_axes(&Transform { m: *matrix }, axes.map(kernel_vec3))
+        .map(|axes| axes.map(record_vec3))
+}
+
+/// Build a frame's matrix from its supplied axes and origin.
+pub fn from_frame(origin: RecordVec3, axes: [RecordVec3; 3]) -> Matrix {
+    affine_fit::from_frame(kernel_vec3(origin), axes.map(kernel_vec3)).m
+}
+
+/// Map a point using a qualified affine matrix.
+pub fn point(matrix: &Matrix, point: RecordVec3) -> RecordVec3 {
+    let map = Transform { m: *matrix };
+    record_vec3(affine_fit::point(&map, kernel_vec3(point)))
+}
+
+/// Map a displacement using a qualified affine matrix.
+pub fn vector(matrix: &Matrix, vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::vector(
+        &Transform { m: *matrix },
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a vector's components in a qualified orthonormal frame.
+pub fn frame_vector(axes: [RecordVec3; 3], vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_vector(
+        axes.map(kernel_vec3),
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a point relative to a qualified orthonormal frame and its origin.
+pub fn frame_point(origin: RecordVec3, axes: [RecordVec3; 3], point: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_point(
+        kernel_vec3(origin),
+        axes.map(kernel_vec3),
+        kernel_vec3(point),
+    ))
 }
 
 /// Express a line's point and direction in the local coordinates of a frame that maps
@@ -271,6 +422,14 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     Transform { m: *matrix }.transform_points(&mut points);
     let [p] = points;
     p
+}
+
+/// The translation that brings `from` to `to`.
+///
+/// # Errors
+/// [`Error::Argument`] for a displacement that is not finite.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix> {
+    taken(Transform::translation_between(vec3(from), vec3(to)))
 }
 
 /// The corners of a parallelogram on a plane, in that plane's coordinates, through
@@ -445,6 +604,29 @@ pub fn ray_meets_box(
     )
 }
 
+/// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
+/// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
+/// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
+/// [`ray_meets_box`] is `false`. No hit on what the box bounds is nearer, so a caller can fire
+/// at boxes nearest entry first and stop at one that starts beyond its nearest hit.
+/// Conservative on non-finite inputs (`Some(0.0)`).
+#[must_use]
+pub fn ray_box_entry(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Option<f64> {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z).ray_entry(
+        vec3(origin),
+        vec3(direction),
+        tolerance,
+    )
+}
+
 /// The axis-aligned box around the corners of the box `lo`..`hi` moved by `matrix`, through
 /// [`Transform::transformed_box`]: it holds the moved box, a little larger for a turn. An empty box
 /// (`lo` above `hi` on an axis) comes back as it is.
@@ -544,6 +726,56 @@ mod tests {
             direction_cosine([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
             None
         );
+    }
+
+    /// A frame's axes along a direction: `y` keeps the part of `v` square to `d`, `x = y × d`;
+    /// a `v` along `d` or a `d` of no length is refused.
+    #[test]
+    fn frame_axes_take_v_square_to_d_and_cross_them() {
+        assert_eq!(
+            frame_axes([0.0, 0.0, 2.0], [0.0, 3.0, 5.0]).unwrap(),
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert_eq!(
+            frame_axes([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]).unwrap(),
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert!(frame_axes([0.0, 0.0, 1.0], [0.0, 0.0, 3.0]).is_err());
+        assert!(frame_axes([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_err());
+    }
+
+    /// brett19's probes on #22066: `v` the unit `d` leaned by `k` ulps along `p` square to it.
+    /// Along `d` (and within its rounding) it is refused; from 65 ulps on, at a sine of 5e-7, and
+    /// at 1e±300, `x` and `y` are unit and square to `d` and to each other within a few ulps.
+    #[test]
+    fn frame_axes_are_a_frame_for_any_v_taken_and_refuse_one_along_d() {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // d along the unit u, its frame checked against u
+        let check = |d: [f64; 3], u: [f64; 3], v: [f64; 3]| {
+            let [x, y] = frame_axes(d, v).unwrap();
+            for (a, b, want) in [
+                (x, x, 1.0),
+                (y, y, 1.0),
+                (x, y, 0.0),
+                (x, u, 0.0),
+                (y, u, 0.0),
+            ] {
+                assert!((dot(a, b) - want).abs() < 8.0 * f64::EPSILON, "{x:?} {y:?}");
+            }
+            // y along v's part square to d
+            assert!(dot(y, v) > 0.0);
+        };
+        // (2, 3, 6) / 7 and (6, 2, -3) / 7: unit and square to each other
+        let d = [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0];
+        let p = [6.0 / 7.0, 2.0 / 7.0, -3.0 / 7.0];
+        let leaned = |k: f64| [0, 1, 2].map(|i| d[i] + k * f64::EPSILON * p[i]);
+        assert!(frame_axes(d, d).is_err());
+        assert!(frame_axes(d, d.map(|c| -2.0 * c)).is_err());
+        for k in [65.0, 100.0, 1e3, 1e4, 5e-7 / f64::EPSILON, 1e11, 1e15] {
+            check(d, d, leaned(k));
+        }
+        check([2e300, 3e300, 6e300], d, [1e300, 0.0, 0.0]);
+        check([2e-300, 3e-300, 6e-300], d, [0.0, 0.0, 1e-300]);
     }
 
     /// A face's plane tilted by rounding comes back square to the axes; one tilted for real
@@ -1130,5 +1362,39 @@ mod tests {
             [0.0, 0.0, -1.0],
             1e-6
         ));
+    }
+
+    /// The entry is the kernel's: the distance to the padded box (pad 1e-4 here), 0 from
+    /// inside, `None` where the ray misses, conservative on non-finite inputs.
+    #[test]
+    fn ray_box_entry_is_the_distance_to_the_padded_box() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let entry = ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, -3.0], 1e-6);
+        assert!(
+            entry.is_some_and(|t| (t - (40.0 - 1e-4)).abs() < 1e-9),
+            "{entry:?}"
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 5.0], [1.0, 0.0, 0.0], 1e-6),
+            Some(0.0)
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, 1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [25.0, 5.0, 50.0], [0.0, 0.0, -1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(
+                [f64::NAN, 0.0, 0.0],
+                max,
+                [5.0, 5.0, 50.0],
+                [0.0, 0.0, -1.0],
+                1e-6
+            ),
+            Some(0.0)
+        );
     }
 }
