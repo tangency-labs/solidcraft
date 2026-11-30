@@ -3073,13 +3073,12 @@ impl SurfaceSheet {
         Some((panels, boxes.into_iter().map(|(piece, b, _)| (own(piece), b)).collect()))
     }
 
-    /// [`Self::pieces_in_space`], with each box's piece of the flat (`None` for a loose piece) and,
-    /// for a piece that lies flat on a plane (a flat panel's material, a piece of zone riding with
-    /// one, a loose piece), its slab: the frame it lies in and its material in that frame's chart.
+    /// [`Self::pieces_in_space`], with each box's piece of the flat (`None` for a loose piece) and
+    /// its metal (see [`PieceMetal`]).
     #[allow(clippy::type_complexity)]
     pub(crate) fn piece_boxes_in_space(
         &self,
-    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, Option<(Rigid3, Region2)>)>)> {
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, PieceMetal)>)> {
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?) };
@@ -3102,7 +3101,7 @@ impl SurfaceSheet {
                     let (Some(frame), Some(Some(at))) = (frames.get(i).copied().flatten(), dev.placements.get(i)) else { return None };
                     let own = at.inverse().region(region);
                     let flat = matches!(self.sheet.panels.get(i)?.surface, Surface::Plane);
-                    boxes.push((Some(*piece), slab(&frame, &own), flat.then(|| (frame, own.clone()))));
+                    boxes.push((Some(*piece), slab(&frame, &own), if flat { PieceMetal::Slab(frame, own.clone()) } else { PieceMetal::Unknown }));
                     if matches!(piece, crate::sheet_surface::Piece::Panel(_)) && flat {
                         panels.push((i, frame, own));
                     }
@@ -3111,17 +3110,17 @@ impl SurfaceSheet {
                     // Folded, a box round the piece of the bend's cylinders the zone lies on (see
                     // [`bent_box`]); laid out flat, its slab's, the flat's placing an affine map.
                     let zone = dev.zones.get(z)?;
-                    let b = match fold.as_ref() {
-                        Some(fold) => bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t),
-                        None => slab(&self.flat, region),
+                    let (b, metal) = match fold.as_ref() {
+                        Some(fold) => (bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t), PieceMetal::Bent(region.clone())),
+                        None => (slab(&self.flat, region), PieceMetal::Unknown),
                     };
-                    boxes.push((Some(*piece), b, None));
+                    boxes.push((Some(*piece), b, metal));
                 }
             }
         }
         for l in &self.loose {
             let frame = frames.get(l.panel).copied().flatten()?;
-            boxes.push((None, slab(&frame, &l.region), Some((frame, l.region.clone()))));
+            boxes.push((None, slab(&frame, &l.region), PieceMetal::Slab(frame, l.region.clone())));
         }
         Some((panels, boxes))
     }
@@ -4358,6 +4357,18 @@ fn keeps_clear(
     }
     let above = |x: Vec3| here.inverse().point(x).z;
     Some(lines(other)?.iter().all(|(a, _)| [0.0, t].iter().all(|d| above(there.point(Vec3::new(a.x, a.y, *d))) <= 0.0)))
+}
+
+/// A piece of a sheet's metal, folded, past the box round it (see
+/// [`SurfaceSheet::piece_boxes_in_space`]).
+pub(crate) enum PieceMetal {
+    /// It lies flat on a plane (a flat panel's material, a piece of zone riding with one, a loose
+    /// piece): the frame it lies in and its material in that frame's chart.
+    Slab(Rigid3, Region2),
+    /// A bend's zone, folded: its material in the flat, which the bend carries into space.
+    Bent(Region2),
+    /// Neither: a panel on a curved surface, or a zone of a sheet laid out flat.
+    Unknown,
 }
 
 /// A box that holds a bend's zone `region` (in the flat), `t` thick, as `bent` folds it. A point
