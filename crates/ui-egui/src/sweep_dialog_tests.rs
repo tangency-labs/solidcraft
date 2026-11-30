@@ -500,17 +500,21 @@ fn double_click_selects_connected_sweep_path_curves() {
     h.app.run("sketch.line", json!({"points":[[60,0],[60,10]],"ids":["lone"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let sketch = h.app.session.doc.find_feature("Chain").unwrap().id;
-    h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
-    let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
-    d.active = 1;
-    h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "seg1".into(), straight: true, point: Vec3::ZERO, ink_frame: None });
-    assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
-    let items = &h.app.dialog.as_ref().unwrap().inputs[1].items;
-    assert_eq!(items.len(), 2);
-    for id in ["seg1", "seg2"] {
-        assert!(items.contains(&crate::selection::curve_pick(id, sketch, h.app.session.active_sketch)));
+    assert!(h.app.session.active_sketch.is_none());
+    for command in ["solid.sweep", "surface.sweep"] {
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
+        d.active = 1;
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "seg1".into(), straight: true, point: Vec3::ZERO, ink_frame: None });
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app), "{command}");
+        let items = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert_eq!(items.len(), 2);
+        for id in ["seg1", "seg2"] {
+            assert!(items.contains(&crate::selection::curve_pick(id, sketch, h.app.session.active_sketch)));
+        }
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
+        assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
+        h.app.dialog = None;
     }
-    assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
-    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
 }
