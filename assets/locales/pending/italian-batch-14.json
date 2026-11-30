@@ -3245,8 +3245,6 @@
     "ui.plugin_workspace.unknown": "Questa area di lavoro del plugin non è disponibile.",
     "ui.plugin_workspace.updated": "Questo plugin è cambiato. Riavvia SolidCraft prima di entrare nella sua area di lavoro.",
     "ui.point_cloud_up": "Asse verticale del file",
-    "ui.project_link_tools": "Visualizzazione e scelta delle proiezioni",
-    "ui.project_link_tools_note": "Solo per questa sessione. Raggruppa le azioni di proiezione, mostra le righe delle proiezioni e proietta la geometria di un altro schizzo mentre aggiungi vincoli o quote. Disattivato mantiene i menu e la scelta esistenti.",
     "ui.projection_of_new_drawings": "Proiezione dei nuovi disegni",
     "ui.pulley.belt_width": "Larghezza della cinghia",
     "ui.pulley.bore": "Foro dell'asse",
