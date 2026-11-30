@@ -94,6 +94,7 @@ pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
 pub mod face_edits;
+pub mod fastener_rationalize;
 pub mod features;
 pub mod features_more;
 pub mod file;
@@ -203,6 +204,7 @@ pub mod ui_prefs;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod where_used;
 
 pub use check::Contract;
 pub use check::Issue;
