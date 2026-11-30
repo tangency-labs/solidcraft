@@ -206,13 +206,26 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
         }
     }
 
+    // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
+    // and is told by the first face, edge or vertex it holds (a face, an edge or a vertex
+    // belongs to one shell).
+    let shells: std::collections::HashSet<(u8, Option<u64>)> = t
+        .regions
+        .iter()
+        .flat_map(|r| &r.shells)
+        .map(|s| match s {
+            HeldShell::Faces { faces, wires } => (0, faces.first().map(|f| f.0).or_else(|| wires.first().copied())),
+            HeldShell::Wire { edges } => (1, edges.first().copied()),
+            HeldShell::Vertex { vertex } => (2, Some(*vertex)),
+        })
+        .collect();
     let mut topology = Topology {
         faces: Vec::with_capacity(face_order.walked.len()),
         edges: Vec::with_capacity(edge_order.walked.len()),
         vertices: vertex_order.walked.len(),
         material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
-        shells: t.regions.iter().map(|r| r.shells.len()).sum(),
-        face_shells: t.regions.iter().flat_map(|r| &r.shells).filter(|s| matches!(s, HeldShell::Faces { .. })).count(),
+        shells: shells.len(),
+        face_shells: shells.iter().filter(|(kind, _)| *kind == 0).count(),
     };
     for e in &edge_order.walked {
         let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
