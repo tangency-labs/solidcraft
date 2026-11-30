@@ -1016,7 +1016,8 @@ fn the_x_ring_sets_x_angle() {
     let mut h = harness();
     h.app.preferences.viewport_section_status = false;
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
-    h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::new(1.0, 0.8, 0.6));
+    // Along the ring's axis, as the Move dialog's ring test looks: the ring is a true circle on screen.
+    h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::X);
     h.app.cam.target = solidcore_record::Vec3::ZERO;
     h.app.cam.distance = 220.0;
     // XY: the x ring turns about +X, through Y and Z.
