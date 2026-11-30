@@ -663,6 +663,8 @@ pub struct AgentChat {
     models_cache: std::collections::HashMap<String, Vec<acp::ModelInfo>>,
     /// The running API agent's endpoint (empty for other agents).
     running_endpoint: String,
+    /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
+    running_kind: Option<agents::Kind>,
     backend: Option<Box<dyn ChatBackend>>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
@@ -1551,6 +1553,7 @@ pub(crate) fn connect_on(
             chat.models_note = None;
             chat.model_revert = None;
             chat.running_endpoint = if entry.kind.is_api() { entry.base_url.clone() } else { String::new() };
+            chat.running_kind = Some(entry.kind);
             // An endpoint's models from the last time, until the new list arrives.
             if let Some(list) = chat.models_cache.get(&chat.running_endpoint) {
                 chat.models = list.clone();
@@ -3121,6 +3124,9 @@ fn pump_tools_for(
             continue;
         };
         req.chat_turn = Some(Arc::clone(&turn.active));
+        // An agent program has the machine already; an endpoint's model, or an agent not known,
+        // reaches files only through the app (`ControlRequest::app_only`).
+        req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
         // Requests without folders of their own stay inside the chat's working folder; folders
         // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
@@ -3143,13 +3149,17 @@ fn pump_tools_for(
         let mode = policy_mode.unwrap_or_else(|| agents::mode_for(preferences, &chat.running_id));
         let tool = gate::tool_key(&req.method, &req.params);
         let always = policy_mode.is_none() && agents::always_allowed(preferences, &chat.running_id, &tool);
-        // Plugin runs, named tools and importers ask in every mode, alone or as a batch step.
+        // For an endpoint's model, plugin runs, named tools and importers ask in every mode, alone
+        // or as a batch step.
         let plugin_run = gate::runs_plugin(&req.method, &req.params) || crate::plugins::runs_plugin_code(session, &req.method, &req.params);
-        let judged = gate::request(&req.method, &req.params, undo_left);
+        // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
+        // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
+        let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
+        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys(&req.method, &req.params, undo_left);
+            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {

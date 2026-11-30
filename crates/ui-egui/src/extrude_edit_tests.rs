@@ -76,6 +76,43 @@ fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     assert!(extent.from.is_none());
 }
 
+/// The Offset field keeps the keyboard while a value is typed into it key by key, with the
+/// preview rebuilding between the keys (#24287): its keys never reach the shortcuts.
+#[test]
+fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
+    // The profile starts on the 10 mm block, so the automatic operation changes (Join while the
+    // offset keeps it in the block, New past it) as the value is typed.
+    let mut h = make(json!({}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(8);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Offset"})).unwrap();
+    h.frames_after_preview(4);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
+        "the profile starts in the block: Join or Cut"
+    );
+    let mut typed = String::new();
+    for c in "12.5 mm".chars() {
+        typed.push(c);
+        h.step(&json!({"text": c.to_string()})).unwrap();
+        h.frames_after_preview(4);
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { start, .. }, .. }) = h.app.dialog.as_ref() else {
+            panic!("the Extrude dialog closed after {typed:?}");
+        };
+        assert_eq!(start, &typed, "every key goes into the Offset field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the Offset field keeps the keyboard after {typed:?}");
+    }
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
+}
+
 #[test]
 fn undoing_the_edited_feature_closes_its_editor_and_preserves_redo() {
     let mut h = make(json!({}));

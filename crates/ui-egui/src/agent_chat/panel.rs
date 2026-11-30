@@ -347,11 +347,18 @@ fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
         // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
         let mut chords = crate::keymap::chord_keys(input).into_iter();
         let mut pressed = false;
+        // A right Alt press taken here takes its release too: left alone, the release would read
+        // as AltGr held from the frame's start in the later shortcut pass.
+        let mut take_altgr_release = false;
         input.events.retain(|event| {
             if !matches!(event, egui::Event::Key { .. }) {
                 return true;
             }
             let Some(chord) = chords.next() else { return true };
+            if chord.key == egui::Key::AltRight && !chord.pressed && take_altgr_release {
+                take_altgr_release = false;
+                return false;
+            }
             if chord.pressed {
                 // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
                 let raw = chord.raw;
@@ -360,6 +367,7 @@ fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
                 }
                 if keys.contains(&crate::keymap::key_name(chord.key, chord.modifiers)) {
                     pressed |= !chord.repeat;
+                    take_altgr_release |= chord.key == egui::Key::AltRight;
                     return false;
                 }
             }
@@ -2311,16 +2319,39 @@ fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
 /// visible button, on the whole message area, beside the composer's own text menu.
 /// The area stays hover-only so partial text selection keeps working, so the menu opens on a
 /// right-click released over it rather than on a click the response itself would report.
+/// With text selected, the menu first offers Copy for just that text (#10882): the right-click
+/// keeps the selection, and the menu holds the text it opened with, since the press on its row
+/// ends the selection before the click is reported.
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str) {
     solidcraft_ui_registry::publish_rect(&format!("agent_chat:msg:{n}"), response.rect);
+    ui_kit::keep_selection_on_right_click(response);
+    let selection_id = response.id.with("selection");
+    let opening = !ui_kit::Menu::response_is_open(response);
     if !ui_kit::Menu::context_active(response) {
         return;
     }
+    if opening {
+        let selected = ui_kit::selected_label_text(ui.ctx());
+        ui.data_mut(|d| d.insert_temp(selection_id, selected));
+    }
+    let selected = ui.data(|d| d.get_temp::<Option<String>>(selection_id)).flatten();
+    let mut items = Vec::with_capacity(2);
+    if selected.is_some() {
+        let mut item = ui_kit::Item::action("copy_selection", tr!("ui.agent_chat_copy"), "copy");
+        item.aliases.push(format!("agent_chat:copy_selection_menu:{n}"));
+        items.push(item);
+    }
     let mut item = ui_kit::Item::action("copy_message", tr!("ui.agent_chat_copy_message"), "copy");
     item.aliases.push(format!("agent_chat:copy_menu:{n}"));
-    if ui_kit::Menu::context_items(response, &[item]).is_some() {
-        ui.ctx().copy_text(text.to_owned());
+    items.push(item);
+    let copy = match ui_kit::Menu::context_items(response, &items) {
+        Some(picked) if picked.id == "copy_selection" => selected,
+        Some(_) => Some(text.to_owned()),
+        None => None,
+    };
+    if let Some(copy) = copy {
+        ui.ctx().copy_text(copy);
     }
 }
 

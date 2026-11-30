@@ -3219,6 +3219,107 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
 }
 
+/// #24090: the same two bodies as the join above, cut and intersected. Both were refused: the
+/// cradle's bottom faces inside the box lie on the box's bottom, but the edge between them, on
+/// the line where the trough touches the bottom, is a second edge beside the edge between the
+/// trough's two faces, and the box's split line was related to that one. The bottom pairs were
+/// not taken as coincident; the box's bottom was put inside the cradle from the trough's edge,
+/// and the cradle's bottom stayed unclassified, so a cut kept both bottoms and an intersection
+/// kept two copies of one.
+///
+/// Expected, from the geometry: the box is B = 178 x 50 x 25; the part of it in the trough is
+/// 50 S (S as in the join above), so the intersection is B - 50 S, the cut the cradle less that,
+/// and the join and the intersection add up to the cradle and the box. The cut leaves the cradle
+/// apart at y 20 and 70 (two pieces); the intersection fills the box's box. Volumes are SMLib's,
+/// integrated on the exact faces to within 2e-7 of a primitive's closed form
+/// (`solidcraft_smlib::MEASURE_ACCURACY`), the bound below.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    let filled = boxed - 50.0 * segment;
+    let mut results = Vec::new();
+    for operation in ["cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        let joined = volume(&s, "Body1");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}})).unwrap_or_else(|e| panic!("{operation}: {e}"));
+        // (a cut that leaves pieces apart gives each its own body)
+        let state = s.model.state();
+        let pieces: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+                solidcraft_kernel::measure(&b.body).unwrap()
+            })
+            .collect();
+        s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+        let cradle = volume(&s, "Body1");
+        results.push((joined, cradle, pieces));
+    }
+    let (joined, cradle, cut) = &results[0];
+    let want = cradle - filled;
+    let cut_volume: f64 = cut.iter().map(|m| m.volume).sum();
+    assert!(close(cut_volume, want), "cut {cut_volume} against {want} (cradle {cradle})");
+    assert_eq!(cut.len(), 2, "cut: the pieces before y = 20 and after y = 70");
+    let mut ys: Vec<(f64, f64)> = cut.iter().map(|m| (m.bbox.min.y, m.bbox.max.y)).collect();
+    ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(ys[0].0.abs() <= MEASURED * 90.0 && close(ys[0].1, 20.0) && close(ys[1].0, 70.0) && close(ys[1].1, 90.0), "cut pieces in y {ys:?}");
+    assert!(cut.iter().all(|m| m.shells == 1), "cut: one shell each");
+    let common = &results[1].2;
+    assert_eq!(common.len(), 1, "intersect: the two halves touch along the trough's lowest line, as in the cradle");
+    let common = &common[0];
+    assert!(close(common.volume, filled), "intersect {} against {filled}", common.volume);
+    assert!(close(joined + common.volume, cradle + boxed), "join {joined} + intersect {} against cradle {cradle} + box {boxed}", common.volume);
+    let (lo, hi) = (common.bbox.min, common.bbox.max);
+    assert!(
+        close(lo.x, 20.0) && close(hi.x, 198.0) && close(lo.y, 20.0) && close(hi.y, 70.0) && lo.z.abs() <= MEASURED * 25.0 && close(hi.z, 25.0),
+        "intersect box {lo:?} {hi:?}"
+    );
+}
+
+/// #24090 the other way round: the box is the target and the cradle the tool, so the cradle's two
+/// edges on the touching line are in the tool. The join was refused ("the union deleted face 5
+/// and the solid it bounded merged into the outside"): the box's split edge was related to the
+/// trough's edge, not to the edge the cradle's bottom faces share. Expected as above: the join
+/// is the cradle and the trough's 50 mm, 50 S; the cut leaves the box's part in the trough, 50 S;
+/// the intersection is B - 50 S. Bound as above.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_tool() {
+    const MEASURED: f64 = 2e-7;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    for operation in ["join", "cut", "intersect"] {
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
+        let cradle = volume(&s, "Body1");
+        assert!(close(volume(&s, "Body2"), boxed), "the box alone: {}", volume(&s, "Body2"));
+        s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body1"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut total = 0.0;
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{operation} {}: {:?}", b.name, b.body.validity());
+            total += solidcraft_kernel::measure(&b.body).unwrap().volume;
+        }
+        let want = match operation {
+            "join" => cradle + 50.0 * segment,
+            "cut" => 50.0 * segment,
+            _ => boxed - 50.0 * segment,
+        };
+        assert!(close(total, want), "{operation}: {total} against {want} (cradle {cradle})");
+    }
+}
+
 /// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
 fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
     let start = std::time::Instant::now();
