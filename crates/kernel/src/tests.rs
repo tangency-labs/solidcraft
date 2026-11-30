@@ -2402,6 +2402,45 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
+/// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
+/// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
+/// solidcore's test `a_section_with_an_edge_on_the_axis_builds_its_coil`): here the coil also
+/// takes its names and passes the check a feature's body passes.
+#[test]
+fn a_coil_with_an_edge_on_the_axis_builds() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, -1.0), Vec2::new(4.0, -1.0), Vec2::new(4.0, 1.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
+    let coil = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+    crate::validation::check_kept(&coil).unwrap();
+    let m = measure(&coil).unwrap();
+    assert_eq!(m.shells, 1);
+    // the walls are within 8e-4 (|pitch| 1e-4) of their screw surfaces, under 600 mm^2 of them
+    // (the helicoids 2 x 3 x 2 pi x 9.9, the cylinder 3 x 2 pi x 4 x 2): within 0.48 mm^3, 1.6e-3
+    // of 96 pi
+    assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
+}
+
+/// Issue #23808: a coil whose section crosses the axis on a plane through it (a 4 x 2 rectangle
+/// centred on the axis, pitch 8, 3 turns) built a body whose volume could not be measured, and
+/// the coil feature's check refused it as folding, asking for a plane through the axis it was
+/// already on. Its two sides' coils meet along the axis alone where the sweep starts and ends,
+/// which no solid holds (solidcore's test `a_section_across_the_axis_is_refused_with_the_reason`):
+/// both refuse it, saying it crosses the axis.
+#[test]
+fn a_coil_across_the_axis_is_refused_with_the_reason() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(-2.0, -1.0), Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0), Vec2::new(-2.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    let swept = sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0).map(|b| measure(&b).map(|m| m.volume));
+    assert!(matches!(&swept, Err(e) if e.to_string().contains("crosses the axis")), "{swept:?}");
+    let checked = require_unfolded_screw_section(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0);
+    assert!(matches!(&checked, Err(e) if e.to_string().contains("crosses the axis")), "{checked:?}");
+}
+
 #[test]
 fn booleans_found_by_the_survey() {
     // A tool wholly inside: a void (the solid keeps an inner shell).

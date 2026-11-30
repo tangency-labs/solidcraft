@@ -3565,6 +3565,112 @@ fn drive_preset_refuses_a_rigid_joint() {
     assert!(e.contains("rigid"), "{e}");
 }
 
+fn harness_text(h: &crate::scenario::Harness) -> Vec<String> {
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    text
+}
+
+/// Drive Joints filters out 0-DOF and suppressed joints, while still opening on a picked or
+/// right-clicked constrained joint to explain why it cannot be driven.
+#[test]
+fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "C"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Lock"})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Rail"})).unwrap();
+    let hinge = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Hinge").unwrap().id;
+    let rail = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+
+    assert_eq!(drivable(&h.app.session), [2], "only Rail can move");
+    h.app.start("joint.drive");
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
+        k => panic!("{k:?}"),
+    }
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+
+    // Picking or right-clicking the 0-DOF Hinge opens on it with a notice and Edit Joint button.
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let d = h.app.dialog.clone().unwrap();
+    let err = apply_commands(&h.app, &d).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("fully constrained"), "{err}");
+    assert!(h.app.preview.error.is_none(), "no drive is previewed");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none());
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Joint(f)) => assert_eq!(f.editing, Some(hinge)),
+        k => panic!("{k:?}"),
+    }
+
+    // Opening on a 0-DOF tagged constraint via drive_joint offers Edit Constraint.
+    h.app.dialog = None;
+    h.app.tree.picked_joints.clear();
+    h.app
+        .run("assembly.constraint.create", json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 10]}, "name": "MateAB"}))
+        .unwrap();
+    let mate = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "MateAB").unwrap().id;
+    h.app.dialog = drive_joint(&h.app, mate);
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("MateAB") && err.contains("fully constrained"), "{err}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Assembly(Asm::Constrain(_))));
+}
+
+/// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
+/// can be driven; when a suppressed joint is picked, it says it is suppressed.
+#[test]
+fn drive_reports_all_constrained_and_suppressed_joints() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A"), "b": at("B"), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Lock"})).unwrap();
+    assert!(drivable(&h.app.session).is_empty());
+
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("All joints are fully constrained")), "{text:?}");
+
+    h.app.dialog = None;
+    let hinge = h.app.session.doc.assembly.joints[0].id;
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("suppressed"), "{err}");
+
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("suppressed"), "{err}");
+    assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
+}
+
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a
 /// turn give the trace's parameters, and OK keeps the path as a 3D sketch spline. A pick on the
 /// coupler where an exploded view shows it traces from where the coupler is placed.

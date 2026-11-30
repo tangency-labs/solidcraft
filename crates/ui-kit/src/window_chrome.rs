@@ -270,6 +270,41 @@ fn button_index(button: PointerButton) -> Option<usize> {
     }
 }
 
+/// Pointer motion queued since the last frame, joined while no button is held: in each run of
+/// motion events, a `PointerMoved` takes the later position and a `MouseMoved` adds the deltas
+/// (platforms report the two interleaved). An app that skips the frames pointer motion asks for
+/// (`RawInput::repaint_on_pointer_move`) then holds at most one of each between two other events,
+/// not one per platform report. Every other event keeps its place between the motions; with a
+/// button held every report is kept, so a drag sees the whole path. Call it first, on the
+/// platform's events alone.
+pub fn collapse_pointer_motion(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let mut button_down = ctx.input(|i| i.pointer.any_down());
+    let mut events: Vec<egui::Event> = Vec::with_capacity(raw.events.len());
+    'events: for event in std::mem::take(&mut raw.events) {
+        if let egui::Event::PointerButton { pressed, .. } = event {
+            button_down = pressed;
+        }
+        if !button_down {
+            let run = events.iter_mut().rev().take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
+            for queued in run {
+                match (queued, &event) {
+                    (egui::Event::PointerMoved(last), egui::Event::PointerMoved(pos)) => {
+                        *last = *pos;
+                        continue 'events;
+                    }
+                    (egui::Event::MouseMoved(last), egui::Event::MouseMoved(delta)) => {
+                        *last += *delta;
+                        continue 'events;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events.push(event);
+    }
+    raw.events = events;
+}
+
 fn stale_input_id() -> Id {
     Id::unique("window-chrome-stale-input")
 }
@@ -782,6 +817,47 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportId, pos2, vec2};
 
     const BAR: f32 = 34.0;
+
+    /// Motion queued between frames collapses to one event of each run while no button is held,
+    /// and keeps its order around the other events; with a button held every report stays.
+    #[test]
+    fn queued_pointer_motion_collapses_between_other_events() {
+        let ctx = crate::test_support::context();
+        let button = |pressed| Event::PointerButton { pos: pos2(3.0, 3.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let collapse = |events: Vec<Event>| {
+            let mut raw = RawInput { events, ..Default::default() };
+            collapse_pointer_motion(&ctx, &mut raw);
+            raw.events
+        };
+        // Window and raw motion come interleaved, one of each per report.
+        let reports = (0..1000).flat_map(|i| [Event::PointerMoved(pos2(i as f32, 1.0)), Event::MouseMoved(vec2(1.0, 0.5))]).collect();
+        assert_eq!(collapse(reports), [Event::PointerMoved(pos2(999.0, 1.0)), Event::MouseMoved(vec2(1000.0, 500.0))]);
+        let events = vec![
+            Event::PointerMoved(pos2(1.0, 1.0)),
+            button(true),
+            Event::PointerMoved(pos2(6.0, 6.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            button(false),
+            Event::MouseMoved(vec2(1.0, 2.0)),
+            Event::MouseMoved(vec2(3.0, -1.0)),
+            Event::PointerMoved(pos2(5.0, 5.0)),
+        ];
+        assert_eq!(
+            collapse(events),
+            [
+                Event::PointerMoved(pos2(1.0, 1.0)),
+                button(true),
+                Event::PointerMoved(pos2(6.0, 6.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                button(false),
+                Event::MouseMoved(vec2(4.0, 1.0)),
+                Event::PointerMoved(pos2(5.0, 5.0)),
+            ],
+            "a held button keeps the whole path; after the release motion joins again"
+        );
+    }
 
     /// Each test that hands a bar to the platform's side has native windows of its own: the list
     /// of them is one per process.

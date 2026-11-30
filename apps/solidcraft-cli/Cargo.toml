@@ -9,9 +9,20 @@ default-run = "solidcraft-cli"
 [lints]
 workspace = true
 
+[lib]
+name = "solidcraft_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "solidcraft-cli"
 path = "src/main.rs"
+
+# The `solidcraft-cli` each package installs beside the app: it starts the app's own executable as
+# the CLI, so a package holds one copy of the engine (packaging/*/package.*). The CLI-only
+# downloads and the Python client get the real CLI, which the package scripts build beside it.
+[[bin]]
+name = "solidcraft-cli-bundle"
+path = "src/bundle_stub.rs"
 
 [features]
 default = ["raytrace-cpu", "profile"]
