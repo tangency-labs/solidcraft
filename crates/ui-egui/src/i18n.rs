@@ -168,12 +168,23 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
             return Some(locale.format(id, &[("number", number)]));
         }
     }
-    // A feature's default name is its kind's base name and a number (`Fillet2`), where the
-    // catalogs have a `feature_name.<base name>` entry.
+    feature_default_name(locale, text)
+}
+
+/// A feature's default name is its kind's base name and a number (`Fillet2`), translated where
+/// the catalogs have a `feature_name.<base name>` entry.
+fn feature_default_name(locale: Locale, text: &str) -> Option<String> {
     let base = text.trim_end_matches(|c: char| c.is_ascii_digit());
     let number = text.get(base.len()..).filter(|number| !number.is_empty() && !base.is_empty())?;
     let id = format!("feature_name.{base}");
     (locale.text(&id) != id).then(|| locale.format(&id, &[("number", number)]))
+}
+
+/// The text a design's rename starts with: its name as shown, except that a name which reads
+/// like a feature's default (`Box2`) is edited as stored, so that confirming it unchanged does
+/// not save the translation.
+pub(crate) fn rename_text(locale: Locale, name: &str) -> String {
+    if feature_default_name(locale, name).is_some() { solidcraft_ui_text::bidi::visual(name).into_owned() } else { locale.given_name(name) }
 }
 
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
@@ -1617,11 +1628,27 @@ mod tests {
         }
         assert_eq!(Locale::for_language("en").given_name("Extrude1"), "Extrude1");
         assert_eq!(Locale::for_language("es").given_name("Extrude1"), "Extrude1", "no entry: shown as stored");
+        assert_eq!(super::rename_text(de, "Box2"), "Box2", "a rename never starts with a translation");
         // Every name the engine can give has its entry.
-        let missing: Vec<&str> = ["Extrude", "Revolve", "Fillet", "Chamfer", "Hole", "Shell", "Box", "Plane", "Shaft Spline", "CapturePosition"]
-            .into_iter()
-            .filter(|base| !ENGLISH.messages().contains_key(&format!("feature_name.{base}")))
-            .collect();
+        let missing: Vec<&str> = [
+            "Extrude",
+            "Revolve",
+            "Fillet",
+            "Chamfer",
+            "Hole",
+            "Shell",
+            "Box",
+            "Plane",
+            "Shaft Spline",
+            "CapturePosition",
+            "TransformFace",
+            "Morph",
+            "SurfaceFillet",
+            "SurfaceChamfer",
+        ]
+        .into_iter()
+        .filter(|base| !ENGLISH.messages().contains_key(&format!("feature_name.{base}")))
+        .collect();
         assert!(missing.is_empty(), "{missing:?}");
     }
 

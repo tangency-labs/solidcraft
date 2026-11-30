@@ -1215,7 +1215,7 @@ fn feature_row_body(
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     crate::ui_kit::HistoryChip {
         icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
-        name,
+        name: &crate::i18n::tr_default_name(name),
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),

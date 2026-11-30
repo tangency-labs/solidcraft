@@ -147,7 +147,7 @@
     "Export cancelled": "Export cancelled"
   },
   "ar": {
-    "Close": "ضيق",
+    "Close": "إغلاق",
     "Projection": "بروز",
     "Base": "أساسية",
     "Arc": "قوس",
@@ -217,7 +217,7 @@
     "Reopen Assembly section (Expand to Split View)": "Reopen Assembly section (Expand to Split View)",
     "Contract Assembly section into Right Dock Tab": "Contract Assembly section into Right Dock Tab",
     "Activate or pick a component in the browser to show only its features": "Activate or pick a component in the browser to show only its features",
-    "Files in this browser…": "Files in this browser…",
+    "Files in this browser…": "الملفات في هذا المتصفح…",
     "Scroll up": "Scroll up",
     "Scroll down": "Scroll down",
     "This component is no longer linked to a design": "This component is no longer linked to a design",
@@ -518,7 +518,7 @@
     "SurfaceSweep": "Flächenführung"
   },
   "he": {
-    "Close": "צמוד",
+    "Close": "סגירה",
     "Projection": "בליטה",
     "Base": "בסיס",
     "Arc": "קשת",
@@ -588,7 +588,7 @@
     "Reopen Assembly section (Expand to Split View)": "Reopen Assembly section (Expand to Split View)",
     "Contract Assembly section into Right Dock Tab": "Contract Assembly section into Right Dock Tab",
     "Activate or pick a component in the browser to show only its features": "Activate or pick a component in the browser to show only its features",
-    "Files in this browser…": "Files in this browser…",
+    "Files in this browser…": "קבצים בדפדפן זה…",
     "Scroll up": "Scroll up",
     "Scroll down": "Scroll down",
     "This component is no longer linked to a design": "This component is no longer linked to a design",
@@ -662,7 +662,7 @@
     "SurfaceSweep": "סחיפת משטח"
   },
   "ja": {
-    "Close": "1級（小）",
+    "Close": "閉じる",
     "Projection": "プロジェクション",
     "Base": "ベース",
     "Arc": "アーク",
@@ -732,7 +732,7 @@
     "Reopen Assembly section (Expand to Split View)": "Reopen Assembly section (Expand to Split View)",
     "Contract Assembly section into Right Dock Tab": "Contract Assembly section into Right Dock Tab",
     "Activate or pick a component in the browser to show only its features": "Activate or pick a component in the browser to show only its features",
-    "Files in this browser…": "Files in this browser…",
+    "Files in this browser…": "このブラウザー内のファイル…",
     "Scroll up": "Scroll up",
     "Scroll down": "Scroll down",
     "This component is no longer linked to a design": "This component is no longer linked to a design",
@@ -806,7 +806,7 @@
     "SurfaceSweep": "サーフェススイープ"
   },
   "vi": {
-    "Close": "Sát",
+    "Close": "Đóng",
     "Projection": "Gờ nổi",
     "Base": "Cơ sở",
     "Arc": "Hồ quang",
@@ -876,7 +876,7 @@
     "Reopen Assembly section (Expand to Split View)": "Reopen Assembly section (Expand to Split View)",
     "Contract Assembly section into Right Dock Tab": "Contract Assembly section into Right Dock Tab",
     "Activate or pick a component in the browser to show only its features": "Activate or pick a component in the browser to show only its features",
-    "Files in this browser…": "Files in this browser…",
+    "Files in this browser…": "Tệp trong trình duyệt này…",
     "Scroll up": "Scroll up",
     "Scroll down": "Scroll down",
     "This component is no longer linked to a design": "This component is no longer linked to a design",
@@ -950,7 +950,7 @@
     "SurfaceSweep": "Quét tạo mặt cong"
   },
   "zh": {
-    "Close": "紧",
+    "Close": "关闭",
     "Projection": "凸焊",
     "Base": "基体",
     "Arc": "电弧",
@@ -1020,7 +1020,7 @@
     "Reopen Assembly section (Expand to Split View)": "Reopen Assembly section (Expand to Split View)",
     "Contract Assembly section into Right Dock Tab": "Contract Assembly section into Right Dock Tab",
     "Activate or pick a component in the browser to show only its features": "Activate or pick a component in the browser to show only its features",
-    "Files in this browser…": "Files in this browser…",
+    "Files in this browser…": "此浏览器中的文件…",
     "Scroll up": "Scroll up",
     "Scroll down": "Scroll down",
     "This component is no longer linked to a design": "This component is no longer linked to a design",

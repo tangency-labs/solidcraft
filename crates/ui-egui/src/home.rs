@@ -68,6 +68,8 @@ pub struct HomeState {
     /// (see `add_recent`), which asks for the picture again.
     failed: std::collections::HashSet<String>,
     samples: HashMap<usize, Session>,
+    /// The language `samples` were built in: their design names are stored in it.
+    samples_language: &'static str,
     /// Keys asked for and not made yet.
     queued: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -562,6 +564,7 @@ fn start_sample(h: &mut HomeState) {
 /// Take finished pictures and designs (one job per frame on the web, where there are no
 /// threads).
 fn poll(app: &mut SolveApp, ctx: &egui::Context) {
+    forget_stale_samples(app);
     let mut done: Vec<Made> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let mut remembered: Vec<Made> = Vec::new();
@@ -702,8 +705,25 @@ pub fn sample_plate(language: &str) -> (String, serde_json::Value) {
     localized_sample("Sample Plate", solidcraft_engine::sample::script())
 }
 
+/// Drop the samples built, or being built, in another language than the app now speaks.
+fn forget_stale_samples(app: &mut SolveApp) {
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
+    if app.home.samples_language == language {
+        return;
+    }
+    if !app.home.samples_language.is_empty() {
+        app.home.samples.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.home.sample_rx = None;
+        }
+    }
+    app.home.samples_language = language;
+}
+
 /// Open a built-in sample (a copy of the design made for its picture).
 pub fn open_sample(app: &mut SolveApp, i: usize) {
+    forget_stale_samples(app);
     match app.home.samples.get(&i) {
         Some(s) => {
             let mut copy = s.scratch();
