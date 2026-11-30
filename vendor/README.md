@@ -79,10 +79,6 @@ SolidCraft changes to egui and eframe:
   `the_app_can_override_the_repaint_an_event_asks_for` (eframe). SolidCraft only: the two hooks
   are asked about the root viewport's events alone, since the event does not name its window;
   another window's events keep eframe's answer.
-- `crates/egui-winit/src/lib.rs`: while no pointer button is held, queued pointer motion joins
-  the motion of the same kind at the end of the queue (`PointerMoved` keeps the last position,
-  `MouseMoved` sums), so frames skipped for pointer motion do not pile up one event per platform
-  report. Test: `queued_pointer_motion_collapses_between_other_events`.
 - `crates/egui/src/context.rs`, `crates/egui/src/lib.rs`: `Context::widget_hits_at(pos)`, the
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
@@ -136,8 +132,10 @@ SolidCraft changes to egui and eframe:
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
 
-The SolidCraft 3D view uses both to skip frames for pointer motion that changes nothing it
-draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`).
+The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
+changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
+motion queued over those frames is joined by the app, in its raw input hook
+(`window_chrome::collapse_pointer_motion` in `crates/ui-kit`), not by egui-winit.
 
 SolidCraft changes to egui-wgpu (paths relative to `crates/egui-wgpu`; these lived in a
 separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
