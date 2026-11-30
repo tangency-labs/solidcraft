@@ -762,3 +762,45 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 4: a 2D page in a plugin workspace
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-11-30 |
+| Implements | `page@0.1` |
+
+Section 3 plans plugin content in the 3D view. A workspace that is about something flat (a plan, a
+schematic, a chart of positions) has no 3D design to draw over, and its person needs a page to pan,
+zoom and pick on. This amendment adds that page as a new versioned capability, `page@0.1`.
+**Nothing that loads today changes.** The one new manifest field, `runtime.pages`, is optional,
+and a host that does not know the capability refuses it with the existing plain message.
+
+| | |
+|---|---|
+| What it draws | One page in the central area of a plugin workspace, in place of the 3D view: layers of `polyline`, `arc`, `circle`, `polygon` (with holes, filled or outlined) and `text` items, in millimetres, x right and y up. The host draws them with the drawing sheet's own marks, camera and theme: colours are the plugin colour roles (the page's ink, `accent`, `ok`, `warn`, `danger`, `dim`, `series-1` to `series-8`) and never a value. The series roles are one new theme token that stays apart from each other and from the text colour in every colour vision mode. A badge names the plugin, so the page cannot pass as host UI. |
+| How the plugin sends it | Ordinary commands: `page.set_layer` (one call replaces one layer; `append` adds to it), `page.remove_layer` and `page.show_layer`, from the plugin's own run only, and the readers `page.layers` and `page.picture` for tests, scripts and agents. No WIT change. The declaration, `runtime.pages` (`id`, `workspace`, `on_select`), is read from `plugin.json` only, so the component's `ui-provider.describe` and `runtime.ui` stay equal. |
+| What a pick does | The window finds the topmost visible, pickable item under the pointer with exact geometry, draws it again in the accent colour and shows its `label`. A click selects it, and the page's optional `on_select` entry runs as an ordinary command with `{page, layer, item, point}`; `layer` and `item` are `null` for a cleared pick. A script sends the same params. |
+| Limits | 2 pages per plugin, 64 layers per page, 100,000 items per layer, 4,194,304 points per page, 65,536 points per item, 1 MiB per call, coordinates at most 100,000 mm, line width at most 10 mm, text at most 4,000 bytes. Each is a typed `limit_exceeded` refusal that names the limit; a refused call changes nothing. |
+| Lifetime | View state of the open design's session: not saved, no undo step, cleared when the design closes or the plugin is turned off, removed or updated. No design format change. |
+| With a live screen | A page belongs to a workspace of `runtime.ui`, and a live screen (Amendment 3) declares no panels: a runtime with `screen` and `pages` is refused with a plain message, whatever capabilities it asks for. |
+| No plugin code per frame | Plugin code runs only in entries, hooks and listeners. Drawing, hover and hit tests read the stored layers. |
+
+Why commands and not WIT: a page is data that crosses the same boundary as `storage.*`, with the
+same transaction, budget and approval, so no new interface is needed and no built component has to
+change. A WIT interface can carry the same records later if the maintainers prefer one.
+
+What it leaves to others: points as `buffers`, vertex times, meshes and face tints, the
+`design-local` frame and overlays on the 3D view are 3D matters that #19617 and #20039 decide. The
+page's items use flat `points`, a colour `role` and a `style`, so that the two can converge on one
+family of commands. Explicit colours stay out: this RFC says plugins pick roles, never RGB.
+
+The four rules for every new capability, restated for `page@0.1`:
+
+1. Additive only: an optional manifest field and new commands; nothing an existing capability uses
+   changes.
+2. `commands@0.1` keeps loading: a plugin without `page@0.1` installs and runs as before.
+3. A host without `page@0.1`, or with another minor version of it, refuses the manifest before any
+   plugin code runs.
+4. The install confirmation lists each page and the entry a pick runs.

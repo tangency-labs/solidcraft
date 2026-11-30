@@ -794,6 +794,28 @@ agent's command. A new one goes on top; one that ends fades out.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
 
+### page (plugin)
+
+A flat view that a plugin workspace shows in place of the 3D view, drawn by SolidCraft from the
+layers of items the plugin sends.
+
+- **In SolidCraft:** `runtime.pages` in `plugin.json`, the capability `page@0.1` and the `page.*`
+  commands.
+- **Don't use:** canvas, overlay, custom view.
+- **Elsewhere:** custom view, plot area.
+- **For translators:** not a sheet of a drawing (*sheet*), and not a page of a settings dialog.
+
+### page layer
+
+A named, ordered set of items on a plugin page that is shown, hidden or replaced as a whole.
+
+- **In SolidCraft:** the `name`, `z`, `visible` and `pickable` keys of `page.set_layer`, and
+  `page.show_layer` and `page.remove_layer`.
+- **Don't use:** overlay, group.
+- **Elsewhere:** layer.
+- **For translators:** not a layer of a drawing sheet's views and not a sketch's construction
+  layer.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.

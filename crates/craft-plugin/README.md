@@ -77,6 +77,8 @@ and exports `ui-provider`. Its records match RFC 0015. `runtime.ui` declares the
 shown before approval; `ui-provider.describe` must return those same declarations.
 A panel carries only host-drawn widgets and theme colour roles. Unknown widget kinds
 remain loadable as placeholders; trees, charts and workspaces are reserved for phase 3.
+`page@0.1` adds a 2D page that a workspace shows: `runtime.pages` declares it and the `page.*` commands
+send its layers of lines, arcs, circles, polygons and text (see `page::PageSpec` and `page::SetLayer`).
 
 `ui::Declarations::validate` checks dock zones, command entry references and rooted
 layout trees. `ui::PanelData::set_data_for` validates an entire slash-path update before

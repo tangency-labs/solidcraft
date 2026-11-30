@@ -351,6 +351,11 @@ network integration, persistent guest store, signed index or plugin-supplied ico
 The optional `ui@0.1` capability provides host-drawn panels, with declarations in `runtime.ui`
 and the matching `ui-provider.describe` export. Panel updates use the command transaction and
 are merged by the window once per frame; see [Docked panels](plugins.md#docked-panels).
+The optional `page@0.1` capability adds a 2D page that a workspace of such a plugin shows. A page is
+view state set through the `page.*` commands (`page.set_layer`, `page.remove_layer`,
+`page.show_layer`), which only a plugin's own run may call. The host takes the layers with the run's
+result, as it takes panel data, and a failed or cancelled run takes nothing. The page is declared in
+`runtime.pages`, read from `plugin.json` only; see [Plugin pages](plugins.md#plugin-pages).
 A plugin keeps data in a design through the `storage.*` commands, not a WIT interface of its own.
 `manifest()` is not used.
 
