@@ -118,12 +118,13 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "root", "out", "output", "overlay", "filename", "target_path", "output_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "overlay", "filename", "target_path", "output_path"];
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
-/// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
+/// pattern's curve ids, an occurrence's ids; `source`: a feature or body; `root`: a folder, or a
+/// butt weld's root). They name a file only
 /// when the value reads like one, or the command is by its nature about files.
-const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source"];
+const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source", "root"];
 
 /// File extensions that make a bare word a file name.
 const FILE_EXTENSIONS: &[&str] = &[
@@ -809,7 +810,10 @@ mod tests {
     /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
     #[test]
     fn root_and_design_files_name_a_file() {
-        assert!(matches!(exec("solid.box", json!({"root": "designs"})), Verdict::Ask(q) if q.contains("designs")));
+        assert!(matches!(exec("library.export", json!({"root": "designs"})), Verdict::Ask(q) if q.contains("designs")));
+        assert!(matches!(exec("solid.box", json!({"root": "C:\\designs"})), Verdict::Ask(q) if q.contains("designs")));
+        // A butt weld's root is no folder.
+        assert_eq!(exec("weld.create", json!({"weld_type": "butt", "root": "as_welded"})), Verdict::Run { change: true });
         assert!(matches!(exec("solid.box", json!({"root": "/abs/designs", "path": "part"})), Verdict::Ask(q) if q.contains("/abs/designs")));
         assert!(matches!(exec("inspect.measure", json!({"path": "part.sc"})), Verdict::Ask(q) if q.contains("part.sc")));
         assert!(matches!(exec("solid.box", json!({"path": "PART.SC"})), Verdict::Ask(_)));
