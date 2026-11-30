@@ -13,7 +13,9 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::hardware_catalog::{HardwareKind, hardware_size, hardware_sizes_of};
 use solidcraft_engine::doc::sheet::SheetRule;
-use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
+use solidcraft_engine::doc::{
+    BendPerforationStyle, BendSlotEnds, CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetBendName, SheetEdgeName,
+};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
 
@@ -360,6 +362,100 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
     corners
 }
 
+/// The bends of a Perforate Bends feature as it saved them, the body they are on, and the picks
+/// that show them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerforatedPicks {
+    body: Option<String>,
+    bends: Vec<SheetBendName>,
+    picks: Vec<Sel>,
+}
+
+/// How slots end, in the order of their labels.
+const BEND_SLOT_ENDS: [BendSlotEnds; 2] = [BendSlotEnds::Rounded, BendSlotEnds::Rectangular];
+const BEND_SLOT_END_LABELS: [&str; 2] = ["ui.perforate_bends_rounded", "ui.perforate_bends_rectangular"];
+
+/// An edge to show for each of `joints` on the body `shown` of the view: a straight one of the
+/// bend's, on its inside.
+fn bend_picks(session: &solidcraft_engine::Session, sheet: &solidcraft_engine::doc::SurfaceSheet, shown: &str, joints: &[usize]) -> Vec<Sel> {
+    let state = session.model.state();
+    let Some(body) = state.body(&sheet.body) else { return Vec::new() };
+    let mesh = body.mesh();
+    let edges: Vec<(usize, usize)> =
+        (0..body.body.record().edges.len()).filter_map(|edge| Some((edge, sheet.bend_joint_of_edge(body, edge)?))).collect();
+    let length = |edge: usize| mesh.edges.get(edge).map_or(0.0, |points| points.first().zip(points.last()).map_or(0.0, |(a, b)| a.dist(*b)));
+    joints
+        .iter()
+        .filter_map(|joint| {
+            let (edge, _) = edges.iter().filter(|(_, of)| of == joint).max_by(|(a, _), (b, _)| length(*a).total_cmp(&length(*b)))?;
+            let point = solidcraft_engine::pick_pieces::polyline_mid(mesh.edges.get(*edge)?);
+            Some(Sel::Edge { body: shown.to_string(), index: *edge, point })
+        })
+        .collect()
+}
+
+/// The sheet a Perforate Bends dialog opens on, with the name of its body in the view: the selected
+/// body's, else the newest.
+fn perforated_sheet(session: &solidcraft_engine::Session) -> Option<(solidcraft_engine::doc::SurfaceSheet, String)> {
+    let world = crate::open_meshing::session_world(session);
+    let state = session.model.state();
+    let source = |shown: &str| {
+        let body = world.bodies.iter().find(|body| body.name == shown)?;
+        Some(body.source_name.clone().unwrap_or_else(|| body.name.clone()))
+    };
+    let picked = session.selection.iter().find_map(|pick| match pick {
+        Sel::Body { name } | Sel::Edge { body: name, .. } | Sel::Face { body: name, .. } => Some(name.clone()),
+        _ => None,
+    });
+    if let Some(shown) = picked
+        && let Some(name) = source(&shown)
+        && let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == name)
+    {
+        return Some((sheet.clone(), shown));
+    }
+    let sheet = state.surface_sheets.last()?.clone();
+    let shown = world.bodies.iter().find(|body| body.source_name.as_deref().unwrap_or(&body.name) == sheet.body);
+    let shown = shown.map_or_else(|| sheet.body.clone(), |body| body.name.clone());
+    Some((sheet, shown))
+}
+
+/// The bends picked, each once, by name, and the body they are on.
+fn perforated_bends(app: &SolveApp, inputs: &[SelInput]) -> Result<(String, Vec<SheetBendName>), String> {
+    let picks = items(inputs, 0);
+    let mut on: Option<&str> = None;
+    for pick in picks {
+        let (Sel::Edge { body, .. } | Sel::Face { body, .. }) = pick else {
+            return Err(tr!(app, "ui.perforate_bends_pick").to_owned());
+        };
+        if on.is_some_and(|other| other != body) {
+            return Err(tr!(app, "ui.perforate_bends_one_body").to_owned());
+        }
+        on = Some(body);
+    }
+    let shown = on.ok_or_else(|| tr!(app, "ui.perforate_bends_pick"))?;
+    let not_a_bend = || tr!(app, "ui.perforate_bends_not_a_bend").to_owned();
+    let world = crate::open_meshing::session_world(&app.session);
+    let body = world.bodies.iter().find(|body| body.name == shown).ok_or_else(not_a_bend)?;
+    let source = body.source_name.as_deref().unwrap_or(&body.name);
+    let state = app.session.model.state();
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == source).ok_or_else(not_a_bend)?;
+    let built = state.body(source).ok_or_else(not_a_bend)?;
+    let mut joints = Vec::new();
+    for pick in picks {
+        let joint = match pick {
+            Sel::Edge { index, .. } => sheet.bend_joint_of_edge(built, *index),
+            Sel::Face { index, .. } => sheet.bend_joint_of_face(built, *index),
+            _ => None,
+        };
+        let joint = joint.ok_or_else(not_a_bend)?;
+        if !joints.contains(&joint) {
+            joints.push(joint);
+        }
+    }
+    let bends = joints.iter().map(|joint| sheet.bend_name(*joint, built).map_err(|error| error.to_string())).collect::<Result<_, _>>()?;
+    Ok((source.to_string(), bends))
+}
+
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
@@ -398,6 +494,20 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SheetTab { .. }) {
         } => json!({});
         ; custom {
+            /// Slots along bends, with a relief at either end of each.
+            PerforateBends {
+                slot_length: String,
+                slot_width: String,
+                bridge: String,
+                end_margin: String,
+                /// Index into `BEND_SLOT_ENDS`.
+                ends: usize,
+                reliefs: bool,
+                entry_radius: String,
+                relief_depth: String,
+                /// The bends of the feature being edited, kept as long as their picks are.
+                saved: Option<Box<PerforatedPicks>>,
+            },
             CornerJoin {
                 flipped: bool,
                 kind: usize,
@@ -528,6 +638,7 @@ impl Sm {
         match self {
             Sm::Flange { .. } => "FLANGE",
             Sm::CornerJoin { .. } => "cmd.sheet.corner_join",
+            Sm::PerforateBends { .. } => "cmd.sheet.perforate_bends",
             Sm::Unfold { refold: false } => "UNFOLD",
             Sm::Unfold { refold: true } => "REFOLD",
             Sm::Convert { .. } => "CONVERT TO SHEET METAL",
@@ -602,6 +713,24 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
+        "sheet.perforate_bends" => {
+            let form = Sm::PerforateBends {
+                slot_length: crate::dialogs::length_default(&app.session, "7"),
+                slot_width: crate::dialogs::length_default(&app.session, "1"),
+                bridge: crate::dialogs::length_default(&app.session, "3"),
+                end_margin: crate::dialogs::length_default(&app.session, "2"),
+                ends: 0,
+                reliefs: true,
+                entry_radius: crate::dialogs::length_default(&app.session, "3"),
+                relief_depth: String::new(),
+                saved: None,
+            };
+            let mut input = SelInput::new("ui.perforate_bends_bends", EDGES | FACES, true);
+            if let Some((sheet, shown)) = perforated_sheet(&app.session) {
+                input.items = bend_picks(&app.session, &sheet, &shown, &sheet.unperforated_bends());
+            }
+            (form, vec![input])
+        }
         "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None }, convert_inputs()),
@@ -961,6 +1090,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
     let thickness = corner_sheet_thickness(app, inputs, join, saved_body);
     app.preview.hovered_corner = None;
     match k {
+        Sm::PerforateBends { slot_length, slot_width, bridge, end_margin, ends, reliefs, entry_radius, relief_depth, .. } => {
+            enter |= expr_row(ui, "ui.perforate_bends_slot_length", slot_length);
+            enter |= expr_row(ui, "ui.perforate_bends_slot_width", slot_width);
+            enter |= expr_row(ui, "ui.perforate_bends_bridge", bridge);
+            enter |= expr_row(ui, "ui.perforate_bends_end_margin", end_margin);
+            choice_row(ui, "ui.perforate_bends_ends", "sm_perforate_bends_ends", ends, &BEND_SLOT_END_LABELS);
+            crate::ui_kit::options(ui, "sheet_perforate_bends_options", &mut [("ui.perforate_bends_reliefs", reliefs)]);
+            if *reliefs {
+                enter |= expr_row(ui, "ui.perforate_bends_entry_radius", entry_radius);
+                enter |= hint_row(ui, "ui.perforate_bends_relief_depth", relief_depth, tr!("ui.perforate_bends_depth_default"));
+            }
+        }
         Sm::CornerJoin { kind, overlap, gap, saved, flipped } => {
             if let Some(names) = saved.as_ref() {
                 for (label, source) in ["ui.surface_corner_covering", "ui.surface_corner_covered"].into_iter().zip(names) {
@@ -1914,6 +2055,33 @@ fn hardware_commands(
 pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
     let (cmd, mut p): (&str, Value) = match k {
+        Sm::PerforateBends { slot_length, slot_width, bridge, end_margin, ends, reliefs, entry_radius, relief_depth, saved } => {
+            // Untouched picks are the bends the feature saved, whatever the sheet is by now.
+            let (body, bends) = match saved {
+                Some(saved) if saved.picks == items(inputs, 0) && !saved.picks.is_empty() => (saved.body.clone(), saved.bends.clone()),
+                _ => {
+                    let (body, bends) = perforated_bends(app, inputs)?;
+                    (Some(body), bends)
+                }
+            };
+            let ends = BEND_SLOT_ENDS.get(*ends).copied().unwrap_or_default();
+            let mut p = json!({"bends": bends, "style": "slots", "ends": ends, "reliefs": reliefs});
+            if let Some(body) = body {
+                p["body"] = json!(body);
+            }
+            put(
+                &mut p,
+                &[
+                    ("slot_length", slot_length),
+                    ("slot_width", slot_width),
+                    ("bridge", bridge),
+                    ("end_margin", end_margin),
+                    ("entry_radius", entry_radius),
+                    ("relief_depth", relief_depth),
+                ],
+            );
+            ("sheet.perforate_bends", p)
+        }
         Sm::CornerJoin { kind, overlap, gap, saved, .. } => {
             let (body, covering, covered) = if let Some([covering, covered]) = saved {
                 (extra.get("body").and_then(Value::as_str).map(str::to_string), covering.clone(), covered.clone())
@@ -2233,6 +2401,35 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     let rule_index = |r: &Option<String>| r.as_ref().and_then(|n| rule_list(app).iter().position(|x| &x.name == n)).map_or(0, |i| i + 1);
     let mut extra = Map::new();
     let (k, items): (Sm, Vec<Sel>) = match kind {
+        FeatureKind::SheetPerforateBends { body, bends, style } => {
+            let BendPerforationStyle::Slots { slot_length, slot_width, bridge, end_margin, entry_radius, relief_depth, ends, reliefs } = style;
+            // Each saved bend the sheet still has is shown by an edge of it.
+            let model = s.model.state();
+            let found = model.surface_sheets.iter().find_map(|sheet| {
+                if body.as_ref().is_some_and(|name| &sheet.body != name) {
+                    return None;
+                }
+                let built = model.body(&sheet.body)?;
+                let joints: Vec<usize> = bends.iter().filter_map(|bend| sheet.bend_named(bend, built).ok()).collect();
+                let shown = st.bodies.iter().find(|b| b.source_name.as_deref().unwrap_or(&b.name) == sheet.body)?;
+                (!joints.is_empty()).then(|| bend_picks(s, sheet, &shown.name, &joints))
+            });
+            let picks = found.unwrap_or_default();
+            let form = Sm::PerforateBends {
+                slot_length: slot_length.to_string(),
+                slot_width: slot_width.to_string(),
+                bridge: bridge.to_string(),
+                end_margin: end_margin.to_string(),
+                ends: BEND_SLOT_ENDS.iter().position(|of| of == ends).unwrap_or(0),
+                reliefs: *reliefs,
+                entry_radius: entry_radius.to_string(),
+                relief_depth: relief_depth.as_ref().map(ToString::to_string).unwrap_or_default(),
+                saved: Some(Box::new(PerforatedPicks { body: body.as_ref().map(ToString::to_string), bends: bends.clone(), picks: picks.clone() })),
+            };
+            let mut input = SelInput::new("ui.perforate_bends_bends", EDGES | FACES, true);
+            input.items = picks;
+            return Some((Kind::Sheet(form), vec![input], extra));
+        }
         FeatureKind::SheetCornerJoin { body, corner } => {
             if let Some(body) = body {
                 extra.insert("body".into(), json!(body));

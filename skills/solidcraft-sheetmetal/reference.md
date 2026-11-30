@@ -68,6 +68,22 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
   `sketch?`+`profiles?`; holes go in the flat pattern, the DXF and the volume, not the B-rep.
 
+### `sheet.perforate_bends`
+```json
+{"command":"sheet.perforate_bends","params":{"slot_length":"7 mm","slot_width":"1 mm","bridge":"3 mm",
+ "end_margin":"2 mm","reliefs":true,"entry_radius":"3 mm","ends":"rounded","name":"Slots"}}
+```
+- Slots along bends, cut from the folded part, the flat and the DXF, laid out again along the bends at
+  every rebuild. `style?`: `slots`, the only one built. `body?`; the sheet may be folded or unfolded.
+- `edges?` (edge indices of the built body) or `bends?` (names of the bends' inside faces); neither:
+  every bend not perforated yet, saved once. A bend is perforated by one feature.
+- `slot_length?` 7 mm overall, `slot_width?` 1 mm, `bridge?` 3 mm, `end_margin?` 2 mm (least left at
+  either end), `ends?` `rounded`|`rectangular`. As many as fit, centred.
+- `reliefs?` true: open cuts at both ends of each bend, `entry_radius?` 3 mm, `relief_depth?` (default:
+  the entry radius). The mouth, `slot_width + 2 entry_radius` wide, needs a straight edge.
+- Refused by bend number: no slot fits (the message gives the length that does), an edge, an opening, a
+  recess or a bead in the way. Later cuts that cross slots: `sheet.unfold`, cut, `sheet.refold`.
+
 ### `sheet.hardware`
 - `sheet.hardware {"kind":"nut","thread":"M3","position":[x,y,z]}` (or `sketch`+`points?`, `single?`): the
   mounting hole of a self-clinching nut, flush nut (`flush_nut`), stud or standoff, cut through the sheet

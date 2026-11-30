@@ -175,6 +175,7 @@ sheet_flange
 sheet_flange_with_corners
   moves: edges[0].point[0], edges[0].point[1], edges[0].point[2], edges[1].point[0], edges[1].point[1], edges[1].point[2]
 sheet_corner_join
+sheet_perforate_bends
 sheet_hem
   moves: edges[0][0], edges[0][1], edges[0][2]
 sheet_perforate

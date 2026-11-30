@@ -21474,6 +21474,7 @@ fn eval_feature_kind(
         | FeatureKind::SheetContour { .. }
         | FeatureKind::SheetFlange { .. }
         | FeatureKind::SheetCornerJoin { .. }
+        | FeatureKind::SheetPerforateBends { .. }
         | FeatureKind::SheetHem { .. }
         | FeatureKind::SheetPerforate { .. }
         | FeatureKind::SheetFold { .. }

@@ -1579,7 +1579,9 @@ impl Dialog {
         if !hole_points.is_empty() {
             set_hole_placement(&mut d, true);
         }
-        let preselection: Vec<Sel> = if matches!(d.kind, Kind::Text(_)) {
+        // Perforate Bends opens on a pick for every bend of the selected sheet: what is selected has
+        // chosen the sheet, and is not itself a pick.
+        let preselection: Vec<Sel> = if matches!(d.kind, Kind::Text(_) | Kind::Sheet(crate::dialogs_sheet::Sm::PerforateBends { .. })) {
             Vec::new()
         } else if hole_points.is_empty() {
             // A whole-body selection is a scope (`Session::selection_all_bodies`): resolve it into
@@ -6094,6 +6096,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::SketchModify(_)
             | Kind::Sheet(
                 crate::dialogs_sheet::Sm::Perforate { .. }
+                    | crate::dialogs_sheet::Sm::PerforateBends { .. }
                     | crate::dialogs_sheet::Sm::Hem { .. }
                     | crate::dialogs_sheet::Sm::Fold { .. }
                     | crate::dialogs_sheet::Sm::Path { .. }
@@ -6221,6 +6224,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *direction = *fresh;
             *face_normal = *fresh_normal;
         }
+        (
+            Kind::Sheet(crate::dialogs_sheet::Sm::PerforateBends { saved, .. }),
+            Kind::Sheet(crate::dialogs_sheet::Sm::PerforateBends { saved: fresh, .. }),
+        ) => saved.clone_from(fresh),
         (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
             *own = fresh.clone();
         }

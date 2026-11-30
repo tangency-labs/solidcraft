@@ -441,6 +441,15 @@ sheet_corner_join
     Overlap = corner.overlap (Length)
     Corner Gap = corner.gap (Length)
   expressions: corner.overlap, corner.gap
+sheet_perforate_bends
+  inputs:
+    Slot length = slots.length (Length)
+    Slot width = slots.width (Length)
+    Bridge = slots.bridge (Length)
+    End margin = slots.margin (Length)
+    Entry radius = slots.entry (Length)
+    Relief depth = slots.depth (Length)
+  expressions: slots.length, slots.width, slots.bridge, slots.margin, slots.entry, slots.depth
 sheet_hem
   inputs:
     Length = hem.length (Length)

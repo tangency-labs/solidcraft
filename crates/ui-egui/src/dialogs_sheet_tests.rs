@@ -3096,3 +3096,95 @@ fn editing_hardware_refuses_a_selection_that_makes_more_than_one_command() {
     let error = apply_commands(&app, &e).expect_err("two commands in an edit");
     assert!(error.contains("edit changes one feature"), "{error}");
 }
+
+/// A 100 x 60 base with a flange on two facing edges.
+fn two_bends(mode: crate::ui_kit::LayoutMode) -> SolveApp {
+    let mut app = plate(mode);
+    app.session.execute("sheet.flange", &json!({"sketch": "Base"})).unwrap();
+    app.session.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [50, 60, 2.5]], "height": 20, "position": "outside"})).unwrap();
+    app
+}
+
+fn slot_rows(app: &SolveApp) -> usize {
+    app.session.model.state().surface_sheets[0].perforated.len()
+}
+
+/// Perforate Bends opens with an edge of every bend picked, sends the bends by name and never an
+/// edge index, and Edit Feature brings the picks and the values back.
+#[test]
+fn perforate_bends_opens_on_every_bend_and_edits_by_name() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut app = two_bends(mode);
+        app.start("sheet.perforate_bends");
+        let d = app.dialog.clone().unwrap();
+        assert_eq!(d.command(), Some("sheet.perforate_bends"));
+        assert_eq!(d.inputs[0].items.len(), 2);
+        assert!(d.inputs[0].items.iter().all(|pick| matches!(pick, Sel::Edge { .. })));
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!((c.len(), c[0].0.as_str()), (1, "sheet.perforate_bends"));
+        assert_eq!(c[0].1["style"], "slots");
+        assert!(c[0].1.get("edges").is_none());
+        let names = c[0].1["bends"].clone();
+        assert!(names.as_array().unwrap().iter().all(|n| n.as_str().unwrap().contains(":bend.inner")), "{names}");
+        assert!(c[0].1.get("relief_depth").is_none(), "an empty depth follows the entry radius");
+        run_all(&mut app, c);
+        let all = slot_rows(&app);
+        assert!(all > 0);
+        // Edited untouched, the feature keeps the bends it saved; fewer slots come of longer ones.
+        let id = app.session.doc.features.last().unwrap().id;
+        let mut d = edit_dialog(&app, id, None).unwrap();
+        assert_eq!(d.inputs[0].items.len(), 2);
+        let Kind::Sheet(Sm::PerforateBends { slot_length, ends, reliefs, .. }) = &mut d.kind else { panic!("the form") };
+        assert_eq!((slot_length.as_str(), *ends, *reliefs), ("7 mm", 0, true));
+        *slot_length = "20 mm".into();
+        *ends = 1;
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].1["params"]["bends"], names);
+        assert_eq!(c[0].1["params"]["ends"], "rectangular");
+        let features = app.session.doc.features.len();
+        run_all(&mut app, c);
+        assert_eq!(app.session.doc.features.len(), features);
+        assert!(slot_rows(&app) < all && slot_rows(&app) > 0);
+        // One pick fewer: the feature lets go of that bend.
+        let mut d = edit_dialog(&app, id, None).unwrap();
+        d.inputs[0].items.truncate(1);
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].1["params"]["bends"].as_array().unwrap().len(), 1);
+        run_all(&mut app, c);
+        // A new one opens on the bend let go of, alone.
+        app.start("sheet.perforate_bends");
+        assert_eq!(app.dialog.clone().unwrap().inputs[0].items.len(), 1);
+    }
+}
+
+/// A bend is picked by any of its edges or faces, several of one bend count once, and what is no
+/// bend is refused with the reason.
+#[test]
+fn perforate_bends_takes_edges_and_faces_of_bends_only() {
+    let mut app = two_bends(crate::ui_kit::LayoutMode::Floating);
+    let (body, edges, faces, flat_face) = {
+        let state = app.session.model.state();
+        let sheet = &state.surface_sheets[0];
+        let built = state.body(&sheet.body).unwrap();
+        let joint = sheet.bends[0].joint;
+        let record = built.body.record();
+        let edges: Vec<usize> = (0..record.edges.len()).filter(|e| sheet.bend_joint_of_edge(built, *e) == Some(joint)).collect();
+        let faces: Vec<usize> = (0..record.faces.len()).filter(|f| sheet.bend_joint_of_face(built, *f) == Some(joint)).collect();
+        let flat = (0..record.faces.len()).find(|f| sheet.bend_joint_of_face(built, *f).is_none()).unwrap();
+        (sheet.body.clone(), edges, faces, flat)
+    };
+    app.start("sheet.perforate_bends");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = edges.iter().map(|index| Sel::Edge { body: body.clone(), index: *index, point: Vec3::ZERO }).collect();
+    d.inputs[0].items.extend(faces.iter().map(|index| Sel::Face { body: body.clone(), index: *index, point: Vec3::ZERO }));
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["bends"].as_array().unwrap().len(), 1);
+    for (picks, why) in [
+        (vec![], "ui.perforate_bends_pick"),
+        (vec![Sel::Face { body: body.clone(), index: flat_face, point: Vec3::ZERO }], "ui.perforate_bends_not_a_bend"),
+        (vec![Sel::Edge { body: body.clone(), index: 9999, point: Vec3::ZERO }], "ui.perforate_bends_not_a_bend"),
+    ] {
+        d.inputs[0].items = picks;
+        assert_eq!(apply_commands(&app, &d).unwrap_err(), solidcraft_ui_text::tr_by_id(why));
+    }
+}

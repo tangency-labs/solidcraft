@@ -856,6 +856,7 @@ pub const SECTIONS: &[Section] = &[
             "sheet.fold",
             "sheet.tab",
             "sheet.perforate",
+            "sheet.perforate_bends",
             "sheet.hardware",
             "sheet.convert",
             "sheet.recognize",
@@ -1167,6 +1168,7 @@ pub fn feature_icon(k: &FeatureKind) -> Option<&'static str> {
     Some(match k {
         FeatureKind::SheetBase { .. } | FeatureKind::SheetContour { .. } | FeatureKind::SheetFlange { .. } => "flange",
         FeatureKind::SheetCornerJoin { .. } => "corner_join",
+        FeatureKind::SheetPerforateBends { .. } => "perforate_bends",
         FeatureKind::SheetHem { .. } => "hem",
         FeatureKind::SheetFold { .. } => "fold",
         FeatureKind::SheetPath { .. } => "path_flange",

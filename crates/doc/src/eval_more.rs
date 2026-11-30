@@ -1314,6 +1314,32 @@ pub(super) fn sheet_eval(
             st.surface_sheets.push(sheet);
             Ok(())
         }
+        FeatureKind::SheetPerforateBends { body, bends, style } => {
+            let joints_of = |sheet: &crate::SurfaceSheet| -> Result<Vec<usize>> {
+                let built = st.body(&sheet.body).ok_or_else(|| DocError::reselect(&sheet.body))?;
+                bends.iter().map(|bend| sheet.bend_named(bend, built)).collect()
+            };
+            if bends.is_empty() || bends.len() > crate::MAX_PERFORATED_BENDS {
+                return Err(DocError::Invalid(format!("select from 1 to {} bends to perforate", crate::MAX_PERFORATED_BENDS)));
+            }
+            let mut candidates = st.surface_sheets.iter().enumerate().filter(|(_, sheet)| match body {
+                Some(name) => &sheet.body == name,
+                None => joints_of(sheet).is_ok(),
+            });
+            let Some((i, before)) = candidates.next() else {
+                let missing = bends.first().map(|bend| bend.to_string()).unwrap_or_default();
+                return Err(DocError::reselect(body.as_ref().map_or(missing, |name| name.to_string())));
+            };
+            if candidates.next().is_some() {
+                return Err(DocError::Invalid("select a sheet body; these bends match more than one sheet".into()));
+            }
+            let joints = joints_of(before)?;
+            let cuts = style.evaluate(|expr| val(vals, expr, Kind::Length))?;
+            let mut next = before.clone();
+            next.perforate_bends(f.id, &joints, cuts)?;
+            *st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))? = next;
+            rebuild_surface_sheet(st, i)
+        }
         FeatureKind::SheetCornerJoin { body, corner } => {
             let mut candidates = st.surface_sheets.iter().enumerate().filter(|(_, sheet)| match body {
                 Some(name) => &sheet.body == name,

@@ -274,6 +274,8 @@ pub(crate) use sheet::DxfText;
 pub(crate) use sheet::DxfUnits;
 pub(crate) use sheet::FlangeType;
 pub(crate) use sheet::ThenStep;
+pub(crate) use sheet::bend_edges;
+pub(crate) use sheet::bend_names;
 pub(crate) use sheet::bend_table_format;
 pub(crate) use sheet::dxf_curves;
 pub(crate) use sheet::dxf_layers;

@@ -239,6 +239,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "sheet_corner_join", "body": "B", "covering": "F7:cap.surface|F7:bend.inner", "covered": "F8:cap.surface|F8:bend.inner",
                 "kind": "partial_overlap", "overlap": "corner.overlap", "gap": "corner.gap"}),
         ),
+        (
+            "sheet_perforate_bends",
+            json!({"type": "sheet_perforate_bends", "body": "B", "bends": ["F7:bend.inner:F2:side:l1", "F8:bend.inner:F7:far"],
+                "style": "slots", "slot_length": "slots.length", "slot_width": "slots.width", "bridge": "slots.bridge",
+                "end_margin": "slots.margin", "entry_radius": "slots.entry", "relief_depth": "slots.depth", "ends": "rectangular", "reliefs": true}),
+        ),
         ("sheet_hem", json!({"type": "sheet_hem", "edges": [o], "length": "hem.length", "gap": "hem.gap"})),
         (
             "sheet_perforate",

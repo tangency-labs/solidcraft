@@ -99,6 +99,7 @@ pub use corner_tail::{
 pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};
 pub use holes::{note_beside, same_circle, Circle};
+pub(crate) use layout::loop_box;
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal};

@@ -2,6 +2,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::CornerJoinParams;
+use super::PerforateBendsParams;
 use super::{
     BendTableFormatParam, BendTableParams, BendTableResult, ConvertParams, DxfCurvesParam, DxfLayersParam, DxfNoteHeight, DxfTextParam,
     DxfUnitsParam, ExportDxfParams, ExportDxfResult, FixedPoint, FlangeEdges, FlangeParams, FlangePosition, FlangeTypeParam, FlatPatternParams,
@@ -46,6 +47,23 @@ fn sheet() -> Session {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CornerJoinParams>(), &keys(&["body", "covered", "covering", "gap", "kind", "overlap"]));
+    assert_keys(
+        input_schema_for::<PerforateBendsParams>(),
+        &keys(&[
+            "bends",
+            "body",
+            "bridge",
+            "edges",
+            "end_margin",
+            "ends",
+            "entry_radius",
+            "relief_depth",
+            "reliefs",
+            "slot_length",
+            "slot_width",
+            "style",
+        ]),
+    );
     assert_keys(
         input_schema_for::<FlangeParams>(),
         &keys(&[
@@ -388,6 +406,37 @@ fn corner_join_schema_matches_defaults_and_refuses_hostile_source_names() {
             invalid[key] = json!(name);
             assert!(parse::<CornerJoinParams>(invalid.clone()).is_none(), "{invalid}");
         }
+    }
+}
+
+#[test]
+fn perforate_bends_schema_and_reader_agree() {
+    let names = |n: usize| json!((0..n).map(|k| format!("F3:bend.inner:F2:side:l{k}")).collect::<Vec<_>>());
+    for (params, accepted) in [
+        (json!({}), true),
+        (json!({"bends": null, "edges": null, "style": null, "ends": null}), true),
+        (json!({"bends": names(1)}), true),
+        (json!({"bends": names(64)}), true),
+        (json!({"bends": names(65)}), false),
+        (json!({"bends": []}), false),
+        (json!({"bends": ["F3:bend.inner:F2:side:l1", "F3:bend.inner:F2:side:l1"]}), false),
+        (json!({"bends": [3]}), false),
+        (json!({"bends": "F3:bend.inner:F2:side:l1"}), false),
+        (json!({"edges": [0, 7]}), true),
+        (json!({"edges": []}), false),
+        (json!({"edges": [-1]}), false),
+        (json!({"edges": [0.5]}), false),
+        (json!({"edges": ["0"]}), false),
+        (json!({"style": "slots", "slot_length": "L/2", "slot_width": 1, "reliefs": false, "ends": "rectangular"}), true),
+        (json!({"style": "stitch"}), false),
+        (json!({"style": "wave"}), false),
+        (json!({"ends": "square"}), false),
+        (json!({"bridge": []}), false),
+    ] {
+        assert_eq!(takes::<PerforateBendsParams>(&params), accepted, "{params}");
+    }
+    for name in ["", "0", "bend.inner", "F3", "bend:F", "aF3:bend.inner", "F18446744073709551616:bend.inner"] {
+        assert!(parse::<PerforateBendsParams>(json!({"bends": [name]})).is_none(), "{name}");
     }
 }
 

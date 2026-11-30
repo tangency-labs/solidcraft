@@ -142,6 +142,11 @@ impl SheetEdgeName {
         if !text.contains('|') || text.split('|').any(|face| face.trim().is_empty()) {
             return err("reselect the corner: its source must be a central edge name, <face>|<face>");
         }
+        Self::tokens(text)
+    }
+
+    /// A name's text and the ids of the features it names, in order.
+    fn tokens(text: &str) -> Result<Self> {
         let mut parts = Vec::new();
         let mut start = 0;
         for (index, _) in text.match_indices('F') {
@@ -208,6 +213,51 @@ impl crate::walk::Walk for SheetEdgeName {
                 visit(crate::walk::Ref::Feature(id));
             }
         }
+    }
+}
+
+/// A bend of a sheet by the central name of its inside face, as the naming engine gave it. Its
+/// feature ids follow feature copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetBendName(SheetEdgeName);
+
+impl SheetBendName {
+    /// Reads the name of a bend's face. A name that names no feature is none.
+    pub fn parse(text: &str) -> Result<Self> {
+        let name = SheetEdgeName::tokens(text)?;
+        if !name.parts.iter().any(|part| matches!(part, SheetPanelPart::Feature(_))) {
+            return err("a bend is named by its inside face, F<feature>:<part>");
+        }
+        Ok(Self(name))
+    }
+}
+
+impl std::fmt::Display for SheetBendName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl serde::Serialize for SheetBendName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SheetBendName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = <String as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl crate::walk::Walk for SheetBendName {
+    fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
+        crate::walk::Walk::walk_refs(&self.0, visit);
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, visit: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
+        crate::walk::Walk::walk_refs_mut(&mut self.0, visit);
     }
 }
 
@@ -2960,7 +3010,7 @@ impl SurfaceSheet {
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
         }
-        for c in &mut self.sheet.cuts {
+        for c in self.sheet.cuts.iter_mut().chain(&mut self.perforated) {
             c.region = r(&c.region);
         }
         for x in &mut self.recesses {
@@ -3178,6 +3228,11 @@ impl SurfaceSheet {
         });
         let joint = joints.next()?;
         joints.all(|other| other == joint).then_some(joint)
+    }
+
+    /// The bend whose curved face, or whose end or tab, a face was made for.
+    pub(crate) fn bend_joint_of_bend_face(&self, part: &SheetPart) -> Option<usize> {
+        matches!(part, SheetPart::Bend { .. } | SheetPart::BendEnd { .. } | SheetPart::Tab { .. }).then(|| self.bend_joint_for_part(part)).flatten()
     }
 
     fn bend_joint_for_part(&self, part: &SheetPart) -> Option<usize> {
