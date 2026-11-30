@@ -79,15 +79,35 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
         }
+        // The plane on show, as the Section Analysis dialog sets it: its origin plane, distance,
+        // X and Y Angle, side and hatch lines.
         StatusSetting::Section { origin_mm, normal, hatch } => {
-            if let Some((_, offset, n)) = crate::viewport_status::section_coordinates(origin_mm, normal) {
+            if let Some((_, offset, n)) = crate::viewport_status::section_coordinates(origin_mm, normal)
+                && let Some((i, [a, b])) = crate::viewport_status::section_turn(n)
+            {
                 let flip = normal.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0;
+                let angle = |id: &str, label: &str, value: f64| DetailSetting {
+                    id: id.into(),
+                    label: solidcraft_ui_text::tr_label(label).to_owned(),
+                    value: DetailValue::Angle(value),
+                    enabled: true,
+                    stacked: false,
+                };
+                if let Some(plane) = app.session.section.first() {
+                    details.caption = Some(match app.tree.section_names.get(&plane.id) {
+                        Some(name) => name.clone(),
+                        None => msg!("section.plane_row", n = &plane.id.to_string()).tr().to_string(),
+                    });
+                }
                 details.settings = vec![
-                    field("plane", "ui.details_plane", axis(n)),
-                    field("offset", "ui.details_offset", length(app, offset)),
+                    field("plane", "ui.details_plane", axis(std::array::from_fn(|k| if k == i { 1.0 } else { 0.0 }))),
+                    field("offset", "ui.distance", length(app, offset)),
+                    angle("angle_x", "X Angle", a),
+                    angle("angle_y", "Y Angle", b),
                     field("flip", "ui.details_flip", DetailValue::Check(flip)),
                     field("hatch", "section.hatch_lines", DetailValue::Check(hatch)),
                 ];
+                details.actions.push(("section_edit".into(), tr(msg!("ui.edit_section_analysis"))));
             }
         }
         StatusSetting::Continuity { .. } => continuity_description(app, &mut details),
@@ -192,6 +212,22 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        // An angle turns the plane about its origin plane's axes, at the same distance.
+        StatusSetting::Section { origin_mm, normal, hatch } if id == "angle_x" || id == "angle_y" => {
+            let (_, offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;
+            let (i, mut turn) = crate::viewport_status::section_turn(n)?;
+            turn[usize::from(id == "angle_y")] = scalar(value)?;
+            let after = crate::viewport_status::turned_normal(i, turn)?;
+            // Turned the way the canonical normal points, so the distance keeps its sign.
+            let s = if after.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+            let after = after.map(|v| v * s);
+            let flip = normal.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0;
+            let mut params = json!({"plane":{"origin":after.map(|v| v * offset),"normal":after},"flip":flip,"hatch":hatch});
+            if let Some(plane) = app.session.section.first() {
+                params["replace"] = json!(plane.id);
+            }
+            Some(params)
+        }
         StatusSetting::Section { origin_mm, normal, hatch } => {
             let (_, old_offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;
             let mut base = origin_mm.into_iter().zip(n).map(|(o, n)| o - n * old_offset).collect::<Vec<_>>();
@@ -295,6 +331,10 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
                 ctx.copy_text(text.clone());
                 app.clipboard_text = Some(text);
             }
+        }
+        DetailEvent::Action(id) if id == "section_edit" && effect.command == "inspect.section" => {
+            let plane = app.session.section.first().map(|plane| plane.id);
+            crate::dialogs::edit_section_plane(app, plane);
         }
         DetailEvent::Action(_) | DetailEvent::Target(_) => {}
     }

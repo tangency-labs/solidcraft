@@ -62,17 +62,54 @@ pub(crate) fn section_coordinates(origin: [f64; 3], normal: [f64; 3]) -> Option<
     distance.is_finite().then_some((None, distance, n))
 }
 
-pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3], hatch: bool) -> Option<String> {
-    let (axis, offset, _) = section_coordinates(origin, normal)?;
-    let distance = crate::prefs::show_mm(app, offset, 1);
-    let mut text = match axis {
-        Some(axis) => format!("{axis} {distance}"),
-        None => tr!("ui.viewport_status_section_tilted", offset = &distance),
-    };
-    if hatch {
-        text = tr!("ui.viewport_status_section_hatch", setting = &text);
+/// The chip: the origin plane's axis and the distance, and its X / Y Angle once it is turned.
+pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3]) -> Option<String> {
+    let (_, offset, n) = section_coordinates(origin, normal)?;
+    let (i, [a, b]) = section_turn(n)?;
+    let mut text = format!("{} · {}", ["X", "Y", "Z"][i], crate::prefs::show_mm(app, offset, 1));
+    if a != 0.0 || b != 0.0 {
+        text = format!("{text} · {}° / {}°", short_angle(a), short_angle(b));
     }
     Some(text)
+}
+
+/// An angle to a tenth of a degree, without a trailing ".0".
+pub(crate) fn short_angle(deg: f64) -> String {
+    let s = format!("{deg:.1}");
+    let s = s.strip_suffix(".0").unwrap_or(&s);
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// The origin plane a normal is nearest ("YZ" for X, "XZ" for Y, "XY" for Z) and the X and Y
+/// Angle in degrees that turn that plane to it, as the Section Analysis dialog sets them.
+pub(crate) fn section_turn(normal: [f64; 3]) -> Option<(usize, [f64; 2])> {
+    let len = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !len.is_finite() || len == 0.0 {
+        return None;
+    }
+    let n = normal.map(|v| v / len);
+    let i = (0..3).max_by(|a, b| n[*a].abs().total_cmp(&n[*b].abs()))?;
+    let (x, y, n0) = origin_frame(i)?;
+    let dot = |u: [f64; 3]| u.iter().zip(n).map(|(u, n)| u * n).sum::<f64>();
+    let s = dot(n0).signum();
+    let (cx, cy, cz) = (s * dot(x), s * dot(y), s * dot(n0));
+    // Rounded to a hundredth of a degree, so a plane on its origin plane reads 0° and not 1e-14°.
+    let deg = |r: f64| (r.to_degrees() * 100.0).round() / 100.0 + 0.0;
+    Some((i, [deg((-cy).atan2(cz)), deg(cx.clamp(-1.0, 1.0).asin())]))
+}
+
+/// The x, y and normal of origin plane `i` (0 "YZ", 1 "XZ", 2 "XY").
+pub(crate) fn origin_frame(i: usize) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let p = solidcore_record::Plane::named(["YZ", "XZ", "XY"].get(i)?)?;
+    let (x, y) = ([p.x.x, p.x.y, p.x.z], [p.y.x, p.y.y, p.y.z]);
+    Some((x, y, [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]))
+}
+
+/// The normal of origin plane `i` turned by X Angle `turn[0]` and Y Angle `turn[1]` (degrees).
+pub(crate) fn turned_normal(i: usize, turn: [f64; 2]) -> Option<[f64; 3]> {
+    let (x, y, n0) = origin_frame(i)?;
+    let (a, b) = (turn[0].to_radians(), turn[1].to_radians());
+    Some(std::array::from_fn(|k| x[k] * b.sin() - y[k] * a.sin() * b.cos() + n0[k] * a.cos() * b.cos()))
 }
 
 pub(crate) fn identity(effect: &Effect) -> String {
@@ -104,7 +141,7 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
         StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
         StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
         StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
-        StatusSetting::Section { origin_mm, normal, hatch } => section_setting(app, origin_mm, normal, hatch)?,
+        StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
         StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
     };
     Some(StatusItem {

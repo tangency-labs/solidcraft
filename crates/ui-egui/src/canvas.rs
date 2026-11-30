@@ -622,12 +622,24 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    // Section Analysis: SolidWorks' orbit rings turn the plane (its X and Y Angle); the distance
-    // arrow and box below then run along the turned normal.
+    // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
+    // box below then run along the turned normal. While a ring turns, its angle is beside the
+    // pointer.
     if let Some(t) = crate::dialogs::section_triad(app, &d)
-        && let Some(g) = crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_section_triad"), &t, snap_step(app.cam.half_height()))
+        && let Some(g) =
+            crate::gizmo::show_sticky_rings(ui, painter, proj, egui::Id::unique("sc_section_triad"), &t, snap_step(app.cam.half_height()))
     {
         crate::dialogs::section_ring_drag(app, &mut d, g);
+        if let (crate::gizmo::Change::Rotate { axis, .. }, false, Kind::Section { rx, ry, .. }, Some(p)) =
+            (g.change, g.done, &d.kind, ui.input(|i| i.pointer.hover_pos()))
+        {
+            let tk = solidcraft_theme::Tokens::get();
+            let text = if axis == 0 { rx } else { ry }.replace(" deg", "°");
+            let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.0), tk.text);
+            let rect = egui::Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+            painter.rect_filled(rect, 4.0, tk.panel);
+            painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
+        }
     }
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
@@ -1117,22 +1129,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
     }
-    // A section shows the plane it places or moves as a see-through square where it cuts,
+    // A section shows the plane it places or moves as a see-through white square where it cuts,
     // centred where the view looks.
-    if let Kind::Section { add, edit, .. } = &d.kind {
-        let preview = crate::viewport::section_preview(app, d);
-        let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-        let plane = match edit {
-            Some(id) => preview.iter().find(|c| c.id == *id),
-            None if *add => preview.iter().find(|c| !before(c.id)),
-            None => preview.first(),
-        };
-        if let Some(c) = plane
-            && let Some(q) =
-                offset_plane_quad(proj, app.cam.target - c.normal * (app.cam.target - c.origin).dot(c.normal), c.normal, half_height * 0.4)
-        {
-            painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
-        }
+    if let Some((centre, n)) = crate::dialogs::section_shown(app, d)
+        && let Some(q) = offset_plane_quad(proj, centre, n, half_height * 0.4)
+    {
+        painter.extend(projected_polygon(&q, Color32::from_white_alpha(40), Stroke::new(1.2, Color32::from_white_alpha(170))));
     }
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.

@@ -972,7 +972,7 @@ fn section_angles(h: &Harness) -> (String, String) {
 }
 
 /// X Angle turns the plane about its own x, then Y Angle about its y as X Angle left it, and the
-/// distance runs along the turned normal (SolidWorks' X and Y Rotation, Reference Plane offset).
+/// distance runs along the turned normal.
 #[test]
 fn the_angles_turn_the_plane_about_its_own_axes() {
     let mut h = harness();

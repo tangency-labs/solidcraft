@@ -7275,8 +7275,8 @@ pub(crate) fn section_draft(app: &SolveApp, plane: solidcraft_engine::SectionPla
 /// The plane the Section Analysis dialog cuts on, turned by its X and Y Angle, and whether it is
 /// turned. Unturned it is the plane picked, with its own axes: an origin or construction plane's
 /// sketch x and y, a face's or a reloaded plane's as `Plane::from_normal` picks them. X Angle
-/// turns it about that x, then Y Angle about its y as X Angle left it (right-handed, as
-/// SolidWorks' X and Y Rotation); the offset then runs along the turned normal.
+/// turns it about that x, then Y Angle about its y as X Angle left it (right-handed); the
+/// offset then runs along the turned normal.
 pub(crate) fn section_cut(s: &Session, d: &Dialog) -> Result<(solidcore_record::Plane, bool), String> {
     let base = section_base(s, d)?;
     let [a, b] = section_angles(s, d)?;
@@ -7326,8 +7326,8 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcore_record::Plane, Stri
     }
 }
 
-/// SolidWorks' orbit rings on the section's plane: about its x (X Angle) and about its y as X
-/// Angle turned it (Y Angle), at the point picked, about which the plane turns.
+/// Orbit rings on the section's plane: about its x (X Angle) and about its y as X Angle turned
+/// it (Y Angle), where the plane cuts nearest the view's centre (its ghost's centre).
 pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
     let base = section_base(&app.session, d).ok()?;
     // While a ring is dragged the rings keep the turn they had when the drag began: a ring drawn
@@ -7338,13 +7338,27 @@ pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::
     };
     let (x, y) = (base.x, crate::gizmo::apply(&crate::gizmo::rotation(base.x, a), base.y));
     Some(crate::gizmo::Triad {
-        center: base.origin,
+        center: section_shown(app, d).map_or(base.origin, |(centre, _)| centre),
         translate: false,
         rotate: true,
         frame: [x, y, x.cross(y)],
         axes: [false; 3],
         rings: [true, true, false],
     })
+}
+
+/// Where the open Section Analysis dialog's plane cuts now, as its ghost shows it: the point of
+/// that plane nearest the view's centre, and its normal (none until a plane is picked).
+pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let Kind::Section { add, edit, .. } = &d.kind else { return None };
+    let preview = crate::viewport::section_preview(app, d);
+    let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+    let c = match edit {
+        Some(id) => preview.iter().find(|c| c.id == *id),
+        None if *add => preview.iter().find(|c| !before(c.id)),
+        None => preview.first(),
+    }?;
+    Some((app.cam.target - c.normal * (app.cam.target - c.origin).dot(c.normal), c.normal))
 }
 
 /// A drag on a section ring: its angle is what it was when the drag began plus the turn.
@@ -7359,7 +7373,9 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
     if let Kind::Section { rx, ry, .. } = &mut d.kind
         && let (Some(field), Some(from)) = ([rx, ry].into_iter().nth(axis), a0.get(axis))
     {
-        let s = format!("{:.4}", (from + angle).to_degrees());
+        // Any angle, held at a multiple of 5° within a degree of it (free with the modifier).
+        let to = if crate::tool_modifiers::manipulator_free() { from + angle } else { crate::gizmo::sticky_angle(from + angle) };
+        let s = format!("{:.4}", to.to_degrees());
         let s = s.trim_end_matches('0').trim_end_matches('.');
         *field = format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s });
     }
