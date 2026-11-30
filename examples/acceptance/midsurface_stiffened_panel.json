@@ -1,5 +1,5 @@
 {
- "description": "A generic machined bulkhead for Midsurface: a pocketed web 400 x 300 with its top-right corner cut at 45 degrees, 2 mm thick with a thickness joggle to 3 mm for x > 250 through a ramp from x = 240 (a 5.71 degree drafted wall); a perimeter cap wall 3 mm thick and 28 tall whose inner faces are drafted 2 degrees, under a cap flange 2.5 thick and 12 wide; stiffeners 3 thick and 22 tall at x = 100, x = 200 and along y = 150, and an angled stiffener at 36.87 degrees, each side drafted 1.5 degrees; lightening holes, a 20 mm hole reinforced by a 44 mm pad (4 mm thick locally) and two holes through the cap flange; a lofted lug (rectangle to circle) and a curved fairing lofted through three arched sections. No fillets.",
+ "description": "A generic machined stiffened panel for Midsurface: a pocketed web 400 x 300 with its top-right corner cut at 45 degrees, 2 mm thick with a thickness joggle to 3 mm for x > 250 through a ramp from x = 240 (a 5.71 degree drafted wall); a perimeter cap wall 3 mm thick and 28 tall whose inner faces are drafted 2 degrees, under a cap flange 2.5 thick and 12 wide; stiffeners 3 thick and 22 tall at x = 100, x = 200 and along y = 150, and an angled stiffener at 36.87 degrees, each side drafted 1.5 degrees; lightening holes, a 20 mm hole reinforced by a 44 mm pad (4 mm thick locally) and two holes through the cap flange; a lofted lug (rectangle to circle) and a curved fairing lofted through three arched sections. No fillets.",
  "commands": [
   {
    "command": "sketch.create",
@@ -58,7 +58,7 @@
    "params": {
     "distance": 3,
     "name": "Web",
-    "body_name": "Bulkhead"
+    "body_name": "Panel"
    }
   },
   {
@@ -218,7 +218,7 @@
   {
    "command": "solid.draft",
    "params": {
-    "body": "Bulkhead",
+    "body": "Panel",
     "faces": [
      [
       200.0,
@@ -656,7 +656,7 @@
   {
    "command": "solid.combine",
    "params": {
-    "target": "Bulkhead",
+    "target": "Panel",
     "tools": [
      "RibX100",
      "RibX200",

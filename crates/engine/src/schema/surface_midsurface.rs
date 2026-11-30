@@ -40,13 +40,15 @@ pub struct MidsurfaceParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. A drafted wall (two faces tilted apart) is taken when its
-    /// thickest section is no thicker. Default: the analysis's suggestion (the thickest confident
+    /// The thickest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thickest section, two faces tilted apart) is no more than this plus the analysis's
+    /// tolerance (about a millionth of the body's size), so a wall reported a hair over it can
+    /// still be taken. Default: the analysis's suggestion (the thickest confident
     /// wall thickness found, half as much again, below the next one).
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. A drafted wall is taken when its thinnest section is no
-    /// thinner. Default: 0.
+    /// The thinnest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thinnest section) is no less than this less the analysis's tolerance. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
     /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
@@ -104,12 +106,14 @@ pub struct MidsurfaceAnalyzeParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. A drafted wall (two faces tilted apart) is taken when its
-    /// thickest section is no thicker. Default: the suggestion from a first look at the body.
+    /// The thickest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thickest section, two faces tilted apart) is no more than this plus the analysis's
+    /// tolerance (about a millionth of the body's size), so a wall reported a hair over it can
+    /// still be taken. Default: the suggestion from a first look at the body.
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. A drafted wall is taken when its thinnest section is no
-    /// thinner. Default: 0.
+    /// The thinnest wall to pair across. A wall is taken when its thickness (a drafted wall's
+    /// thinnest section) is no less than this less the analysis's tolerance. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
     /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
@@ -222,7 +226,10 @@ pub struct MidsurfaceCluster {
     pub area: f64,
     /// How many pairs.
     pub pairs: usize,
-    /// A `max_thickness` that takes this wall thickness and thinner ones, and no thicker one.
+    /// A `max_thickness` that takes this wall thickness and thinner ones and, where a limit can
+    /// part them, no thicker one: short of the next thicker pair (more than the analysis's
+    /// tolerance past it); where the next lies within that tolerance, the cluster's own (half as
+    /// much again), which takes the next as well.
     pub suggested_limit: f64,
 }
 

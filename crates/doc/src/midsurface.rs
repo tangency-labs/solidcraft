@@ -160,6 +160,10 @@ pub struct Pair {
     wall: Wall,
     /// For a round wall (two coaxial cylinders): what the sheet is built from. `None` for flat.
     round: Option<Round>,
+    /// Whether a face's curved edges were read as chords into `shared` (a drafted wall's are:
+    /// its regions are polygons), so a comparison of it is on chords even where `shared` has no
+    /// curve of its own.
+    chords: bool,
 }
 
 impl Pair {
@@ -644,6 +648,7 @@ fn round_pair(
         shared: Vec::new(),
         wall: Wall::Round { axis_point: a.cylinder.axis_point, axis: a.cylinder.axis, inner, outer },
         round: Some(Round { outer_face, whole, holes }),
+        chords: false,
     }))
 }
 
@@ -1084,7 +1089,7 @@ fn competing_area(pieces: &[Region2], contact: f64, tol: f64, slack: f64) -> std
 
 /// Whether a pair's shared region has a curved edge (read as chords when compared).
 fn has_curves(p: &Pair) -> bool {
-    p.shared.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).any(|s| !matches!(s, Seg2::Line { .. }))
+    p.chords || p.shared.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).any(|s| !matches!(s, Seg2::Line { .. }))
 }
 
 /// How far apart two pairs' regions can stand where they only touch, as their reading leaves
@@ -1305,6 +1310,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         shared,
         wall,
         round: None,
+        chords: false,
     }))
 }
 
@@ -1413,6 +1419,13 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
                 return Ok(Ok(Some((*s, *f))));
             }
             untested = untested.or(refused);
+        }
+        // A wall no thicker than four times the tolerance here leaves no distance a face could
+        // be found at (past `tol` from the bisector, short of `tol` from either face): nothing
+        // was looked for, which is not nothing found. Unchecked, as an untested face is (the
+        // first face, as the one the probe could not look past).
+        if half - tol <= tol {
+            return Ok(Err(untested.unwrap_or(faces[0])));
         }
         Ok(untested.map_or(Ok(None), Err))
     };
@@ -1573,7 +1586,10 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let thickness = thickness_at(centroid)?.clamp(thinnest, thickest);
     let thickness_origin = ms::from_frame(&frame, [centroid.x, centroid.y]).map_err(ops_err(&what))?;
     let thickness_gradient = drafted_thickness_gradient(&pa, &pb).map_err(ops_err(&what))?;
-    let exact: f64 = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?.iter().map(Region2::area).sum();
+    // What both faces have material over (their openings left out): its area for the coverage
+    // and what is filled over, its largest piece for the probe below.
+    let material = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?;
+    let exact: f64 = material.iter().map(Region2::area).sum();
     let filled_over = if overlap_area - exact > tol * tol { overlap_area - exact } else { 0.0 };
     let smaller = ra.area().min(rb.area()).max(f64::MIN_POSITIVE);
     let coverage = (exact / smaller).clamp(0.0, 1.0);
@@ -1590,7 +1606,6 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // Probed where both faces have material (their openings left out), as the steep check is:
     // over a blind pocket's filled footprint the ray would meet the pocket's floor. Where they
     // share no material, in the sheet.
-    let material = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?;
     let largest = |rs: &[Region2]| rs.iter().max_by(|x, y| x.area().total_cmp(&y.area())).cloned();
     let biggest = largest(&material).filter(|r| r.area() > tol * tol).or_else(|| largest(&shared));
     let mut blocked = false;
@@ -1643,6 +1658,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         shared,
         wall: Wall::Drafted { first: pa, second: pb },
         round: None,
+        // Read as polygons through the faces' edge points: curved edges are chords here.
+        chords: !(straight_edged(q, faces[0]) && straight_edged(q, faces[1])),
     })))
 }
 
@@ -2090,11 +2107,14 @@ pub struct Cluster {
     pub area: f64,
     /// How many pairs.
     pub pairs: usize,
-    /// A thickness limit that takes this cluster and the thinner ones and no thicker one: half
-    /// as much again as the cluster, but no further than the middle to the next thicker pair (the
-    /// next cluster's, one that needs a decision, or a wall past the analysis's limit). That pair lies more than twice the
-    /// analysis's slack past the cluster, so the scan (which takes a wall up to the limit plus
-    /// that slack) still leaves it out.
+    /// A thickness limit that takes this cluster and the thinner ones: half as much again as the
+    /// cluster, but short of the next thicker pair (the next cluster's, one that needs a
+    /// decision, or a wall past the analysis's limit) where a limit can part them. The scan takes
+    /// a wall up to the limit plus the analysis's slack: past twice the slack, the limit is the
+    /// middle of the two; closer, the middle of what parts them (no less than the cluster's
+    /// thickest less the slack, and above zero, less than the next less the slack). Where nothing
+    /// parts them (the next within the slack of the cluster), the cluster's own is given, and it
+    /// takes the next as well.
     pub suggested_limit: f64,
 }
 
@@ -4049,6 +4069,23 @@ mod tests {
         let wall = a.pairs.iter().find(|p| p.draft > 0.0).unwrap_or_else(|| panic!("{a:?}"));
         assert!(wall.thinnest > 0.12 && wall.thinnest < 0.1204, "{wall:?}");
         assert!(wall.notes.iter().any(|n| n.starts_with("unchecked: the wall is")), "{wall:?}");
+    }
+
+    #[test]
+    fn a_steep_wall_too_thin_to_probe_is_unchecked_not_steep() {
+        // A wedge 11 degrees, 0.1 thick at x = 0 to 0.49 at x = 2, at a tolerance of 0.125 and a
+        // limit of 1 (so its ends, 2 apart, are no wall): the probe accepts a face only past the
+        // tolerance from the bisector and short of it from either face, which a wall under four
+        // tolerances (0.5) leaves no room for. Nothing was looked for between the faces, so
+        // whether they bound one wall is not known: unchecked, not too steep.
+        let loose = Options { tolerance: 0.125, ..opts(1.0) };
+        let t = 11.0_f64.to_radians().tan();
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.1 + 2.0 * t), Vec2::new(0.0, 0.1)];
+        let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        let a = analyze(&body, &loose).unwrap();
+        let bottom = face_at(&body, [1.0, 0.0, 20.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == bottom).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::Unchecked { .. })), "{reason:?}: {a:?}");
     }
 
     #[test]

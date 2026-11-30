@@ -250,18 +250,19 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
     assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| b.len() == 1), "{built}");
 }
 
-/// The acceptance bulkhead (`examples/acceptance/midsurface_bulkhead.json`): a pocketed web with a
+/// The acceptance stiffened panel (`examples/acceptance/midsurface_stiffened_panel.json`): a pocketed web with a
 /// thickness joggle, drafted cap walls under a cap flange, drafted stiffeners and an angled one,
 /// lightening holes, a reinforced hole, and two lofted features. The analysis pairs every wall,
 /// drafted ones with their draft and thickness range, reports the lofted faces, and leaves only
 /// the decisions that are real for review; the confident pairs build.
 #[test]
-fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
+fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_bulkhead.json")))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_stiffened_panel.json")))
+            .unwrap_or_else(|e| panic!("{e}"));
     s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
-    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Panel", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
     assert!(conforms(&schema, &schema, &a), "{a}");
     let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
@@ -317,8 +318,8 @@ fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
     let uncovered = c.get("uncovered").and_then(Value::as_array).map_or(0, Vec::len) as u64;
     assert_eq!((count("faces"), count("paired") + count("rims") + uncovered), (69, 69), "{c}");
     assert_eq!((count("paired"), count("rims")), (40, 14), "{c}");
-    // The confident pairs build: the sheets of the bulkhead.
-    let built = s.execute("surface.midsurface", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    // The confident pairs build: the sheets of the stiffened panel.
+    let built = s.execute("surface.midsurface", &json!({"body": "Panel", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()), "{built}");
 }
 
@@ -356,16 +357,32 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     let k = 3.0_f64.to_radians().tan();
     let ribs: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") > 0.0).collect();
     assert_eq!(ribs.len(), 4, "{a}");
-    // One for each half-rib: +x, -x, +y and -y of the crossing.
-    let mut halves: Vec<(i32, i32)> = ribs
-        .iter()
-        .map(|p| {
-            let o = vec3(p, "thickness_origin");
-            (o[0].signum() as i32 * (o[0].abs() > 1.0) as i32, o[1].signum() as i32 * (o[1].abs() > 1.0) as i32)
-        })
-        .collect();
+    // Each pair's half-rib, from its face picks (points inside its two faces): +x, -x, +y or -y
+    // of the crossing, one of each, and its origin on that half (checked below).
+    let half_of = |q: [f64; 3]| -> (i32, i32) {
+        if q[0].abs() > q[1].abs() { (if q[0] > 0.0 { 1 } else { -1 }, 0) } else { (0, if q[1] > 0.0 { 1 } else { -1 }) }
+    };
+    let picks = |p: &Value| -> (i32, i32) {
+        let pts: Vec<[f64; 3]> = p
+            .get("points")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|q| {
+                        let v: Vec<f64> = q.as_array().map(|c| c.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+                        [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), 0.0]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        pts.first().map_or((0, 0), |q| half_of(*q))
+    };
+    let mut halves: Vec<(i32, i32)> = ribs.iter().map(|p| picks(p)).collect();
     halves.sort_unstable();
     assert_eq!(halves, vec![(-1, 0), (0, -1), (0, 1), (1, 0)], "{a}");
+    for p in &ribs {
+        assert_eq!(half_of(vec3(p, "thickness_origin")), picks(p), "{p}");
+    }
     for p in &ribs {
         assert!((num(p, "draft") - 6.0).abs() < 1e-9, "{p}");
         assert!((num(p, "thinnest") - (3.0 - 20.0 * k)).abs() < 1e-6 && (num(p, "thickest") - (3.0 + 20.0 * k)).abs() < 1e-6, "{p}");
