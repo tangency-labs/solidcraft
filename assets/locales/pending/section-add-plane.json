@@ -3,7 +3,7 @@
     "section.add_plane": "Add plane",
     "section.planes_title": "Planes",
     "section.plane_row": "Section {n}",
-    "section.plane_shown": "Show or hide this plane: hidden, it stays in the section and cuts nothing",
+    "section.plane_shown": "Show or hide this plane: unticked, it stays in the section and cuts nothing",
     "section.plane_remove": "Take this plane out of the section"
   },
   "ar": {
@@ -17,7 +17,7 @@
     "section.add_plane": "Ebene hinzufügen",
     "section.planes_title": "Ebenen",
     "section.plane_row": "Schnitt {n}",
-    "section.plane_shown": "Diese Ebene ein- oder ausblenden: ausgeblendet bleibt sie im Schnitt und schneidet nichts",
+    "section.plane_shown": "Diese Ebene ein- oder ausblenden: nicht angehakt bleibt sie im Schnitt und schneidet nichts",
     "section.plane_remove": "Diese Ebene aus dem Schnitt entfernen"
   },
   "he": {

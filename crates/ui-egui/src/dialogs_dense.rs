@@ -1904,49 +1904,97 @@ fn next_plane(app: &SolveApp, d: &mut Dialog) {
         input.items.clear();
     }
     d.extra.remove("plane");
+    d.extra.remove("plane_off");
 }
 
 /// The section's planes, a row each: a box to show or hide it, its name and what it was picked
-/// on (a click loads it into the dialog to edit it), and × to take it out of the section (the
-/// same actions as its row in the Analysis folder). The plane the dialog is making has its own
-/// row, highlighted, from the start: the next free number when adding, else Section 1, as OK
-/// then makes the section anew (the planes it replaces are not listed).
+/// on (a click loads it into the dialog to edit it, a double-click renames it), and × to take it
+/// out of the section (the same actions as its row in the Analysis folder). The plane the dialog
+/// is making has its own row, highlighted, from the start: the next free number when adding,
+/// else Section 1, as OK then makes the section anew (the planes it replaces are not listed);
+/// its box unticked, it joins the section hidden. Under the highlighted row, the origin planes
+/// to pick with one click.
 fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     let Kind::Section { edit, add, .. } = &d.kind else { return };
     let (edit, add) = (*edit, *add);
-    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
+    let all: Vec<(solidcraft_engine::SectionPlane, bool)> =
         app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
-    if !add && edit.is_none() {
-        planes.clear();
-    }
+    let mut planes = if !add && edit.is_none() { Vec::new() } else { all.clone() };
     let free = (1..).find(|id| !planes.iter().any(|(c, _)| c.id == *id)).unwrap_or(1);
     let making = edit.is_none().then_some(free);
+    // Names of planes gone from the section go with them.
+    app.tree.section_names.retain(|id, _| making == Some(*id) || all.iter().any(|(c, _)| c.id == *id));
+    planes.sort_unstable_by_key(|(c, _)| c.id);
     let mut rows: Vec<(u64, Option<(solidcraft_engine::SectionPlane, bool)>)> = planes.into_iter().map(|p| (p.0.id, Some(p))).collect();
     rows.extend(making.map(|id| (id, None)));
     rows.sort_unstable_by_key(|(id, _)| *id);
+    let making_off = d.extra.get("plane_off").and_then(Value::as_bool) == Some(true);
+    let rename_key = ui.id().with("section_plane_rename");
+    let mut renaming: Option<(u64, String)> = ui.data(|m| m.get_temp(rename_key));
     ui_kit::text(ui, tr!("section.planes_title"), ui_kit::Text::Hint("section_planes"));
-    let (mut act, mut load) = (None, None);
+    let (mut act, mut load, mut quick, mut making_box, mut renamed) = (None, None, None, None, false);
     for (id, plane) in rows {
+        let picked = match plane {
+            Some((plane, _)) => crate::dialogs::section_draft(app, plane).and_then(|last| last.plane.first()),
+            None => d.inputs.first().and_then(|input| input.items.first()),
+        };
+        let selected = plane.is_none() || edit == Some(id);
         ui.horizontal_wrapped(|ui| {
-            let Some((plane, cutting)) = plane else {
-                let picked = d.inputs.first().and_then(|input| input.items.first());
-                ui_kit::button(ui, plane_row_label(app, id, picked), ui_kit::Button::SmallSelected);
-                return;
-            };
-            let mut shown = cutting;
+            let was = plane.map_or(!making_off, |(_, cutting)| cutting);
+            let mut shown = was;
             ui_kit::checkbox(ui, "", &mut shown).backing_on_hover_text(tr!("section.plane_shown"));
-            if shown != cutting {
-                act = Some(if shown { json!({ "show": id }) } else { json!({ "hide": id }) });
+            if shown != was {
+                match plane {
+                    Some(_) => act = Some(if shown { json!({ "show": id }) } else { json!({ "hide": id }) }),
+                    None => making_box = Some(shown),
+                }
             }
-            let look = if edit == Some(id) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-            let picked = crate::dialogs::section_draft(app, plane).and_then(|last| last.plane.first());
-            if ui_kit::button(ui, plane_row_label(app, id, picked), look).clicked() {
-                load = Some(id);
+            match renaming.as_mut().filter(|(r, _)| *r == id) {
+                Some((_, name)) => renamed = ui_kit::text_field(ui, name, tr!("section.saved_name")).0,
+                None => {
+                    let look = if selected { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                    let r = ui_kit::button(ui, plane_row_label(app, id, picked), look);
+                    if r.double_clicked() {
+                        renaming = Some((id, app.tree.section_names.get(&id).cloned().unwrap_or_default()));
+                    } else if r.clicked() && plane.is_some() {
+                        load = Some(id);
+                    }
+                }
             }
-            if ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("section.plane_remove")).clicked() {
+            if plane.is_some() && ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("section.plane_remove")).clicked() {
                 act = Some(json!({ "remove": id }));
             }
         });
+        if selected {
+            ui.horizontal_wrapped(|ui| {
+                for name in ["XY", "XZ", "YZ"] {
+                    let origin = Sel::Plane { name: name.into() };
+                    let look = if picked == Some(&origin) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                    if ui_kit::button(ui, crate::select_other::label(app, &origin), look).clicked() {
+                        quick = Some(origin);
+                    }
+                }
+            });
+        }
+    }
+    if renamed && let Some((id, name)) = renaming.take() {
+        match name.trim() {
+            "" => app.tree.section_names.remove(&id),
+            name => app.tree.section_names.insert(id, name.to_string()),
+        };
+    }
+    ui.data_mut(|m| match renaming {
+        Some(r) => m.insert_temp(rename_key, r),
+        None => m.remove::<(u64, String)>(rename_key),
+    });
+    if let Some(shown) = making_box {
+        d.extra.insert("plane_off".into(), json!(!shown));
+    }
+    if let Some(origin) = quick {
+        if let Some(input) = d.inputs.first_mut() {
+            input.items = vec![origin];
+        }
+        d.extra.remove("plane");
     }
     if let Some(params) = act {
         if let Err(why) = app.run("inspect.section", params) {
@@ -1962,9 +2010,13 @@ fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     }
 }
 
-/// A plane's row in the dialog: "Section 2 · XZ Plane", with what was picked for it, if anything.
-fn plane_row_label(app: &SolveApp, id: u64, picked: Option<&solidcraft_engine::Sel>) -> String {
-    let name = tr!("section.plane_row", n = &id.to_string()).to_string();
+/// A plane's row in the dialog: its name ("Section 2", or the one it was given), with what was
+/// picked for it, if anything.
+fn plane_row_label(app: &SolveApp, id: u64, picked: Option<&Sel>) -> String {
+    let name = match app.tree.section_names.get(&id) {
+        Some(name) => name.clone(),
+        None => tr!("section.plane_row", n = &id.to_string()).to_string(),
+    };
     match picked {
         Some(sel) => format!("{name} · {}", crate::select_other::label(app, sel)),
         None => name,

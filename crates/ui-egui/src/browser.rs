@@ -391,6 +391,9 @@ pub struct TreeState {
     pub cloud_panel: Option<CloudPanel>,
     /// What the Section Analysis dialog's OK made, per plane of the section, for Edit to start from.
     pub section_dialog: Vec<crate::dialogs::SectionDraft>,
+    /// Section planes the user renamed (double-click in the Section Analysis dialog), by id: kept
+    /// while the app is open, not in the design.
+    pub section_names: std::collections::BTreeMap<u64, String>,
     /// What waits for the Capture Position question: a command id, or [`SAVE`].
     pub capture_prompt: Option<String>,
     /// The design, undo depth and visibility when the button last went down: a drag over the eyes
@@ -2779,7 +2782,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
     for (id, cutting) in planes {
         let shown = section_plane_shown(app, id, cutting);
-        let label = section_row_label(id);
+        let label = app.tree.section_names.get(&id).cloned().unwrap_or_else(|| section_row_label(id));
         let plane_key = format!("section_plane:{id}");
         let r = node_row(
             rows,

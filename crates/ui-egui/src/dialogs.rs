@@ -7111,8 +7111,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     let made = crate::hole_place::holes_made(&replies);
     crate::hole_place::group_made(app, d, made);
     if let Kind::Section { offset, flip, hatch, edit, .. } = &d.kind {
-        let made = match edit {
-            Some(id) => app.session.section.iter().find(|c| c.id == *id),
+        // The plane made: the one edited, else the one the command says it made (an added plane
+        // takes the lowest free id, so it need not be the last).
+        let replied =
+            replies.iter().rev().find(|(cmd, _)| cmd == "inspect.section").and_then(|(_, r)| r.pointer("/section/id")).and_then(Value::as_u64);
+        let made = match edit.or(replied) {
+            Some(id) => app.session.section.iter().find(|c| c.id == id),
             None => app.session.section.last(),
         }
         .copied();
@@ -7131,6 +7135,10 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
             if drafts.len() > SECTION_DRAFTS {
                 drafts.remove(0);
             }
+        }
+        // The dialog's new plane was unticked: it joins the section hidden.
+        if let Some(c) = made.filter(|_| d.extra.get("plane_off").and_then(Value::as_bool) == Some(true)) {
+            app.run("inspect.section", json!({ "hide": c.id }))?;
         }
     }
     Ok(())
@@ -7208,6 +7216,7 @@ pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
 /// Load one plane of the section (`plane`, else its last) into an open Section Analysis dialog,
 /// as Edit opens it (the dialog's plane list clicks it in place).
 pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u64>) {
+    d.extra.remove("plane_off");
     let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
     planes.sort_by_key(|c| c.id);
     let Some(plane) = (match plane {

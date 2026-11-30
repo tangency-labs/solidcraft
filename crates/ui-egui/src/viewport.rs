@@ -6211,6 +6211,10 @@ pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
         // Adding or moving a plane shows the section as it is until the plane is picked.
         let adding = matches!(d.kind, crate::dialogs::Kind::Section { add: true, .. } | crate::dialogs::Kind::Section { edit: Some(_), .. });
+        // The new plane unticked in the dialog's list cuts nothing.
+        if d.extra.get("plane_off").and_then(serde_json::Value::as_bool) == Some(true) {
+            return if adding { app.session.section.clone() } else { Vec::new() };
+        }
         let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
             return if adding { app.session.section.clone() } else { Vec::new() };
         };

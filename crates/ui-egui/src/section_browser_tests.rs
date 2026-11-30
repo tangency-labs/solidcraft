@@ -971,3 +971,34 @@ fn the_dialog_lists_its_planes_and_a_click_edits_one() {
         "the dialog edits plane 1"
     );
 }
+
+/// The new plane's row: listed by the name it was given, an origin plane picked with one click,
+/// and unticked it joins the section hidden.
+#[test]
+fn the_new_plane_row_takes_a_name_an_origin_plane_and_its_box() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let (xz, yz) = (solidcraft_engine::Sel::Plane { name: "XZ".into() }, solidcraft_engine::Sel::Plane { name: "YZ".into() });
+    let named = format!("Mid cut · {}", crate::select_other::label(&h.app, &xz));
+    let quick = crate::select_other::label(&h.app, &yz);
+    h.app.session.selection = vec![xz];
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.app.tree.section_names.insert(1, "Mid cut".into());
+    h.frames(2);
+    h.step(&json!({"widget": named})).unwrap();
+
+    h.step(&json!({"widget": quick})).unwrap();
+    h.frames(2);
+    assert_eq!(section_dialog(&h).2, vec![yz], "one click picks the origin plane");
+
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.extra.insert("plane_off".into(), json!(true));
+    }
+    h.frames(2);
+    h.step(&json!({"widget": "Add plane"})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.section.is_empty(), "the unticked plane cuts nothing");
+    assert_eq!(h.app.session.section_hidden.len(), 1, "but it is in the section");
+}
