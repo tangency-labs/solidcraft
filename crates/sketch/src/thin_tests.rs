@@ -4,7 +4,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use solidcore_record::{Seg2, Vec2};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
 use crate::thin_wall_regions;
 
@@ -52,7 +52,7 @@ fn an_open_corner_has_its_inside_where_it_bends() {
 }
 
 /// Every corner of the wall's outlines lies in the closed area `inside`, within rounding.
-fn stays_within(regions: &[solidcore_record::Region2], inside: impl Fn(Vec2) -> bool) {
+fn stays_within(regions: &[Region2], inside: impl Fn(Vec2) -> bool) {
     for r in regions {
         for lp in std::iter::once(&r.outer).chain(&r.holes) {
             for p in lp.polyline(1e-4) {
@@ -248,7 +248,7 @@ fn turns(curves: &[Vec<Seg2>], closed: bool) -> Vec<f64> {
 /// than a tenth of the wall's thickness unless they are less than the thickness apart along
 /// the loop (a slit or a notch into the wall), and every point of every loop as far from the
 /// curves as a side of the wall is: `near` to `far` (mm), within a micrometre.
-fn sound_wall(regions: &[solidcore_record::Region2], curves: &[Vec<Seg2>], thickness: f64, near: f64, far: f64, what: &str) {
+fn sound_wall(regions: &[Region2], curves: &[Vec<Seg2>], thickness: f64, near: f64, far: f64, what: &str) {
     assert_eq!(regions.len(), 1, "{what}: one region");
     for lp in regions[0].loops() {
         let n = lp.segs.len();
@@ -388,7 +388,7 @@ fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
         assert!(distance(&arrow, *p) > t - 1e-3, "the wall is thinner than {t} mm at {p:?}");
     }
     // The wall is outside the arrow: nothing of it lies inside the outline.
-    let inside = solidcore_record::Loop2 { segs: arrow.iter().flatten().copied().collect() };
+    let inside = Loop2 { segs: arrow.iter().flatten().copied().collect() };
     assert!(regions[0].outer.polyline(1e-2).iter().all(|p| !inside.contains(*p)));
     // Between straight neighbours a joint that turns by a to the left adds t² tan(a/2) to the
     // band along the curve (a mitre), and one that turns right takes as much (the cut); a
@@ -455,12 +455,12 @@ fn joints_that_are_almost_tangent_get_no_corner_piece() {
 fn walls_that_run_into_each_other_or_themselves_are_still_one_region() {
     // Two rings whose walls overlap: one ring from the inner one's inside to the outer one's
     // outside.
-    let rings = vec![solidcore_record::Loop2::circle(Vec2::ZERO, 10.0).segs, solidcore_record::Loop2::circle(Vec2::ZERO, 10.4).segs];
+    let rings = vec![Loop2::circle(Vec2::ZERO, 10.0).segs, Loop2::circle(Vec2::ZERO, 10.4).segs];
     let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
     assert_eq!((regions.len(), regions[0].holes.len()), (1, 1));
     close(regions[0].area(), PI * (10.65f64.powi(2) - 9.75f64.powi(2)));
     // Two rings that stay apart are two rings.
-    let rings = vec![solidcore_record::Loop2::circle(Vec2::ZERO, 10.0).segs, solidcore_record::Loop2::circle(Vec2::ZERO, 11.0).segs];
+    let rings = vec![Loop2::circle(Vec2::ZERO, 10.0).segs, Loop2::circle(Vec2::ZERO, 11.0).segs];
     let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
     assert_eq!(regions.len(), 2);
     close(regions.iter().map(|r| r.area()).sum(), PI * (10.25f64.powi(2) - 9.75f64.powi(2) + 11.25f64.powi(2) - 10.75f64.powi(2)));
@@ -490,7 +490,7 @@ fn a_segment_shorter_than_the_cuts_at_its_ends_is_left_out_of_the_inner_side() {
     // The offsets y = d and the last line's meet at x where (x - p2.x) sin 2a - (d - p2.y) cos 2a = -d.
     let x = Vec2::new(p2.x + ((d - p2.y) * (2.0 * turn).cos() - d) / (2.0 * turn).sin(), d);
     let outline = [p0, p1, p2, p3, p3 + Vec2::from_angle(2.0 * turn).perp() * d, x, p0 + Vec2::new(0.0, d)];
-    close(regions[0].area(), solidcore_record::Loop2::polygon(&outline).signed_area());
+    close(regions[0].area(), Loop2::polygon(&outline).signed_area());
     // On the other side the corners are mitred: the short line's offset stays, 0.01 mm
     // + 2 × 0.5 mm × tan 1° long.
     let regions = thin_wall_regions(&curves, 0.0, d).unwrap();
@@ -556,7 +556,7 @@ fn a_straight_wall_takes_its_side_from_the_drawn_direction() {
 
 #[test]
 fn a_circle_makes_an_exact_ring() {
-    let circle = solidcore_record::Loop2::circle(Vec2::new(3.0, 4.0), 10.0).segs;
+    let circle = Loop2::circle(Vec2::new(3.0, 4.0), 10.0).segs;
     let regions = thin_wall_regions(std::slice::from_ref(&circle), 1.0, 1.0).unwrap();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].holes.len(), 1);
@@ -579,7 +579,7 @@ fn walls_that_cross_or_meet_are_one_region() {
         close(regions[0].area(), 4.0 * 10.0 * 2.0 - 4.0);
     }
     // A ring with a bar across it.
-    let mut ring = vec![solidcore_record::Loop2::circle(Vec2::ZERO, 10.0).segs];
+    let mut ring = vec![Loop2::circle(Vec2::ZERO, 10.0).segs];
     ring.push(line([-10.0, 0.0], [10.0, 0.0]));
     let regions = thin_wall_regions(&ring, 1.0, 1.0).unwrap();
     assert_eq!(regions.len(), 1);
@@ -711,7 +711,7 @@ fn a_sharp_corner_cut_by_a_short_segment_keeps_its_whole_wall() {
     // corners of 120° there and lets the long sides' square ends through: with 1 µm cuts the
     // wall was three specks at the corners, with 50 µm cuts a flag stuck out of every corner.
     let whole = [v([0.0, 0.0]), v([20.0, 0.0]), v([10.0, 10.0 * 3f64.sqrt()])];
-    let outline = solidcore_record::Loop2 { segs: polygon(&whole).into_iter().flatten().collect() };
+    let outline = Loop2 { segs: polygon(&whole).into_iter().flatten().collect() };
     for (cut, inside, outside) in [(1e-3, 0.4, 0.4), (0.05, 0.8, 0.0), (1e-3, 0.8, 0.0), (0.05, 0.4, 0.4)] {
         let what = format!("{cut} mm cuts, {inside} + {outside}");
         let curves = chamfered(&whole, cut);
@@ -798,7 +798,7 @@ fn a_rounded_rectangle_with_slightly_kinked_fillets_is_one_ring() {
 }
 
 /// The widest gap between the end of one segment of a loop and the start of the next.
-fn widest_gap(regions: &[solidcore_record::Region2]) -> f64 {
+fn widest_gap(regions: &[Region2]) -> f64 {
     let gaps = regions
         .iter()
         .flat_map(|r| r.loops())
@@ -972,10 +972,7 @@ fn a_chain_far_from_the_origin_gets_the_wall_it_gets_near_it() {
             Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: center - at, radius, start, sweep },
             _ => panic!("{what}: a {s:?}"),
         };
-        let moved = solidcore_record::Region2 {
-            outer: solidcore_record::Loop2 { segs: regions[0].outer.segs.iter().map(back).collect() },
-            holes: Vec::new(),
-        };
+        let moved = Region2 { outer: Loop2 { segs: regions[0].outer.segs.iter().map(back).collect() }, holes: Vec::new() };
         assert!((moved.area() - near[0].area()).abs() < 1e-9, "{what}: {} mm², not {}", moved.area(), near[0].area());
     }
 }
@@ -986,7 +983,7 @@ fn walls_come_in_the_order_the_union_alone_gives_them() {
     // and walls that stand alone (built from their own sides). The bodies of one extrude are
     // named in this order, so it must not depend on how each wall was built: here the circle
     // with the bar, listed first, is first.
-    let ring = |c: [f64; 2], r: f64| solidcore_record::Loop2::circle(v(c), r).segs;
+    let ring = |c: [f64; 2], r: f64| Loop2::circle(v(c), r).segs;
     let rect = |x: f64| {
         vec![line([x, -5.0], [x + 20.0, -5.0]), line([x + 20.0, -5.0], [x + 20.0, 5.0]), line([x + 20.0, 5.0], [x, 5.0]), line([x, 5.0], [x, -5.0])]
     };
