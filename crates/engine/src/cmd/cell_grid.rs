@@ -242,7 +242,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         if n > 0.0 && clip != solidcore_record::cell_grid::Clip::Snap {
             return Err(bad(cmd, "`snap_inset` needs `clip: snap`"));
         }
-        if n > 0.0 && matches!(shape, solidcore_record::cell_grid::CellShape::Voronoi) {
+        if n > 0.0 && p.get("shape").and_then(Value::as_str) == Some("voronoi") {
             return Err(bad(cmd, "`snap_inset` is not for `shape: voronoi`: its cells have no lattice lines to move the field's edges in along"));
         }
     } else if p.get("snap_inset").is_some_and(|v| !v.is_null()) {
