@@ -19,6 +19,16 @@ pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
 
+/// How far (rad) a Plane at Angle may turn from the angle typed before it warns: a point 1 m
+/// (1000 mm) from the axis then moves less than the same-point tolerance `LINEAR_TOL` (1e-6 mm).
+pub const AT_ANGLE_TURN_TOL: f64 = solidcraft_geom::LINEAR_TOL / 1000.0;
+
+/// The largest angle (rad) whose stored value stays within [`AT_ANGLE_TURN_TOL`] of the angle
+/// typed: three roundings of at most half of `f64::EPSILON` each give an error of at most
+/// `1.5 * f64::EPSILON * |angle|` ([`Document::at_angle_precision_note`]). About 3.0e6 rad
+/// (1.72e8 deg, some 478 000 turns).
+pub const AT_ANGLE_EXACT_LIMIT: f64 = AT_ANGLE_TURN_TOL / (1.5 * f64::EPSILON);
+
 /// A named parameter. User parameters are created by the user; model parameters (`d1`, `d2`…)
 /// are created by dimensions and features.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -7327,6 +7337,47 @@ impl Document {
         expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
     }
 
+    /// The warning for a plane turned by an angle (a Plane at Angle in `p` or in the chain of
+    /// planes it is built on) too large for its stored value to stand for the angle typed.
+    ///
+    /// The plane always turns by the stored angle: `sin` and `cos` reduce any finite value by
+    /// whole turns exactly, so a multi-turn angle builds the plane of its remainder, and only a
+    /// value that is not a finite number is refused (by the expression itself). What a large
+    /// angle loses is earlier: an expression holds angles in radians, so `D deg` is stored as
+    /// `D` times π/180, with up to three roundings (the decimal `D`, π/180 and the product), each
+    /// at most half of `f64::EPSILON` of the stored value. Once that error,
+    /// `1.5 * f64::EPSILON * |angle|`, can pass [`AT_ANGLE_TURN_TOL`], the plane may face away
+    /// from the typed angle by more than that, so it says so and names the angle; it still builds
+    /// as it always did, and older designs keep their planes.
+    pub fn at_angle_precision_note(vals: &std::collections::BTreeMap<String, expr::Value>, p: &PlaneRef) -> Option<String> {
+        let mut p = p;
+        for _ in 0..=32 {
+            p = match p {
+                PlaneRef::AtAngle { base, angle, .. } => {
+                    if let Ok(a) = Self::eval_in(vals, angle, Kind::Angle)
+                        && a.abs() > AT_ANGLE_EXACT_LIMIT
+                    {
+                        // An angle past about 3e306 rad has no finite value in degrees.
+                        let shown = match a.to_degrees() {
+                            d if d.is_finite() => format!("{d:.3e} deg"),
+                            _ => format!("{a:.3e} rad"),
+                        };
+                        return Some(format!(
+                            "the plane's angle, {shown}, is too large to be held exactly: past {:.3e} deg the stored angle can be \
+                             off the typed one by more than {AT_ANGLE_TURN_TOL:.0e} rad, so the plane may not face the way you meant; \
+                             take whole turns (360 deg) off the angle",
+                            AT_ANGLE_EXACT_LIMIT.to_degrees(),
+                        ));
+                    }
+                    base
+                }
+                PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => base,
+                _ => return None,
+            };
+        }
+        None
+    }
+
     /// Resolve a plane reference (in the world: the root's frame).
     pub fn resolve_plane(&self, vals: &std::collections::BTreeMap<String, expr::Value>, p: &PlaneRef, depth: usize) -> Result<Plane> {
         self.resolve_plane_in(vals, p, depth, 0, None)
@@ -7373,17 +7424,6 @@ impl Document {
             PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
-                if !(a.is_finite() && a.abs() <= 1e6_f64.to_radians()) {
-                    let trimmed = angle.trim();
-                    let shown = if trimmed.chars().count() > 64 {
-                        format!("`{}…`", trimmed.chars().take(64).collect::<String>())
-                    } else {
-                        format!("`{trimmed}`")
-                    };
-                    return Err(DocError::Invalid(format!(
-                        "the plane's angle ({shown}) is out of range: give an angle of at most 1e6 deg either way"
-                    )));
-                }
                 let (axis_origin, axis_dir) = match line {
                     Some(g) => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
@@ -7879,52 +7919,4 @@ pub fn material_density(name: &str) -> Option<f64> {
 /// How a textual reference matches a feature name: ASCII case does not matter.
 pub fn same_feature_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn at_angle_plane_bounds_angle() {
-        let doc = Document::default();
-        let vals = doc.param_values().0;
-        let at_angle = |angle: &str, direction_only: bool| PlaneRef::AtAngle {
-            base: Box::new(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "10".into() }),
-            axis_origin: ["5".into(), "0".into(), "0".into()],
-            axis_dir: Vec3::X,
-            angle: angle.into(),
-            line: None,
-            direction_only,
-            pivot: None,
-            through_axis: false,
-        };
-
-        for bad in ["1e308 deg", "-1e308 deg", "1e308 rad", "1000001 deg", "-1000001 deg", "  1000001 deg  "] {
-            for direction_only in [false, true] {
-                let err = doc.resolve_plane(&vals, &at_angle(bad, direction_only), 0).unwrap_err();
-                assert!(matches!(err, DocError::Invalid(_)), "{bad}: {err:?}");
-                let msg = err.to_string();
-                assert!(msg.contains("angle"), "{bad}: {msg}");
-                assert!(msg.contains("out of range"), "{bad}: {msg}");
-                assert!(msg.contains("1e6 deg"), "{bad}: {msg}");
-                assert!(msg.contains(bad.trim()), "{bad}: {msg}");
-            }
-        }
-
-        let long = format!("1e308 deg{}", " + 0 deg".repeat(20));
-        let msg = doc.resolve_plane(&vals, &at_angle(&long, false), 0).unwrap_err().to_string();
-        assert!(msg.contains("angle") && msg.contains("out of range") && msg.contains("1e6 deg") && msg.contains('…'), "{msg}");
-        assert!(msg.chars().count() < 180, "{msg}");
-
-        for (bound, wrapped) in [("1e6 deg", "280 deg"), ("-1e6 deg", "-280 deg")] {
-            for direction_only in [false, true] {
-                let got = doc.resolve_plane(&vals, &at_angle(bound, direction_only), 0).unwrap();
-                let want = doc.resolve_plane(&vals, &at_angle(wrapped, direction_only), 0).unwrap();
-                assert!(got.origin.dist(want.origin) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
-                assert!(got.x.dist(want.x) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
-                assert!(got.y.dist(want.y) < 1e-8, "{bound} ({direction_only}): {got:?} vs {want:?}");
-            }
-        }
-    }
 }
