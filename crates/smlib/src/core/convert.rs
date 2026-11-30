@@ -2068,6 +2068,27 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
     Ok(part.gw_nurb().is_some_and(|got| same_nurbs(want, got, tol)).then_some(found))
 }
 
+/// The cone SMLib's test found in a face's NURBS form ([`analytic_of_nurbs`]), carried on that
+/// form as written (#22596). The test works the cone back out of the form's points and makes it
+/// anew, so its own NURBS is the written one only to rounding; written again and read again, a
+/// cone far from the origin came back with other numbers every time (a frustum at x = 3600: 35 to
+/// 50 of its net's numbers changed on each of six round trips), so the kernel met a cone it had
+/// never seen after every feature, and proved its trims again on every move a boolean far from the
+/// origin makes. Built on the written form (`AnalyticSupport::build`, which proves that the form
+/// lies on the cone and evaluates as it at its own parameters, and takes the form as its NURB),
+/// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
+/// and the next round trip writes the same numbers. Where the form does not prove the cone found,
+/// the cone stays as found.
+fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
+    use solidcore::surface::implicit::AnalyticSupport;
+    let Some(support) = AnalyticSupport::of(&found) else { return Ok(found) };
+    match support.build(k, nurbs.copy()) {
+        Ok(on_form) => Ok(on_form),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(found),
+    }
+}
+
 /// `TorusOfArrays`: the torus of the arrays' own numbers (torus `j`'s frame and radii) on the face's
 /// NURBS form, where the reader needs it and the kernel proves it
 /// (`Torus::from_label_unless_found_stands`). `found` is what SMLib's test ([`analytic_of_nurbs`])
@@ -2379,6 +2400,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some(own) => Some(own),
                     None => found,
                 }
+            } else if ty == SURFACE_CONE_I {
+                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
             } else {
                 found
             };
