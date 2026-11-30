@@ -945,6 +945,22 @@ fn a_byte_counted_legacy_file_name_preserves_the_iges_producer_and_solid() {
     assert_eq!(feature.import.system, "Example CAD");
 }
 
+#[test]
+fn an_iges_body_keeps_a_utf8_character_split_between_parameter_cards() {
+    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 3.0, 4.0)).unwrap();
+    let prefix = "a".repeat(60);
+    let body = solidcraft_kernel::ExportBody { name: format!("{prefix}XX end"), body: &block, color: None };
+    let mut bytes = solidcraft_kernel::iges_export_bodies(&[body], &Default::default()).unwrap().into_bytes();
+    let mut cards = bytes.split_mut(|b| *b == b'\n').filter(|line| line.get(72) == Some(&b'P'));
+    let first = cards.find(|card| card[63] == b'X').unwrap();
+    first[63] = 0xc3;
+    let next = cards.next().unwrap();
+    assert_eq!(next[0], b'X');
+    next[0] = 0xa9;
+    let feature = read_iges(&bytes, "box.igs", crate::StepReader::SolidCraft);
+    assert_eq!(feature.body_names, [format!("{prefix}é end")]);
+}
+
 /// The cadmpeg IGES reader reads only IGES: STEP text named `.igs`, garbage and an empty file
 /// are refused with a message naming the file, and IGES contents are not read as STEP.
 #[test]

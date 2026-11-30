@@ -510,10 +510,10 @@ pub struct StepFeature {
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
-/// not UTF-8, which in a STEP or IGES file are names and descriptions.
+/// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 
-/// STEP or IGES bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
+/// STEP bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
 /// legacy encoding instead of Part 21 escapes (GBK from Chinese vendors, Shift_JIS from Japanese
 /// ones), so a name reads `圆角` rather than U+FFFD noise (#2344). The syntax itself is ASCII in
 /// every such encoding. The file is decoded string by string ([`step_pieces`]), and the legacy
@@ -532,24 +532,6 @@ fn step_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
-    let encoding = legacy_encoding(bytes);
-    let single_byte = encoding.is_single_byte();
-    let mixed = single_byte
-        || step_pieces(bytes).any(|piece| {
-            !piece.is_ascii() && std::str::from_utf8(piece).is_ok() && encoding.decode_without_bom_handling_and_without_replacement(piece).is_none()
-        });
-    let reads_as_utf8 = |utf8: &str| utf8.is_ascii() || (mixed && (single_byte || utf8.chars().any(|c| c.len_utf8() == 3)));
-    let mut text = String::with_capacity(bytes.len());
-    for piece in step_pieces(bytes) {
-        match std::str::from_utf8(piece) {
-            Ok(utf8) if reads_as_utf8(utf8) => text.push_str(utf8),
-            _ => text.push_str(&encoding.decode_without_bom_handling(piece).0),
-        }
-    }
-    text
-}
-
-fn legacy_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let mut detector = chardetng::EncodingDetector::new();
     let mut fed = 0;
     let legacy_lines = step_pieces(bytes)
@@ -566,13 +548,57 @@ fn legacy_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
         fed += line.len() + 1;
     }
     detector.feed(&[], true);
-    detector.guess(None, false)
+    let encoding = detector.guess(None, false);
+    let single_byte = encoding.is_single_byte();
+    let mixed = single_byte
+        || step_pieces(bytes).any(|piece| {
+            !piece.is_ascii() && std::str::from_utf8(piece).is_ok() && encoding.decode_without_bom_handling_and_without_replacement(piece).is_none()
+        });
+    let reads_as_utf8 = |utf8: &str| utf8.is_ascii() || (mixed && (single_byte || utf8.chars().any(|c| c.len_utf8() == 3)));
+    let mut text = String::with_capacity(bytes.len());
+    for piece in step_pieces(bytes) {
+        match std::str::from_utf8(piece) {
+            Ok(utf8) if reads_as_utf8(utf8) => text.push_str(utf8),
+            _ => text.push_str(&encoding.decode_without_bom_handling(piece).0),
+        }
+    }
+    text
 }
 
-/// Fixed IGES columns and Hollerith lengths count bytes, including in a legacy encoding.
-/// Select one decoder for the file; the reader applies it to complete field values.
+/// Guess from the same data columns the IGES parser joins. A code point may be split by a
+/// card's sequence number and newline. Decoding the physical file would count those as text.
+fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    let mut sample = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let data = match line.get(72) {
+            Some(b'G' | b'D') => &line[..72],
+            Some(b'P') => &line[..64],
+            Some(b'T') => break,
+            _ => continue,
+        };
+        detector.feed(data, false);
+        if !data.is_ascii() {
+            sample += data.len();
+        }
+        if sample >= ENCODING_SAMPLE_BYTES {
+            let guess = detector.guess(None, true);
+            if guess != encoding_rs::UTF_8 {
+                return guess;
+            }
+            // Keep validating UTF-8 in case a later name needs the legacy decoder.
+            sample = 0;
+        }
+    }
+    detector.feed(&[], true);
+    detector.guess(None, true)
+}
+
 fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
-    let encoding = if std::str::from_utf8(bytes).is_ok() { encoding_rs::UTF_8 } else { legacy_encoding(bytes) };
+    let encoding = iges_encoding(bytes);
     move |value| encoding.decode_without_bom_handling(value).0.into_owned()
 }
 
@@ -580,8 +606,7 @@ fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
 /// of its own; the pieces put together are `bytes`. A `''` inside a string is a quote, and an
 /// unclosed string or comment runs to the end. No byte of a GBK, GB18030, Big5, Shift_JIS, EUC or
 /// UTF-8 character outside ASCII is `'`, `/` or `*`, so the cuts fall between characters. This
-/// only cuts the bytes for decoding; the STEP reader parses the text. IGES strings are not quoted
-/// (`12HJane O'Brien`), so an IGES file gets coarser pieces, down to one for the whole file.
+/// only cuts the bytes for decoding; the STEP reader parses the text.
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
