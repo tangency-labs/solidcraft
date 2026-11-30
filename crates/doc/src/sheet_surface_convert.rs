@@ -3402,6 +3402,7 @@ impl SurfaceConversion {
                 self.thickness,
                 PieceSource { geometry: &pieces, origins: &[] },
                 &[],
+                &[],
                 &mut FlatWork::new(),
                 &|_, _| None,
             )?;
@@ -3454,6 +3455,7 @@ impl SurfaceConversion {
             self.thickness,
             self.pieces()?.source(),
             &[],
+            &[],
             &mut FlatWork::new(),
             &|_, _| None,
         )?
@@ -3476,7 +3478,7 @@ impl SurfaceConversion {
             Some((made.len() - 1).to_string())
         };
         let (body, keys) =
-            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &mut FlatWork::new(), &keep)?;
+            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &[], &mut FlatWork::new(), &keep)?;
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
         // What each face was made for, and a panel's cap's sketch frame, carried through the cuts.
@@ -3819,6 +3821,8 @@ pub enum SheetPart {
     /// A face of the bead the feature `feature` pressed along its sketch curve `curve`: `face` is
     /// what it is (see `sheet_surface_bead::face_role`).
     Bead { feature: u64, curve: String, face: String },
+    /// A wall of a hole of the perforation `feature` cut into the solid (#732).
+    Perforation { feature: u64 },
 }
 
 /// What made an edge of a panel's outline.
@@ -4270,7 +4274,10 @@ impl SurfaceSheet {
             sheet.remember_panel_origins(i, source.clone());
         }
         sheet.remember_rip_origins(&c.rip_origins);
-        sheet.laid_out(&c.development, &c.pieces()?.geometry, c.flat()?)?;
+        let pieces = &c.pieces()?.geometry;
+        // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
+        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        sheet.laid_out(&c.development, pieces, c.flat()?)?;
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
@@ -4834,26 +4841,39 @@ impl SurfaceSheet {
             made.push((p, r));
             Some((made.len() - 1).to_string())
         };
+        // The holes of perforations cut into the solid (#732), clear of the beads' footprints: the
+        // same laid flat as folded, so a sheet laid flat with beads is folded for where they are.
+        let modelled = |fold: Option<&Fold>| {
+            let footprints = match fold {
+                _ if self.beads.is_empty() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
+                Some(fold) => crate::sheet_surface_bead::footprints(self, fold)?,
+                None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?)?,
+            };
+            crate::sheet_surface_perforation::modelled_holes(self, &dev, &footprints)
+        };
         let (mut body, keys) = match &folded {
             Some(folded) => {
                 let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
+                let holes = modelled(Some(folded))?;
                 crate::sheet_surface_fold::solid(
                     &dev,
                     folded,
                     self.thickness,
                     PieceSource { geometry: &solid_pieces, origins: &solid_origins },
                     &forms,
+                    &holes,
                     &mut work,
                     &keep,
                 )?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
-            // sheet's (#7990).
+            // sheet's (#7990), and the same holes cut into the solid.
             None => crate::sheet_surface_fold::solid_flat(
                 &dev,
                 self.flat,
                 self.thickness,
                 PieceSource { geometry: &solid_pieces, origins: &solid_origins },
+                &modelled(None)?,
                 &mut work,
                 &keep,
             )?,

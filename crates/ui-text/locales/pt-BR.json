@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Definido pela sua organização",
   "prefs.anti_aliasing_amd_dx12": "A suavização de serrilhado usa 1× porque a verificação de inicialização não desenhou nada com multiamostragem e passou com 1×. Você pode escolher outra configuração acima; reinicie para aplicá-la se a verificação passar.",
   "prefs.appearance.colour_vision_help": "Muda as cores que têm significado: estados do esboço, eixos, dobras, análises e ícones.",
   "prefs.appearance.interface_scale": "Escala da interface",
@@ -200,5 +201,12 @@
   "prefs.wheel_trackpad": "Roda e trackpad",
   "prefs.zoom_stop_at_model": "Parar o zoom no modelo",
   "prefs.zoom_stop_at_model_tip": "O mouse 3D e o aplicativo do dispositivo aproximam em direção à superfície no meio da vista; o zoom por arraste mantém o ponto onde o arraste começou. Desativado: o zoom pode atravessar o modelo. A roda e o gesto de pinça usam Zoom no cursor separadamente",
-  "prefs.zoom_toward_cursor": "Zoom em direção ao cursor"
+  "prefs.zoom_toward_cursor": "Zoom em direção ao cursor",
+  "ui.colour_vision": "Visão de cores",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modo",
+  "ui.colour_vision_off": "Desativado",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

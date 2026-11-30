@@ -178,6 +178,12 @@ pub struct InsertStepKeys {
     /// other files): which reader reads it, `solidcraft` (the default) or `cadmpeg`.
     #[serde(default)]
     pub reader: Option<ReaderParam>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
+    /// keeps its index, and each placement of a repeated part has an index of its own. An index
+    /// past the last, or a file or reader that cannot select, is refused. Default: every body.
+    #[serde(default)]
+    pub body_index: Option<usize>,
     /// Keep a STEP source link for Update Links (default true). False keeps an independent
     /// copy; without a disk path the web app keeps a copy.
     #[serde(default, deserialize_with = "link_key", skip_serializing_if = "Option::is_none")]
@@ -237,6 +243,7 @@ fn leave_unread(value: &mut Value) {
             "tolerance",
             "envelope",
             "link",
+            "body_index",
             "split_to_files",
             "split_folder",
             "overwrite",

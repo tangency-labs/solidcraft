@@ -91,7 +91,14 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
     let component = document.add_component(Some("Imported part"), 0).unwrap();
     let feature = document
         .add_feature(
-            doc::FeatureKind::Import { file: "glass.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            doc::FeatureKind::Import {
+                file: "glass.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
