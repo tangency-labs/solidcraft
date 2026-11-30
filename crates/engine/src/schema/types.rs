@@ -1801,8 +1801,22 @@ fn geo_problem(v: &Value) -> Option<String> {
 }
 
 /// The reference types a saved reference's `type` names (`solidcraft_doc::construct::GeoRef`).
-const SAVED_REFS: [&str; 13] =
-    ["point", "datum", "origin", "vertex", "edge", "face", "plane", "world", "axis", "construct_point", "sketch_point", "sketch_curve", "snap"];
+const SAVED_REFS: &[&str] = &[
+    "point",
+    "datum",
+    "origin",
+    "vertex",
+    "edge",
+    "face",
+    "plane",
+    "world",
+    "axis",
+    "construct_point",
+    "sketch_point",
+    "sketch_curve",
+    "sketch_plane",
+    "snap",
+];
 
 /// `{key: point}`, unless it has `type` (then it is a saved reference).
 fn picked_at(key: &str, point: &Schema) -> Value {
@@ -1922,9 +1936,10 @@ fn model_axis_problem(v: &Value) -> Option<String> {
     })
 }
 
-/// The line `construct.plane.at_angle` turns about, as `features::axis_line_exprs` reads it: an
-/// edge or face of the model (as `construct::model_axis_param` reads it), else X, Y, Z, a
-/// construction axis's name or `{origin?, dir}`, whose origin may be length expressions. Kept as
+/// The line Plane at Angle and Circular Pattern turn about (inside [`PlaneAxis`] and
+/// [`PatternAxis`]), as `features::axis_line_exprs` reads it: an edge or face of the model (as
+/// `construct::model_axis_param` reads it), else X, Y, Z, a construction axis's name or
+/// `{origin?, dir}`, whose origin may be length expressions. Kept as
 /// given, for the handler. Whether a picked edge or face gives a line, a name names an axis, or an
 /// origin's expressions evaluate, is checked by the handler, which has the design.
 #[derive(Clone, Debug, PartialEq)]
@@ -2003,6 +2018,52 @@ impl JsonSchema for PatternAxis {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         AxisLine::json_schema(generator)
+    }
+}
+
+/// Plane at Angle's `axis`, as `features::plane_angle` reads it: an [`AxisLine`], or a sketch
+/// line `{sketch, curve}` (or as saved, `{type: "sketch_curve", …}`) that the plane goes through
+/// and follows (#17274). Kept as given, for the handler, which checks that the sketch and line
+/// exist and that no `base` is given with a sketch line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneAxis(pub Value);
+
+impl<'de> Deserialize<'de> for PlaneAxis {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use crate::cmd::{GeoForm, SketchPart};
+        let v = Value::deserialize(d)?;
+        if !crate::cmd::is_sketch_curve_ref(&v) {
+            return AxisLine::deserialize(v).map(|axis| PlaneAxis(axis.0)).map_err(D::Error::custom);
+        }
+        let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
+            Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => {
+                None
+            }
+            _ => Some("a sketch line needs `curve`".to_string()),
+        });
+        match problem {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(PlaneAxis(v)),
+        }
+    }
+}
+
+impl JsonSchema for PlaneAxis {
+    fn schema_name() -> Cow<'static, str> {
+        "PlaneAxis".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let axis = generator.subschema_for::<AxisLine>();
+        let sketch = generator.subschema_for::<SketchRef>();
+        let model = json!({"anyOf": [{"required": ["edge"]}, {"required": ["face"]}]});
+        json_schema!({
+            "description": "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
+            "anyOf": [
+                axis,
+                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": model},
+                {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
+            ]
+        })
     }
 }
 

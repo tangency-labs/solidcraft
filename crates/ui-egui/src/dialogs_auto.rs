@@ -6,7 +6,8 @@
 //! with its own dialog, and nothing here changes.
 
 use super::{
-    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, planar_face, selection, takes_as_axis,
+    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face,
+    selection, takes_as_axis,
 };
 use crate::SolveApp;
 use crate::viewport::Hit;
@@ -127,8 +128,11 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     let s = &app.session;
     let mut chosen = None;
     if !picks.is_empty() {
-        let complete = |d: &Dialog| apply_commands(app, d).is_ok();
-        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        // Plane at Angle builds from a sketch line alone at its default angle (#17274), but one sketch
+        // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
+        // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
+        let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
+        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
         let methods = solidcraft_engine::cmd::construct_methods(tool);
         'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
             for spec in &methods {

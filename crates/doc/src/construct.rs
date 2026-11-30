@@ -68,6 +68,9 @@ pub enum GeoRef {
     SketchPoint { sketch: u64, point: String },
     /// A sketch curve (by sketch feature id and curve id).
     SketchCurve { sketch: u64, curve: String },
+    /// The plane a sketch lies on (by sketch feature id), found again on each evaluation, so what
+    /// is square to it follows the sketch onto another plane (#17274).
+    SketchPlane { sketch: u64 },
     /// A snap point of an edge, face or sketch curve (#11228): its centre, its middle or a flat
     /// face's centre, found again on `of` as it is now. Where `of` has more than one (a
     /// cylinder's two end centres), `end` says which along the axis (0 the low end, 1 the
@@ -572,8 +575,8 @@ pub(crate) fn as_circle(pts: &[Vec3]) -> Option<(Vec3, Vec3, f64)> {
         .then_some((centre, unit, r))
 }
 
-fn sketch_curve_points(ctx: &Ctx, sketch: u64, curve: &str) -> Result<Vec<Vec3>> {
-    let ss = ctx.st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+fn sketch_curve_points(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Vec3>> {
+    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
         if wire.pts.len() < 2 {
             return Err(bad(format!("curve `{curve}` has no length")));
@@ -588,6 +591,11 @@ fn sketch_curve_points(ctx: &Ctx, sketch: u64, curve: &str) -> Result<Vec<Vec3>>
         return Err(bad(format!("curve `{curve}` has no length")));
     }
     Ok(pl.into_iter().map(|q| ss.plane.to_world(q)).collect())
+}
+
+/// A sketch curve that is a straight line, as it is drawn now: (a point on it, unit direction).
+fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, Vec3)> {
+    as_line(&sketch_curve_points(st, sketch, curve)?).ok_or_else(|| bad(format!("sketch curve `{curve}` is not a line")))
 }
 
 /// A reference as a point.
@@ -996,8 +1004,21 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
         }
         // A construction axis by name: where it is on each evaluation, so what turns about it follows it.
         GeoRef::Axis { name } => crate::eval::construction_axis_in(doc, st, name, component),
+        // A sketch line as it is drawn now, oriented as a model edge is (#17274).
+        GeoRef::SketchCurve { sketch, curve } => sketch_line(st, *sketch, curve).map(|(o, d)| (o, canonical_dir(d))),
         _ => model_axis(st, g),
     }
+}
+
+/// What a plane through the sketch line `line` alone is square to at 0 degrees (#17274): the plane
+/// its sketch lies on, found again on each evaluation. A 3D sketch line has no such plane.
+pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
+    let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
+    let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    if ss.sketch.wires.iter().any(|w| w.id == *curve) {
+        return Err(bad("a 3D sketch line has no sketch plane: pick a plane as well"));
+    }
+    Ok(GeoRef::SketchPlane { sketch: *sketch })
 }
 
 /// `d` or `-d`, whichever has its largest component (the first of equal ones) positive: how
@@ -1027,10 +1048,7 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             _ => Err(bad("the datum is not an axis (pick the X, Y or Z of a component)")),
         },
         GeoRef::Edge { .. } | GeoRef::Face { .. } => model_line(ctx.st, g),
-        GeoRef::SketchCurve { sketch, curve } => {
-            let pts = sketch_curve_points(ctx, *sketch, curve)?;
-            as_line(&pts).ok_or_else(|| bad(format!("sketch curve `{curve}` is not a line")))
-        }
+        GeoRef::SketchCurve { sketch, curve } => sketch_line(ctx.st, *sketch, curve),
         GeoRef::World { axis } => {
             let d = match axis.to_ascii_uppercase().as_str() {
                 "X" => Vec3::X,
@@ -1075,6 +1093,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
             ConstructGeom::Plane(p) => Ok(p),
             _ => Err(bad("the datum is not a plane (pick the XY, XZ or YZ of a component)")),
         },
+        GeoRef::SketchPlane { sketch } => ctx.st.sketch(*sketch).map(|ss| ss.plane).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}"))),
         _ => Err(bad("pick a plane or planar face")),
     }
 }
@@ -1129,7 +1148,7 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             as_circle(&pts).map(|(c, _, _)| c).ok_or_else(|| bad("the edge is not circular"))
         }
         GeoRef::SketchCurve { sketch, curve } => {
-            let pts = sketch_curve_points(ctx, *sketch, curve)?;
+            let pts = sketch_curve_points(ctx.st, *sketch, curve)?;
             as_circle(&pts).map(|(c, _, _)| c).ok_or_else(|| bad(format!("sketch curve `{curve}` is not a circle or arc")))
         }
         GeoRef::Face { at, name } => {
@@ -1741,6 +1760,32 @@ impl PointDef {
 }
 
 impl PlaneRef {
+    /// Plane at Angle from one sketch line (#17274): the plane through `line`, turned by `angle`
+    /// from the plane through it square to `reference` (the line's sketch).
+    /// `axis_origin` and `axis_dir` are the line where it was picked. [`PlaneRef::one_line`] reads
+    /// this shape back, so the command that builds it and the window that edits it agree.
+    pub fn from_one_line(reference: GeoRef, line: GeoRef, axis_origin: crate::PointExpr, axis_dir: Vec3, angle: crate::Expr) -> PlaneRef {
+        let line = Box::new(line);
+        let base = PlaneRef::Perpendicular { plane: Box::new(reference), line: line.clone() };
+        PlaneRef::AtAngle {
+            base: Box::new(base),
+            axis_origin,
+            axis_dir,
+            angle,
+            line: Some(line),
+            direction_only: false,
+            pivot: None,
+            through_axis: false,
+        }
+    }
+
+    /// The line a [`PlaneRef::from_one_line`] plane goes through; `None` for any other plane, such as
+    /// one turned from a picked plane about a line.
+    pub fn one_line(&self) -> Option<&GeoRef> {
+        let PlaneRef::AtAngle { base, line: Some(line), direction_only: false, .. } = self else { return None };
+        matches!(base.as_ref(), PlaneRef::Perpendicular { line: through, .. } if through == line).then_some(line.as_ref())
+    }
+
     /// The references of a plane built from model geometry.
     pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
         match self {

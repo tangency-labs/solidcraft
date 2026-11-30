@@ -3034,6 +3034,56 @@ fn a_design_saved_before_the_midplane_frame_change_keeps_its_old_frame() {
     );
 }
 
+/// #17274: a plane through a sketch line, square to the plane its sketch lies on (`sketch_plane`),
+/// turned about the line, saves and opens as it was. It is the shape `PlaneRef::from_one_line`
+/// builds, and `one_line` reads its line back; a plane turned from a picked plane about the same
+/// line, or one that uses only the line's direction, is not one.
+#[test]
+fn a_plane_square_to_a_sketch_plane_round_trips() {
+    let saved = serde_json::json!({"type": "sketch_plane", "sketch": 7});
+    let g: construct::GeoRef = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(g, construct::GeoRef::SketchPlane { sketch: 7 });
+    assert_eq!(serde_json::to_value(&g).unwrap(), saved);
+    let line = Box::new(construct::GeoRef::SketchCurve { sketch: 7, curve: "l1".into() });
+    let plane = PlaneRef::AtAngle {
+        base: Box::new(PlaneRef::Perpendicular { plane: Box::new(g), line: line.clone() }),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only: false,
+        pivot: None,
+        through_axis: false,
+    };
+    let built = PlaneRef::from_one_line(
+        construct::GeoRef::SketchPlane { sketch: 7 },
+        (*line).clone(),
+        crate::point_expr(Vec3::ZERO),
+        Vec3::X,
+        "30 deg".into(),
+    );
+    assert_eq!((&built, built.one_line()), (&plane, Some(&*line)));
+    let PlaneRef::AtAngle { base, .. } = &plane else { panic!("{plane:?}") };
+    let turned = |base: PlaneRef, direction_only: bool| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only,
+        pivot: None,
+        through_axis: false,
+    };
+    assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
+    assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
+    let mut doc = Document::new("one line");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: plane.clone() }, Some("P")).unwrap();
+    let saved = doc.to_json();
+    let opened = Document::from_json(&saved).unwrap();
+    assert_eq!(opened.features.last().map(|f| &f.kind), Some(&FeatureKind::ConstructionPlane { plane }));
+    assert_eq!(opened.to_json(), saved);
+}
+
 /// A rigid translation, the way the evaluation moves an occurrence.
 fn translation(t: Vec3) -> crate::Mat {
     [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t.x, t.y, t.z, 1.0]]

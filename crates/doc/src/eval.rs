@@ -3909,7 +3909,7 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            G::SketchPoint { sketch, .. } | G::SketchCurve { sketch, .. } => match doc.feature(*sketch) {
+            G::SketchPoint { sketch, .. } | G::SketchCurve { sketch, .. } | G::SketchPlane { sketch } => match doc.feature(*sketch) {
                 Some(sk) => {
                     if sk.component != comp
                         || doc.sketch(*sketch).is_ok_and(|s| s.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World))
