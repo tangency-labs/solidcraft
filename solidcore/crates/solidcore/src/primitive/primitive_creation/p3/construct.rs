@@ -296,7 +296,13 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// steps), the height's interpolant overshoots, the skin dips behind its first section's
 /// plane and crosses its own cap face, and a union with a body whose face is coplanar
 /// with that cap fails. [`SectionPlanes::leaves`] finds that on the chord-length skin's
-/// control points; only then is the skin built again at [`SectionPlanes::params`].
+/// control points; only then is the skin built again at [`SectionPlanes::params`], and that
+/// skin is kept only where it reaches less far out of the slab and the sections' box than the
+/// chord-length one ([`SectionPlanes::reach`]). Plane distances make each section's height
+/// exact but can swing its other coordinates far out: a small section half a millimetre
+/// before the next and a few millimetres off its centre line (#15863) took the skin many
+/// millimetres past every section, where the chord-length skin dips a few hundredths behind
+/// its first plane.
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
@@ -386,6 +392,31 @@ impl SectionPlanes {
             let h = self.unit.dot(p.to_euclid() - self.origin);
             // NaN counts as leaving.
             !(h >= low && h <= high)
+        }))
+    }
+
+    /// How far a control point of `surface` lies outside the slab between the first and last
+    /// planes or outside the box `within` (its least and greatest corners), the farthest of
+    /// them: 0 when every point is inside both, infinite for a point that is not finite.
+    fn reach(&self, surface: &BSplineSurface, within: (Point3, Point3)) -> Result<f64> {
+        let (low, high) = if self.last > 0.0 {
+            (0.0, self.last)
+        } else {
+            (self.last, 0.0)
+        };
+        let (lo, hi) = within;
+        let out = |v: f64, a: f64, b: f64| (a - v).max(v - b).max(0.0);
+        let (_, _, points) = surface.control_points()?;
+        Ok(points.into_iter().fold(0.0_f64, |far, p| {
+            let p = p.to_euclid();
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return f64::INFINITY;
+            }
+            let h = self.unit.dot(p - self.origin);
+            far.max(out(h, low, high))
+                .max(out(p.x, lo.x, hi.x))
+                .max(out(p.y, lo.y, hi.y))
+                .max(out(p.z, lo.z, hi.z))
         }))
     }
 
@@ -716,7 +747,7 @@ impl PrimitiveCreation {
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
         // between the first and last planes are skinned at their planes' distances, every
-        // layer alike (`SectionPlanes`).
+        // layer alike, where that skin reaches less far out (`SectionPlanes`).
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
         let replanned = (|| -> Result<Option<Vec<_>>> {
@@ -735,7 +766,26 @@ impl PrimitiveCreation {
             for curves in &layer_curves {
                 again.push(skin(a.kernel(brep)?, curves, Some(planes.params()))?);
             }
-            Ok(Some(again))
+            // The box of the sections' control points, which holds the sections.
+            let (mut lo, mut hi) = (
+                Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            );
+            for curve in layer_curves.iter().flatten() {
+                for p in curve.control_points()? {
+                    let p = p.to_euclid();
+                    lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                    hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                }
+            }
+            let (mut chord, mut plane) = (0.0_f64, 0.0_f64);
+            for (s, _) in &surfaces {
+                chord = chord.max(planes.reach(s, (lo, hi))?);
+            }
+            for (s, _) in &again {
+                plane = plane.max(planes.reach(s, (lo, hi))?);
+            }
+            Ok((plane < chord).then_some(again))
         })();
         match replanned {
             Ok(Some(again)) => surfaces = again,

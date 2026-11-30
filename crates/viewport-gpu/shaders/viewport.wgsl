@@ -352,6 +352,14 @@ fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return c;
 }
 
+/// `fs_solid_flat` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    let c = solid_whole(t, front);
+    return c;
+}
+
 @fragment
 fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
@@ -415,6 +423,13 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, front);
+    return c;
+}
+
+/// `fs_solid` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = solid_whole(i, front);
     return c;
 }
 
@@ -570,6 +585,22 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
+/// that defers shading until it knows which fragment is nearest (Apple's hidden surface removal)
+/// can't do so for a shader that may discard, and then shades every face under a pixel that
+/// passes the depth test when drawn, back faces too, since these pipelines cull none.
+fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
+    let k = curvature(i);
+    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let fw = fwidth(ndv);
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
@@ -968,10 +999,18 @@ fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32)
 }
 
 /// Whether opaque faces get a material finish (`finished`): the modeling viewport sends the
-/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview and
-/// captures send none.
+/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview sends
+/// none. A headless picture sends bit 1 with bit 2, which finishes only the faces whose
+/// appearance has a finish (see `only_finished`).
 fn finishes() -> bool {
     return (u32(u.sky.w) & 2u) != 0u && dot(u.sky.xyz, u.sky.xyz) > 0.25;
+}
+
+/// Whether a face without a finish keeps the plain shading, the faces with one finished: a
+/// headless picture (bit 2 of `sky.w`), whose picture must not change where the design's
+/// appearance has no finish.
+fn only_finished() -> bool {
+    return (u32(u.sky.w) & 4u) != 0u;
 }
 
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
@@ -1229,7 +1268,11 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return vec4<f32>(encoded,base.a);
     }
     if (finish && finishes()) {
-        return finished(i, n, visibility, base);
+        // A face with a finish is shaded with it; a face without one keeps the plain shading
+        // where only the faces with a finish are finished (a headless picture).
+        if (!only_finished() || (i.h >> 24u) != 0u) {
+            return finished(i, n, visibility, base);
+        }
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);
@@ -1433,6 +1476,107 @@ fn fs_line_depth(i: LOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_line_all(i: LOut) -> @location(0) vec4<f32> {
     return out_color(i.c);
+}
+
+// A round ink segment on a depth plane. Its screen radius and depth are evaluated at the
+// closest point along the projected centerline, including the two end caps.
+struct InkOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) xy: vec2<f32>, // clip w is 1, so this interpolates linearly on WebGL2 too
+    @location(1) @interpolate(flat) line: vec3<f32>, // screen length and the endpoint radii
+    @location(2) @interpolate(flat) depth: vec4<f32>, // endpoint depths, then reciprocal w
+    @location(3) @interpolate(flat) a: vec3<f32>,
+    @location(4) @interpolate(flat) b: vec3<f32>,
+    @location(5) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_ink(@builtin(vertex_index) vi: u32, @location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) c: u32, @location(3) wbits: u32) -> InkOut {
+    let width = bitcast<f32>(wbits);
+    var pa = a;
+    var pb = b;
+    var ca = u.vp * vec4<f32>(a, 1.0);
+    var cb = u.vp * vec4<f32>(b, 1.0);
+    let za = near_z(ca);
+    let zb = near_z(cb);
+    if (za < 0.0 && zb >= 0.0) {
+        let t = za / (za - zb);
+        pa = mix(a, b, t);
+        ca = mix(ca, cb, t);
+    } else if (zb < 0.0 && za >= 0.0) {
+        let t = zb / (zb - za);
+        pb = mix(b, a, t);
+        cb = mix(cb, ca, t);
+    }
+    let half = u.screen.xy * 0.5;
+    let iw = 1.0 / max(vec2<f32>(ca.w, cb.w), vec2<f32>(1e-6));
+    let sa = ca.xy * iw.x * half;
+    let sb = cb.xy * iw.y * half;
+    let delta = sb - sa;
+    let length_px = length(delta);
+    let dir = select(vec2<f32>(1.0, 0.0), delta / max(length_px, 1e-6), length_px > 1e-6);
+    let nrm = vec2<f32>(-dir.y, dir.x);
+    let radii = min(select(vec2<f32>(width), -width * iw, width < 0.0) * 0.5, vec2<f32>(512.0));
+    let extent = max(max(radii.x, radii.y), 0.5);
+    let right = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0)[vi];
+    let side = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0)[vi];
+    let x = mix(-extent, length_px + extent, right);
+    let y = side * extent;
+    var out: InkOut;
+    let p = sa + x * dir + y * nrm;
+    out.pos = vec4<f32>(p / half, 0.5, 1.0);
+    if (za < 0.0 && zb < 0.0) { out.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0); }
+    out.xy = vec2<f32>(x, y);
+    out.line = vec3<f32>(length_px, radii);
+    out.depth = vec4<f32>(ca.z * iw.x, cb.z * iw.y, iw);
+    out.a = pa;
+    out.b = pb;
+    out.color = palette(c);
+    return out;
+}
+
+struct InkPixel {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+fn ink_pixel(i: InkOut) -> InkPixel {
+    let x = clamp(i.xy.x, 0.0, i.line.x);
+    let closest_b = select((i.depth.y < i.depth.x), (i.depth.y > i.depth.x), reversed());
+    let t = select(select(0.0, 1.0, closest_b), x / max(i.line.x, 1e-6), i.line.x > 1e-6);
+    let radius = mix(i.line.y, i.line.z, t);
+    let draw_radius = max(radius, 0.5);
+    let alpha = i.color.a * (radius / draw_radius);
+    if (alpha <= 0.0) { discard; }
+    if (length(vec2<f32>(i.xy.x - x, i.xy.y)) > draw_radius) { discard; }
+    let depth = mix(i.depth.x, i.depth.y, t);
+    if (!(depth >= 0.0 && depth <= 1.0)) { discard; }
+    let world_t = t * i.depth.w / mix(i.depth.z, i.depth.w, t);
+    if (clipped(mix(i.a, i.b, world_t))) { discard; }
+    let across = i.xy.y / draw_radius;
+    var out: InkPixel;
+    out.color = out_color(vec4<f32>(i.color.rgb * (1.0 - 0.20 * across * across), alpha));
+    out.depth = depth;
+    return out;
+}
+
+@fragment
+fn fs_ink(i: InkOut) -> InkPixel {
+    let pixel = ink_pixel(i);
+    if (pixel.color.a < 1.0) { discard; }
+    return pixel;
+}
+
+@fragment
+fn fs_ink_fractional(i: InkOut) -> InkPixel {
+    let pixel = ink_pixel(i);
+    if (pixel.color.a >= 1.0) { discard; }
+    return pixel;
+}
+
+@fragment
+fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
+    return ink_pixel(i).color;
 }
 
 // Point clouds and their cells (`view/clouds.rs`): dots, segments as beads (or lines when they

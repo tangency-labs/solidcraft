@@ -354,7 +354,7 @@ pub fn merge_selected_lines(app: &mut SolveApp) {
     let curves: Vec<String> =
         app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect();
     if curves.len() < 2 {
-        let hint = app.tr("ui.merge_lines_pick").to_owned();
+        let hint = tr!(app, "ui.merge_lines_pick").to_owned();
         app.set_status(hint, false);
         return;
     }
@@ -525,6 +525,36 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     let Some(dialog) = app.dialog.as_mut() else {
         return false;
     };
+    // Sweep paths accept a chain from a sketch other than the profile sketch.
+    if matches!(dialog.kind, Kind::Sweep { .. } | Kind::Surface(crate::dialogs_surface::Surf::Sweep(_))) {
+        if dialog.active != 1 || app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
+            return false;
+        }
+        // The sketch is finished, so the editing-only sketch.chain command is
+        // unavailable. Use the same chain traversal on the picked sketch.
+        let Ok(sk) = app.session.doc.sketch(sketch) else {
+            return false;
+        };
+        let Some(index) = sk.curve_index(&id) else {
+            return false;
+        };
+        let Some(input) = dialog.inputs.get_mut(1) else {
+            return false;
+        };
+        let items: Vec<Sel> = sk
+            .chain(index)
+            .into_iter()
+            .filter_map(|c| sk.curves.get(c))
+            .filter(|c| !c.construction)
+            .map(|c| crate::selection::curve_pick(&c.id, sketch, app.session.active_sketch))
+            .filter(|s| !input.rejects(s))
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        input.toggle(items);
+        return true;
+    }
     // Project takes the curves of the other sketches, never the one being edited: the chain
     // joined to the curve goes into Geometry as one toggle, as for the Entities inputs below.
     if matches!(dialog.kind, Kind::SketchProject { .. }) {
@@ -754,11 +784,11 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
         }
         Mod::Divide { count } => {
             enter |= quantity(ui, doc, "Segments", count, 2, DIVIDE_MAX);
-            ui_kit::text(ui, solidcraft_ui_text::tr("sketch.divide_hint"), ui_kit::Text::Note("divide"));
+            ui_kit::text(ui, tr!("sketch.divide_hint"), ui_kit::Text::Note("divide"));
         }
         Mod::Equation { form, x, y, start, end, tolerance, range_unit, radians_trig } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
-            ui_kit::text(ui, solidcraft_ui_text::tr(note), ui_kit::Text::Note("equation"));
+            ui_kit::text(ui, solidcraft_ui_text::tr_by_id(note), ui_kit::Text::Note("equation"));
             ui_kit::choice_row(ui, "Form", "equation_form", form, &EQUATION_FORMS);
             if *form == 0 {
                 enter |= number(ui, "x(t)", x);
@@ -769,9 +799,9 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             enter |= number(ui, "Start", start);
             enter |= number(ui, "End", end);
             enter |= number(ui, "Tolerance", tolerance);
-            ui_kit::checkbox_grid(ui, &mut [(solidcraft_ui_text::tr("ui.equation_variable_unit"), range_unit)], 1);
+            ui_kit::checkbox_grid(ui, &mut [(tr!("ui.equation_variable_unit"), range_unit)], 1);
             if *range_unit {
-                ui_kit::text(ui, solidcraft_ui_text::tr("ui.equation_note_range"), ui_kit::Text::Note("equation_range"));
+                ui_kit::text(ui, tr!("ui.equation_note_range"), ui_kit::Text::Note("equation_range"));
             }
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {

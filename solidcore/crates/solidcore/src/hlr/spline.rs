@@ -3,6 +3,8 @@
 //! decomposition), a Bézier piece's part (its segment extraction), the binomials of Bernstein
 //! products, and a rational spline surface's points (the evaluator).
 
+use crate::eval::ray_spline::{Grid, MAX_CONTROLS};
+use crate::eval::ray_tensor::Interval;
 use crate::eval::{Surface, SurfaceEval};
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -129,6 +131,39 @@ impl NurbsSurface {
     /// The control points, u fastest.
     pub(crate) fn homogeneous(&self) -> &[Hom] {
         &self.ctrl
+    }
+
+    /// Whether the whole positive-weight patch has signed height at least `-allowance`.
+    /// The sign is the sign of the homogeneous height numerator, including its rounding.
+    pub(crate) fn above_plane(&self, origin: Vec3, normal: Vec3, allowance: f64) -> bool {
+        let height = |&[x, y, z, w]: &Hom| {
+            let offset = |coord, base| Interval::point(coord).sub(Interval::point(base).scale(w));
+            offset(x, origin.x)
+                .scale(normal.x)
+                .add(offset(y, origin.y).scale(normal.y))
+                .add(offset(z, origin.z).scale(normal.z))
+                .add(Interval::point(allowance).scale(w))
+        };
+        if self.ctrl.iter().all(|p| height(p).lo >= 0.0) {
+            return true;
+        }
+        if self.ctrl.len() > MAX_CONTROLS {
+            return false;
+        }
+        let [u, v] = &self.knots;
+        let [p, q] = self.degree;
+        let size = [u.len() - p - 1, v.len() - q - 1];
+        let controls = self
+            .ctrl
+            .iter()
+            .map(|p| [height(p), Interval::ZERO, Interval::ZERO, Interval::ZERO])
+            .collect();
+        // This is an optional analytic representation. If refining the hull costs more
+        // than this many interval operations, hidden lines can use the spline itself.
+        let mut work = 1_000_000;
+        Grid::new(size, controls)
+            .and_then(|mut grid| grid.certify_nonnegative(&self.knots, &mut work))
+            .unwrap_or(false)
     }
     /// The degrees along u and v.
     pub(crate) fn degree(&self) -> [usize; 2] {

@@ -318,8 +318,10 @@ pub(crate) fn describe<H: PluginHost + 'static>(
     };
     let limits = &runtime.limits;
     // No command or filesystem authority while reading static approval declarations.
+    let stopped_at = super::stopped_clock(&host);
     let state = State {
         design_tokens: false,
+        stopped_at,
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),

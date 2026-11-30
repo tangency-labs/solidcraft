@@ -39,6 +39,9 @@ pub struct OpenSteps {
     linked: Vec<String>,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
     linked_bodies: bool,
+    /// The design as a model cache another build computed has it, to show while it is
+    /// evaluated here ([`Self::take_provisional`]).
+    provisional: Option<Session>,
 }
 
 impl OpenSteps {
@@ -51,7 +54,7 @@ impl OpenSteps {
             || solidcraft_io::is_mesh_path(path)
             || solidcraft_io::is_point_cloud_path(path)
             || super::super::drawing_import_command(path).is_some()
-            || ["names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+            || ["body_index", "names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
         if other || path.trim().is_empty() || path.len() >= 4096 {
             return Ok(None);
         }
@@ -70,6 +73,15 @@ impl OpenSteps {
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
+        // A cache another build computed is shown while the design is evaluated, as `doc.open`
+        // gives it; never for a signed file, whose signature does not cover a cache.
+        let provisional =
+            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+                let mut provisional = provisional.located_with(Some(path), chain.clone());
+                provisional.disk = disk;
+                provisional
+            });
+        drop(file.stale);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -94,8 +106,15 @@ impl OpenSteps {
             chain,
             linked,
             linked_bodies,
+            provisional,
         };
         Ok(Some(steps))
+    }
+
+    /// The design as the file's model cache from another build has it ([`Session::provisional`]),
+    /// to show while this build evaluates it: once, and only when the file keeps such a cache.
+    pub fn take_provisional(&mut self) -> Option<Session> {
+        self.provisional.take()
     }
 
     /// The file being opened.
@@ -113,14 +132,20 @@ impl OpenSteps {
         self.next >= self.stop
     }
 
-    /// The STEP text the next feature imports, when it is an import that is not suppressed: a
-    /// caller can read it in parts first (`kernel::StepReading`), and while it holds that
-    /// reading's result the step finds the file read.
+    /// The STEP text of the next feature when it imports the whole file and is not suppressed.
     pub fn next_import(&self) -> Option<Arc<str>> {
+        self.next_import_selection().and_then(|(text, index)| index.is_none().then_some(text))
+    }
+
+    /// The STEP text the next feature imports, when it is an import that is not suppressed, with
+    /// the body occurrence it selects: a caller can read it in parts first
+    /// (`kernel::StepReading::new_selection`), and while it holds that reading's result the step
+    /// finds the file read.
+    pub fn next_import_selection(&self) -> Option<(Arc<str>, Option<usize>)> {
         let f = self.doc.features.get(self.next).filter(|_| !self.done())?;
         match &f.kind {
             // An import kept as records has no STEP text to read first.
-            FeatureKind::Import { step, records: None, .. } if !f.suppressed => Some(step.clone()),
+            FeatureKind::Import { step, records: None, body_index, .. } if !f.suppressed => Some((step.clone(), *body_index)),
             _ => None,
         }
     }
