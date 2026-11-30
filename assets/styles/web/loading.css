@@ -1,5 +1,7 @@
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #e8ebf0; }
-    #solidcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    /* The app reads fingers itself (orbit, pan, pinch): the browser must not scroll or zoom the page
+       with them. eframe's touchmove listener is passive, so this is the only way to keep it out. */
+    #solidcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
     #solidcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       color: #4a5060; font: 14px system-ui, sans-serif; background: #e8ebf0; z-index: 10; transition: opacity 300ms ease; }
     #solidcraft_loading.done { opacity: 0; pointer-events: none; }

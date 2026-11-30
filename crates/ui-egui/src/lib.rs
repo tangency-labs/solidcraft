@@ -1199,6 +1199,9 @@ pub struct SolveApp {
     click_dist_before_pen: Option<f32>,
     /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
     touch_nav_seen: Option<bool>,
+    /// A pen has been used since the app started: it does the tools' work, so fingers move the
+    /// view during a tool or a dialog too (`navigation::handle`).
+    pub(crate) pen_seen: bool,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1527,6 +1530,7 @@ impl SolveApp {
             pen_pressing: false,
             click_dist_before_pen: None,
             touch_nav_seen: None,
+            pen_seen: false,
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5272,7 +5276,7 @@ impl SolveApp {
     /// first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut pen: pen::PenFrame) {
         pen.sanitize();
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &pen);
+        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &pen);
         pencil::filter(self, ctx, raw, &pen);
         // A pen press gets more room to wobble than a mouse click, from the frame it lands until
         // the frame it lifts in, and the click distance goes back to what it was after. egui has

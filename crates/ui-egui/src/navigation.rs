@@ -921,9 +921,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
 
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
+    // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
+    // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
+    let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
-        && app.tool.is_none()
-        && app.dialog.is_none()
+        && (pen || (app.tool.is_none() && app.dialog.is_none()))
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
@@ -5691,6 +5693,19 @@ mod tests {
         events.push(finger(1, Move, 380.0, 350.0));
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         assert_eq!(app.cam, before, "a cancelled gesture cannot resume without a new press");
+        let mut events = pointer(380.0, 350.0, Some(false));
+        events.extend([finger(1, egui::TouchPhase::End, 380.0, 350.0), egui::Event::PointerGone]);
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        // With a pen, the pen does the tool's work: a finger moves the view during the tool.
+        app.pen_seen = true;
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        let mut events = pointer(380.0, 350.0, Some(true));
+        events.push(finger(2, Start, 380.0, 350.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        let mut events = pointer(420.0, 370.0, None);
+        events.push(finger(2, Move, 420.0, 370.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        assert_ne!(app.cam, before, "a finger orbits during a tool once a pen has been used");
     }
 
     #[test]

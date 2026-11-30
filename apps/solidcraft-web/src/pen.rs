@@ -688,6 +688,167 @@ mod tests {
         }
     }
 
+    /// One line of a page's recording: a pointer event of a pen, a finger (`touch`) or a mouse,
+    /// or a finger's touch event (`touchevent`), at the browser's time in milliseconds.
+    #[derive(serde::Deserialize)]
+    struct PageEvent {
+        src: String,
+        kind: String,
+        id: i32,
+        x: f32,
+        y: f32,
+        time: f64,
+        #[serde(default)]
+        buttons: u16,
+        #[serde(default)]
+        pressure: f32,
+        #[serde(default)]
+        tilt_x: f32,
+        #[serde(default)]
+        tilt_y: f32,
+        #[serde(default)]
+        twist: f32,
+        #[serde(default)]
+        on_canvas: bool,
+    }
+
+    /// Replay a page as the browser ran it: this backend and `mouse_buttons` note each event, and
+    /// eframe's own listeners make egui's events from the same ones, running a frame at once on
+    /// `pointerdown` and `pointerup` and otherwise once every 16 ms. Returns, for each finger
+    /// that went down, whether the view moved while it was down.
+    fn replay_page(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> Vec<bool> {
+        use crate::mouse_buttons::{Happened, Tracker, corrections};
+        let primary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let touch = |id: i32, phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId::from(id as u32 as u64),
+            phase,
+            pos,
+            force: None,
+        };
+        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
+        let mut buttons = Tracker::default();
+        let mut queued: Vec<Event> = Vec::new();
+        let mut last_frame = f64::NEG_INFINITY;
+        let mut moved = Vec::new();
+        let mut finger_cam = None;
+        let run = |h: &mut solidcraft_ui_egui::scenario::Harness, backend: &mut Backend, buttons: &mut Tracker, queued: &mut Vec<Event>| {
+            let mut events = std::mem::take(queued);
+            let pen = backend.take(&events);
+            if let Some(observed) = buttons.take() {
+                let down = h.ctx.input(|i| PointerButton::ALL.map(|b| i.pointer.button_down(b)));
+                let pos = h.ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();
+                let fixes = corrections(down, &events, observed, pos, egui::Modifiers::NONE);
+                events.extend(fixes);
+            }
+            h.frame_with_pen(events, pen);
+        };
+        for (n, text) in recording.lines().enumerate() {
+            let e: PageEvent = serde_json::from_str(text).unwrap_or_else(|why| panic!("line {}: {why}", n + 1));
+            let pos = egui::pos2(e.x, e.y);
+            if e.time - last_frame >= 16.0 {
+                run(h, &mut backend, &mut buttons, &mut queued);
+                last_frame = e.time;
+            }
+            let mut now = false;
+            match (e.src.as_str(), e.kind.as_str()) {
+                ("touchevent", kind) => {
+                    let phase = match kind {
+                        "touchstart" => {
+                            backend.note_touch(egui::TouchId::from(e.id as u32 as u64), pos, false);
+                            queued.push(primary(pos, true));
+                            finger_cam = Some(h.app.cam);
+                            egui::TouchPhase::Start
+                        }
+                        "touchmove" => {
+                            queued.push(Event::PointerMoved(pos));
+                            egui::TouchPhase::Move
+                        }
+                        "touchend" => {
+                            queued.extend([primary(pos, false), Event::PointerGone]);
+                            egui::TouchPhase::End
+                        }
+                        _ => egui::TouchPhase::Cancel,
+                    };
+                    queued.push(touch(e.id, phase, pos));
+                    if phase == egui::TouchPhase::End {
+                        run(h, &mut backend, &mut buttons, &mut queued);
+                        last_frame = e.time;
+                        moved.push(finger_cam.take().is_some_and(|before| before != h.app.cam));
+                    }
+                }
+                (src, kind) => {
+                    let raw_kind = match kind {
+                        "pointerdown" => RawKind::Down,
+                        "pointermove" => RawKind::Move,
+                        "pointerup" => RawKind::Up,
+                        "pointerleave" => RawKind::Leave,
+                        _ => RawKind::Cancel,
+                    };
+                    if src == "pen" {
+                        backend.note(&RawPointerEvent {
+                            kind: raw_kind,
+                            id: e.id,
+                            x: e.x,
+                            y: e.y,
+                            time: e.time,
+                            buttons: e.buttons,
+                            pressure: e.pressure,
+                            tilt_x: e.tilt_x,
+                            tilt_y: e.tilt_y,
+                            twist: e.twist,
+                            on_canvas: e.on_canvas,
+                        });
+                    } else if src == "touch" && raw_kind == RawKind::Down {
+                        backend.note_finger(e.on_canvas, pos);
+                    }
+                    if src != "touch" && matches!(raw_kind, RawKind::Down | RawKind::Move | RawKind::Up) {
+                        buttons.note(Happened::Pointer { buttons: e.buttons, down_on_canvas: raw_kind == RawKind::Down && e.on_canvas });
+                    }
+                    if raw_kind == RawKind::Cancel {
+                        buttons.note(Happened::Lost);
+                    }
+                    match raw_kind {
+                        // A pen's and a mouse's moves come to eframe as `mousemove`; a finger's none.
+                        RawKind::Move if src != "touch" => queued.push(Event::PointerMoved(pos)),
+                        RawKind::Down if e.on_canvas => {
+                            queued.push(primary(pos, true));
+                            now = true;
+                        }
+                        RawKind::Up => {
+                            queued.push(primary(pos, false));
+                            now = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if now {
+                run(h, &mut backend, &mut buttons, &mut queued);
+            }
+        }
+        run(h, &mut backend, &mut buttons, &mut queued);
+        moved
+    }
+
+    /// A page of the HP Envy x360's pen and touchscreen in Chrome on Linux, from a beta session:
+    /// pen taps and three finger drags over the view, a pen tap that opens Extrude, then finger
+    /// drags with Extrude open. The pen turns touchscreen navigation on, and with a pen doing the
+    /// tools' work a finger drag moves the view with the dialog open too.
+    #[test]
+    fn a_finger_after_the_pen_moves_the_view() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width": 1504, "height": 702}));
+        h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        let moved = replay_page(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/chrome155-linux-elan2513-pen-then-finger.jsonl"));
+        assert!(h.app.preferences.touchscreen_navigation, "the pen turned it on");
+        assert!(h.app.dialog.is_some(), "the pen's tap opened Extrude");
+        // Five drags, a tap, a finger that moved under six points, and one more drag.
+        assert_eq!(moved, [true, true, true, true, true, false, false, true]);
+    }
+
     /// A tip pressed with a barrel button held, then both let go together (the lift reports no
     /// buttons), is not a tap of the bare tip: the lift carries the contact's buttons.
     #[test]
