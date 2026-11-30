@@ -743,9 +743,15 @@ pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -
         // group's centre of mass, is the partial inertia.
         let omitted: Vec<String> =
             members.iter().filter_map(|&m| occurrences.get(m)).flat_map(|o| o.inertia_omitted_bodies.iter().cloned()).collect();
-        // Nor has a group holding an occurrence whose saved mass values leave its inertia unknown.
-        let completable =
-            members.iter().filter_map(|&m| occurrences.get(m)).all(|o| o.mass_override.is_none() || o.inertia_omitted_bodies.is_empty());
+        // Nor has a group holding an occurrence whose saved mass values leave its inertia unknown:
+        // over a body whose inertia is unknown, or over no closed body at all (a replacing mass
+        // without an inertia, which `known_inertia_about` would skip in silence).
+        let completable = members.iter().all(|&m| {
+            occurrences.get(m).is_none_or(|o| {
+                o.mass_override.is_none()
+                    || (o.inertia_omitted_bodies.is_empty() && totals.get(m).copied().flatten().is_some_and(|t| t.inertia.is_some()))
+            })
+        });
         let partial = total.filter(|_| !omitted.is_empty() && completable).and_then(|t| {
             let known: Vec<MassBody> = members.iter().filter_map(|&m| known_totals.get(m).copied().flatten()).collect();
             known_inertia_about(&known, t.center)

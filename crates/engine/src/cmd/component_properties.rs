@@ -787,6 +787,11 @@ fn measure(
                     partial_unknown = true;
                 }
             }
+            // A replacing mass whose inertia is unknown (none saved, and no closed body to scale one
+            // from) is not a body whose tensor is just missing: no tensor of the others completes it.
+            if mode == OverrideMode::Replace && new.inertia.is_none() {
+                partial_unknown = true;
+            }
         }
         if changed {
             mass = parts.iter().map(|part| part.0).sum();

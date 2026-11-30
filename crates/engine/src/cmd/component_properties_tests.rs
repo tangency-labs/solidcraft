@@ -1421,3 +1421,36 @@ fn saved_mass_values_over_a_body_of_unknown_inertia_decide_the_partial_tensor_of
         }
     }
 }
+
+/// A replacing mass of 5 kg without an inertia over a component with no closed body left to scale
+/// one from, rigidly with a body of unknown inertia (an `Assembly` holding both): the total keeps
+/// the body in `inertia_omitted_bodies`, and gives no `partial_inertia_g_mm2`, which would leave the
+/// 5 kg out in silence. Without `apply_overrides` the partial tensor is the cube's.
+#[test]
+fn a_replacing_mass_without_an_inertia_or_a_body_withholds_the_partial_tensor_of_the_properties() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    let weight = run(&mut s, "component.create", json!({"name": "Weight", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Assembly"}));
+    let (_, _, body) = box_in(&mut s, "Block");
+    let last = s.model.results.last_mut().unwrap();
+    let mut next = (*last.state).clone();
+    let tiny = solidcraft_doc::ModelBody::new("TinyShell".into(), tiny_mesh_body(), last.id);
+    assert!(tiny.is_closed(), "injected test body must report as closed");
+    next.bodies.push(tiny);
+    last.state = std::sync::Arc::new(next);
+    let m = s.doc.density(&body);
+    let at = s.doc.components.iter().position(|c| c.id == weight).unwrap();
+    s.doc_mut().components[at].physical_override = Some(solidcraft_doc::PhysicalOverride { mass: 5.0, com: None, inertia: None });
+
+    let plain = run(&mut s, "component.properties", json!({"component": "Assembly"}));
+    assert!(plain["total"]["partial_inertia_g_mm2"].is_array(), "{plain}");
+
+    let r = run(&mut s, "component.properties", json!({"component": "Assembly", "apply_overrides": true}));
+    let total = &r["total"];
+    // Expected: 5000 g + the cube's, TinyShell still listed, inertia and partial tensor absent.
+    close(&total["mass_g"], 5000.0 + m);
+    assert_eq!(total["inertia_omitted_bodies"], json!(["TinyShell"]), "{r}");
+    assert_eq!(total["inertia_g_mm2"], Value::Null, "{r}");
+    assert!(total.get("partial_inertia_g_mm2").is_none(), "{r}");
+}

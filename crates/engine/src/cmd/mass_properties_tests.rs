@@ -724,3 +724,48 @@ fn without_apply_overrides_a_saved_mass_leaves_the_partial_tensor_as_on_main() {
     assert_eq!(p["total"], run(&mut plain, "component.properties", json!({"component": component}))["total"]);
     assert!(p["total"]["partial_inertia_g_mm2"].is_array(), "{p}");
 }
+
+/// A replacing mass of 5 kg without an inertia over a component with no closed body left to scale
+/// one from (its body was deleted, or the file is older): the occurrence's inertia is unknown, and
+/// no tensor of the others completes it. Rigidly with it (nested, no joint) sits a body of unknown
+/// inertia: the group has no partial tensor either, as the 5 kg would be skipped in silence.
+#[test]
+fn a_replacing_mass_without_an_inertia_or_a_body_gives_its_rigid_group_no_partial_tensor() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    let weight = run(&mut s, "component.create", json!({"name": "Weight", "grounded": false}));
+    let (weight, occ_weight) = (weight["component"].as_u64().unwrap_or(0), weight["occurrence"].as_u64().unwrap_or(0));
+    run(&mut s, "component.activate", json!({"component": "Assembly"}));
+    let shell = run(&mut s, "component.create", json!({"name": "Shell", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap_or_default();
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
+    inject(&mut s, "TinyShell", tiny_mesh_body(Vec3::ZERO));
+    let occ_shell = shell["occurrence"].as_u64().unwrap_or(0);
+    let at = s.doc.components.iter().position(|c| c.id == weight).expect("the Weight component");
+    s.doc_mut().components[at].physical_override = Some(solidcraft_doc::PhysicalOverride { mass: 5.0, com: None, inertia: None });
+    let m = 6000.0 * s.doc.density(&body) * 1e-6;
+
+    // Without apply_overrides the Weight is empty and the group has #24263's partial tensor.
+    let plain = run(&mut s, "assembly.mass_properties", json!({}));
+    let g = &plain["groups"][occurrence(&plain, occ_shell)["group"].as_u64().unwrap_or(0) as usize];
+    assert!(g["mass"]["partial_inertia_world_kg_mm2"].is_array(), "{g}");
+
+    let r = run(&mut s, "assembly.mass_properties", json!({"apply_overrides": true}));
+    let w = occurrence(&r, occ_weight);
+    assert_eq!(w["mass_override"]["mode"], "replace", "{w}");
+    // Expected: exactly the saved 5 kg, an inertia that is unknown, nothing omitted in it.
+    near(num(&w["mass"]["mass_kg"]), 5.0, 1e-12);
+    assert!(w["mass"]["inertia_world_kg_mm2"].is_null(), "{w}");
+    assert!(w.get("inertia_omitted_bodies").is_none(), "{w}");
+    assert!(w["mass"].get("partial_inertia_world_kg_mm2").is_none(), "{w}");
+    // Expected: the group weighs 5 kg + the box (TinyShell weighs nothing next to it), lists the
+    // body of unknown inertia, and gives no partial tensor, in the world or the group's own axes.
+    let g = &r["groups"][w["group"].as_u64().unwrap_or(0) as usize];
+    assert_eq!(g["inertia_omitted_bodies"], json!(["TinyShell"]), "{g}");
+    near(num(&g["mass"]["mass_kg"]), 5.0 + m, 1e-9);
+    assert!(g["mass"]["inertia_world_kg_mm2"].is_null(), "{g}");
+    for key in ["partial_inertia_world_kg_mm2", "partial_inertia_local_kg_mm2"] {
+        assert!(g["mass"].get(key).is_none(), "{key}: {g}");
+    }
+}
