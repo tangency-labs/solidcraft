@@ -1,7 +1,9 @@
 //! Read-only CAD fit and check feedback in the Form editor.
 use super::*;
 use crate::ui_kit::BackingTooltipExt as _;
-use solidcraft_engine::schema::forms_prototype::{CheckResult, CheckStage, CheckStatus, CheckedShape, FitBasis, ValidationReply};
+use solidcraft_engine::schema::forms_prototype::{
+    CheckResult, CheckStage, CheckStatus, CheckedShape, FitBasis, SeamContinuity, SeamKind, ValidationReply,
+};
 
 #[derive(Clone, PartialEq)]
 struct Key {
@@ -149,7 +151,7 @@ pub(super) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
             let result = match pending.done.try_recv() {
                 Ok(input) => Some(Ok(input)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(_) => Some(Err(app.tr("forms.diagnostics.stopped").to_owned())),
+                Err(_) => Some(Err(tr!(app, "forms.diagnostics.stopped").to_owned())),
             };
             if let Some(result) = result {
                 let given = pending.stamp.clone();
@@ -230,7 +232,7 @@ pub(super) fn tick(app: &mut SolveApp) {
     let result = match pending.done.try_recv() {
         Ok(result) => result,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
-        Err(_) => Err(app.tr("forms.diagnostics.stopped").to_owned()),
+        Err(_) => Err(tr!(app, "forms.diagnostics.stopped").to_owned()),
     };
     let given = pending.key.clone();
     app.forms_prototype.diagnostics.pending = None;
@@ -375,18 +377,15 @@ fn fit_line(app: &SolveApp) -> String {
     if let (Some(report), Some(tolerance)) = (live_cad::report(app), controls::tolerance(app)) {
         let profile = app.session.forms_prototype.as_ref().is_some_and(|form| form.profile.is_some());
         let kind = app.tr(if profile {
-            "forms.diagnostics.surface_patch"
+            msg!("forms.diagnostics.surface_patch")
         } else if report.solid {
-            "forms.diagnostics.solid"
+            msg!("forms.diagnostics.solid")
         } else {
-            "forms.diagnostics.surface"
+            msg!("forms.diagnostics.surface")
         });
-        return solidcraft_ui_text::format(
-            "forms.diagnostics.fit_line",
-            &[("kind", kind), ("deviation", &number(report.sampled_deviation_mm)), ("tolerance", &number(tolerance))],
-        );
+        return tr!("forms.diagnostics.fit_line", kind = kind, deviation = &number(report.sampled_deviation_mm), tolerance = &number(tolerance));
     }
-    app.tr(if live_cad::busy(app) { "forms.diagnostics.fit_pending" } else { "forms.diagnostics.fit_unavailable" }).to_owned()
+    (if live_cad::busy(app) { tr!(app, "forms.diagnostics.fit_pending") } else { tr!(app, "forms.diagnostics.fit_unavailable") }).to_owned()
 }
 fn errors(app: &SolveApp) -> Vec<(&'static str, String)> {
     let mut errors = Vec::new();
@@ -434,36 +433,36 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     let notices = errors(app);
     if let Some((hint, error)) = notices.first() {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).truncate()).backing_on_hover_text(error);
-        ui.add(egui::Label::new(app.tr(hint)).wrap());
+        ui.add(egui::Label::new(app.tr_by_id(hint)).wrap());
     }
 }
 fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let reason = unavailable(app);
-        let response = crate::ui_kit::button(ui, app.tr("cmd.form.prototype.validate"), crate::ui_kit::Button::Enabled(reason.is_none()));
-        let response = if let Some(reason) = reason { response.backing_on_disabled_hover_text(app.tr(reason)) } else { response };
+        let response = crate::ui_kit::button(ui, tr!(app, "cmd.form.prototype.validate"), crate::ui_kit::Button::Enabled(reason.is_none()));
+        let response = if let Some(reason) = reason { response.backing_on_disabled_hover_text(app.tr_by_id(reason)) } else { response };
         crate::scenario::publish_handle("forms_check_cad", response.rect.center());
         if response.clicked() {
             start(app, ui.ctx());
         }
         if app.forms_prototype.diagnostics.pending.is_some() {
             ui.spinner();
-            ui.label(app.tr("forms.diagnostics.checking"));
+            ui.label(tr!(app, "forms.diagnostics.checking"));
         }
     });
     if app.forms_prototype.diagnostics.pending.is_none() && worker_busy(app) {
-        ui.add(egui::Label::new(app.tr("forms.diagnostics.worker_busy")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.diagnostics.worker_busy")).wrap());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     if let Some(Ok(report)) = ready(app) {
         let complete = summary(report) == "forms.diagnostics.completed";
         let color = if complete { Tokens::get().accent } else { Tokens::get().warning };
-        ui.add(egui::Label::new(egui::RichText::new(app.tr(summary(report))).color(color)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(app.tr_by_id(summary(report))).color(color)).wrap());
     }
 }
 pub(super) fn show_legacy_details(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
-    let title = app.tr("forms.diagnostics.details").to_owned();
+    let title = tr!(app, "forms.diagnostics.details").to_owned();
     crate::ui_kit::editor_section(ui, "forms_cad_diagnostics", &title, false, |ui| show_details(app, ui));
 }
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -471,7 +470,7 @@ pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_details(app, ui);
 }
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
-    ui.add(egui::Label::new(app.tr("forms.diagnostics.sample_limit")).wrap());
+    ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());
     for (_, error) in errors(app) {
         ui.add(egui::Label::new(error).wrap());
     }
@@ -503,47 +502,92 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 }
 fn check_row(app: &SolveApp, ui: &mut egui::Ui, label: &str, check: &CheckResult) {
     let status = app.tr(match check.status {
-        CheckStatus::Passed => "forms.diagnostics.passed",
-        CheckStatus::Failed => "forms.diagnostics.failed",
-        CheckStatus::NotSupported => "forms.diagnostics.not_supported",
-        CheckStatus::NotRun => "forms.diagnostics.not_run",
+        CheckStatus::Passed => msg!("forms.diagnostics.passed"),
+        CheckStatus::Failed => msg!("forms.diagnostics.failed"),
+        CheckStatus::NotSupported => msg!("forms.diagnostics.not_supported"),
+        CheckStatus::NotRun => msg!("forms.diagnostics.not_run"),
     });
-    ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", app.tr(label)), ("status", status)]));
+    ui.label(tr!("forms.diagnostics.check_line", check = app.tr_by_id(label), status = status));
     if let Some(message) = &check.message {
         ui.add(egui::Label::new(message).wrap());
     }
 }
 fn details(app: &SolveApp, ui: &mut egui::Ui, report: &ValidationReply) {
-    ui.add(egui::Label::new(app.tr("forms.diagnostics.scope")).wrap());
+    ui.add(egui::Label::new(tr!(app, "forms.diagnostics.scope")).wrap());
     if report.staged_forms_not_checked > 0 {
-        ui.label(solidcraft_ui_text::format("forms.diagnostics.staged", &[("count", &report.staged_forms_not_checked.to_string())]));
+        ui.label(tr!("forms.diagnostics.staged", count = &report.staged_forms_not_checked.to_string()));
     }
     if let Some(shape) = report.shape {
-        ui.label(solidcraft_ui_text::format(
+        ui.label(tr!(
             "forms.diagnostics.shape_checked",
-            &[(
-                "kind",
-                app.tr(match shape {
-                    CheckedShape::Solid => "forms.diagnostics.solid",
-                    CheckedShape::Surface => "forms.diagnostics.surface",
-                }),
-            )],
+            kind = app.tr(match shape {
+                CheckedShape::Solid => msg!("forms.diagnostics.solid"),
+                CheckedShape::Surface => msg!("forms.diagnostics.surface"),
+            }),
         ));
     }
     if let Some(fit) = &report.fit {
         let basis = app.tr(match fit.basis {
-            FitBasis::SubdivisionSamples => "forms.diagnostics.subdivision_samples",
-            FitBasis::BoundaryAndGuideSamples => "forms.diagnostics.guide_samples",
+            FitBasis::SubdivisionSamples => msg!("forms.diagnostics.subdivision_samples"),
+            FitBasis::BoundaryAndGuideSamples => msg!("forms.diagnostics.guide_samples"),
         });
-        ui.label(solidcraft_ui_text::format(
+        ui.label(tr!(
             "forms.diagnostics.measured",
-            &[("basis", basis), ("deviation", &number(fit.sampled_deviation_mm)), ("tolerance", &number(report.tolerance_mm))],
+            basis = basis,
+            deviation = &number(fit.sampled_deviation_mm),
+            tolerance = &number(report.tolerance_mm)
         ));
-        ui.label(solidcraft_ui_text::format("forms.diagnostics.patches", &[("count", &fit.patches.to_string())]));
+        ui.label(tr!("forms.diagnostics.patches", count = &fit.patches.to_string()));
     }
     check_row(app, ui, "forms.diagnostics.conversion", &report.conversion);
     check_row(app, ui, "forms.diagnostics.record", &report.record);
     check_row(app, ui, "forms.diagnostics.smlib", &report.smlib);
+    if let Some(seams) = &report.seams {
+        seam_rows(app, ui, seams);
+    }
+}
+/// One line per kind of seam, in the report's own line style: how many, and the largest normal
+/// angle and curvature jump across them, with a warning line under a kind whose seams pass the
+/// thresholds (#23996).
+fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
+    use crate::ui_kit::StatusTone;
+    if let Some(message) = &seams.message {
+        let not_run = app.tr("forms.diagnostics.not_run");
+        ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", app.tr("forms.diagnostics.seams")), ("status", not_run)]));
+        crate::ui_kit::status_line(ui, message, StatusTone::Dim);
+        return;
+    }
+    for row in &seams.kinds {
+        let kind = app.tr(match row.kind {
+            SeamKind::Regular => "forms.diagnostics.seams_regular",
+            SeamKind::BesideStarPoint => "forms.diagnostics.seams_beside_star",
+            SeamKind::EndingAtStarPoint => "forms.diagnostics.seams_ending_at_star",
+            SeamKind::Crease => "forms.diagnostics.seams_crease",
+        });
+        let (count, angle) = (row.seams.to_string(), number(row.max_normal_angle_deg));
+        let line = if row.kind == SeamKind::Crease {
+            solidcraft_ui_text::format("forms.diagnostics.seam_crease_line", &[("kind", kind), ("count", &count), ("angle", &angle)])
+        } else {
+            let jump = number(row.max_curvature_jump_per_mm);
+            solidcraft_ui_text::format("forms.diagnostics.seam_line", &[("kind", kind), ("count", &count), ("angle", &angle), ("jump", &jump)])
+        };
+        ui.add(egui::Label::new(line).wrap());
+        if row.over_threshold > 0 {
+            let text = solidcraft_ui_text::format(
+                "forms.diagnostics.seams_flagged",
+                &[
+                    ("count", &row.over_threshold.to_string()),
+                    ("angle", &seams.angle_threshold_deg.to_string()),
+                    ("jump", &seams.curvature_threshold_per_mm.to_string()),
+                ],
+            );
+            crate::ui_kit::status_line(ui, &text, StatusTone::Warning);
+        }
+        if row.unmeasured > 0 {
+            let text = solidcraft_ui_text::format("forms.diagnostics.seams_unmeasured", &[("count", &row.unmeasured.to_string())]);
+            crate::ui_kit::status_line(ui, &text, StatusTone::Dim);
+        }
+    }
 }
 
 #[cfg(test)]

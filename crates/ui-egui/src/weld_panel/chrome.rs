@@ -64,8 +64,8 @@ pub(super) fn symbol_band(ui: &mut Ui, height: f32, state: &WeldPanelState, t: &
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return false;
     }
-    let response = at_button(ui, m, rect, "symbol", "", Button::Normal).backing_on_hover_text(tr("ui.weld.symbol_tip"));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("ui.weld.symbol_tip")));
+    let response = at_button(ui, m, rect, "symbol", "", Button::Normal).backing_on_hover_text(tr!("ui.weld.symbol_tip"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("ui.weld.symbol_tip")));
     symbol::paint(ui, rect, state, t);
     m.preview = Some(rect);
     m.define = Some(rect);

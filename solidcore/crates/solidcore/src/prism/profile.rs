@@ -229,6 +229,18 @@ pub struct Region2 {
 }
 
 impl Region2 {
+    /// The region moved by `shift`, its shape unchanged.
+    #[must_use]
+    pub fn translated(&self, shift: Vec2) -> Self {
+        let mut out = self.clone();
+        for l in std::iter::once(&mut out.outer).chain(out.holes.iter_mut()) {
+            for seg in &mut l.segs {
+                seg.translate(shift);
+            }
+        }
+        out
+    }
+
     /// The outer loop, then the holes.
     pub fn loops(&self) -> impl Iterator<Item = &Loop2> + Clone {
         std::iter::once(&self.outer).chain(&self.holes)
@@ -974,23 +986,6 @@ impl Loop2 {
                 .iter()
                 .zip(self.segs.iter().cycle().skip(1))
                 .all(|(a, b)| a.end().distance(b.start()) <= tol)
-    }
-
-    /// Whether every point of the loop lies closer than `r` to `p`: every control point of its
-    /// segments' Bézier spans does, and a rational Bézier of positive weights lies in the convex
-    /// hull of its control points (Piegl & Tiller §1.4), so in the disc about `p` too; a straight
-    /// join across a gap between two segments joins two points of the disc, and lies in it as
-    /// well. `false` for a malformed segment or a weight that is not positive.
-    #[must_use]
-    pub fn lies_within(&self, p: Point2, r: f64) -> bool {
-        self.segs.iter().all(|s| {
-            s.spans().is_some_and(|spans| {
-                spans
-                    .iter()
-                    .flatten()
-                    .all(|&q| q[2] > 0.0 && point_of(q).distance(p) < r)
-            })
-        })
     }
 
     /// Whether the loop holds `p` by the even–odd rule, decided exactly with the half-open

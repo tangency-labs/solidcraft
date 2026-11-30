@@ -47,6 +47,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-api", Class::Layer(0)),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
+    // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
+    // workspace dependencies)
+    ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
@@ -494,7 +497,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
-fn is_solidcore_name(name: &str) -> bool {
+pub fn is_solidcore_name(name: &str) -> bool {
     name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
 }
 

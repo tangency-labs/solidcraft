@@ -1463,36 +1463,133 @@ fn notch_beside_a_vertex(d: f64) -> Region2 {
     }
 }
 
-/// #19690: a segment shorter than ten times the tolerance starts that near the next one, so the
-/// outline is split there and the segment cut off alone. It lies within ten times the tolerance
-/// of its start, so it is no material and no hole: the outline reads as one loop without it, of
-/// the outline's area. Before, the piece's area (it and the chord back, nothing) decided no
-/// turning and the read failed.
+/// #19690: a cubic shorter than ten times the tolerance, between a notch's end and a vertex of
+/// the outline, is a short segment the loop runs along: at the body's tolerance in #19690 the
+/// outline reads as one loop that keeps the cubic, of the outline's area, where it was split into
+/// the cubic alone (no area to turn by) and the rest. At a tolerance under a tenth of the cubic's
+/// length it is no short segment and the loop reads the same.
 #[test]
-fn a_segment_shorter_than_the_loop_tolerance_is_left_out_of_the_split() {
+fn a_cubic_shorter_than_the_loop_tolerance_beside_a_notch_keeps_its_loop_whole() {
     let d = 1.762_07e-5;
     let region = notch_beside_a_vertex(d);
-    let exact = 200.0 - 2.0 * PI;
+    let exact = 200.0 - 2.0 * PI - d * d / 20.0;
     // the body's tolerance in #19690, 7.888224e-5: ten times it is 45 times `d`
-    let lp = region_loops(&region, 7.888_224e-5).unwrap();
+    for tol in [7.888_224e-5, 1e-7] {
+        let lp = region_loops(&region, tol).unwrap();
+        assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{tol}: {lp:?}");
+        let segs = &lp.material[0].segs;
+        assert!(
+            segs.len() == 7 && segs.iter().any(|s| matches!(s, Seg2::Cubic { .. })),
+            "{tol}: {lp:?}"
+        );
+        let area = lp.material[0].signed_area().unwrap();
+        assert!(
+            (area.value - exact).abs() <= 1e-9,
+            "{tol}: {area:?} vs {exact}"
+        );
+    }
+}
+
+/// A step in an edge shorter than ten times the tolerance is a short segment the loop runs along,
+/// not a point it passes twice: the loop stays whole, one piece of material with the step's
+/// area, where it was split into the step alone (no area to turn by) and the rest. A loop that
+/// does pass a point twice, two squares meeting at a corner, is still split there.
+#[test]
+fn a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole() {
+    let h = 2e-4;
+    let stepped = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(30.0, 0.0),
+            p(30.0, h),
+            p(60.0, h),
+            p(60.0, 20.0),
+            p(0.0, 20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&stepped, 6.3e-5).unwrap();
     assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
-    // the six other segments, the notch's arc ending `d` short of where the next line starts
-    let segs = &lp.material[0].segs;
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - (1200.0 - 30.0 * h)).abs() <= 1e-9, "{area:?}");
+    let pinched = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 10.0),
+            p(20.0, 10.0),
+            p(20.0, 20.0),
+            p(10.0, 20.0),
+            p(10.0, 10.0),
+            p(0.0, 10.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&pinched, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+    let e = 4e-4;
+    let repeated = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(e, 0.0),
+            p(e, e),
+            p(0.0, e),
+            p(0.0, 0.0),
+            p(-20.0, 0.0),
+            p(-20.0, -20.0),
+            p(0.0, -20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&repeated, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+}
+
+/// A curve is a short segment only where all of it lies near its start: a corner rounded by an
+/// arc shorter than ten times the tolerance keeps its loop whole, as a short step does, and a
+/// cubic that ends where it starts but runs far out between is no short segment, so the loop it
+/// leaves and comes back to is split there.
+#[test]
+fn a_curve_is_a_short_segment_only_where_all_of_it_lies_near_its_start() {
+    let r = 2e-5;
+    let mut segs = polygon(&[
+        p(r, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 10.0),
+        p(0.0, 10.0),
+        p(0.0, r),
+    ])
+    .segs;
+    segs.pop();
+    segs.push(Seg2::Arc {
+        center: p(r, r),
+        radius: r,
+        start: PI,
+        sweep: FRAC_PI_2,
+    });
+    let rounded = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&rounded, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let o = p(0.0, 0.0);
+    let mut segs = vec![Seg2::Cubic {
+        p0: o,
+        p1: p(10.0, 0.0),
+        p2: p(-10.0, 0.001),
+        p3: o,
+    }];
+    segs.extend(polygon(&[o, p(-20.0, 0.0), p(-20.0, -20.0), p(0.0, -20.0)]).segs);
+    let teardrop = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&teardrop, 6.3e-5);
     assert!(
-        segs.len() == 6 && segs.iter().all(|s| !matches!(s, Seg2::Cubic { .. })),
+        lp.as_ref()
+            .map_or(true, |lp| lp.material.len() + lp.holes.len() == 2),
         "{lp:?}"
-    );
-    assert!(segs.iter().any(|s| s.start() == p(12.0 + d, 1.0)), "{lp:?}");
-    let area = lp.material[0].signed_area().unwrap();
-    assert!((area.value - exact).abs() <= 1e-9, "{area:?} vs {exact}");
-    // at a tolerance under a tenth of `d` the loop is not split and keeps the cubic
-    let lp = region_loops(&region, 1e-7).unwrap();
-    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
-    assert_eq!(lp.material[0].segs.len(), 7);
-    let area = lp.material[0].signed_area().unwrap();
-    assert!(
-        (area.value - (exact - d * d / 20.0)).abs() <= 1e-9,
-        "{area:?} vs {exact}"
     );
 }
 
@@ -5254,7 +5351,10 @@ mod member {
     use crate::eval::Frame;
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
-    use crate::prism::member::{axis, butt, extent, to_plane, End, Member, Refusal, Side};
+    use crate::prism::member::{
+        axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point, End, Member, Refusal,
+        Side,
+    };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
         Frame {
@@ -5447,6 +5547,135 @@ mod member {
             0.0
         )
         .is_none());
+    }
+
+    /// A bar from 0 to 100 along x. A point at (150, 30, 7): its end moves to the plane square to
+    /// it there, x = 150 (148 with a gap of 2). A line through (150, −50) and (250, 50) in z = 0:
+    /// the plane through it nearest square to the bar has normal x less its part along the line,
+    /// (1, −1, 0) / √2, so the cut crosses the bar's middle line at x = 200. A line along the bar
+    /// gives no end; one with no direction is refused.
+    #[test]
+    fn a_trim_to_a_point_or_a_line_cuts_square_or_through_the_line() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let (which, cut) =
+            to_point(&m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
+        assert_eq!(which, 1);
+        assert!(
+            near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0),
+            "{cut:?}"
+        );
+        let along = Vec3::new(1.0, 1.0, 0.0);
+        let (which, cut) = to_line(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(150.0, -50.0, 0.0),
+            along,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(which, 1);
+        let n = Vec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
+        assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
+        // On the cut plane, where it crosses the middle line: (200, 0, 0).
+        assert!(
+            near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0),
+            "{cut:?}"
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::RunsAlong
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::Degenerate
+        );
+    }
+
+    /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of
+    /// the twelve square corners 2 along both of its faces' normals; opposite faces pair up for
+    /// none. Two faces 60° apart (a 120° corner) meet at 2 along each: 2 (a + b) / 1.5.
+    #[test]
+    fn gap_moves_stand_off_each_flat_face_and_fill_the_corners_between_them() {
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let moves = gap_moves(&axes, 2.0);
+        assert_eq!(moves.len(), 6 + 12, "{moves:?}");
+        assert!(
+            moves.contains(&[2.0, 0.0, 0.0]) && moves.contains(&[0.0, -2.0, 2.0]),
+            "{moves:?}"
+        );
+        assert!(!moves.contains(&[0.0, 0.0, 0.0]), "{moves:?}");
+        let (s, c) = (0.75f64.sqrt(), 0.5); // 60°
+        let moves = gap_moves(&[[1.0, 0.0, 0.0], [c, s, 0.0]], 2.0);
+        let m = moves[2];
+        assert!(
+            near(m[0] * 1.0, 2.0) && near(m[0] * c + m[1] * s, 2.0),
+            "{moves:?}"
+        );
+        assert!(gap_moves(&[[f64::NAN, 0.0, 0.0]], 2.0).is_empty());
+    }
+
+    /// A 10 × 10 bar from 0 to 100 along x run on to a box x 200…210: its end, nearer the box,
+    /// runs a section's reach (the diagonal, 10√2) past the box's far side, square; the point
+    /// kept is a reach in from the start, the one the cope must leave out half a reach short of
+    /// the cut. A box behind the start runs the start on, a reach before the box.
+    #[test]
+    fn a_run_on_goes_a_sections_reach_past_the_box() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let reach = 10.0 * std::f64::consts::SQRT_2;
+        let lo = Point3::new(200.0, -50.0, -50.0);
+        let hi = Point3::new(210.0, 50.0, 50.0);
+        let r = run_on(&m, &a, End::Nearer, lo, hi, Vec2::new(0.0, 0.0));
+        assert_eq!(r.which, 1);
+        assert!(
+            near(r.cut.origin.x, 210.0 + reach) && near(r.cut.normal.x, 1.0),
+            "{r:?}"
+        );
+        assert!(
+            near(r.keep.x, reach) && near(r.past.x, 210.0 + reach * 0.5),
+            "{r:?}"
+        );
+        let r = run_on(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(-60.0, -5.0, -5.0),
+            Point3::new(-50.0, 5.0, 5.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert_eq!(r.which, 0);
+        assert!(
+            near(r.cut.origin.x, -60.0 - reach) && near(r.cut.normal.x, -1.0),
+            "{r:?}"
+        );
+        assert!(near(r.keep.x, 100.0 - reach), "{r:?}");
     }
 
     /// A 45 × 45 post along +y at x = 0 (its section's x is world −x, y up) and a rail along +x

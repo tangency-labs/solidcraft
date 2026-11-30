@@ -13,6 +13,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
     planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
@@ -2614,6 +2615,61 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
     // input the kernel refuses stays an error
     assert!(matches!(
         fill_channel(&left, &[], None, &options(Contour::Flat)),
+        Err(Error::Refused { .. })
+    ));
+}
+
+/// Two rods of radius 5 touching, in the record's types: the walls cut back to the line y = 5
+/// touching both (their tops), each a quarter circle down to where they touch, filled flat to
+/// the 10 × 5 rectangle less two quarter discs; a face as deep as the root is refused as a value
+/// with the depth that builds; two lines stay an input error.
+#[test]
+fn bridged_walls_come_back_in_the_record_types_and_fill() {
+    let round = |x: f64| Seg2::Arc {
+        center: v(x, 0.0),
+        radius: 5.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let up = v(0.0, 1.0);
+    let b = bridge_walls(&round(-5.0), &round(5.0), up, 0.0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        dist(b.toes[0], v(-5.0, 5.0)) < 1e-9 && dist(b.toes[1], v(5.0, 5.0)) < 1e-9,
+        "{b:?}"
+    );
+    assert!(
+        (b.depth - 5.0).abs() < 1e-9 && dist(b.normal, up) < 1e-12,
+        "{b:?}"
+    );
+    let options = FillOptions {
+        face: Contour::Flat,
+        second_face: None,
+        depth: None,
+    };
+    let filled = fill_channel(&b.left, &b.right, None, &options)
+        .unwrap()
+        .unwrap();
+    let want = 50.0 - 2.0 * 25.0 * PI / 4.0;
+    assert!(
+        (area(&filled.region) - want).abs() <= 1e-6,
+        "{}",
+        area(&filled.region)
+    );
+    let refusal = bridge_walls(&round(-5.0), &round(5.0), up, 5.0)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(refusal.why, FillFailure::FaceBelowRoot { .. }) && refusal.fit.is_some(),
+        "{refusal:?}"
+    );
+    let line = |x: f64| Seg2::Line {
+        a: v(x, 5.0),
+        b: v(x, 0.0),
+    };
+    assert!(matches!(
+        bridge_walls(&line(-1.0), &line(1.0), up, 0.0),
         Err(Error::Refused { .. })
     ));
 }
