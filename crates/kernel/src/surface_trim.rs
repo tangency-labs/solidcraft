@@ -355,8 +355,15 @@ fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) 
     }
     // Vertices on both sides say the tool crosses. All on one side says nothing about the
     // inside (a flat sheet meshes to its corners), so there the exact split is asked: it cuts
-    // the face only where the tool meets it.
-    if (lo < -touch && hi > touch) || crate::splitface::split_any(x, &[0], tool).is_ok_and(|(s, _)| s.face_count() > x.face_count()) {
+    // the face only where the tool meets it. A split that finds nothing to cut says so as
+    // invalid input; any other error is told.
+    let crosses = (lo < -touch && hi > touch)
+        || match crate::splitface::split_any(x, &[0], tool) {
+            Ok((split, _)) => split.face_count() > x.face_count(),
+            Err(KernelError::Invalid(_)) => false,
+            Err(e) => return Err(e),
+        };
+    if crosses {
         return trim_keep(x, tool, keep);
     }
     if near <= touch {
