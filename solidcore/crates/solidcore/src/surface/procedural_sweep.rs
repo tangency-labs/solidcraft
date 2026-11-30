@@ -362,6 +362,82 @@ impl std::fmt::Debug for ProceduralSweep {
     }
 }
 
+/// Not upstream: a screw-swept wall's content digest ([`crate::geom::content`]), so the
+/// incremental check meets an unchanged thread or coil wall again (#11615): every field, the
+/// profile, the motion, the stations, the spans' half angles and their tangents, the bound, the
+/// net's map and whether it is a label. A path motion's spans carry frames with no digest yet,
+/// so a wall swept along a path answers `None` and is tested in full, as before.
+impl crate::geom::content::Content for ProceduralSweep {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            profile,
+            motion,
+            stations,
+            halves,
+            taus,
+            bound,
+            map,
+            label,
+        } = self;
+        let Motion::Screw(screw) = motion else {
+            return None;
+        };
+        d.tag(0x5C3E);
+        profile.content(d)?;
+        screw.content(d)?;
+        d.f64s(stations);
+        d.f64s(halves);
+        d.f64s(taus);
+        d.f64(*bound);
+        map.content(d)?;
+        d.bool(*label);
+        Some(())
+    }
+}
+
+impl crate::geom::content::Content for ScrewMotion {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            origin,
+            axis,
+            pitch,
+            law,
+        } = self;
+        origin.content(d)?;
+        axis.content(d)?;
+        d.f64(*pitch);
+        d.bool(law.is_some());
+        if let Some(law) = law {
+            law.content(d)?;
+        }
+        Some(())
+    }
+}
+
+impl crate::geom::content::Content for RadialLaw {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            direction,
+            angles,
+            offsets,
+        } = self;
+        direction.content(d)?;
+        d.f64s(angles);
+        d.f64s(offsets);
+        Some(())
+    }
+}
+
+impl crate::geom::content::Content for SweepMap {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self { a, b, swapped } = self;
+        d.f64s(a);
+        d.f64s(b);
+        d.bool(*swapped);
+        Some(())
+    }
+}
+
 /// `sum_{n >= 0} (-1)^n c(n) p0 r^n` enclosed, for `0 <= p0`, `0 <= r` and terms that fall
 /// in size from the first (an alternating series): its partial sum until a term is below
 /// `2^-64` of the sum or after [`SERIES_TERMS`] terms, widened by the first term left out,
@@ -1266,6 +1342,8 @@ pub enum DefinitionRef<'a> {
     Blend(BlendRef<'a>),
     /// A sweep's.
     Sweep(SweepRef<'a>),
+    /// A certified offset sheet's.
+    Offset(&'a crate::surface::offset_definition::OffsetDefinition),
 }
 
 impl<'a> DefinitionRef<'a> {
@@ -1275,6 +1353,7 @@ impl<'a> DefinitionRef<'a> {
         match self {
             Self::Blend(b) => b.bound(),
             Self::Sweep(s) => s.bound(),
+            Self::Offset(o) => o.bound(),
         }
     }
 
@@ -1283,7 +1362,7 @@ impl<'a> DefinitionRef<'a> {
     pub const fn sweep(&self) -> Option<SweepRef<'a>> {
         match *self {
             Self::Sweep(s) => Some(s),
-            Self::Blend(_) => None,
+            Self::Blend(_) | Self::Offset(_) => None,
         }
     }
 }

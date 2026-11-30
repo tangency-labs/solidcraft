@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.52.0"
+version = "0.53.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -257,6 +257,49 @@ debug = "line-tables-only"
 inherits = "release"
 lto = false
 incremental = true
+
+# The browser build's release profile (apps/solidcraft-web/index.html picks it): every visit
+# downloads the wasm, so most crates are built for size. The crates below do the geometry, solve
+# sketches and draw the view and the interface, so they stay built for speed. Native builds use
+# `release`.
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+# No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
+# the web build installs no crash hook that would read them. Without them the wasm the linker
+# writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
+debug = false
+
+[profile.web-release.package.solidcore]
+opt-level = 3
+[profile.web-release.package.solidcore-cadir]
+opt-level = 3
+[profile.web-release.package.solidcore-convert]
+opt-level = 3
+[profile.web-release.package.solidcore-ops]
+opt-level = 3
+[profile.web-release.package.solidcore-record]
+opt-level = 3
+[profile.web-release.package.solidcore-step]
+opt-level = 3
+[profile.web-release.package.solidcore-tess]
+opt-level = 3
+[profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+[profile.web-release.package.solidcraft-geom]
+opt-level = 3
+[profile.web-release.package.solidcraft-smlib]
+opt-level = 3
+[profile.web-release.package.solidcraft-render]
+opt-level = 3
+[profile.web-release.package.solidcraft-sketch]
+opt-level = 3
+[profile.web-release.package.egui]
+opt-level = 3
+[profile.web-release.package.epaint]
+opt-level = 3
+[profile.web-release.package.emath]
+opt-level = 3
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]

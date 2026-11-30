@@ -36,12 +36,12 @@ fn placed_bodies(s: &Session) -> usize {
     root + placements.iter().map(|(c, _, _)| per_component.get(c).copied().unwrap_or(0)).sum::<usize>()
 }
 const SAMPLE_PICTURES: [&[u8]; 6] = [
-    include_bytes!("../../../assets/samples/exports/0.png"),
-    include_bytes!("../../../assets/samples/exports/1.png"),
-    include_bytes!("../../../assets/samples/exports/2.png"),
-    include_bytes!("../../../assets/samples/exports/3.png"),
-    include_bytes!("../../../assets/samples/exports/4.png"),
-    include_bytes!("../../../assets/samples/exports/5.png"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/0.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/1.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/2.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/3.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/4.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/5.png")),
 ];
 
 /// What a background job makes: a key ("sample:N" or a path), the picture, and for samples the
@@ -210,7 +210,7 @@ fn cache_path(key: &str) -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.ctime(), meta.ctime_nsec()).hash(&mut h);
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut h);
     }
     Some(pictures_dir()?.join(format!("{:016x}.png", h.finish())))
 }
@@ -682,7 +682,7 @@ pub fn open_recent(app: &mut SolveApp, path: &str) {
             restore(path);
             return;
         }
-        app.set_status(format!("{} is no longer there", crate::display_user_path(path)), true);
+        app.set_localized_status(format!("{} is no longer there", crate::display_user_path(path)), true);
         return;
     }
     app.open_chosen_file(path);
@@ -1311,28 +1311,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn library_cache_identity_tracks_replacements_with_preserved_mtime() {
+        use std::os::unix::fs::MetadataExt;
+
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("replaced.sc");
+        let replacement = h.dir.join("replacement.sc");
         std::fs::write(&path, b"old").unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let original = std::fs::metadata(&path).unwrap();
         let before = cache_path(path.to_str().unwrap()).unwrap();
-        // The change time ticks at the kernel's coarse clock (one jiffy, often 4 ms or more), so a
-        // replacement inside the same tick is indistinguishable by metadata. Replace until it ticks.
-        use std::os::unix::fs::MetadataExt;
-        let ctime = |p: &std::path::Path| std::fs::metadata(p).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
-        let first = ctime(&path);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            std::fs::write(&path, b"new").unwrap();
-            std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
-            if ctime(&path) != first || std::time::Instant::now() > deadline {
-                break;
-            }
-        }
-        assert_ne!(ctime(&path), first, "the change time never moved");
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
-        assert_ne!(cache_path(path.to_str().unwrap()).unwrap(), before);
+        // Keep both files alive until rename, so their inodes cannot be reused.
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), after.len());
+        assert_eq!(original.modified().unwrap(), after.modified().unwrap());
+        assert_ne!((original.dev(), original.ino()), (after.dev(), after.ino()));
+        assert_ne!(before, cache_path(path.to_str().unwrap()).unwrap());
     }
 
     #[test]
@@ -1402,7 +1402,8 @@ mod tests {
     #[test]
     fn shipped_sample_pictures_are_bounded_and_match_the_current_scripts() {
         use sha2::{Digest, Sha256};
-        let hashes: Vec<String> = serde_json::from_str(include_str!("../../../assets/samples/exports/scripts.json")).unwrap();
+        let hashes: Vec<String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/scripts.json"))).unwrap();
         let samples = solidcraft_engine::sample::samples();
         assert_eq!(samples.len(), SAMPLE_PICTURES.len());
         assert_eq!(hashes.len(), samples.len());
@@ -1446,6 +1447,8 @@ mod tests {
         assert!(crate::gpu::test_picture_renderer());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/exports");
         std::fs::create_dir_all(&dir).unwrap();
+        let embedded = std::path::Path::new(env!("OUT_DIR")).join("package-inputs/assets/samples/exports");
+        std::fs::create_dir_all(&embedded).unwrap();
         let mut hashes = Vec::new();
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
@@ -1453,11 +1456,14 @@ mod tests {
             let mut session = Session::default();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
-            std::fs::write(dir.join(format!("{i}.png")), png).unwrap();
+            std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
+            std::fs::write(embedded.join(format!("{i}.png")), &png).unwrap();
             hashes.push(format!("{:x}", Sha256::digest(serde_json::to_vec(&script).unwrap())));
             eprintln!("{}: {:.3} s", sample.name, began.elapsed().as_secs_f64());
         }
-        std::fs::write(dir.join("scripts.json"), serde_json::to_vec_pretty(&hashes).unwrap()).unwrap();
+        let hashes = serde_json::to_vec_pretty(&hashes).unwrap();
+        std::fs::write(dir.join("scripts.json"), &hashes).unwrap();
+        std::fs::write(embedded.join("scripts.json"), &hashes).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2217,5 +2223,23 @@ mod tests {
         click_file(&mut h, "home:new_inches");
         assert_eq!(h.app.docs.count(), 2);
         assert_eq!(h.app.session.doc.units, "in");
+    }
+
+    /// A recent design that is gone says so with its file name as it is in German: a name that
+    /// reads like an engine sentence is not translated.
+    #[test]
+    fn german_recent_design_gone_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "de".into();
+        let path = std::env::temp_dir().join(format!("{sentence}-gone-{}.sc", std::process::id())).to_string_lossy().into_owned();
+        super::open_recent(&mut app, &path);
+        let status = app.status.clone().map(|s| s.0).unwrap_or_default();
+        assert_eq!(status, format!("{} is no longer there", crate::display_user_path(&path)));
+        assert!(!status.contains(&stitch), "{status}");
     }
 }

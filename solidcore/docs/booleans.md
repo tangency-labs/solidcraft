@@ -251,7 +251,22 @@ vertices, and the two zero-area faces between the copies keep the result from cl
 grazes a coplanar box face, `boolean_api.rs` `an_arc_grazing_a_coplanar_box_face_joins`). Shared
 ends alone relate nothing: two arcs that join the same vertices may bow apart, and a line and an
 arc that bow apart by more than the tolerance stay two edges and are imprinted. An edge with more
-than one such partner is left to the imprint.
+than one such partner is left to the imprint. An edge already related to an edge outside the other
+face that joins the same two vertices, in either body, counts as unrelated, under the same
+certified gap: that body has two edges at one place. A trough tangent to the bottom plane has the
+edge between the trough's two faces and the edge between the bottom's two faces on the line where
+they touch (Figure 3). The relation moves to the edge the coincident pair shares, and since a
+common edge then has no mate, the classify step starts again. Left on the trough's edge, the pair
+was not matched and the other body's face was classified at the trough's edge as inside: with the
+trough in the primary, its bottom face got no class, so a difference kept both faces and an
+intersection two copies of one; with the trough in the other body, a union deleted the face the
+pair shares (`engine` `a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects` and
+`..._combines_with_the_cradle_as_tool`).
+
+![A section through a block whose circular trough touches the bottom plane at one point P, with a box drawn dashed over the block's outline, filling the trough. Beside it, the neighbourhood of P enlarged: two wedges of material meet at P; above P the edge e1 between the trough's two faces, below P the edge e2 between the bottom's two faces, both at P. A note says the box's bottom is split at P, its split edge was related to e1 while the coincident bottom faces share e2, and the relation now moves to e2.](booleans/coincident-edge-pair.svg)
+
+*Figure 3. Look at P: two edges of the cradle lie there, and the coincident bottom faces share
+e2, not e1.*
 
 **Vertex placed by its best certified edge crossing.** An intersection curve that ends on an edge
 places the boolean vertex there; several curves can end on one edge near one point, and the first
@@ -273,7 +288,12 @@ for the plane: a plane is parallel within the angle that moves its far end by th
 passes through the other's origin (`surface/plane/p1.rs`). For other surfaces the base check is
 sampled: a 6 × 6 grid of points dropped onto the other for whole surfaces, and for an overlap a
 boundary curve of one meeting one of the other where the surfaces agree to second order, or the
-middle of one dropping onto the other. A sampled check is not a proof; deciding coincidence from the
+middle of one dropping onto the other where they agree so. They agree to second order when their
+points, normals and normal curvatures match, the curvatures in three directions: the first
+surface's two parameter directions and the one between them (`check_shape_match`,
+`surface/surface/p3.rs`). The normal curvature is a quadratic form in the direction, so two
+directions leave its twist free: two saddles z = cxy and z = -cxy touching at the origin agree
+along x and y and differ only along the diagonal. A sampled check is not a proof; deciding coincidence from the
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
 B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 

@@ -134,7 +134,9 @@ fn second_occurrence_drawn_wire_fit_picks_and_world_drag_stay_aligned() {
     let second = h.app.run("occurrence.copy", json!({"component":component})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[20,30,40],"axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
     h.app.run("component.activate", json!({"component":component,"occurrence":second})).unwrap();
-    h.app.run("solid.box", json!({"corner":[17,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
+    // The box's corner and sizes are along the world axes (#22426): it fills x 15..17, y 32..34,
+    // z 45..55, with a vertex at each end of the wire drawn below.
+    h.app.run("solid.box", json!({"corner":[15,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
     h.app.run("browser.visibility", json!({"paths":[[first]],"visible":false})).unwrap();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Wire"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.set_origin_shown(false);

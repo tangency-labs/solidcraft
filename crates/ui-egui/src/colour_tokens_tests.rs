@@ -135,7 +135,7 @@ fn analysis_colours_reach_the_shader_in_its_order() {
 }
 
 // Icons no longer take their colours from the caller or from `IconColors`: the SVG masters name
-// palette roles (`crates/look/icons/design/palette.toml`, light and dark, plus accents) that the
+// palette roles (`crates/color/inputs/palette.toml`, light and dark, plus accents) that the
 // kit's renderer (`ui_kit::icons`) resolves in SolidCraft's set (`solidcraft_look::icons::SET`). The look crate's
 // own tests hold that every master parses and that only the palette's colours exist, including
 // its colour-vision variants.

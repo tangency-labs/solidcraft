@@ -94,7 +94,9 @@ same clipped, supersampled triangle bounds as the rasterizer, including face opa
 overrides. Raster admission reports `projected_pixel_tests`; CPU raytracing and registered
 GPU executors omit this field and use their own work and memory budgets. Over-budget
 raster requests are rejected before a job is queued, with advice to reduce image
-dimensions or visible geometry.
+dimensions or visible geometry. CPU ray tracing admits the whole job's camera visits
+instead: `width × height × primary samples` over a fixed request, and the progressive
+path's own total, against the profile's published envelope (#23754).
 The worker retains its bounded preparation check. Encoded PNG bytes have an additional
 `8 * output_pixels + 65536` cap. Allocator and codec internals are estimates, not an
 operating-system memory quota. Limits fail with errors rather than allocating unbounded

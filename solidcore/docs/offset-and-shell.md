@@ -435,6 +435,20 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
 face" is decided by dropping nine points of each face onto the new surfaces, a sampled test.
+Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
+vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
+edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
+floor raised past the chamfer's height), that face closes to nothing on the way. Moved in one step it
+would be carried past its far edges and turned inside out, so the faces move to where it closes
+first, the closed face is squeezed out there (§5.2, the loop gaps), and the faces move the rest of
+the way on the body without it: one event at a time, as a straight skeleton's wavefront passes its
+events [14]. Before each pass the next event is found again (`first_closing`, `offset_faces.rs`).
+A face across one of its far edges that lies in the moved plane at that height (a pocket's top,
+the floor raised to it) is not such an event: there the moved face meets a face that stays, and
+the move keeps one step. Nor is any closing at or beyond the height where another moved face meets
+a face that stays (a step's lower top raised with the floor reaches the upper top as the chamfer
+closes): moved there first, the two tops would merge and the next pass would carry the upper top
+on.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
@@ -654,3 +668,8 @@ local operation.
     223–229.
 13. M. P. do Carmo. *Differential Geometry of Curves and Surfaces*. Prentice-Hall (1976): parallel
     surfaces and the shape operator.
+14. O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner. A novel type of skeleton for polygons.
+    *Journal of Universal Computer Science* 1(12) (1995) 752–761: the wavefront of edges moving
+    in parallel and its edge events; G. Barequet, D. Eppstein, M. T. Goodrich, A. Vaxman.
+    Straight skeletons of three-dimensional polyhedra. *Proc. ESA 2008*, LNCS 5193, 148–160: the
+    same for faces of a polyhedron moving as planes.
