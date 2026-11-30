@@ -495,14 +495,14 @@ pub struct MotionStudyParams {
     /// `round(duration_s * sample_rate_hz)` steps (1 to 100 000), step `k` being at `k / sample_rate_hz`
     /// seconds. Not with `steps`, unless `steps` is that number. Left out, the study keeps the
     /// length it has.
-    #[serde(default, deserialize_with = "study_duration")]
+    #[serde(default, deserialize_with = "study_duration", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "above_zero_schema")]
     pub duration_s: Option<f64>,
     /// Steps per second (above 0). Needed by keys given in time (`time_s`) and by `duration_s`; a
     /// key's step is its time times this rate. Given a new rate on a study that has one, its keys
     /// (unless replaced in the same call) stay at the same seconds. With `file`, the rate the
     /// trajectory is resampled to.
-    #[serde(default, deserialize_with = "study_rate")]
+    #[serde(default, deserialize_with = "study_rate", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "above_zero_schema")]
     pub sample_rate_hz: Option<f64>,
     /// A trajectory file (CSV with a header row, or JSON) to make the study's keys from, replacing
@@ -516,7 +516,7 @@ pub struct MotionStudyParams {
     pub format: Option<String>,
     /// With `file`: which column drives which joint, `{"<column>": "<joint name or id>"}` (at least
     /// one; the joint's first value).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "columns_schema")]
     pub columns: Option<std::collections::BTreeMap<String, Value>>,
     /// With `file`: the column holding the time in seconds. Default: `time`.

@@ -390,6 +390,8 @@ pub use helix::sweep_helix_mesh;
 pub use hole_ligament::HoleLigament;
 pub use hole_ligament::Ligament;
 pub use hole_ligament::hole_ligament;
+pub use hole_ligament::line_behind;
+pub use hole_ligament::line_coaxial;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;

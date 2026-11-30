@@ -12,7 +12,6 @@
 //! because of them.
 
 use serde_json::Value;
-use solidcraft_geom::Vec3Geom;
 
 use super::CommandSpec;
 use super::socket_reach::{Space, blockers};
@@ -283,16 +282,14 @@ impl Ctx<'_> {
     /// agrees with it (either way) within [`AXIS_TOL`] and its seat is within [`LINE_TOL`] mm of it.
     fn coaxial(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, direction) = self.frame(occ);
-        let parallel = (direction - axis).len() < AXIS_TOL || (direction + axis).len() < AXIS_TOL;
-        let along = solidcraft_kernel::affine::distance_along(position.into(), axis.into(), there.into());
-        parallel && (there - position - axis * along).len() < LINE_TOL
+        solidcraft_kernel::line_coaxial(position.into(), axis.into(), there.into(), direction.into(), AXIS_TOL, LINE_TOL)
     }
 
     /// Whether a joined part is seated at or behind `position` along `axis`, on the axis or not: a
     /// washer under a bolt stands aside, a part in front of the tool, such as a jam nut, does not.
     fn joined_behind(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, _) = self.frame(occ);
-        solidcraft_kernel::affine::distance_along(position.into(), axis.into(), there.into()) <= LINE_TOL
+        solidcraft_kernel::line_behind(position.into(), axis.into(), there.into(), LINE_TOL)
     }
 
     /// Whether the occurrence's part is coaxial with the one at `position` and seated at or behind
@@ -300,8 +297,7 @@ impl Ctx<'_> {
     /// top of a nut stands in the tool's way).
     fn behind(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, _) = self.frame(occ);
-        let along = solidcraft_kernel::affine::distance_along(position.into(), axis.into(), there.into());
-        self.coaxial(occ, position, axis) && along <= LINE_TOL
+        self.coaxial(occ, position, axis) && solidcraft_kernel::line_behind(position.into(), axis.into(), there.into(), LINE_TOL)
     }
 
     /// Whether the occurrence is a placed standard part.

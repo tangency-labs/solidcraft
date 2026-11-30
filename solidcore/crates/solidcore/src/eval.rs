@@ -27,6 +27,7 @@ pub mod form_guide_curves;
 pub mod form_transform;
 pub mod forms_view_queries;
 pub mod geometry;
+pub mod hole_ligament;
 pub mod hole_stacks;
 pub mod label;
 pub mod normal_section;

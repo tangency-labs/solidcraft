@@ -1,39 +1,26 @@
 //! The solid wall around a round hole (#24216): how far a hole's walls lie from the rest of the
 //! body's boundary, on the exact B-rep. A fastener's edge distance is this wall.
 //!
-//! The hole is the internal cylinders and cones about one axis that run on from one another (a
-//! bore, its countersink or counterbore, a drill point). The wall is measured from them to every
-//! other face of the body except the planes square to the axis (the faces a through hole starts
-//! and ends on, a counterbore's floor, the floor under a blind hole): it is the wall around the
-//! hole, not the floor under a blind hole. The nearest other face is the outer boundary or
-//! another hole. Every other face is measured, so a hole that breaks out of a side, or into a
-//! cross hole, has a wall of 0, as has a hole entering a curved face about its own axis, met
-//! along a circle (a dome, an external cone, a torus on the axis).
+//! The geometry is solidcore's ([`solidcore_ops::hole_ligament`]): it finds the hole among the
+//! body's cylinders and cones about the axis, measures from it to every other face but the
+//! planes square to the axis, and drops the faces with open air behind them. This module reads
+//! the body for it (`Reader`: each face's cylinder or cone from its rims, a plane's normal, the
+//! exact distances between faces, a face's outward normal, whether a point is outside) and keeps
+//! the result in the kernel's own types. A hole entering an inclined face is not found at all: a
+//! piece of the hole needs two circular rims square to the axis ([`cylinder_between_rims`]), so
+//! the result is `None`. A counterbore entering an inclined face is no piece of the hole either,
+//! so only the bore is read.
 //!
-//! A hole entering an inclined face is not found at all: a piece of the hole needs two circular
-//! rims square to the axis ([`cylinder_between_rims`]), so the result is `None`. A counterbore
-//! entering an inclined face is no piece of the hole either, so only the bore is read.
-//!
-//! A nearest pair is a wall only with material between its ends. The face's outward normal at
-//! the far point must face away from the hole, and the point a little past it (1e-3 mm, at least
-//! 1e-4 of the body's size, on from the hole) must be outside the body. A wall rising beside the
-//! hole, a rib, a boss, the concave foot where one meets the plate (the plate runs on under it:
-//! that point is on the boundary) cross open air, so that face is dropped and the wall measured
-//! again, unless the distance is 0. A pair that cannot be told stands.
-//!
-//! Tolerances: a hole's axis is the fastener's when its direction agrees within 1e-6 (unit
-//! vectors, about 1e-6 rad) and it lies within 1e-5 of the body's size (at least 1e-5 mm) of the
-//! fastener's line; pieces of a hole join when they meet within 1e-4 of the body's size.
+//! The line helpers ([`line_coaxial`], [`line_behind`]) are the checks a fastener's axis asks of
+//! the parts about it.
 
-use std::collections::HashSet;
-
+use solidcore_ops::hole_ligament as ops;
 use solidcore_record::Vec3;
-use solidcraft_geom::Vec3Geom;
 
 use crate::distance::{Members, faces_closest, point_closest};
 use crate::surface_kind::{FaceSurface, face_surface};
 use crate::topo::{cone_face, cylinder_between_rims};
-use crate::{Body, PointClass, Result, affine};
+use crate::{Body, KernelError, PointClass, Result};
 
 /// A hole in a body, and the wall around it.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,11 +51,71 @@ pub struct Ligament {
     pub face: Option<usize>,
 }
 
-/// Most faces looked through to name the face the wall ends on.
-const MAX_NAMED: usize = 2000;
+impl From<ops::Ligament> for Ligament {
+    fn from(l: ops::Ligament) -> Ligament {
+        Ligament { distance: l.distance, from: Vec3::from(l.from), to: Vec3::from(l.to), face: l.face }
+    }
+}
 
-/// Most faces dropped, one by one, for facing the hole instead of away from it.
-const MAX_ROUNDS: usize = 64;
+impl From<ops::HoleLigament> for HoleLigament {
+    fn from(h: ops::HoleLigament) -> HoleLigament {
+        HoleLigament { faces: h.faces, radius: h.radius, gap: h.gap, nearest: h.nearest.map(Ligament::from), dropped: h.dropped }
+    }
+}
+
+/// An exact B-rep body, read for the hole query.
+struct Reader<'a>(&'a Body);
+
+impl ops::HoleBody for Reader<'_> {
+    type Error = KernelError;
+
+    fn face_count(&self) -> usize {
+        self.0.face_count()
+    }
+
+    /// The face's cylinder, else its cone.
+    fn piece(&self, face: usize) -> Option<ops::Piece> {
+        let body = self.0;
+        let (c, cylinder) = cylinder_between_rims(body, face).map(|c| (c, true)).or_else(|| cone_face(body, face).map(|(c, _)| (c, false)))?;
+        Some(ops::Piece {
+            axis_point: c.axis_point.into(),
+            axis: c.axis.vec().into(),
+            radius: c.radius,
+            start: c.start,
+            end: c.end,
+            internal: c.internal,
+            cylinder,
+        })
+    }
+
+    fn plane_normal(&self, face: usize) -> Option<[f64; 3]> {
+        match face_surface(self.0, face) {
+            Some(FaceSurface::Plane { normal, .. }) => Some(normal.vec().into()),
+            _ => None,
+        }
+    }
+
+    fn closest(&self, hole: &[usize], others: &[usize]) -> Result<Option<ops::Near>> {
+        let near = faces_closest(self.0, hole, self.0, others)?;
+        Ok(near.map(|d| ops::Near { distance: d.distance, from: d.from.into(), to: d.to.into() }))
+    }
+
+    fn distance_to_face(&self, at: [f64; 3], face: usize) -> Option<f64> {
+        point_closest(Vec3::from(at), self.0, Members::Faces(&[face])).ok().flatten().map(|hit| hit.distance)
+    }
+
+    /// A plane's own normal, else the kernel's.
+    fn outward(&self, face: usize, at: [f64; 3]) -> Option<[f64; 3]> {
+        match face_surface(self.0, face) {
+            Some(FaceSurface::Plane { normal, .. }) => Some(normal.vec().into()),
+            _ => self.0.face_normal_at(face, Vec3::from(at)).ok().flatten().map(Into::into),
+        }
+    }
+
+    fn is_outside(&self, at: [f64; 3]) -> bool {
+        self.0.classify_point(Vec3::from(at)).map_or(true, |class| matches!(class, PointClass::Outside))
+    }
+}
 
 /// The hole of `body` about the line through `origin` along the unit `axis` whose nearest end lies
 /// within `reach` mm of `origin` along the axis, and the wall around it. Only cylinders and cones
@@ -84,120 +131,21 @@ pub fn hole_ligament(body: &Body, origin: Vec3, axis: Vec3, reach: f64, max_radi
     if body.is_mesh() || body.is_surface() {
         return Ok(None);
     }
-    let scale = body.size().max(1.0);
-    let along = |p: Vec3| affine::distance_along(origin.into(), axis.into(), p.into());
-    let off_axis = |p: Vec3| (p - origin - axis * along(p)).len();
-    // +1 when `v` runs along the axis, -1 against it, none when it is not about the axis.
-    let sense = |v: Vec3| -> Option<f64> {
-        if (v - axis).len() < 1e-6 {
-            Some(1.0)
-        } else if (v + axis).len() < 1e-6 {
-            Some(-1.0)
-        } else {
-            None
-        }
-    };
-    // Each internal cylinder or cone about the axis: its face, its stretch along the axis, its radius.
-    let mut pieces: Vec<(usize, f64, f64, f64)> = Vec::new();
-    for face in 0..body.face_count() {
-        let found = cylinder_between_rims(body, face).map(|c| (c, true)).or_else(|| cone_face(body, face).map(|(c, _)| (c, false)));
-        let Some((c, cylinder)) = found else { continue };
-        if !c.internal || c.radius > max_radius || off_axis(c.axis_point) > 1e-5 * scale {
-            continue;
-        }
-        let Some(sign) = sense(c.axis.vec()) else { continue };
-        let base = along(c.axis_point);
-        let (a, b) = (base + sign * c.start, base + sign * c.end);
-        pieces.push((face, a.min(b), a.max(b), if cylinder { c.radius } else { f64::INFINITY }));
-    }
-    // Pieces that meet along the axis are one hole.
-    pieces.sort_by(|x, y| x.1.total_cmp(&y.1));
-    let join = 1e-4 * scale;
-    let mut holes: Vec<(f64, f64, Vec<usize>, f64)> = Vec::new();
-    for (face, lo, hi, radius) in pieces {
-        let meets = holes.last().is_some_and(|hole| lo <= hole.1 + join);
-        match holes.last_mut() {
-            Some(hole) if meets => {
-                hole.1 = hole.1.max(hi);
-                hole.2.push(face);
-                hole.3 = hole.3.min(radius);
-            }
-            _ => holes.push((lo, hi, vec![face], radius)),
-        }
-    }
-    let gap_to = |lo: f64, hi: f64| {
-        if lo > 0.0 {
-            lo
-        } else if hi < 0.0 {
-            -hi
-        } else {
-            0.0
-        }
-    };
-    let Some((gap, (_, _, faces, radius))) =
-        holes.into_iter().map(|hole| (gap_to(hole.0, hole.1), hole)).filter(|(gap, _)| *gap <= reach).min_by(|x, y| x.0.total_cmp(&y.0))
-    else {
-        return Ok(None);
-    };
-    let radius = if radius.is_finite() { radius } else { 0.0 };
-    // The wall is measured to every face but the hole's own and the planes square to the axis.
-    let skip: HashSet<usize> = faces.iter().copied().collect();
-    // A plane is square to the axis within 1e-4 (a STEP plane is a little imprecise).
-    let square = |face: usize| {
-        matches!(face_surface(body, face), Some(FaceSurface::Plane { normal, .. })
-            if (normal.vec() - axis).len() < 1e-4 || (normal.vec() + axis).len() < 1e-4)
-    };
-    let mut others: Vec<usize> = (0..body.face_count()).filter(|face| !skip.contains(face) && !square(*face)).collect();
-    let none = |dropped: usize| HoleLigament { faces: faces.clone(), radius, gap, nearest: None, dropped };
-    // The face's outward normal at `at`, a point of it: a plane's own, else the kernel's.
-    let outward = |face: usize, at: Vec3| -> Option<Vec3> {
-        match face_surface(body, face) {
-            Some(FaceSurface::Plane { normal, .. }) => Some(normal.vec()),
-            _ => body.face_normal_at(face, at).ok().flatten(),
-        }
-    };
-    let mut dropped = 0;
-    for _ in 0..MAX_ROUNDS {
-        if others.is_empty() {
-            return Ok(Some(none(dropped)));
-        }
-        let Some(near) = faces_closest(body, &faces, body, &others)? else { return Ok(Some(none(dropped))) };
-        // The face the wall ends on: the one the far point lies on.
-        let mut face = None;
-        let mut best = f64::INFINITY;
-        for &other in others.iter().take(MAX_NAMED) {
-            let Some(hit) = point_closest(near.to, body, Members::Faces(&[other])).ok().flatten() else { continue };
-            if hit.distance < best {
-                best = hit.distance;
-                face = Some(other);
-            }
-            if best <= 1e-7 * scale {
-                break;
-            }
-        }
-        // Material lies between the hole and the far point when the face looks away from the hole
-        // and the point just past it is outside the body: otherwise (a wall rising beside the
-        // hole, or the concave foot of one) the pair crosses open air and the face is dropped. A
-        // touch (distance 0), and a face or point that cannot tell, stand.
-        let across = face.and_then(|f| outward(f, near.to)).map(|n| affine::distance_along(near.from.into(), n.into(), near.to.into()));
-        let faces_away = across.is_none_or(|d| d > 0.0);
-        let past_is_outside = || {
-            let step = (near.to - near.from) * (1.0 / near.distance);
-            let past = near.to + step * (1e-3_f64).max(1e-4 * scale);
-            body.classify_point(past).map_or(true, |class| matches!(class, PointClass::Outside))
-        };
-        match face {
-            Some(f) if near.distance > 1e-6 * scale && !(faces_away && past_is_outside()) => {
-                others.retain(|o| *o != f);
-                dropped += 1;
-            }
-            _ => {
-                let nearest = Ligament { distance: near.distance, from: near.from, to: near.to, face };
-                return Ok(Some(HoleLigament { faces, radius, gap, nearest: Some(nearest), dropped }));
-            }
-        }
-    }
-    Ok(Some(none(dropped)))
+    let found = ops::hole_ligament(&Reader(body), body.size(), origin.into(), axis.into(), reach, max_radius)?;
+    Ok(found.map(HoleLigament::from))
+}
+
+/// Whether a part seated at `point`, its own axis `direction`, is coaxial with the line through
+/// `origin` along the unit `axis`: `direction` is `axis` either way round within `axis_tol` (unit
+/// vectors) and `point` is within `line_tol` mm of the line.
+pub fn line_coaxial(origin: [f64; 3], axis: [f64; 3], point: [f64; 3], direction: [f64; 3], axis_tol: f64, line_tol: f64) -> bool {
+    ops::coaxial(origin, axis, point, direction, axis_tol, line_tol)
+}
+
+/// Whether `point` is at or behind `origin` along `axis`, to within `tol` mm: not in front of it,
+/// the way a tool along `axis` goes.
+pub fn line_behind(origin: [f64; 3], axis: [f64; 3], point: [f64; 3], tol: f64) -> bool {
+    ops::behind(origin, axis, point, tol)
 }
 
 #[cfg(test)]
@@ -281,5 +229,16 @@ mod tests {
         assert!((narrow.radius - 3.2).abs() < 1e-9, "{narrow:?}");
         let wide = hole_ligament(&body, Vec3::new(30.0, 15.0, 4.0), Vec3::Z, 2.0, 100.0).unwrap().expect("a hole");
         assert!(wide.faces.len() > narrow.faces.len(), "{wide:?} {narrow:?}");
+    }
+
+    /// The line checks are solidcore's: a part is coaxial on either way round of the axis and on
+    /// the line, and behind a seat when it is not in front of it.
+    #[test]
+    fn the_line_checks_are_the_kernels() {
+        let (origin, z) = ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0]);
+        assert!(super::line_coaxial(origin, z, [0.0, 0.0, 4.0], [0.0, 0.0, -1.0], 1e-6, 1e-3));
+        assert!(!super::line_coaxial(origin, z, [0.5, 0.0, 4.0], z, 1e-6, 1e-3));
+        assert!(super::line_behind(origin, z, [3.0, 0.0, 4.0], 1e-3));
+        assert!(!super::line_behind(origin, z, [0.0, 0.0, 11.0], 1e-3));
     }
 }
