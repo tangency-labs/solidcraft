@@ -344,7 +344,15 @@ pub fn copy(app: &mut SolveApp) -> bool {
         app.session.clipboard.clear();
         replace_clipboard(app);
         let names: Vec<String> = placements.iter().filter_map(|p| app.session.occurrence_placement(p).ok()).map(|p| p.name).collect();
-        app.set_status(format!("Copied {} (Ctrl+V pastes an instance, Ctrl+Shift+V a new copy)", names.join(", ")), false);
+        app.set_status(
+            format!(
+                "Copied {} ({} pastes an instance, {} a new copy)",
+                names.join(", "),
+                crate::ui_kit::chord_label("Ctrl+V"),
+                crate::ui_kit::chord_label("Ctrl+Shift+V")
+            ),
+            false,
+        );
         leave_text(app, format!("SolidCraft components: {}", names.join(", ")));
         app.foreign_copy = solidcraft_engine::ForeignCopy::of(&app.session, Vec::new(), placements.clone()).ok().map(std::sync::Arc::new);
         app.copied_placements = placements;
