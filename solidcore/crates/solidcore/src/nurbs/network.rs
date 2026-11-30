@@ -1084,11 +1084,14 @@ impl<'a> Track<'a> {
         }
     }
 
-    /// The first two derivatives by `s` at `s` (one-sided at the ends), by finite differences
-    /// within one table cell.
-    fn ders(&mut self, s: f64) -> Step<(Vec3, Vec3)> {
+    /// The first two derivatives by `s` at `s`, by finite differences within one table cell,
+    /// read only from `[lo, hi]`, the part of the curve its placement keeps: one-sided near
+    /// either end of it. A curve that runs on past its first or last crossing may turn there
+    /// (a corner of a sketch), and a central difference would average the piece outside with
+    /// the piece the surface uses (#24163).
+    fn ders(&mut self, s: f64, [lo, hi]: [f64; 2]) -> Step<(Vec3, Vec3)> {
         let h = self.step;
-        if s - 2.0 * h < 0.0 {
+        if s - 2.0 * h < lo {
             let (f0, f1, f2, f3) = (
                 self.point(s)?,
                 self.point(s + h)?,
@@ -1099,7 +1102,7 @@ impl<'a> Track<'a> {
                 (f0 * -3.0 + f1 * 4.0 - f2) / (2.0 * h),
                 (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3) / (h * h),
             ))
-        } else if s + 2.0 * h > 1.0 {
+        } else if s + 2.0 * h > hi {
             let (f0, f1, f2, f3) = (
                 self.point(s)?,
                 self.point(s - h)?,
@@ -1610,7 +1613,9 @@ impl Placement {
 
     fn ders_on(&self, map: &Monotone, track: &mut Track, x: f64) -> Step<(Vec3, Vec3)> {
         let [s, ds, dds] = map.eval(x);
-        let (p1, p2) = track.ders(s)?;
+        // The curve runs from its first node to its last (the map increases).
+        let kept = [map.eval(0.0)[0], map.eval(1.0)[0]];
+        let (p1, p2) = track.ders(s, kept)?;
         // The shift is linear between crossings: its slope on the span at x.
         let slope = match self.at.len() {
             0 | 1 => Vec3::ZERO,
@@ -4913,6 +4918,99 @@ mod tests {
         assert!(
             matches!(err, NetworkSurfaceRefusal::LeavesFace { v, u, .. } if v == v_id(0) && u == u_id(0)),
             "{err:?}"
+        );
+    }
+
+    /// Two straight pieces end to end, run by length, with a joint where they meet.
+    struct TwoLines([Vec3; 3]);
+    impl TwoLines {
+        fn split(&self) -> f64 {
+            let [a, b, c] = self.0;
+            a.distance(b) / (a.distance(b) + b.distance(c))
+        }
+    }
+    impl NetCurve for TwoLines {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            let [a, b, c] = self.0;
+            let j = self.split();
+            Some(if t <= j {
+                lerp(a, b, t / j)
+            } else {
+                lerp(b, c, (t - j) / (1.0 - j))
+            })
+        }
+
+        fn joints(&self) -> Vec<f64> {
+            vec![self.split()]
+        }
+    }
+
+    /// A cross curve that crosses a G1 edge partway along, at a corner of its own, and runs on
+    /// past the edge (#24163): the surface uses only its piece inside the network, so its
+    /// tangent there is that piece's, not the mean of the two pieces at the corner. The piece
+    /// inside is flat, along +y in the plane z = 0: the network is the flat square (built, not
+    /// refused as leaving the face at 13.3°, half the 26.6° between the pieces). A smooth cross
+    /// curve run on past the edge (the arc of `crossing_curves_must_agree_with_a_g1_face`
+    /// continued below it) still builds the same surface as the arc that starts on the edge.
+    #[test]
+    fn a_cross_curve_with_a_corner_on_a_g1_edge_takes_the_tangent_of_its_piece_inside() {
+        let edge = || NetworkCurve {
+            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+            condition: Some(Condition::new(
+                Continuity::G1,
+                Box::new(Plane) as Box<dyn CrossFace>,
+            )),
+        };
+        let cornered = NetworkCurve {
+            curve: Box::new(TwoLines([
+                v(0.0, -10.0, 5.0),
+                v(0.0, 0.0, 0.0),
+                v(0.0, 10.0, 0.0),
+            ])),
+            condition: None,
+        };
+        let s = built(
+            vec![edge(), line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0))],
+            vec![cornered, line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0))],
+        );
+        for q in grid(&s, 20) {
+            assert!(q.z.abs() < 1e-6, "{q:?} off the flat square");
+        }
+        // The arc from (y, z) = (0, 0), tangent to +y, to (10, 5) (centre (0, 12.5)), and the
+        // same circle continued 0.4 rad below the edge: the edge crosses it partway along.
+        let arc = |x: f64, from: f64| {
+            move |t: f64| {
+                let a = -std::f64::consts::FRAC_PI_2 + from + t * (0.927_295_218_001_612_2 - from);
+                v(x, 12.5 * det::cos(a), 12.5 + 12.5 * det::sin(a))
+            }
+        };
+        let far = || line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
+        let on = built(
+            vec![edge(), far()],
+            vec![curve(arc(0.0, 0.0)), curve(arc(10.0, 0.0))],
+        );
+        let past = built(
+            vec![edge(), far()],
+            vec![curve(arc(0.0, -0.4)), curve(arc(10.0, 0.0))],
+        );
+        for k in 0..=10 {
+            let (d1, _) = deriv_v(&past, f64::from(k) / 10.0, 1e-5);
+            let angle = det::asin(d1.z / d1.length()).to_degrees().abs();
+            assert!(
+                angle < 0.01,
+                "run on past the edge: leaves the plane at {angle}°"
+            );
+        }
+        let gap = grid(&on, 20)
+            .iter()
+            .zip(grid(&past, 20))
+            .map(|(p, q)| p.distance(q))
+            .fold(0.0f64, f64::max);
+        // within the fitting tolerance: the one-sided second difference is of first order in
+        // the step (at most 1e-3 of the length), where the central one was of second
+        assert!(
+            gap < TOL.fit,
+            "run on past the edge: {gap} from the arc on it"
         );
     }
 
