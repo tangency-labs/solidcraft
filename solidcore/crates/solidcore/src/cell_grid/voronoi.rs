@@ -527,8 +527,14 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
     // The keep-outs left as drawn: no cell comes within a web of them.
     let mut stuck = None;
     let mut loops = loops;
+    // Whether each loop is a keep-out, when the field's curves stay as drawn while the keep-outs
+    // move.
+    let mut drawn = None;
     if (fills.0 || fills.1) && lat.w > 0.0 {
         if let Some((moved, left)) = inset_loops(&loops, fills, lat.w) {
+            if !fills.0 && flattened {
+                drawn = Some(keepout_loops(&loops));
+            }
             rim = Some(Region::from_loops(loops, lat.p));
             loops = moved;
             if !left.is_empty() {
@@ -557,9 +563,23 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
     }
     let region = Region::from_loops(loops, lat.p);
     // Curves other than lines and arcs and a margin are decided on the exact edges. A filled
-    // field is decided on its moved outline, which has no exact edges.
-    let exact = ((flattened || spec.margin > 0.0) && rim.is_none())
-        .then(|| exact::ExactField::new(edges, lat.p));
+    // field is decided on its moved outline, which has no exact edges; when only the keep-outs
+    // moved, the field's own curves are still decided on their exact edges (no margin).
+    let field_only = drawn.is_some();
+    let exact = match drawn {
+        Some(roles) => {
+            // `lattice_loops` gives one edge per segment, loop by loop.
+            let mut on_field = field
+                .iter()
+                .zip(&roles)
+                .flat_map(|(lp, &k)| std::iter::repeat_n(!k, lp.segs.len()));
+            let mut edges = edges;
+            edges.retain(|_| on_field.next().unwrap_or(false));
+            Some((exact::ExactField::new(edges, lat.p), 0.0))
+        }
+        None => ((flattened || spec.margin > 0.0) && rim.is_none())
+            .then(|| (exact::ExactField::new(edges, lat.p), spec.margin)),
+    };
     let mut out = CellGridPlan {
         warnings,
         ..CellGridPlan::default()
@@ -582,10 +602,14 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         };
         // The straight polygon holds the rounded one: what misses it misses the rounded cell.
         let mut hits = region.hits(&convex);
-        if let Some(exact) = &exact {
-            if !exact.meets(&exact::CellOutline::Polygon(&convex), spec.margin) {
-                hits.clear();
-            } else if hits.is_empty() {
+        if let Some((exact, margin)) = &exact {
+            // The hits the exact edges decide: all of them, or the field's when they hold only
+            // the field's edges (a moved keep-out's hits stand).
+            let decided =
+                |h: &usize| !field_only || !region.keepout.get(*h).copied().unwrap_or(false);
+            if !exact.meets(&exact::CellOutline::Polygon(&convex), *margin) {
+                hits.retain(|h| !decided(h));
+            } else if !hits.iter().any(decided) {
                 hits.push(usize::MAX);
             }
         }

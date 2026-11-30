@@ -3396,6 +3396,80 @@ fn a_voronoi_field_and_its_keep_out_fill_or_trim_each_as_asked() {
 }
 
 #[test]
+fn a_whole_voronoi_field_checks_its_cubic_when_only_the_keep_out_snaps() {
+    let spec = CellGridSpec {
+        keepout_clip: Some(Clip::Snap),
+        ..voronoi(9, 0.5, Clip::Whole)
+    };
+    // A whole cell in the middle of a plain field, and its lowest corner.
+    let plain = run(&[rect(0.0, 0.0, 60.0, 40.0)], &voronoi(9, 0.5, Clip::Whole));
+    let cell = plain
+        .cells
+        .iter()
+        .min_by(|a, b| {
+            let d = |c: &GridCell| c.center.distance(v(30.0, 20.0));
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap();
+    let (i, j) = (cell.i, cell.j);
+    let low = corners(cell)
+        .into_iter()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    // A bottom edge 2e-5 below that corner: a cubic through its three flattening points (t = 0,
+    // 1/2, 1), all on the line, that bows 4.8e-5 up between them, across the corner (at
+    // t = (3 - sqrt 3) / 6).
+    let (len, k, y0) = (40.0, 1e-3, low.y - 2e-5);
+    let x0 = low.x - 0.211_324_865_405_187_1 * len;
+    let field = |bottom: Seg2| {
+        let (a, b) = (v(x0, y0), v(x0 + len, y0));
+        let up = v(0.0, 30.0);
+        [
+            Loop2 {
+                segs: vec![
+                    bottom,
+                    Seg2::Line { a: b, b: b + up },
+                    Seg2::Line {
+                        a: b + up,
+                        b: a + up,
+                    },
+                    Seg2::Line { a: a + up, b: a },
+                ],
+            },
+            // A keep-out well away from the cell, which moves out by the web.
+            rect(low.x + 12.0, low.y + 12.0, low.x + 18.0, low.y + 18.0),
+        ]
+    };
+    let has = |p: &CellGridPlan| p.cells.iter().any(|c| (c.i, c.j) == (i, j));
+    // Along a straight bottom the cell is whole inside the field.
+    let straight = run(
+        &field(Seg2::Line {
+            a: v(x0, y0),
+            b: v(x0 + len, y0),
+        }),
+        &spec,
+    );
+    assert!(straight.warnings.is_empty(), "{:?}", straight.warnings);
+    assert!(has(&straight));
+    // The cubic crosses it where its chords do not: dropped, the keep-out still moved.
+    let curved = run(
+        &field(Seg2::Cubic {
+            p0: v(x0, y0),
+            p1: v(x0 + len / 3.0, y0 + k / 6.0),
+            p2: v(x0 + 2.0 * len / 3.0, y0 - k / 6.0),
+            p3: v(x0 + len, y0),
+        }),
+        &spec,
+    );
+    assert!(
+        curved.warnings.iter().all(|w| !w.contains("could not")),
+        "{:?}",
+        curved.warnings
+    );
+    assert!(!has(&curved), "cell ({i}, {j}) kept whole across the cubic");
+}
+
+#[test]
 fn a_voronoi_grid_keeps_whole_cells_when_a_short_edge_or_a_small_round_field_is_used_up() {
     // A chamfer of 0.7, shorter than 2 W tan(22.5 deg): its moved line runs backwards.
     let chamfered = [polygon(&[
