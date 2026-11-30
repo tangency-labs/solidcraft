@@ -1967,6 +1967,61 @@ fn a_pocket_floor_raised_past_its_chamfers_and_its_rim_never_carries_the_top() {
     }
 }
 
+/// The chamfered pocket in a block whose strip x < 15 is cut down to z = 140, and the
+/// pocket's floor and the strip's top raised 15 together. The chamfers close at a raise of
+/// 10, where the strip's top reaches the upper top at z = 150, a face that stays: moved
+/// there first, the strip's top would merge with the upper top and carry it on. Built,
+/// the floor is at z = 45 and the strip stands 5 above the upper top, which stays at
+/// z = 150: V = 385 300 150 + 15 300 155 - 340 240 105 = 9454500, with the step's 8 faces,
+/// 18 edges and 12 vertices and the plain pocket's 5 faces, 12 edges and 8 vertices;
+/// refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_and_a_step_raised_together_never_carry_the_upper_top() {
+    all_fixes();
+    let stepped = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        make_box([-1.0, -1.0, 140.0], [16.0, 302.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b = crate::boolean::boolean(
+        stepped,
+        make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let floor_edges = [
+        [200.0, 30.0, 30.0],
+        [200.0, 270.0, 30.0],
+        [30.0, 150.0, 30.0],
+        [370.0, 150.0, 30.0],
+    ];
+    let picked: Vec<usize> = floor_edges.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[10.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let o = order(&b);
+    let mut faces = vec![
+        through(&b, &o, [200.0, 150.0, 30.0]),
+        through(&b, &o, [7.0, 150.0, 140.0]),
+    ];
+    faces.sort_unstable();
+    if offset_faces(&b, &o, &faces, 15.0).is_ok() {
+        let measured = volume(&b);
+        let v = 385.0 * 300.0 * 150.0 + 15.0 * 300.0 * 155.0 - 340.0 * 240.0 * 105.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [13, 30, 20]);
+    }
+}
+
 /// The four chamfers of 10 with the floor raised 6, short of where they close: each keeps
 /// legs of t = 4 from z = 36 up to the wall at z = 40, mitred at the corners. A mitred ring
 /// of one cross-section is its area times the path of the section's centroid, here t / 3
