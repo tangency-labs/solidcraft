@@ -45,12 +45,12 @@ use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, Ver
 use solidcore::{Kernel, Point3, Vec3};
 
 use crate::blend::middle;
-use crate::body::Body;
+use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body, Answer,
-    Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -533,6 +533,25 @@ pub struct RayHit {
     /// The distance from the ray's origin along its unit direction: the hit point is
     /// `origin + distance · direction / |direction|`.
     pub distance: f64,
+}
+
+/// The record entity the kernel's `entity` a ray met stands for in `order`
+/// ([`Body::fire_ray`], [`Body::fire_rays`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an entity `order` does not hold, or one that is no face, edge or
+/// vertex.
+fn ray_entity(order: &Order, entity: EntityRef) -> Result<RayEntity> {
+    /// Where kernel entity `id` stands in the record's `list`.
+    fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
+        list.iter().position(|x| x == id).ok_or(Error::Argument)
+    }
+    match entity {
+        EntityRef::Face(f) => Ok(RayEntity::Face(at(&order.faces, &f)?)),
+        EntityRef::Edge(e) => Ok(RayEntity::Edge(at(&order.edges, &e)?)),
+        EntityRef::Vertex(v) => Ok(RayEntity::Vertex(at(&order.vertices, &v)?)),
+        _ => Err(Error::Argument),
+    }
 }
 
 /// A face's area and the centroid of that area ([`Body::face_centroid`]), from one
@@ -1533,6 +1552,14 @@ impl Body {
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
     /// as [`Ray::new`] makes it.
     ///
+    /// The search structure the solve walks (the B-rep cache) is made by the first ray fired at
+    /// the body and kept with it for the next (#24499): a pick of one ray a call
+    /// no longer makes it again each call. It is used again only while the body is as it was
+    /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
+    /// again, and any other change of the body drops it. Each call is otherwise as before: the
+    /// body's snapshot is taken first and put back when the ray fails, and a failure is
+    /// reported as any call's is.
+    ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
@@ -1544,16 +1571,12 @@ impl Body {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<Option<RayHit>> {
-        /// Where kernel entity `id` stands in the record's `list`.
-        fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
-            list.iter().position(|x| x == id).ok_or(Error::Argument)
-        }
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("fire_ray", self, |k, b| {
+        let hit = with_body_rays("fire_ray", self, |k, b, kept| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(b);
             let identity = query.effective_identity();
-            let cache = query.cache(k, b)?;
+            let cache = RayCache::kept(kept, k, b, identity.keys)?;
             let fired = solidcore::topology::brep::p2::ray_fire(
                 k,
                 b,
@@ -1575,13 +1598,33 @@ impl Body {
         let Some((entity, distance)) = hit else {
             return Ok(None);
         };
-        let entity = match entity {
-            EntityRef::Face(f) => RayEntity::Face(at(&order.faces, &f)?),
-            EntityRef::Edge(e) => RayEntity::Edge(at(&order.edges, &e)?),
-            EntityRef::Vertex(v) => RayEntity::Vertex(at(&order.vertices, &v)?),
-            _ => return Err(Error::Argument),
-        };
-        Ok(Some(RayHit { entity, distance }))
+        Ok(Some(RayHit {
+            entity: ray_entity(order, entity)?,
+            distance,
+        }))
+    }
+
+    /// [`Body::fire_ray`] for each of `rays` (`(origin, direction)`), in order: each ray is fired
+    /// as [`Body::fire_ray`] fires it alone, one call a ray, so each answer, each rollback of a
+    /// ray that fails and each report of its failure are that call's. The search structure the
+    /// rays' solves walk is the one the body keeps: made by the first ray fired at the body, and
+    /// again only after a ray's solve changed what it reads, not once a ray (#24499).
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] once a ray's call is cancelled: the rays after it are not fired.
+    pub fn fire_rays(
+        &self,
+        order: &Order,
+        rays: &[([f64; 3], [f64; 3])],
+    ) -> Result<Vec<Result<Option<RayHit>>>> {
+        let mut fired = Vec::new();
+        for &(origin, direction) in rays {
+            match self.fire_ray(order, origin, direction) {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                one => fired.push(one),
+            }
+        }
+        Ok(fired)
     }
 
     /// The distance from each of `points` to record face `face` as it is trimmed

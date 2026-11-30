@@ -64,6 +64,7 @@ fn schemas_and_the_key_check_agree() {
             "axis",
             "base_transform",
             "capture",
+            "keep_joints",
             "matrix",
             "move_grounded",
             "occurrence",

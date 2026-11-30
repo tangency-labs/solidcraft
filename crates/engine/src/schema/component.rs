@@ -1028,6 +1028,16 @@ pub struct TotalProperties {
     pub first_moment_g_mm: Vec3,
     /// The inertia tensor about the centre of mass, in world axes (g·mm²); null when it is not known.
     pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// Present only when `inertia_g_mm2` is null because some closed bodies' meshes do not close
+    /// (`inertia_omitted_bodies` names them): the tensor of the closed bodies whose inertia is
+    /// known, in world axes (g·mm²), about the same point as `inertia_g_mm2` would be (the centre
+    /// of mass of ALL the closed bodies, the omitted ones included). The full tensor is this one
+    /// plus the omitted bodies' own terms about that point. Never a substitute for the inertia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// The closed bodies whose inertia is unknown; omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
     /// The principal moments, smallest first (g·mm²).
     pub principal_moments_g_mm2: Option<[f64; 3]>,
     /// The principal axes: unit vectors, right-handed.
@@ -1054,8 +1064,19 @@ pub struct PhysicalProperties {
     pub descendants: bool,
     pub placement_count: usize,
     pub body_count: usize,
+    /// The bodies measured. A body that could not be measured (a degenerate or zero-volume
+    /// body: "nonpositive mass or volume") is not listed: `unmeasured_bodies` and `warnings`
+    /// name it.
     pub bodies: Vec<BodyProperties>,
     pub total: TotalProperties,
+    /// What was left out and why, one line per body that could not be measured. Omitted when
+    /// every body measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The bodies left out of every figure because the kernel could not measure them (not
+    /// counted in `total.open_bodies_skipped`). Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<String>,
 }
 
 /// What `component.properties` returns.
@@ -2015,6 +2036,13 @@ pub struct MoveKeys {
     /// `true` moves a grounded occurrence, which stays grounded. Default: `false`, which refuses.
     #[serde(default)]
     pub move_grounded: Option<bool>,
+    /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
+    /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
+    /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
+    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// Default: `false` (the joints put it back, `reverted`).
+    #[serde(default)]
+    pub keep_joints: Option<bool>,
     /// The transform the move starts from, in place of the occurrence's current one (what a drag
     /// in the Browser passes).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

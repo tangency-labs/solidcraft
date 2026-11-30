@@ -102,6 +102,9 @@ pub struct EditResult {
 pub struct FinishResult {
     pub sketch: Option<u64>,
     pub profiles: usize,
+    /// Features that worked when the sketch was opened and fail after finishing the edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<super::edit::FailingFeature>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

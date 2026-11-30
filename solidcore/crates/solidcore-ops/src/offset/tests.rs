@@ -1820,6 +1820,229 @@ fn both_halves_of_a_cylinders_side_move_out_as_one() {
     moved_to(&b, &both, 4.0, PI * 2916.0 * 100.0, [4, 5, 3]);
 }
 
+/// A block 400 x 300 x 150 with a pocket 340 x 240 open at its top and its floor at z = 30,
+/// the floor edges through `edges` chamfered by their sizes (an equal-distance chamfer on
+/// each, its faces at 45° between the floor and the wall).
+fn chamfered_pocket(edges: &[([f64; 3], f64)]) -> Body {
+    let pocket = make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        pocket,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let picked: Vec<usize> = edges.iter().map(|&(p, _)| edge_at(&b, p)).collect();
+    let sizes: Vec<f64> = edges.iter().map(|&(_, c)| c).collect();
+    blend(&b, Blend::Chamfer, &picked, &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The pocket's floor raised 20 to z = 50, past every chamfer on it: each chamfer lies
+/// between the old floor and the new one, so the raise consumes it and the walls run down
+/// to the raised floor, as on a pocket that had no chamfer. V = 400 300 150 - 340 240 100
+/// = 9840000, with the plain pocket's 11 faces (the block's 6, the top holding the pocket's
+/// rim as its inner loop, 4 walls, the floor), 24 edges (the block's 12, the rim's 4, the
+/// pocket's 4 upright corners, the floor's 4) and 16 vertices.
+const RAISED_POCKET: f64 = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 100.0;
+
+/// tangency-labs/solidcore#3451: the four floor edges chamfered 10 and the floor raised 20.
+/// The chamfers close to nothing at a raise of 10, where their faces meet in a mitre at
+/// each corner; the rest of the raise is the unchamfered pocket's.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_consumes_them() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// One floor edge chamfered 10, its chamfer ending on the two upright walls beside it, and
+/// the floor raised 20: the chamfer is consumed and the pocket is the plain raised one.
+#[test]
+fn a_pocket_floor_raised_past_one_chamfered_edge_consumes_the_chamfer() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// Two opposite floor edges chamfered 5 and 10 and the floor raised 20: the chamfer of 5
+/// closes first, the one of 10 later, and both are consumed.
+#[test]
+fn a_pocket_floor_raised_past_two_chamfers_of_different_sizes_consumes_both() {
+    all_fixes();
+    let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 5.0), ([200.0, 270.0, 30.0], 10.0)]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
+}
+
+/// A block 30 x 20 x 20 with its four top edges chamfered 5 and its top lowered 10: the
+/// chamfers lie between the top and z = 15, above the lowered top at z = 10, so the move
+/// cuts them away and the block is the plain one 30 x 20 x 10, V = 6000, with 6 faces,
+/// 12 edges and 8 vertices.
+#[test]
+fn a_block_top_lowered_past_its_chamfers_cuts_them_away() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap();
+    let rims = [
+        [15.0, 0.0, 20.0],
+        [15.0, 20.0, 20.0],
+        [0.0, 10.0, 20.0],
+        [30.0, 10.0, 20.0],
+    ];
+    let picked: Vec<usize> = rims.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(&b, Blend::Chamfer, &picked, &[5.0; 4], &[], Corners::Filled).unwrap();
+    moved_to(&b, &[[15.0, 10.0, 20.0]], -10.0, 6000.0, [6, 12, 8]);
+}
+
+/// The block 30 x 20 x 20 with its half x < 15 cut down to z = 10, and the lower top raised
+/// 15, past the upper top at z = 20. The step wall between them reaches the upper top's
+/// plane, a face that stays: that is not a face closing on the way, and moving to it first
+/// would merge the moved top with the upper top and carry both on. Raised, the lower half
+/// stands 25 high beside the upper half's 20, V = 15 20 25 + 15 20 20 = 13500, with the
+/// step's 8 faces, 18 edges and 12 vertices; refused, the call returns an error. Never
+/// another body.
+#[test]
+fn a_step_raised_past_its_upper_top_never_carries_the_upper_top() {
+    all_fixes();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap(),
+        make_box([-1.0, -1.0, 10.0], [16.0, 22.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let o = order(&b);
+    let lower = through(&b, &o, [7.0, 10.0, 10.0]);
+    if offset_faces(&b, &o, &[lower], 15.0).is_ok() {
+        let measured = volume(&b);
+        assert!(rel(measured, 13500.0) < 1e-9, "{measured} vs 13500");
+        assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    }
+}
+
+/// The chamfered pocket's floor raised 130, past its chamfers and past the block's top at
+/// z = 150: once the chamfers are consumed the walls reach the top, a face that stays, so
+/// the rest of the move is one step. Built, the pocket is filled and its floor stands 10
+/// above the top: V = 400 300 150 + 340 240 10 = 18816000, with 11 faces (the block's 6, its
+/// top holding the raised part's foot as its inner loop, the part's 4 walls and top), 24
+/// edges and 16 vertices; refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_raised_past_its_chamfers_and_its_rim_never_carries_the_top() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let o = order(&b);
+    let floor = through(&b, &o, [200.0, 150.0, 30.0]);
+    if offset_faces(&b, &o, &[floor], 130.0).is_ok() {
+        let measured = volume(&b);
+        let v = 400.0 * 300.0 * 150.0 + 340.0 * 240.0 * 10.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [11, 24, 16]);
+    }
+}
+
+/// The chamfered pocket in a block whose strip x < 15 is cut down to z = 140, and the
+/// pocket's floor and the strip's top raised 15 together. The chamfers close at a raise of
+/// 10, where the strip's top reaches the upper top at z = 150, a face that stays: moved
+/// there first, the strip's top would merge with the upper top and carry it on. Built,
+/// the floor is at z = 45 and the strip stands 5 above the upper top, which stays at
+/// z = 150: V = 385 300 150 + 15 300 155 - 340 240 105 = 9454500, with the step's 8 faces,
+/// 18 edges and 12 vertices and the plain pocket's 5 faces, 12 edges and 8 vertices;
+/// refused, the call returns an error. Never another body.
+#[test]
+fn a_pocket_floor_and_a_step_raised_together_never_carry_the_upper_top() {
+    all_fixes();
+    let stepped = crate::boolean::boolean(
+        make_box([0.0; 3], [400.0, 300.0, 150.0]).unwrap(),
+        make_box([-1.0, -1.0, 140.0], [16.0, 302.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b = crate::boolean::boolean(
+        stepped,
+        make_box([30.0, 30.0, 30.0], [340.0, 240.0, 200.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let floor_edges = [
+        [200.0, 30.0, 30.0],
+        [200.0, 270.0, 30.0],
+        [30.0, 150.0, 30.0],
+        [370.0, 150.0, 30.0],
+    ];
+    let picked: Vec<usize> = floor_edges.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[10.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let o = order(&b);
+    let mut faces = vec![
+        through(&b, &o, [200.0, 150.0, 30.0]),
+        through(&b, &o, [7.0, 150.0, 140.0]),
+    ];
+    faces.sort_unstable();
+    if offset_faces(&b, &o, &faces, 15.0).is_ok() {
+        let measured = volume(&b);
+        let v = 385.0 * 300.0 * 150.0 + 15.0 * 300.0 * 155.0 - 340.0 * 240.0 * 105.0;
+        assert!(rel(measured, v) < 1e-9, "{measured} vs {v}");
+        assert_eq!(b.counts().unwrap(), [13, 30, 20]);
+    }
+}
+
+/// The four chamfers of 10 with the floor raised 6, short of where they close: each keeps
+/// legs of t = 4 from z = 36 up to the wall at z = 40, mitred at the corners. A mitred ring
+/// of one cross-section is its area times the path of the section's centroid, here t / 3
+/// from the walls: (t² / 2)(2 (340 + 240) - 8 t / 3) = 9194.667 on the pocket of floor
+/// z = 36, V = 400 300 150 - 340 240 114 + 9194.667 = 8706794.667. The chamfered pocket's
+/// 15 faces, 32 edges and 20 vertices stay.
+#[test]
+fn a_pocket_floor_raised_short_of_its_chamfers_keeps_them_shorter() {
+    all_fixes();
+    let b = chamfered_pocket(&[
+        ([200.0, 30.0, 30.0], 10.0),
+        ([200.0, 270.0, 30.0], 10.0),
+        ([30.0, 150.0, 30.0], 10.0),
+        ([370.0, 150.0, 30.0], 10.0),
+    ]);
+    let t = 4.0;
+    let ring = t * t / 2.0 * (2.0 * (340.0 + 240.0) - 8.0 * t / 3.0);
+    let v = 400.0 * 300.0 * 150.0 - 340.0 * 240.0 * 114.0 + ring;
+    moved_to(&b, &[[200.0, 150.0, 30.0]], 6.0, v, [15, 32, 20]);
+}
+
 /// A sphere r 50's cap above z = 20 moved out 4: the sphere r 54 beside the sphere r 50
 /// never meets it, and the cone of normals through the cap's rim closes the step. The
 /// added shell sector is (2 pi / 3)(54³ - 50³)(1 - 20 / 50), so

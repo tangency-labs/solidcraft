@@ -64,6 +64,7 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod face;
+mod fastener_rationalize;
 mod features;
 mod features_more;
 mod hole_stacks;
@@ -325,6 +326,7 @@ mod sketch_inspect;
 mod sketch_links;
 mod sketch_merge_lines;
 mod sketch_modify;
+mod sketch_pierce;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
@@ -346,11 +348,30 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 mod weld;
+mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
+use crate::schema::edit::FailingFeature;
 use crate::{Result, Session};
+
+/// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
+pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect()
+}
+
+pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    s.model
+        .results
+        .iter()
+        .filter_map(|r| {
+            let error = r.error.as_ref()?;
+            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+        })
+        .collect()
+}
 
 pub type Run = fn(&mut Session, &Value) -> Result<Value>;
 /// A command's form for one frame of an interactive gesture: its result and the sketch it
@@ -665,6 +686,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
+    v.extend(sketch_pierce::COMMANDS.iter());
     v.extend(sketch_import::COMMANDS.iter());
     v.extend(sketch_inspect::COMMANDS.iter());
     v.extend(sketch_ends::COMMANDS.iter());
@@ -704,10 +726,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
@@ -861,7 +885,7 @@ const MAX_SUGGESTED_NAME_BYTES: usize = 512;
 
 /// "no body `name`", and the closest of `bodies` when it is near enough to be a typo or another
 /// case of the same name (`b` for `B`): `no body `Bdy`; did you mean `Body`?` (#9740).
-pub(crate) fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
+pub fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
     let want = name.to_lowercase();
     let near = (want.chars().count() / 3).max(1);
     let closest = (want.len() <= MAX_SUGGESTED_NAME_BYTES)

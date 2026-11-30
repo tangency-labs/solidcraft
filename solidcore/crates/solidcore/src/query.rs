@@ -23,6 +23,7 @@ pub mod face_normal_angle;
 mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
+pub mod joint_offset;
 mod line_meeting;
 pub mod r#loop;
 pub mod normal;
