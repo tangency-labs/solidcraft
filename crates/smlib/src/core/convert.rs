@@ -2074,18 +2074,17 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// cone far from the origin came back with other numbers every time (a frustum at x = 3600: 35 to
 /// 50 of its net's numbers changed on each of six round trips), so the kernel met a cone it had
 /// never seen after every feature, and proved its trims again on every move a boolean far from the
-/// origin makes. Built on the written form (`AnalyticSupport::build`, which proves that the form
-/// lies on the cone and evaluates as it at its own parameters, and takes the form as its NURB),
+/// origin makes. Built on the written form (`solidcore_ops::face_surface::analytic_on_written_form`:
+/// the kernel's `AnalyticSupport::build`, which proves that the form lies on the cone and evaluates
+/// as it at its own parameters, and takes the form as its NURB),
 /// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
 /// and the next round trip writes the same numbers. Where the form does not prove the cone found,
 /// the cone stays as found.
 fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
-    use solidcore::surface::implicit::AnalyticSupport;
-    let Some(support) = AnalyticSupport::of(&found) else { return Ok(found) };
-    match support.build(k, nurbs.copy()) {
-        Ok(on_form) => Ok(on_form),
+    match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
+        Ok(Some(on_form)) => Ok(on_form),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
-        Err(_) => Ok(found),
+        Ok(None) | Err(_) => Ok(found),
     }
 }
 
