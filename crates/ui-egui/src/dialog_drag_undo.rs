@@ -28,6 +28,8 @@ struct Values {
     /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
     /// they are, so taking that pick back takes this back too.
     profile_selection_changed: bool,
+    /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
+    auto: Option<crate::dialogs::Auto>,
 }
 
 impl Values {
@@ -40,6 +42,7 @@ impl Values {
             picked_edges: d.picked_edges.clone(),
             chain_applied: d.chain_applied,
             profile_selection_changed: d.profile_selection_changed,
+            auto: d.auto.clone(),
         }
     }
 
@@ -53,6 +56,7 @@ impl Values {
             picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
+            auto: std::mem::replace(&mut d.auto, self.auto),
         }
     }
 }
@@ -107,7 +111,7 @@ fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs {
+            if before.inputs != d.inputs || before.auto != d.auto {
                 track.keep(before);
             }
         }
