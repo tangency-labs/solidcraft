@@ -49,7 +49,10 @@ fn c_pierce(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(at), Some(here)) = (s.doc.feature_index(other_id), s.doc.feature_index(id))
         && at > here
     {
-        return Err(bad(cmd, format!("sketch `{}` comes after this sketch in the timeline: the pierced curve must be in an earlier sketch", other.name)));
+        return Err(bad(
+            cmd,
+            format!("sketch `{}` comes after this sketch in the timeline: the pierced curve must be in an earlier sketch", other.name),
+        ));
     }
     let state = s.model.state();
     let plane = state.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "this sketch has no plane yet"))?;

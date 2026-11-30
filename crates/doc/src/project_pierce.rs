@@ -67,7 +67,8 @@ pub(crate) fn refresh_pierces(doc: &Document, st: &ModelState, author: (u64, &Ma
                 *own = *plane;
                 *world = found;
             }
-            Ok(_) => warn.push(format!("pierce {id}: curve `{curve}` of sketch {sketch} no longer crosses this sketch's plane; its point stays where it was")),
+            Ok(_) => warn
+                .push(format!("pierce {id}: curve `{curve}` of sketch {sketch} no longer crosses this sketch's plane; its point stays where it was")),
             Err(e) => warn.push(format!("pierce {id}: {e}; its point stays where it was")),
         }
     }
