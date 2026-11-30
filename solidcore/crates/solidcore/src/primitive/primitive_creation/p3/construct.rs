@@ -2323,4 +2323,18 @@ mod tests {
             vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)))]
         );
     }
+
+    /// A tolerance that is not finite is refused, whatever the pieces: with an infinite one,
+    /// every forward-running run of lines would be joined into one line.
+    #[test]
+    fn a_path_s_join_refuses_a_tolerance_that_is_not_finite() {
+        let pieces = vec![
+            path_line([0.0; 3], [1.0, 1.0, 0.0]),
+            path_line([1.0, 1.0, 0.0], [2.0, 0.0, 0.0]),
+        ];
+        for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(join_collinear_path_lines(&pieces, tol).is_err(), "{tol}");
+            assert!(join_collinear_path_lines(&[], tol).is_err(), "{tol}");
+        }
+    }
 }
