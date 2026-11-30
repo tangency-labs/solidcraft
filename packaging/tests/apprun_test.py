@@ -127,6 +127,8 @@ class AppRunCli(unittest.TestCase):
         self.assertNotIn("x-scheme-handler", shipped)
         self.assertIn("Exec=solidcraft --open-url %u\n", handler)
         self.assertIn("NoDisplay=true\n", handler)
+        self.assertIn("StartupWMClass=io.tangencylabs.solidcraft\n", shipped)
+        self.assertNotIn("StartupWMClass=", handler)
         self.assertIn("MimeType=x-scheme-handler/solidcraft;\n", handler)
         apps = self.appdir / "usr/share/applications"
         (apps / "io.tangencylabs.solidcraft.desktop").write_text(shipped)
@@ -141,6 +143,8 @@ class AppRunCli(unittest.TestCase):
         self.assertIn("x-scheme-handler/solidcraft;", links)
         self.assertIn("X-SolidCraft-Generated=true", links)
         self.assertNotIn("TryExec", links)
+        self.assertIn("StartupWMClass=io.tangencylabs.solidcraft\n", entry)
+        self.assertNotIn("StartupWMClass=", links)
         # A launcher that manages AppImages owns the integration: both entries this script wrote go.
         self.run_apprun(DESKTOPINTEGRATION="1")
         self.assertFalse((installed / "io.tangencylabs.solidcraft.desktop").exists())
