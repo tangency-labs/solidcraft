@@ -2750,9 +2750,17 @@ impl Dialog {
             return rows.iter().filter_map(|r| r.first().and_then(|k| items.get(*k)).cloned()).collect();
         }
         let ordered = self.inputs.get(i).is_some_and(|inp| inp.ordered_points);
+        let places = self.inputs.get(i).is_some_and(|inp| inp.places);
         let mut rows: Vec<Sel> = Vec::new();
         let mut shown: Vec<Sel> = Vec::new();
         for item in self.inputs.get(i).map(|inp| inp.items.as_slice()).unwrap_or_default() {
+            // Where face picks are places, each point picked on one face is a row (#24384).
+            if places && matches!(item, Sel::Face { .. }) {
+                if !rows.iter().any(|x| selection::same_pick(true, x, item)) {
+                    rows.push(item.clone());
+                }
+                continue;
+            }
             if !ordered && shown.iter().any(|x| selection::same_item(x, item)) {
                 continue;
             }
@@ -2802,6 +2810,8 @@ impl Dialog {
                     m.remove_row(&mut inp.items, row);
                 }
             }
+            // A place on a face goes alone: the other points picked on that face stay (#24384).
+            (_, Sel::Face { .. }, _) if inp.places => inp.items.retain(|x| !selection::same_pick(true, x, item)),
             // Without the model to find the chain in, the row goes on its own.
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
@@ -4228,6 +4238,8 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Plane { name } => names.label(name).to_string(),
         Sel::Axis { name } | Sel::ConstructionPoint { name } | Sel::Body { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
+        // Points picked on one face are told apart by where they are (#24384).
+        Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
         Sel::Edge { body, .. } if axis => format!("{body} · circle axis"),
         Sel::Edge { body, index, .. } if d.edge_is_centre(inp) && edge_circle(s, body, *index).is_some() => {
