@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.tab_slot", "Tab 
     .params(HELP)];
 
 /// The expression keys of the feature, in the order the command reads them.
-const EXPR_KEYS: [&str; 11] = [
+const EXPR_KEYS: &[&str] = &[
     "count",
     "spacing",
     "tab_width",
@@ -135,7 +135,7 @@ fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
     o.insert("tab_plates".into(), tab_plates.into());
     o.insert("slot_plates".into(), slot_plates.into());
     o.insert("next_plate_key".into(), next.into());
-    for key in EXPR_KEYS {
+    for &key in EXPR_KEYS {
         match expr(p, key) {
             Some(e) => {
                 o.insert(key.into(), Value::String(e.to_string()));
