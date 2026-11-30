@@ -345,9 +345,7 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
     let face_origin = |o: FaceOrigin| -> Result<FaceOrigin> {
         Ok(match o {
             FaceOrigin::Face { operand, face } => FaceOrigin::Face { operand, face: index(numbering(operand)?.map(|n| &n.faces), face, "face")? },
-            FaceOrigin::Offset { operand, face } => {
-                FaceOrigin::Offset { operand, face: index(numbering(operand)?.map(|n| &n.faces), face, "face")? }
-            }
+            FaceOrigin::Offset { operand, face } => FaceOrigin::Offset { operand, face: index(numbering(operand)?.map(|n| &n.faces), face, "face")? },
             FaceOrigin::Edge { operand, edge } => FaceOrigin::Edge { operand, edge: index(numbering(operand)?.map(|n| &n.edges), edge, "edge")? },
             other @ (FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. }) => other,
         })
@@ -627,10 +625,9 @@ mod tests {
                     .iter()
                     .map(|o| match o {
                         EdgeOrigin::Edge { operand, edge } => EdgeOrigin::Edge { operand: *operand, edge: on(*operand, *edge) },
-                        EdgeOrigin::Meet { a, b } => EdgeOrigin::meet(
-                            a.try_map(|o| Ok::<_, ()>(face(o))).unwrap(),
-                            b.try_map(|o| Ok::<_, ()>(face(o))).unwrap(),
-                        ),
+                        EdgeOrigin::Meet { a, b } => {
+                            EdgeOrigin::meet(a.try_map(|o| Ok::<_, ()>(face(o))).unwrap(), b.try_map(|o| Ok::<_, ()>(face(o))).unwrap())
+                        }
                     })
                     .collect();
                 (id(i) as u64, origins)
@@ -649,9 +646,8 @@ mod tests {
         let tool = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Cut).unwrap().unwrap();
         let want = drilled.history().expect("a cut reports its history").clone();
-        let hold = |record: &Brep, history: Option<HeldHistory>| {
-            crate::Body::held(std::sync::Arc::new(Historied { record: record.clone(), history }))
-        };
+        let hold =
+            |record: &Brep, history: Option<HeldHistory>| crate::Body::held(std::sync::Arc::new(Historied { record: record.clone(), history }));
 
         let over_solidcore = hold(drilled.record(), Some(held_history(&want, &[false, false])));
         assert_eq!(over_solidcore.kernel_history(Some(&[&boxed, &tool])).unwrap().unwrap(), want);
@@ -663,15 +659,17 @@ mod tests {
         assert_eq!(over_held.held_record_reads(), Some((false, 0)));
         assert_eq!(held_box.held_record_reads(), Some((false, 0)));
         let tool_in_record_ids = hold(drilled.record(), Some(held_history(&want, &[true, false])));
-        assert!(
-            tool_in_record_ids.kernel_history(Some(&[&held_box, &held_tool])).unwrap().is_err(),
-            "the held tool's kernel has no such ids"
-        );
+        assert!(tool_in_record_ids.kernel_history(Some(&[&held_box, &held_tool])).unwrap().is_err(), "the held tool's kernel has no such ids");
 
         assert!(over_solidcore.kernel_history(Some(&[&boxed])).unwrap().is_err(), "one operand short");
         let mut short = held_history(&want, &[false, false]);
         short.faces.pop();
-        assert!(hold(drilled.record(), Some(short)).kernel_history(Some(&[&boxed, &tool])).unwrap().is_err_and(|e| e.to_string().contains("leaves a face out")));
+        assert!(
+            hold(drilled.record(), Some(short))
+                .kernel_history(Some(&[&boxed, &tool]))
+                .unwrap()
+                .is_err_and(|e| e.to_string().contains("leaves a face out"))
+        );
         assert!(boxed.kernel_history(None).is_none(), "a solidcore body's history is its own");
     }
 
