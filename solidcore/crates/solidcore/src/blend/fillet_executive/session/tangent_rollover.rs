@@ -775,7 +775,11 @@ fn rails_wholly_past(
     inputs: &Inputs,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
-    let Some(Some(sides)) = probe(sides_wholly_off(k, target, solver, inputs))? else {
+    // the section solves leave the solver's trace state as they set it: it is as before after
+    let saved = solver.base().clone();
+    let probed = probe(sides_wholly_off(k, target, solver, inputs));
+    *solver.base_mut() = saved;
+    let Some(Some(sides)) = probed? else {
         return Ok(none);
     };
     let mut out = none;
