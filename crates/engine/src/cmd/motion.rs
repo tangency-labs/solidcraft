@@ -1015,8 +1015,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 let src = if v.is_string() { v } else { expr_v.unwrap_or(v) };
                 raw_points.push((st, value(s, src, kind.is_angle(index), cmd)?, super::joints::typed(Some(src))));
             }
-            raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (easings, curves) = parse_study_segments(k, raw_points.len().saturating_sub(1)).map_err(|e| bad(cmd, e))?;
+            raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
             let eval_kind = if kind.is_angle(index) { solidcraft_doc::expr::Kind::Angle } else { solidcraft_doc::expr::Kind::Length };
             let params = curves.iter().any(Option::is_some).then(|| joints::Params::new(&s.doc));
             if let Some(params) = params.as_ref() {

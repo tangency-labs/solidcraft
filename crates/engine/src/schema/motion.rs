@@ -576,6 +576,14 @@ pub(crate) fn parse_study_segments(key: &Value, seg_count: usize) -> Result<(Vec
             out
         }
     };
+    if (!easings.is_empty() || !curves.is_empty())
+        && let Some(points) = key.get("points").and_then(Value::as_array)
+    {
+        let steps: Vec<f64> = points.iter().filter_map(|pt| pt.get(0).and_then(Value::as_f64)).collect();
+        if steps.len() == points.len() && steps.windows(2).any(|w| w[1] <= w[0]) {
+            return Err("a key with `easings` or `curves` must list `points` in strictly increasing step order".into());
+        }
+    }
     Ok((easings, curves))
 }
 
@@ -674,13 +682,13 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
                     "items": {"type": ["string", "null"]}
                 },
                 "easings": {
-                    "description": "Per-segment easing curves parallel to consecutive point intervals: `linear` (default), `ease_in`, `ease_out`, `ease_in_out`, or `step`.",
+                    "description": "Per-segment easing curves parallel to consecutive point intervals: `linear` (default), `ease_in`, `ease_out`, `ease_in_out`, or `step`. Requires `points` in strictly increasing step order when non-empty.",
                     "type": "array",
                     "maxItems": MAX_KEY_POINTS,
                     "items": {"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"]}
                 },
                 "curves": {
-                    "description": "Per-segment formula expressions evaluated with local `step` and normalized `t` (`0..=1`) plus design parameters, or null to use the segment's easing.",
+                    "description": "Per-segment formula expressions evaluated with local `step` and normalized `t` (`0..=1`) plus design parameters, or null to use the segment's easing. Requires `points` in strictly increasing step order when non-empty.",
                     "type": "array",
                     "maxItems": MAX_KEY_POINTS,
                     "items": {"anyOf": [{"type": "null"}, {"type": "string"}]}

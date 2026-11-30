@@ -2933,4 +2933,26 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
         .is_err()
     );
     let _ = std::fs::remove_dir_all(&anim_dir);
+
+    // 4. Unsorted or duplicate points are rejected when per-segment easings or curves are supplied,
+    // while unsorted points without segment metadata still sort as before.
+    let err_easing = s
+        .execute(
+            "motion.study",
+            &json!({"name": "BadOrderE", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 0], [0, 1], [10, 2]], "easings": ["step", "linear"]}]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_easing.contains("strictly increasing"), "{err_easing}");
+    let err_curve = s
+        .execute(
+            "motion.study",
+            &json!({"name": "BadOrderC", "steps": 20, "keys": [{"joint": "Rail", "points": [[0, 0], [0, 5], [10, 10]], "curves": [null, "step * 1 mm"]}]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_curve.contains("strictly increasing"), "{err_curve}");
+    assert!(
+        s.execute("motion.study", &json!({"name": "PlainUnsorted", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 10], [0, 0]]}]}),).is_ok()
+    );
 }
