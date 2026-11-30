@@ -6172,6 +6172,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
  "solidcraft-gpu",
@@ -6522,6 +6523,7 @@ dependencies = [
 name = "solidcraft-look"
 version = "0.52.0"
 dependencies = [
+ "solidcraft-color",
  "egui",
  "log",
  "solidcraft-theme",
@@ -6668,6 +6670,7 @@ version = "0.52.0"
 dependencies = [
  "arboard",
  "craft-plugin",
+ "craft-plugin-wasm",
  "ed25519-dalek",
  "eframe",
  "egui",
@@ -6692,6 +6695,7 @@ dependencies = [
  "solidcraft-control-egui",
  "solidcraft-engine",
  "solidcraft-gpu",
+ "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
  "solidcraft-panel-layout",

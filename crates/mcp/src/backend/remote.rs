@@ -76,6 +76,11 @@ impl Remote {
         Ok(r)
     }
 
+    /// The port this bridge calls.
+    pub(crate) fn port(&self) -> u16 {
+        self.conn.port()
+    }
+
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
     /// before the app keeps its tools, and they reach the app once it runs.
     pub fn new(addr: &str, token: Option<&str>) -> Self {
@@ -445,12 +450,31 @@ impl Auto {
             if self.render_gpu {
                 solidcraft_engine::note!("solidcraft mcp: --render-gpu is ignored while bridged to the running app");
             }
-            let level = self.param_check();
-            let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
-            remote.set_progress(self.progress.clone());
-            remote.set_cancel_flag(self.cancel_flag.clone());
-            self.remote = Some(remote);
+            self.bridge(port);
             self.headless = None;
+        }
+    }
+
+    /// Bridge to the app at `port`, with this server's token, progress and cancel flag.
+    fn bridge(&mut self, port: u16) {
+        let level = self.param_check();
+        let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
+        remote.set_progress(self.progress.clone());
+        remote.set_cancel_flag(self.cancel_flag.clone());
+        self.remote = Some(remote);
+    }
+
+    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
+    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    fn follow_app(&mut self) -> bool {
+        let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
+        match (self.discover)() {
+            Some(port) if port != old => {
+                solidcraft_engine::note!("solidcraft mcp: the SolidCraft app moved from port {old} to {port}; bridged there");
+                self.bridge(port);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -481,7 +505,17 @@ impl Backend for Auto {
             self.look_for_app();
         }
         match (&mut self.remote, &mut self.headless) {
-            (Some(r), _) => r.call(method, params),
+            (Some(r), _) => {
+                // A refused connection sent nothing, so the call can go to the app's new port.
+                let out = r.call(method, params.clone());
+                match out {
+                    Err(e) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => match &mut self.remote {
+                        Some(r) => r.call(method, params),
+                        None => Err(e),
+                    },
+                    out => out,
+                }
+            }
             (None, Some(h)) => {
                 let before_token = h.session.design_token();
                 let out = h.call(method, params);

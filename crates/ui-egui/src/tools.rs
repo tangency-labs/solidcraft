@@ -1246,15 +1246,16 @@ fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Ske
     solidcraft_engine::sketch_selection::symmetry_args(picks, sketch)
 }
 
-/// An origin axis as a pick of `tool`, or None when the tool does not take it. Symmetry's third
-/// pick may be an axis along the sketch's own x or y (#1075), which the command names `x` / `y`;
-/// either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
+/// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
+/// Symmetry may be an axis along the sketch's own x or y (#1075), which the command names `x` /
+/// `y`: an axis can only be the line the other two mirror about, whenever it is picked (#24226).
+/// Either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
 /// own `x` / `y`, otherwise its reference, which the command projects.
 fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
     match tool.cmd {
         // Symmetry takes no axis reference, so the axis isn't taken when a curve or point of the
         // sketch has its `x` / `y` as id: the command would read that entity instead.
-        "sketch.constraint.symmetry" if tool.picks.len() == 2 => own_axis(app, name).map(str::to_string),
+        "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
         cmd if cmd == "sketch.constraint.coincident" || takes_axis_curve(cmd) => axis_operand(app, name).map(|v| match v {
             Value::String(id) => id,
             other => other.to_string(),
@@ -1317,6 +1318,11 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         app.tool = Some(tool);
         return false;
     };
+    // The same axis twice is one pick, as a second click on it in the view is.
+    if tool.picks.contains(&id) {
+        app.tool = Some(tool);
+        return true;
+    }
     tool.picks.push(id);
     if tool.picks.len() >= n {
         let applied = run_pick(app, &tool);

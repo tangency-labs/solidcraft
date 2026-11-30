@@ -830,6 +830,33 @@ fn a_key_shows_the_hidden_body_under_the_cursor() {
     assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
 }
 
+/// #24280: a sketch profile behind a body, hovered in the list, is drawn over the body (an x-ray
+/// fill, as a hovered face behind it is), so the user sees what the row would pick.
+#[test]
+fn a_profile_behind_a_body_is_lit_through_it_while_its_row_is_hovered() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Under"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":8})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,1],"body_name":"Cover"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty(), "nothing is drawn through the body yet");
+    h.step(&json!({"hold":{"world":[2,2,0]}})).unwrap();
+    let popup = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let row = popup.rows.iter().position(|r| r.sel == Sel::Profile { sketch, index: 0 }).expect("the profile is listed");
+    h.step(&json!({"move":{"handle":format!("select_other:{row}")}})).unwrap();
+    assert_eq!(super::hovered_profile(&h.app), Some((sketch, 0)));
+    assert!(!crate::viewport::build_highlight(&h.app).merged().xray.is_empty(), "the hovered profile shows through the body");
+    let other = h.app.viewport.select_other.popup.as_ref().unwrap().rows.iter().position(|r| matches!(r.sel, Sel::Face { .. })).unwrap();
+    h.step(&json!({"move":{"handle":format!("select_other:{other}")}})).unwrap();
+    assert_eq!(super::hovered_profile(&h.app), None, "a face row is not a profile");
+}
+
 #[test]
 fn see_through_includes_hidden_bodies_and_occluded_edges_but_normal_picks_do_not() {
     let mut h = Harness::new();
