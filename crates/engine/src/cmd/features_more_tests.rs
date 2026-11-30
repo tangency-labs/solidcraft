@@ -5067,15 +5067,11 @@ fn a_pick_where_a_seam_splits_a_rim_is_on_that_rim_on_a_large_body() {
         }
         let pieces = s.model.state().body("Ball").map(|b| b.whole_edge(edge_at(&s, "Ball", joint)));
         assert_eq!(pieces.map(|p| p.len()), Some(2), "the seam splits the rim in two");
-        for cmd in ["solid.fillet", "solid.chamfer"] {
-            let key = if cmd == "solid.fillet" { "radius" } else { "distance" };
-            let mut p = json!({"edges": [joint]});
-            p[key] = json!(0.5);
-            if let Err(e) = s.scratch().execute(cmd, &p) {
-                assert!(!e.to_string().contains("edges meet"), "bar {bar}, {cmd}: {e}");
-            }
-        }
         let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [joint], "distance": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is chamfered");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - before).abs() < 1e-9 * before, "bar {bar}: undo takes the chamfer back");
         run(&mut s, "solid.fillet", json!({"edges": [joint], "radius": 0.5}));
         assert!(volume(&mut s) < before, "bar {bar}: the rim is rounded");
     }
