@@ -11,6 +11,11 @@
 //! widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it is as far from the chain as a
 //! ruling can be, out of the band the blend covers. [`seams_back`] puts it back after the blend.
 //!
+//! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
+//! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim
+//! curves again, and the blend's rails then carry coincident control points where the chain
+//! crosses the surface's u knot lines. Those faces keep the refusal they have without the turn.
+//!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
 //! | [`TurnedSeam`]            | a face's surface before and after its seam was turned     |
@@ -18,7 +23,7 @@
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cone's, sphere's or torus's surface turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
-//! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]) |
+//! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
 //!
 //! The Roll-over's second pass (`blend_corner::rollover::chain_off_seams`, #19505) and the
 //! short seam pieces of a chamfer's chain (`blend::seam_pieces`, #19691) take a chain off a seam
@@ -59,11 +64,11 @@ pub struct TurnedSeam {
 /// The faces beside the chain `chain` whose seam [`turn_seams`] turns, each with its surface
 /// before and after: each face of a chain edge, once, in the chain's order, that has a seam edge
 /// (both its sides on the face, [`edge::is_seam`]), whose seam edges share no vertex with an
-/// edge of the chain, and on which the chain's edges leave a gap: a cone's, sphere's or torus's
-/// ([`analytic_seam_in_gap`]), or a closed B-spline's or extrusion's ([`spline_seam_in_gap`],
-/// the gap across the seam counted). A face whose seam already lies within the kernel's angular
-/// tolerance of the gap's middle takes no turn: the two rulings are one direction, and a turn by
-/// less would split the edges the seam crosses into slivers beside the vertices it leaves.
+/// edge of the chain, and on which the chain's edges leave a gap ([`analytic_seam_in_gap`]),
+/// a cylinder's ([`crate::surface::cone::Cone::is_cylinder`]) only: see the module's note on
+/// cones and spheres. A face whose seam already lies within the kernel's angular tolerance of
+/// the gap's middle takes no turn: the two rulings are one direction, and a turn by less would
+/// split the edges the seam crosses into slivers beside the vertices it leaves.
 ///
 /// # Errors
 /// Those of the topology walks, the seam tests and the placements.
@@ -113,14 +118,9 @@ pub fn seam_turns_off_chain(
             }
         }
         let turned = match was.kind() {
-            SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
-                analytic_seam_in_gap(k, b, f, &on)?
-                    .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
-                    .map(|(turned, _)| turned)
-            }
-            SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
-                spline_seam_in_gap(k, b, f, &on, true)?
-            }
+            SurfaceKind::Cone(c) if c.is_cylinder() => analytic_seam_in_gap(k, b, f, &on)?
+                .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+                .map(|(turned, _)| turned),
             _ => None,
         };
         let Some(turned) = turned else {
@@ -214,12 +214,10 @@ pub fn analytic_seam_in_gap(
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
 /// the middle of the widest gap that the edges `edges` on it leave in u, each edge's u enclosed
-/// by its trim curve's certified box ([`spline_seam_at`]). With `across_seam` the gap across
-/// the surface's seam (from the last edge to the first one period on) is one of the gaps;
-/// without, only the gaps inside the domain are, and with it a middle within the kernel's angular
-/// tolerance of the seam (as a share of the turn: the domain's length) is the seam's own place.
-/// `None` where an edge on `f` has no trim curve or no certified box, no gap is left, the middle
-/// is the seam's place, or the surface is not one [`spline_seam_at`] takes.
+/// by its trim curve's certified box ([`spline_seam_at`]); only the gaps inside the domain count
+/// (the gaps at its ends are one gap across the seam, where the seam already is). `None` where
+/// an edge on `f` has no trim curve or no certified box, no gap is left, or the surface is not
+/// one [`spline_seam_at`] takes.
 ///
 /// # Errors
 /// Those of the trim curves' boxes and of [`spline_seam_at`].
@@ -228,12 +226,11 @@ pub fn spline_seam_in_gap(
     b: &Brep,
     f: FaceId,
     edges: &[EdgeId],
-    across_seam: bool,
 ) -> Result<Option<Surface>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(u) = widest_gap_middle(k, b, f, edges, across_seam)? else {
+    let Some(u) = widest_gap_middle(k, b, f, edges)? else {
         return Ok(None);
     };
     spline_seam_at(k, surface, u, b.tolerance())
@@ -241,13 +238,7 @@ pub fn spline_seam_in_gap(
 
 /// The middle of the widest gap, in `f`'s u domain, that the edges `edges` on `f` leave in u
 /// ([`spline_seam_in_gap`]).
-fn widest_gap_middle(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    edges: &[EdgeId],
-    across_seam: bool,
-) -> Result<Option<f64>> {
+fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<f64>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -272,39 +263,16 @@ fn widest_gap_middle(
     spans.sort_by(|a, z| a.0.total_cmp(&z.0));
     let mut best: Option<(f64, f64)> = None;
     let mut reached = u0;
-    let mut first = None;
     for (lo, hi) in spans {
-        if first.is_none() {
-            first = Some(lo);
-        }
         if lo > reached && best.is_none_or(|(a, z)| lo - reached > z - a) {
             best = Some((reached, lo));
         }
         reached = reached.max(hi);
     }
     // the gaps at the domain's ends are one gap across the seam, where the seam already is
-    let best = best.filter(|&(a, z)| a > u0 && z < u1 && z > a);
-    if !across_seam {
-        return Ok(best.map(|(a, z)| a + (z - a) / 2.0));
-    }
-    let Some(first) = first else {
-        return Ok(None);
-    };
-    let wrap = (first - u0) + (u1 - reached);
-    let middle = match best {
-        Some((a, z)) if z - a >= wrap => a + (z - a) / 2.0,
-        _ if wrap > 0.0 => {
-            let m = reached + wrap / 2.0;
-            if m >= u1 {
-                m - (u1 - u0)
-            } else {
-                m
-            }
-        }
-        _ => return Ok(None),
-    };
-    let near = (u1 - u0) * k.tolerances.ang_tol_deg / 360.0;
-    Ok((middle - u0 > near && u1 - middle > near).then_some(middle))
+    Ok(best
+        .filter(|&(a, z)| a > u0 && z < u1 && z > a)
+        .map(|(a, z)| a + (z - a) / 2.0))
 }
 
 /// The u extent of a trim curve, from its certified box over its whole interval.

@@ -1,7 +1,8 @@
 //! A round or chamfer on a hole's opening through a closed face whose seam runs beside the
 //! opening, in the band the blend covers, without meeting it (solidcore#3459): the same solid
 //! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
-//! the two blends are one result: the same volume and the same faces.
+//! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
+//! and a ball, keep main's refusal: the seam is turned on cylinders only.
 #![allow(
     clippy::disallowed_methods, // closed-form placements, not ops geometry
     clippy::unwrap_used,
@@ -174,17 +175,45 @@ fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], tw
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The refusal main gives a round on a true cone's or a sphere's opening beside its seam: the
+/// pre-turn takes cylinders only (a turned cone or sphere builds an invalid blend, #3459).
+const CORNER_EDGE: &str = "BlendFailed { class: Failed, status: 1001, phrase: \"failed: a step     of the fillet executive failed (the error info says which): Fillet Corner Error: Corner Edge     Computation Failure\" }";
+
+/// A sweep of the seam through the band beside the opening: every placement refuses a round of
+/// `size` with `want` (its `Debug` text) and leaves the body as it was given, valid and of its
+/// volume. The placements that do otherwise, listed.
+fn refuses(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], want: &str) {
+    all_fixes();
+    let mut failed = Vec::new();
+    for &seam in seams {
+        let b = build(seam);
+        let given = volume(&b);
+        let e = edge_near(&b, at);
+        match blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled) {
+            Ok(_) => failed.push(format!("{seam}: built")),
+            Err(got) if format!("{got:?}") != want => failed.push(format!("{seam}: {got:?}")),
+            Err(_) => {
+                let valid = b.check(CheckLevel::All).unwrap().is_valid();
+                if !valid || rel(volume(&b), given) > 1e-12 {
+                    failed.push(format!("{seam}: the body changed (valid {valid})"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 #[test]
-fn round_of_a_hole_through_a_cone_beside_its_seam_equals_its_twin() {
+fn round_of_a_hole_through_a_cone_beside_its_seam_refuses_as_on_main() {
     // a frustum pin, r 3 at the plate to r 2 at its end: r 2.55 where the opening's +Y point is
     let r = 3.0 - 9.0 / 20.0;
     let build = |seam| cross_hole(make_cone([0.0; 3], 3.0, 2.0, 20.0).unwrap(), seam, 0.0);
     let seams = [54.0, 56.0, 58.0, 60.0, 62.0, 64.0];
-    sweep(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, -90.0);
+    refuses(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, CORNER_EDGE);
 }
 
 #[test]
-fn round_of_a_hole_through_a_sphere_beside_its_seam_equals_its_twin() {
+fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
     // a ball r 5 at the origin, a vertical through hole r 1 at x 2.5; its top opening spans
     // asin(1 / 2.5) = 23.6 degrees either side of +X
     let build = |seam: f64| {
@@ -196,5 +225,11 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_equals_its_twin() {
         boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap()
     };
     let seams = [25.0, 27.0, 29.0, 31.0, 33.0];
-    sweep(&build, [2.5, 1.0, 17.75_f64.sqrt()], 0.5, &seams, 180.0);
+    refuses(
+        &build,
+        [2.5, 1.0, 17.75_f64.sqrt()],
+        0.5,
+        &seams,
+        "Status(1006)",
+    );
 }

@@ -102,7 +102,7 @@ pub fn chain_off_short_seam_pieces(
     }
     let mut moved = false;
     for f in faces {
-        let Some(turned) = spline_seam_in_gap(k, b, f, edges, false)? else {
+        let Some(turned) = spline_seam_in_gap(k, b, f, edges)? else {
             continue;
         };
         turn_seam(k, b, f, turned)?;

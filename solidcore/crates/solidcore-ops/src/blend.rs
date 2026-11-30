@@ -1072,10 +1072,10 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// Before the session, the seams of the closed faces beside the chain that do not meet it are
+/// Before the session, the seams of the cylinders beside the chain that do not meet it are
 /// turned into the widest gap the chain leaves ([`seam_turns_off_chain`], solidcore#3459); once
 /// the pass is stitched they are put back ([`seams_back`]). A pass refused before that leaves
-/// `b` as it was given.
+/// `b` as it was given. Cones and spheres are not turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
