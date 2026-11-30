@@ -454,12 +454,14 @@ fn union(regions: Vec<Region2>, tol: f64) -> Result<Vec<Region2>> {
 }
 
 /// Whether no two of `regions` come within `tol` of each other by their boxes (see [`loop_box`]):
-/// each pair's outlines' boxes are apart, or one lies inside the box of a hole of the other made
-/// of lines and arcs. A hole with any other curve has a box that may reach past it, which says
-/// nothing of what lies inside the hole.
+/// each pair's outlines' boxes, grown by `tol`, are apart, or one's grown box lies inside the box
+/// of a hole of the other made of lines and arcs. The hole's box is not grown: a piece that fills
+/// a hole to within `tol` (a pocket's floor in the hole it leaves in the face it is sunk from, the
+/// same circle a rounding smaller) touches it all round. A hole with any other curve has a box
+/// that may reach past it, which says nothing of what lies inside the hole.
 fn apart(regions: &[Region2], tol: f64) -> bool {
     let bounds = |l: &Loop2| loop_box(l).inflated(tol);
-    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| bounds(l));
+    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| loop_box(l));
     let boxes: Vec<(solidcraft_geom::Aabb2, Vec<solidcraft_geom::Aabb2>)> =
         regions.iter().map(|r| (bounds(&r.outer), r.holes.iter().filter_map(hole).collect())).collect();
     let clear =
