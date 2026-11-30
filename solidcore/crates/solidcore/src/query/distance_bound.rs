@@ -1757,7 +1757,7 @@ mod tests {
             let curve = Curve::new(points, 1, knots.clone()).unwrap();
             let p = Point3::new(1.0, 3.0, 0.0);
             let lower = bspline_curve_distance_lower_bound(&k, &curve, p, 2.99).unwrap();
-            assert!(lower >= 2.99 && lower <= 3.0, "{lower}");
+            assert!((2.99..=3.0).contains(&lower), "{lower}");
             // A non-nearest endpoint has distance sqrt(10), while the true
             // minimum is 3. The bound must not certify the endpoint.
             let lower = bspline_curve_distance_lower_bound(&k, &curve, p, 10.0_f64.sqrt()).unwrap();
