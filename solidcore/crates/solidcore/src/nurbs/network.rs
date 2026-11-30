@@ -292,8 +292,9 @@ const KINK_QUARTER: f64 = 0.0766;
 /// derivatives that grow as the inverse square of that span's width, and the LU's pivot floor
 /// (1e-13 of its largest entry, `crate::geom::spline_space`) refuses the system as singular,
 /// an untyped failure, when the end span is about 2.7e-6 wide (a prototype of the system on
-/// 8 spans with the end span halved, measured for the design in #24604). The floor keeps the
-/// end span at least 2e-4 wide, 70 times that.
+/// 8 spans with the end span halved, measured for the design in #24604). A miss
+/// splits such an end span only while its half width is at least the floor, which leaves it at
+/// least 1e-4 wide, 37 times that; grading leaves it at least 2e-4 wide.
 const G2_END_FLOOR: f64 = 1e-4;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
