@@ -14,7 +14,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::drawing::note::{Anchor, CAP_MM, MAX_NOTES, Note};
 use solidcraft_doc::drawing::{self, Owner, SheetSketch, template};
 use solidcraft_doc::metadata;
@@ -22,6 +21,7 @@ use solidcraft_geom::cell::{Content, Format, HAlign, Part, Source};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet, SheetSize};
 use solidcraft_geom::title_block::{self, CellKind};
 use solidcraft_io::Geom2;
+use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::Sketch;
 
 use super::CommandSpec;
