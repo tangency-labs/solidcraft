@@ -561,7 +561,7 @@ fn roll_solver_surface(
     k: &Kernel,
     solver: &mut FilletSolver,
     rail: usize,
-    support: &crate::surface::surface::Surface,
+    support: &Surface,
     rollover: Rollover,
     fan: Option<FanParameter>,
 ) -> Result<()> {
@@ -1098,7 +1098,7 @@ fn edge_pipe_support(
 /// Those of the unit direction of `to` (a zero vector).
 fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
     let d = to.unitize()?;
-    let angle = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).acos();
+    let angle = |a: Vec3, b: Vec3| crate::math::det::acos(a.dot(b).clamp(-1.0, 1.0));
     let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
     Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
 }
@@ -1763,7 +1763,7 @@ struct RailEndCheck<'a> {
     rail: EdgeId,
     face: FaceId,
     orig_face: Option<FaceId>,
-    surface: &'a crate::surface::surface::Surface,
+    surface: &'a Surface,
     face_domain: &'a crate::geom::extent2d::Extent2d,
     domain: &'a crate::geom::extent2d::Extent2d,
     curve: &'a Curve,
@@ -1785,7 +1785,7 @@ fn point_on_face(
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
-    surface: &crate::surface::surface::Surface,
+    surface: &Surface,
     face_domain: &crate::geom::extent2d::Extent2d,
     natural_domain: &crate::geom::extent2d::Extent2d,
     point: Point3,
@@ -1794,12 +1794,8 @@ fn point_on_face(
     interior_only: bool,
 ) -> Result<bool> {
     for search in [face_domain, natural_domain] {
-        let dropped = surface.drop_point::<crate::surface::surface::p4::NoObject>(
-            k,
-            point,
-            search,
-            &crate::surface::surface::p5::DropPointOptions::default(),
-        )?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, point, search, &DropPointOptions::default())?;
         if !dropped.success {
             continue;
         }

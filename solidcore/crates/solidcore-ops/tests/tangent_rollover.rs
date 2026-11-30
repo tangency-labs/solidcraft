@@ -515,7 +515,7 @@ fn a_round_past_a_side_running_into_a_boss_rolls_onto_the_boss() {
 /// x = -36 at the contact circle, at W = (-36, -90 + sqrt(205), 5), and the side x = -36 runs on
 /// past W into the foot round tangentially.
 fn arm_boss_and_foot_round(r4: f64) -> Body {
-    let boss = solidcore_ops::make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap();
+    let boss = make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap();
     let b = boolean(arm_and_boss(), boss, BooleanOp::Union)
         .unwrap()
         .unwrap();
@@ -1014,7 +1014,7 @@ fn arm_and_tall_boss(seam_deg: Option<f64>) -> Body {
     use solidcore::primitive::api_curves::create_arc;
     use solidcore::sweep::api_brep::create_linear_sweep;
     let boss = match seam_deg {
-        None => solidcore_ops::make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap(),
+        None => make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap(),
         Some(seam) => common::built(|k| {
             let circle = KCurve::from(create_arc(
                 Point3::new(-54.0, -90.0, 0.0),
@@ -1260,7 +1260,7 @@ fn a_round_in_the_sliver_below_the_cutoff_builds_its_end_cap() {
 /// back towards y = -65.
 fn arm_boss_foot_only() -> Body {
     fixes();
-    let boss = solidcore_ops::make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap();
+    let boss = make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap();
     let b = boolean(arm_and_boss(), boss, BooleanOp::Union)
         .unwrap()
         .unwrap();
@@ -1582,7 +1582,7 @@ fn a_corner_round_whose_cap_edge_crosses_a_slot_in_the_side_is_refused_as_on_mai
 fn box_and_boss() -> Body {
     fixes();
     let b = make_box([-40.0, -20.0, 0.0], [80.0, 40.0, 30.0]).unwrap();
-    let boss = solidcore_ops::make_cylinder([0.0, -19.0, 28.0], 5.5, 12.0).unwrap();
+    let boss = make_cylinder([0.0, -19.0, 28.0], 5.5, 12.0).unwrap();
     boolean(b, boss, BooleanOp::Union).unwrap().unwrap()
 }
 
