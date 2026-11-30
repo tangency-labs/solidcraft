@@ -1278,19 +1278,62 @@ fn polygon_edit_turns_a_polygon_on_its_side_at_every_rotation() {
     assert!(bad.is_empty(), "{} edits left the other polygon out of place: {bad:?}", bad.len());
 }
 
+/// What went wrong with the edit just made to polygon `a` (`sides` sides) with a regular
+/// polygon `b` of `neighbour` sides on its first side, `before` the design before the edit: the
+/// edited polygon where its record puts it (`SketchPolygon::corners` of its centre, radius,
+/// count, mode and rotation), the other regular, counter-clockwise and on the side they share,
+/// and undo putting the design back exactly (an edit to the polygon as it is changes nothing).
+fn resize_went_wrong(s: &mut Session, a: &str, b: &str, sides: usize, neighbour: usize, before: &str) -> Vec<String> {
+    use std::f64::consts::TAU;
+    let mut bad = Vec::new();
+    let sk = sketch(s);
+    let record = |id: &str| sk.polygons.iter().find(|p| p.id == id).unwrap().clone();
+    let (ra, rb) = (record(a), record(b));
+    let circle = |r: &solidcraft_sketch::SketchPolygon| sk.curve_index(&r.support_circle).unwrap();
+    let (ca, cb) = (sk.center(circle(&ra)).unwrap(), sk.center(circle(&rb)).unwrap());
+    let expected = solidcraft_sketch::SketchPolygon::corners(ca, sk.radius(circle(&ra)).unwrap(), sides, ra.mode, ra.rotation);
+    let (mine, theirs) = (polygon_corner_points(s, a), polygon_corner_points(s, b));
+    let placed = mine.len() == sides && mine.iter().zip(&expected).all(|(p, e)| p.dist(*e) < 1e-6);
+    let r = theirs[0].dist(cb);
+    let side = theirs[0].dist(theirs[1]);
+    let regular = theirs.iter().all(|q| (q.dist(cb) - r).abs() < 1e-6)
+        && (0..neighbour).all(|i| (theirs[i].dist(theirs[(i + 1) % neighbour]) - side).abs() < 1e-6);
+    let area = twice_signed_area(&theirs) / 2.0;
+    let regular_area = neighbour as f64 / 2.0 * r * r * (TAU / neighbour as f64).sin();
+    let shared = theirs[0].dist(mine[1]) < 1e-6 && theirs[1].dist(mine[0]) < 1e-6;
+    if !placed || !regular || !shared || (area - regular_area).abs() > 1e-6 * regular_area {
+        bad.push(format!("placed {placed}, regular {regular}, shared {shared}, area {area}"));
+    }
+    if s.doc.to_json() != before {
+        run(s, "edit.undo", json!({}));
+        if s.doc.to_json() != before {
+            bad.push("undo".into());
+        }
+    }
+    bad
+}
+
 /// A polygon on a hexagon's side, and an edit of the hexagon's count, mode and turn: 3, 4, 6 or
 /// 8 sides on its first side; 3, 4, 5, 6, 7, 8 and 12 sides, inscribed, circumscribed or edge,
 /// with the rotation as it was, 0, 0.7, 2.5 or 1e10 (420 edits). A count and mode change moves
 /// the shared side's ends off the circle they were on as well as round it, and the other polygon
-/// has to grow or shrink with it. Each edit goes through, and leaves the edited polygon where
-/// its record puts it (`SketchPolygon::corners` of its centre, radius, count, mode and
-/// rotation), the other one regular, counter-clockwise and on the side they share, and undo
-/// puts the design back exactly (an edit to the polygon as it is changes nothing). Circumscribed with 7, 8 or 12 sides turned by 0.7 or 2.5 used
+/// has to grow or shrink with it. Each edit goes through and leaves both polygons as
+/// [`resize_went_wrong`] checks. Circumscribed with 7, 8 or 12 sides turned by 0.7 or 2.5 used
 /// to be refused (19 edits), naming a loop of the other polygon's far sides and the edited one's
 /// own side.
+///
+/// Then an edge triangle on (0, 0)-(10, 0) with a triangle on its first side, made
+/// circumscribed with 5, 7, 8 or 12 sides at every rotation from 0 to 2 pi in steps of 0.02, and
+/// just either side of half a turn. A triangle of any side length fits on any side, so every
+/// edit must go through. With 12 sides at 3.02, 3.14, 3.14159 and within 1e-6 of pi it used to
+/// be refused (8 edits), blaming the other triangle's own relations: the new first side points nearly opposite to the old one, so
+/// the other triangle's far corner starts on the wrong side of it and the one jump to the end
+/// cannot bring it across (a circle through three corners in a line has no radius). The edit
+/// goes there in steps instead, as it does when the jump lands folded.
 #[test]
+#[allow(clippy::approx_constant)] // 3.14 and 3.14159 are the rotations the report gave
 fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
-    use std::f64::consts::TAU;
+    use std::f64::consts::{PI, TAU};
     let mut bad = Vec::new();
     for neighbour in [3usize, 4, 6, 8] {
         for sides in [3usize, 4, 5, 6, 7, 8, 12] {
@@ -1305,40 +1348,97 @@ fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
                         edit["rotation"] = json!(r);
                     }
                     let case = (neighbour, sides, mode, rotation);
-                    if let Err(e) = s.execute("sketch.polygon.edit", &edit) {
-                        bad.push(format!("{case:?}: {e}"));
-                        continue;
-                    }
-                    let sk = sketch(&s);
-                    let record = |id: &str| sk.polygons.iter().find(|p| p.id == id).unwrap().clone();
-                    let (ra, rb) = (record(&a), record(&b));
-                    let circle = |r: &solidcraft_sketch::SketchPolygon| sk.curve_index(&r.support_circle).unwrap();
-                    let (ca, cb) = (sk.center(circle(&ra)).unwrap(), sk.center(circle(&rb)).unwrap());
-                    let expected = solidcraft_sketch::SketchPolygon::corners(ca, sk.radius(circle(&ra)).unwrap(), sides, ra.mode, ra.rotation);
-                    let (mine, theirs) = (polygon_corner_points(&s, &a), polygon_corner_points(&s, &b));
-                    let placed = mine.len() == sides && mine.iter().zip(&expected).all(|(p, e)| p.dist(*e) < 1e-6);
-                    let r = theirs[0].dist(cb);
-                    let side = theirs[0].dist(theirs[1]);
-                    let regular = theirs.iter().all(|q| (q.dist(cb) - r).abs() < 1e-6)
-                        && (0..neighbour).all(|i| (theirs[i].dist(theirs[(i + 1) % neighbour]) - side).abs() < 1e-6);
-                    let area = twice_signed_area(&theirs) / 2.0;
-                    let regular_area = neighbour as f64 / 2.0 * r * r * (TAU / neighbour as f64).sin();
-                    let shared = theirs[0].dist(mine[1]) < 1e-6 && theirs[1].dist(mine[0]) < 1e-6;
-                    if !placed || !regular || !shared || (area - regular_area).abs() > 1e-6 * regular_area {
-                        bad.push(format!("{case:?}: placed {placed}, regular {regular}, shared {shared}, area {area}"));
-                    }
-                    // An edit to the polygon as it is changes nothing and leaves nothing to undo.
-                    if s.doc.to_json() != before {
-                        run(&mut s, "edit.undo", json!({}));
-                        if s.doc.to_json() != before {
-                            bad.push(format!("{case:?}: undo"));
+                    match s.execute("sketch.polygon.edit", &edit) {
+                        Err(e) => bad.push(format!("{case:?}: {e}")),
+                        Ok(_) => {
+                            bad.extend(resize_went_wrong(&mut s, &a, &b, sides, neighbour, &before).into_iter().map(|w| format!("{case:?}: {w}")))
                         }
                     }
                 }
             }
         }
     }
-    assert!(bad.is_empty(), "{} of 420 edits went wrong:\n{}", bad.len(), bad.join("\n"));
+    let near_half = [PI - 1e-3, PI - 1e-6, PI - 1e-12, PI, PI + 1e-12, PI + 1e-6, PI + 1e-3, 3.14, 3.14159];
+    let rotations: Vec<f64> = (0..=314).map(|k| f64::from(k) * 0.02).chain(near_half).chain([TAU]).collect();
+    for sides in [5usize, 7, 8, 12] {
+        for &rotation in &rotations {
+            let mut s = new_sketch();
+            let out = run(&mut s, "sketch.polygon.edge", json!({"p0":[0,0],"p1":[10,0],"sides":3,"connect":false}));
+            let a = out["created"]["polygons"][0].as_str().unwrap().to_string();
+            let (_, b) = polygon_on_side(&mut s, &out, 3);
+            let before = s.doc.to_json();
+            let case = ("edge triangle", sides, rotation);
+            match s.execute("sketch.polygon.edit", &json!({"polygon": a, "sides": sides, "mode": "circumscribed", "rotation": rotation})) {
+                Err(e) => bad.push(format!("{case:?}: {e}")),
+                Ok(_) => bad.extend(resize_went_wrong(&mut s, &a, &b, sides, 3, &before).into_iter().map(|w| format!("{case:?}: {w}"))),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {} edits went wrong:\n{}", bad.len(), 420 + 4 * rotations.len(), bad.join("\n"));
+}
+
+/// The edit at half a turn of the last test, saved and opened again, and with a dimension from
+/// a polygon side to geometry outside both polygons. Saved and opened, the design keeps both
+/// polygons where the edit put them, and a second edit of the opened one goes through. A
+/// distance from the kept second side to a free point moves the point with it (the distance
+/// still holds after the edit); from that side to a fixed point it holds the polygon, and the
+/// refusal names that dimension, not the polygons' own relations.
+#[test]
+#[allow(clippy::approx_constant)] // 3.14 and 3.14159 are the rotations the report gave
+fn polygon_edit_at_half_a_turn_saves_and_keeps_a_dimension_to_outside_geometry() {
+    let setup = || {
+        let mut s = new_sketch();
+        let out = run(&mut s, "sketch.polygon.edge", json!({"p0":[0,0],"p1":[10,0],"sides":3,"connect":false}));
+        let a = out["created"]["polygons"][0].as_str().unwrap().to_string();
+        let (_, b) = polygon_on_side(&mut s, &out, 3);
+        (s, out, a, b)
+    };
+    let edit = |a: &str| json!({"polygon": a, "sides": 12, "mode": "circumscribed", "rotation": 3.14159});
+
+    // Saved and opened again.
+    let (mut s, _, a, b) = setup();
+    let before = s.doc.to_json();
+    run(&mut s, "sketch.polygon.edit", edit(&a));
+    assert!(resize_went_wrong(&mut s, &a, &b, 12, 3, &before).is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    let (mine, theirs) = (polygon_corner_points(&s, &a), polygon_corner_points(&s, &b));
+    let mut reopened =
+        Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
+    reopened.refresh();
+    let same = |x: &[solidcore_record::Vec2], y: &[solidcore_record::Vec2]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.dist(*q) < 1e-9);
+    assert!(same(&polygon_corner_points(&reopened, &a), &mine), "{:?}", polygon_corner_points(&reopened, &a));
+    assert!(same(&polygon_corner_points(&reopened, &b), &theirs), "{:?}", polygon_corner_points(&reopened, &b));
+    let saved = reopened.doc.to_json();
+    run(&mut reopened, "sketch.polygon.edit", json!({"polygon": a, "sides": 8, "rotation": 3.0}));
+    assert!(resize_went_wrong(&mut reopened, &a, &b, 8, 3, &saved).is_empty());
+
+    // A distance from the kept second side to a free point outside both polygons.
+    let (mut s, out, a, b) = setup();
+    run(&mut s, "sketch.point", json!({"point": [30, 20], "id": "q"}));
+    let side = out["curves"][1].as_str().unwrap().to_string();
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": [side, "q"], "value": "15 mm"}));
+    let dim = dim["created"]["dimensions"][0].as_str().unwrap_or_else(|| panic!("{dim}")).to_string();
+    let before = s.doc.to_json();
+    run(&mut s, "sketch.polygon.edit", edit(&a));
+    let sk = sketch(&s);
+    let corners = polygon_corner_points(&s, &a);
+    let (p, d) = (sk.point(sk.point_index("q").unwrap()).unwrap(), corners[2] - corners[1]);
+    let distance = d.cross(p - corners[1]).abs() / d.len();
+    assert!((distance - 15.0).abs() < 1e-6, "the dimension `{dim}` holds: {distance}");
+    assert!(resize_went_wrong(&mut s, &a, &b, 12, 3, &before).is_empty());
+
+    // The same distance to a fixed point holds the polygon: refused, naming the dimension.
+    let (mut s, out, a, _) = setup();
+    run(&mut s, "sketch.point", json!({"point": [30, 20], "id": "q"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["q"]}));
+    let side = out["curves"][1].as_str().unwrap().to_string();
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": [side, "q"], "value": "15 mm"}));
+    let dim = dim["created"]["dimensions"][0].as_str().unwrap_or_else(|| panic!("{dim}")).to_string();
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.polygon.edit", &edit(&a));
+    let Err(crate::EngineError::BadParams { msg, .. }) = refused else { panic!("held by the distance: {refused:?}") };
+    assert!(msg.contains(&format!("the dimension `{dim}`")), "{msg}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// The stepped turn keeps the design's history and parameters as a plain edit does: a hexagon

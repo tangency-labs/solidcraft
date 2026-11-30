@@ -385,22 +385,34 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let start = sk.clone();
         let held = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None);
-        if !held.ok() {
-            return Err(bad(EDIT, held_refusal(sk, &held.failing, &polygon.constraints)));
-        }
         // One jump can pull what is joined to the polygon onto another solution of its relations
         // (a polygon sharing a side folded into a zig-zag, one sharing a corner collapsed), which
-        // breaks no relation. Then the polygon is turned there in steps, each solved from the
-        // last, so what is joined to it follows; where no step keeps every loop, it is refused.
-        let jumped = misshapen(sk, &loops);
-        if !jumped.is_empty() {
+        // breaks no relation; or leave it stuck between two (a triangle on a side whose far
+        // corner starts in line with where that side goes), and fail without any relation being
+        // in the way. Either way the polygon is turned there in steps, each solved from the last,
+        // so what is joined to it follows. Where no step keeps every loop, it is refused for the
+        // loops; where the walk reaches the end and the end does not solve, for the relations
+        // that hold the polygon as it is.
+        let jumped = if held.ok() { misshapen(sk, &loops) } else { Vec::new() };
+        if !held.ok() || !jumped.is_empty() {
             *sk = start;
             let centre = sk.center(circ).ok_or_else(|| bad(EDIT, "missing polygon centre"))?;
             let moves = drawn.iter().filter_map(|&(i, from)| Some((i, from, sk.point(i)?))).collect();
             let turn = solidcraft_sketch::HeldTurn { centre, moves };
-            if let Err(broken) = solidcraft_sketch::solve_held_turn(sk, &hold, &turn, &loops) {
-                let broken = if broken.is_empty() { jumped } else { broken };
-                return Err(bad(EDIT, misshapen_refusal(sk, &loops, &broken)));
+            match solidcraft_sketch::solve_held_turn(sk, &hold, &turn, &loops) {
+                Ok(_) => {}
+                Err(solidcraft_sketch::TurnRefused::Unsolved(failing)) => {
+                    return Err(bad(EDIT, held_refusal(sk, &failing, &polygon.constraints)));
+                }
+                // No loop named, and the jump did not solve either: the relations it left
+                // broken are what is in the way.
+                Err(solidcraft_sketch::TurnRefused::Misshapen(broken)) if broken.is_empty() && !held.ok() => {
+                    return Err(bad(EDIT, held_refusal(sk, &held.failing, &polygon.constraints)));
+                }
+                Err(solidcraft_sketch::TurnRefused::Misshapen(broken)) => {
+                    let broken = if broken.is_empty() { jumped } else { broken };
+                    return Err(bad(EDIT, misshapen_refusal(sk, &loops, &broken)));
+                }
             }
         }
         // The loops as the edit leaves them, for the check after the store's own solve.

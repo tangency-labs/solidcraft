@@ -19,7 +19,7 @@ use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::model::{CurveKind, Sketch};
-use crate::solver::{Analysis, Hold, SolveReport, solve_with};
+use crate::solver::{Analysis, Hold, SolveReport, held_points, solve_with};
 use crate::union_find::{find, union};
 
 /// Most line and arc pieces [`Sketch::closed_loops`] traces: a larger drawing gives no loops
@@ -516,6 +516,18 @@ impl HeldTurn {
     }
 }
 
+/// Why a [`solve_held_turn`] stopped short of the end.
+#[derive(Clone, Debug)]
+pub enum TurnRefused {
+    /// The walk could not go on keeping these loops (by index) their shape; empty when it ran
+    /// out of solves without naming one.
+    Misshapen(Vec<(usize, Misshapen)>),
+    /// The walk came to the finest step before the end, but the end does not solve: its
+    /// relations do not hold with the held geometry where the turn puts it. The relations the
+    /// end's solve left broken (its report's `failing`).
+    Unsolved(Vec<String>),
+}
+
 /// The finest step of a [`solve_held_turn`], in parts of the whole turn.
 const TURN_STEPS: usize = 1024;
 /// The walk's first step and the largest it grows to (32 and 128 parts of 1024 of a turn of at
@@ -532,27 +544,28 @@ const TURN_SOLVES: usize = 200;
 /// where it is solved ([`Sketch::closed_loops`]). A step that fails, or that leaves one of
 /// `loops` through a point it moves misshapen from the last step ([`ClosedLoop::misshapen`]), is
 /// halved; at the finest step only a degenerate loop ([`ClosedLoop::degenerate`]) fails it. Before the
-/// last step, relations among held geometry alone are not solved: they move nothing else, and
-/// partway along a turn one that holds where the turn starts and ends need not hold (a side kept
-/// horizontal, a count of sides changing). The last step solves them all.
+/// last step, relations among held and fixed geometry alone are not solved: they move nothing
+/// else, and partway along a turn one that holds where the turn starts and ends need not hold (a
+/// side kept horizontal, a count of sides changing, a distance from a side to a fixed point). The
+/// last step solves them all.
 ///
-/// `Ok` with the last step's report and `sk` solved; `Err` with the loops left misshapen when the
-/// walk cannot reach the end keeping every loop's shape (`sk` unchanged).
-pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[ClosedLoop]) -> Result<SolveReport, Vec<(usize, Misshapen)>> {
-    let held: Vec<bool> = {
-        let mut h = vec![false; sk.points.len()];
-        for &p in &hold.points {
-            if let Some(x) = h.get_mut(p) {
-                *x = true;
-            }
-        }
-        h
-    };
+/// `Ok` with the last step's report and `sk` solved; `Err` (`sk` unchanged) with the loops left
+/// misshapen when the walk cannot reach the end keeping every loop's shape, or with the end's
+/// broken relations when a step of the finest size to the end does not solve: a one-jump solve to the end
+/// failing says no more than that, as the jump can start what is joined to the held geometry on
+/// the line between two solutions (a triangle's far corner in line with the side it is moved
+/// to), where the solve has no way to either.
+pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[ClosedLoop]) -> Result<SolveReport, TurnRefused> {
+    // Held for the walk: what `hold` holds and what is fixed (a lock, a Fix relation, a link),
+    // the constants of each step's solve.
+    let held = held_points(sk, hold);
     let is_held = |p: usize| held.get(p).copied().unwrap_or(false);
     let curve_held = |sk: &Sketch, c: usize| {
         sk.curves.get(c).is_some_and(|curve| {
-            let radius_free =
-                matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. } | CurveKind::Ellipse { .. }) && !hold.radii.contains(&c);
+            let radius_free = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. } | CurveKind::Ellipse { .. })
+                && !hold.radii.contains(&c)
+                && !curve.fixed
+                && curve.link.is_none();
             !radius_free && curve.kind.point_ids().into_iter().all(is_held)
         })
     };
@@ -602,7 +615,7 @@ pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[C
     let mut last_broken = Vec::new();
     while t < TURN_STEPS {
         if spent >= TURN_SOLVES {
-            return Err(last_broken);
+            return Err(TurnRefused::Misshapen(last_broken));
         }
         spent += 1;
         let next = (t + h).min(TURN_STEPS);
@@ -632,9 +645,11 @@ pub fn solve_held_turn(sk: &mut Sketch, hold: &Hold, turn: &HeldTurn, loops: &[C
             if !bad.is_empty() {
                 last_broken = bad;
             }
+        } else if end && !report.ok() {
+            return Err(TurnRefused::Unsolved(report.failing));
         } else {
-            return Err(if bad.is_empty() { last_broken } else { bad });
+            return Err(TurnRefused::Misshapen(if bad.is_empty() { last_broken } else { bad }));
         }
     }
-    Err(last_broken)
+    Err(TurnRefused::Misshapen(last_broken))
 }

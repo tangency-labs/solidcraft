@@ -136,6 +136,7 @@ pub use link::sketch_axis_geom;
 pub use loop_shapes::ClosedLoop;
 pub use loop_shapes::HeldTurn;
 pub use loop_shapes::Misshapen;
+pub use loop_shapes::TurnRefused;
 pub use loop_shapes::solve_held_turn;
 pub use model::CEILING_CONSTRAINTS;
 pub use model::CEILING_CURVES;
