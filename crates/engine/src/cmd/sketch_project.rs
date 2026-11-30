@@ -655,7 +655,9 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
 pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
-    if sk.links.is_empty() && sk.wires.is_empty() {
+    // So are the curves its Pierce constraints read.
+    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
+    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
         return Vec::new();
     }
     #[cfg(test)]
