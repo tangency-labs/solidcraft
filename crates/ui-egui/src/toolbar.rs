@@ -3655,6 +3655,16 @@ mod header_report_tests {
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
     }
 
+    /// The plane is the XY (Top) plane: origin at zero, sketch x = +X, sketch y = +Y. Read field by
+    /// field, so the app's tests name no kernel type (kernel-layer.md §3).
+    #[cfg(not(target_arch = "wasm32"))]
+    macro_rules! on_top_plane {
+        ($plane:expr) => {{
+            let p = $plane;
+            (p.origin.x, p.origin.y, p.origin.z, p.x.x, p.x.y, p.x.z, p.y.x, p.y.y, p.y.z) == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        }};
+    }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn file_menu_opens_svg_with_placement_in_a_new_unsaved_design() {
@@ -3690,7 +3700,7 @@ mod header_report_tests {
         for control in ["dialog:insert:dpi", "dialog:insert:simplify", "dialog:insert:scale"] {
             assert!(handle_at(control).is_some(), "the dialog shows {control}");
         }
-        assert_eq!(h.app.preview.sketches[0].sketch.plane, solidcore_record::Plane::XY);
+        assert!(on_top_plane!(h.app.preview.sketches[0].sketch.plane), "the preview sketch is on the XY plane");
         assert_eq!(h.app.session.doc.to_json(), original);
         assert_eq!(h.app.docs.count(), 1);
         h.step(&json!({"key": "Escape"})).unwrap();
@@ -3721,7 +3731,7 @@ mod header_report_tests {
         assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
         let state = h.app.session.world_state().unwrap();
         let imported = &state.sketches[0];
-        assert_eq!(imported.plane, solidcore_record::Plane::XY);
+        assert!(on_top_plane!(imported.plane), "the imported sketch is on the XY plane");
         assert_eq!(imported.sketch.curves.len(), 4);
         let near = |actual: f64, expected: f64| (actual - expected).abs() < 1e-6;
         let limits = imported.sketch.points.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |[lx, hx, ly, hy], p| {
