@@ -12538,9 +12538,9 @@ fn plate_with_hole_by_a_flange(s: &mut Session, hole: Value) {
 
 /// The point `rho` from the bend's axis (y 4, z −2) on the ray `deg` degrees round from the plate
 /// toward the flange, `x` along the bend.
-fn on_the_bend(x: f64, deg: f64, rho: f64) -> solidcore_record::Vec3 {
+fn on_the_bend(x: f64, deg: f64, rho: f64) -> solidcraft_kernel::api::Vec3 {
     let phi = deg.to_radians();
-    solidcore_record::Vec3::new(x, 4.0 - rho * phi.sin(), -2.0 + rho * phi.cos())
+    solidcraft_kernel::api::Vec3::new(x, 4.0 - rho * phi.sin(), -2.0 + rho * phi.cos())
 }
 
 /// A slot drawn through the plate where the flange's bend runs (x 50 to 56, from y 10 down to y 1,
@@ -12555,9 +12555,9 @@ fn a_slot_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
     let mut s = Session::default();
     plate_with_hole_by_a_flange(&mut s, json!({"points": [[50, 1], [56, 1], [56, 10], [50, 10]], "closed": true}));
     let body = &s.model.state().bodies[0].body;
-    let at = |p: solidcore_record::Vec3| body.classify_point(p).unwrap();
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
     // Through the plate, and beside it.
-    assert_eq!((at(solidcore_record::Vec3::new(53.0, 6.0, 1.0)), at(solidcore_record::Vec3::new(48.0, 6.0, 1.0))), (Outside, Inside));
+    assert_eq!((at(solidcraft_kernel::api::Vec3::new(53.0, 6.0, 1.0)), at(solidcraft_kernel::api::Vec3::new(48.0, 6.0, 1.0))), (Outside, Inside));
     for rho in [2.1, 3.0, 3.9] {
         assert_eq!(
             (at(on_the_bend(53.0, 20.0, rho)), at(on_the_bend(53.0, 36.0, rho)), at(on_the_bend(53.0, 38.0, rho)), at(on_the_bend(48.0, 20.0, rho))),
@@ -12578,8 +12578,8 @@ fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
     let mut s = Session::default();
     plate_with_hole_by_a_flange(&mut s, json!({"center": [60, 3], "radius": 2}));
     let body = &s.model.state().bodies[0].body;
-    let at = |p: solidcore_record::Vec3| body.classify_point(p).unwrap();
-    assert_eq!(at(solidcore_record::Vec3::new(60.0, 4.5, 1.0)), Outside);
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
+    assert_eq!(at(solidcraft_kernel::api::Vec3::new(60.0, 4.5, 1.0)), Outside);
     let deg = 0.5f64.atan().to_degrees();
     for rho in [2.1, 3.0, 3.9] {
         assert_eq!(
