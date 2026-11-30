@@ -1894,7 +1894,7 @@ mod tests {
     #[test]
     fn seams_that_do_not_blend_together_are_named() {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let picks = [Vec3::new(-4.0, 3.0, -0.0004), Vec3::new(4.0, 2.9999996, 0.25)];
+        let picks = [Vec3::new(-4.0, 3.0, -0.0004), Vec3::new(4.0, 2.9996, 0.25)];
         let together = || too_large("the radius is too large; the largest radius that fits is 1.2 mm");
         let second = blend_refusing(|p| p.iter().any(|q| q.x > 0.0));
         let err = seam_that_does_not_fit(&body, &second, &picks, together());

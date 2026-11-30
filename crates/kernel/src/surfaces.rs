@@ -3409,6 +3409,57 @@ mod tests {
         thicken_a_sphere_patch_across_its_seam(50.0);
     }
 
+    /// The smallest edge of the rounded input a round in `group` was made from.
+    fn seam_of(body: &Body, group: &[usize]) -> Option<usize> {
+        let h = body.history()?;
+        group
+            .iter()
+            .filter_map(|&f| h.faces.get(f))
+            .flat_map(|f| f.origins.iter())
+            .filter_map(|o| if let FaceOrigin::Edge { edge, .. } = o { Some(*edge) } else { None })
+            .min()
+    }
+
+    /// Rounds are grouped by the edges they share (#24347): two rounds of opposite edges of a
+    /// box's top are two groups, in the order of the box edges they replace, whichever order
+    /// they were picked in; the four top edges' rounds and the corners between them run into
+    /// each other and are one. Such a body, more than two faces besides its rounds, is not two
+    /// surfaces and their rounds.
+    #[test]
+    fn rounds_that_share_edges_are_one_group_in_seam_order() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (front, back) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(5.0, 10.0, 10.0));
+        for picks in [[front, back], [back, front]] {
+            let (two, _) = crate::fillet_removing(&b, &picks, 1.0, crate::FilletTurn::Mitre).unwrap();
+            let groups = round_groups(&two, &rounds_of(&two).unwrap()).unwrap();
+            assert_eq!(groups.len(), 2, "{groups:?}");
+            let seams: Vec<_> = groups.iter().map(|g| seam_of(&two, g)).collect();
+            assert!(seams.iter().all(Option::is_some) && seams.windows(2).all(|w| w[0] < w[1]), "{seams:?}");
+            let err = rounded_parts(&two, Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)).unwrap_err().to_string();
+            assert!(err.contains("a surface cut into more than one piece"), "{err}");
+        }
+        let top = [front, back, Vec3::new(0.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 10.0)];
+        let (ring, _) = crate::fillet_removing(&b, &top, 1.0, crate::FilletTurn::Mitre).unwrap();
+        let rounds = rounds_of(&ring).unwrap();
+        assert!(rounds.len() >= 4, "{rounds:?}");
+        assert_eq!(round_groups(&ring, &rounds).unwrap().len(), 1);
+    }
+
+    /// Two faces sewn along a whole edge are sewn whole; a face narrower than the edge it meets
+    /// leaves the rest of that edge free, split where the narrower one ends, and is not (#24347).
+    #[test]
+    fn sewn_along_whole_edges_tells_a_partial_seam() {
+        let wide = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let narrow = box_solid(Vec3::new(2.0, 0.0, 0.0), Vec3::new(8.0, 10.0, 10.0)).unwrap();
+        let face = |b: &Body, p: Vec3| face_sheet(b, nearest_face(b, p).unwrap()).unwrap();
+        let front = face(&wide, Vec3::new(5.0, 0.0, 5.0));
+        let whole = stitch(&[&face(&wide, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
+        assert!(sewn_along_whole_edges(&whole).unwrap());
+        let part = stitch(&[&face(&narrow, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
+        assert!(part.record().edges.iter().any(|e| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)));
+        assert!(!sewn_along_whole_edges(&part).unwrap());
+    }
+
     #[test]
     fn stitch_six_faces_into_a_box_and_patch_a_hole() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
