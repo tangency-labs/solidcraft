@@ -1,0 +1,173 @@
+//! A round or chamfer on a hole's opening through a closed face whose seam runs beside the
+//! opening, in the band the blend covers, without meeting it (solidcore#3459): the same solid
+//! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
+//! the two blends are one result: the same volume and the same faces.
+#![allow(
+    clippy::disallowed_methods, // closed-form placements, not ops geometry
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::expect_used
+)] // test helpers
+
+mod common;
+
+use common::*;
+
+use solidcore::topology::edge;
+use solidcore_ops::affine::{rotation, then, translation};
+use solidcore_ops::boolean::boolean;
+use solidcore_ops::{
+    blend, make_box, make_cone, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel,
+    Corners,
+};
+
+/// The stand-in pin's seam as a cylinder makes it, in degrees from +X toward +Z about the pin.
+const SEAM: f64 = 35.12;
+
+/// The angle in degrees about +Z of the middle of `b`'s seam edge (both its sides on one face).
+fn seam_angle(b: &Body) -> f64 {
+    let (k, mut brep) = kernel_copy(b);
+    let seams: Vec<_> = brep
+        .edge_list()
+        .to_vec()
+        .into_iter()
+        .filter(|&e| {
+            edge::faces(&brep, e, None).unwrap().len() == 1
+                && edge::is_seam(&k, &mut brep, e).unwrap()
+        })
+        .collect();
+    assert_eq!(seams.len(), 1, "one seam edge");
+    let e = seams[0];
+    let interval = brep.edge(e).unwrap().interval;
+    let mid = edge::curve(&brep, e)
+        .unwrap()
+        .unwrap()
+        .evaluate_point(&k, 0.5 * (interval.min() + interval.max()))
+        .unwrap();
+    mid.y.atan2(mid.x).to_degrees()
+}
+
+/// `b`, made about +Z at the origin, spun about +Z so that its seam is at `at` degrees, laid
+/// along -Y (+Z to -Y, +X kept: the seam then `at` degrees from +X toward +Z) and moved to
+/// `to`.
+fn placed(b: Body, at: f64, to: [f64; 3]) -> Body {
+    let turn = (at - seam_angle(&b)).to_radians();
+    let spin = rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+    let lay = rotation([0.0; 3], [1.0, 0.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let map = then(&then(&spin, &lay).unwrap(), &translation(to).unwrap()).unwrap();
+    b.transform(&map).unwrap();
+    b
+}
+
+/// The stand-in: a 40 x 40 x 10 plate, the pin (`pin`, along -Y from (20, 0, 5), its seam at
+/// `seam` degrees) joined, a vertical through hole r 1 at (20 + `dx`, -10) cut.
+fn cross_hole(pin: Body, seam: f64, dx: f64) -> Body {
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let pin = placed(pin, seam, [20.0, 0.0, 5.0]);
+    let joined = boolean(plate, pin, BooleanOp::Union).unwrap().unwrap();
+    let hole = make_cylinder([20.0 + dx, -10.0, -5.0], 1.0, 20.0).unwrap();
+    boolean(joined, hole, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The stand-in's pin: r 3, 20 long.
+fn pin() -> Body {
+    make_cylinder([0.0; 3], 3.0, 20.0).unwrap()
+}
+
+/// `kind` of `size` on the edge of `b` through `at`: its volume and its face count.
+fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize), String> {
+    let e = edge_at(b, at);
+    blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+    b.check_solid().map_err(|e| format!("{e:?}"))?;
+    if !b.check(CheckLevel::All).unwrap().is_valid() {
+        return Err("invalid".into());
+    }
+    Ok((volume(b), b.counts().unwrap()[0]))
+}
+
+/// The blend on the stand-in with the pin's seam at `seam` equals the one with the seam at
+/// `twin`.
+fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64, twin: f64) {
+    all_fixes();
+    // the opening's +Y point, on the pin r 3 about (20, y, 5)
+    let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
+    let reference = blended(&cross_hole(pin(), twin, dx), kind, size, at)
+        .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
+    let got = blended(&cross_hole(pin(), seam, dx), kind, size, at)
+        .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
+    assert!(
+        rel(got.0, reference.0) < 1e-7,
+        "volume {} against the twin's {}",
+        got.0,
+        reference.0
+    );
+    assert_eq!(got.1, reference.1, "face count");
+}
+
+#[test]
+fn round_r0_6_beside_the_pins_seam_equals_its_twin() {
+    equals_twin(0.5, Blend::Round, 0.6, SEAM, SEAM - 90.0);
+}
+
+#[test]
+fn round_r0_4_beside_the_pins_seam_equals_its_twin() {
+    equals_twin(1.0, Blend::Round, 0.4, SEAM, SEAM - 90.0);
+}
+
+#[test]
+fn round_r0_5_of_a_centred_hole_beside_the_pins_seam_equals_its_twin() {
+    equals_twin(0.0, Blend::Round, 0.5, SEAM + 90.0, SEAM);
+}
+
+#[test]
+fn chamfer_0_8_beside_the_pins_seam_equals_its_twin() {
+    equals_twin(0.5, Blend::Chamfer, 0.8, SEAM, SEAM - 90.0);
+}
+
+#[test]
+fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
+    equals_twin(1.0, Blend::Chamfer, 0.3, SEAM, SEAM - 90.0);
+}
+
+/// A sweep of the seam through the band beside the opening: every placement builds the blend of
+/// the placement `twin`, far from it. The failures, listed.
+fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], twin: f64) {
+    all_fixes();
+    let reference = blended(&build(twin), Blend::Round, size, at)
+        .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
+    let mut failed = Vec::new();
+    for &seam in seams {
+        match blended(&build(seam), Blend::Round, size, at) {
+            Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
+            Ok(got) => failed.push(format!("{seam}: {got:?} against {reference:?}")),
+            Err(e) => failed.push(format!("{seam}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn round_of_a_hole_through_a_cone_beside_its_seam_equals_its_twin() {
+    // a frustum pin, r 3 at the plate to r 2 at its end: r 2.55 where the opening's +Y point is
+    let r = 3.0 - 9.0 / 20.0;
+    let build = |seam| cross_hole(make_cone([0.0; 3], 3.0, 2.0, 20.0).unwrap(), seam, 0.0);
+    let seams = [54.0, 56.0, 58.0, 60.0, 62.0, 64.0];
+    sweep(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, -90.0);
+}
+
+#[test]
+fn round_of_a_hole_through_a_sphere_beside_its_seam_equals_its_twin() {
+    // a ball r 5 at the origin, a vertical through hole r 1 at x 2.5; its top opening spans
+    // asin(1 / 2.5) = 23.6 degrees either side of +X
+    let build = |seam: f64| {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let spin = (seam - seam_angle(&ball)).to_radians();
+        ball.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], spin).unwrap())
+            .unwrap();
+        let hole = make_cylinder([2.5, 0.0, -10.0], 1.0, 20.0).unwrap();
+        boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let seams = [25.0, 27.0, 29.0, 31.0, 33.0];
+    sweep(&build, [2.5, 1.0, 17.75_f64.sqrt()], 0.5, &seams, 180.0);
+}
