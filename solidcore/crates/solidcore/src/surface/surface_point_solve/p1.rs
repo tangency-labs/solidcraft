@@ -417,6 +417,9 @@ pub(crate) const MAX_NET_STARTS: usize = 8;
 /// The control points a net has from which its starts are pruned by span ([`cells_within`]).
 const PRUNED_NET: usize = 256;
 
+/// The knot spans, in each direction, whose control points [`cells_within`] boxes together.
+const SPAN_BLOCK: usize = 16;
+
 /// The cells of the control net no farther from `query` than any of their eight neighbours
 /// (#22991), in scan order; of neighbouring cells at the same distance, the first only. With
 /// `alive`, only those cells are measured ([`cells_within`]).
@@ -475,8 +478,9 @@ fn local_minimum_cells(
 }
 
 /// For a net of [`PRUNED_NET`] control points or more, which cells may hold a point of the
-/// surface nearer `query` than `within`: the cells of each knot span whose control points'
-/// box is nearer than that (the span's patch lies in their hull). `None` for a smaller net
+/// surface nearer `query` than `within`: the cells of each block of [`SPAN_BLOCK`] by
+/// [`SPAN_BLOCK`] knot spans whose control points' box is nearer than that (the spans'
+/// patches lie in their hull). `None` for a smaller net
 /// or one without knots.
 fn cells_within(
     bspl: &BSplineSurface,
@@ -498,13 +502,20 @@ fn cells_within(
     };
     let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
     let mut alive = vec![false; cells_u.saturating_mul(cells_v)];
+    let u_spans = spans(nurb.u_knots(), p, net.u);
     let v_spans = spans(nurb.v_knots(), q, net.v);
-    for su in spans(nurb.u_knots(), p, net.u) {
-        for &sv in &v_spans {
+    for ub in u_spans.chunks(SPAN_BLOCK) {
+        let (Some(&u0), Some(&u1)) = (ub.first(), ub.last()) else {
+            continue;
+        };
+        for vb in v_spans.chunks(SPAN_BLOCK) {
+            let (Some(&v0), Some(&v1)) = (vb.first(), vb.last()) else {
+                continue;
+            };
             let mut lo = Point3::new(f64::MAX, f64::MAX, f64::MAX);
             let mut hi = Point3::new(f64::MIN, f64::MIN, f64::MIN);
-            for i in su.saturating_sub(p)..=su {
-                for j in sv.saturating_sub(q)..=sv {
+            for i in u0.saturating_sub(p)..=u1 {
+                for j in v0.saturating_sub(q)..=v1 {
                     let c = control_point(net.points, net.v, i, j, net.rational)?;
                     lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
                     hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
@@ -518,8 +529,8 @@ fn cells_within(
             if gap.length() >= within {
                 continue;
             }
-            for i in su.saturating_sub(p)..su.min(cells_u) {
-                for j in sv.saturating_sub(q)..sv.min(cells_v) {
+            for i in u0.saturating_sub(p)..u1.min(cells_u) {
+                for j in v0.saturating_sub(q)..v1.min(cells_v) {
                     if let Some(a) = i
                         .checked_mul(cells_v)
                         .and_then(|r| r.checked_add(j))
