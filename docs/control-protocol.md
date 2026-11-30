@@ -1635,7 +1635,9 @@ The axes navigator exposes this action beside Home. Preferences › Navigation c
 Turn Around button (`navigator_turn_around`, enabled by default).
 `fit: true` with a `direction` or a
 turn asks for the whole model to be framed from the new direction as well, as `home` does. The
-result contains `camera` and `fit`; UI callers apply the camera with their animation
+result contains `camera` and `fit`. A `direction` turns the view the shortest way, so a
+rolled view keeps how the screen is turned (squared to a quarter turn along an axis); an
+upright view, looking neither straight up nor down, stays upright. UI callers apply the camera with their animation
 preference, without editing the design. The Navigation preference `navigator_fit` (off by
 default) makes every view chosen on a view navigator frame the model this way:
 looking at its middle from the one distance that fits its bounding sphere, which Home then shares.
