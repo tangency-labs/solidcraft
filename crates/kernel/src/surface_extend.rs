@@ -601,9 +601,12 @@ fn law_up_to_body(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64,
 }
 
 /// What a law extension up to a whole body comes to ([`law_up_to_body`]): the strip cut, a miss,
-/// or a fold, unless the stop refused a strip it was given (`refused`), whose reason is told.
+/// or a fold, unless the stop refused a strip it was given (`refused`), whose reason is told. A
+/// strip found later still stands over a refusal of a longer one (a strip that ran on past a
+/// side of the body); an internal failure of the stop is never hidden by one.
 fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
     match (reach, refused) {
+        (_, Some(e @ KernelError::Internal(_))) => Err(e),
         (Reach::Cut(cut), _) => Ok(cut),
         (_, Some(e)) => Err(e),
         (Reach::Missed, None) => Err(KernelError::Invalid("part of the extension never meets the body it would extend up to".into())),
@@ -1126,6 +1129,10 @@ mod tests {
         assert!(reached_body(Reach::<()>::Folded, None).unwrap_err().to_string().contains("fold"));
         assert!(reached_body(Reach::<()>::Missed, None).unwrap_err().to_string().contains("never meets"));
         assert_eq!(reached_body(Reach::Cut(7), Some(past())).unwrap(), 7);
+        // A probe the stop failed on internally, then a shorter strip that reached the body:
+        // the failure is told, not hidden behind the cut.
+        let internal = KernelError::Internal("a piece that comes from no face of the extension".into());
+        assert_eq!(reached_body(Reach::Cut(7), Some(internal.clone())), Err(internal));
     }
 
     /// Up to a whole body (a box from x = 13 to 20 covering the edge's whole length, z −5 to 5):
