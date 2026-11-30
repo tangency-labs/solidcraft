@@ -1575,6 +1575,18 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
+/// A read for a caller that only meshes what it reads ([`step_import_unchecked`]) runs no check:
+/// the part SMLib's check fails comes in as the file writes it, with no repair asked for.
+#[test]
+fn a_read_without_the_check_keeps_the_part_its_check_fails_as_read() {
+    let imp = step_import_unchecked(&lifted_bezier_block(2e-3)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0].body;
+    assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 13, 9));
+    assert!(imp.report.checks.is_empty(), "no check ran");
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
+}
+
 /// `block` (one solid `#101` in representation `#60`, as [`bezier_block`] writes it) as a part
 /// placed twice in an assembly: once where the file defines it, and once 100 mm along x by a
 /// CARTESIAN_TRANSFORMATION_OPERATOR_3D that scales it by `(sx, sy, sz)` (non-uniform when they
@@ -6008,11 +6020,36 @@ fn a_solid_with_edges_shorter_than_the_stated_tolerance_is_read_at_its_own() {
     // A file whose stated tolerance resolves every edge is read once, at what it states.
     let imp = step_import(&text).unwrap_or_else(|e| panic!("{e}"));
     assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
-    // So is one whose shortest edge is longer than the stated tolerance, however little.
+    // So is one whose shortest edge is twice the stated tolerance: its vertices' balls touch, no more.
     let (_, coarse) = stating_coarse(0.02);
     let imp = step_import(&coarse).unwrap_or_else(|e| panic!("{e}"));
     assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     assert_eq!(imp.bodies[0].body.record().tolerance, 0.01);
+}
+
+/// #3212: a bar whose end's top edge is rounded 0.01 mm, in a file that states 0.01 mm. The
+/// round's edges are 0.0141 mm long: longer than the stated tolerance, so the bar was read at
+/// it, but shorter than its two vertices' tolerances together, so their balls overlap. United
+/// with a box whose side the rounded end touches, level with the box's top (the bar first),
+/// the union made the round's lower vertex one with the box's top edge 0.01 mm above it and
+/// refused ("a merged vertex needs tolerance 0.02 ... which reaches a vertex it does not
+/// bound"). Read at a quarter of its shortest edge, the bar joins the box as one solid.
+#[test]
+fn a_round_whose_edges_the_stated_tolerance_cannot_tell_apart_joins_after_import() {
+    let r = 0.01;
+    let bar = fillet(&box_solid(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.4, 0.15)).unwrap(), &[Vec3::new(0.0, 0.2, 0.15)], r).unwrap();
+    let text = step_export(&[&bar], "test").unwrap();
+    let line = text.lines().find(|l| l.contains("UNCERTAINTY_MEASURE_WITH_UNIT")).unwrap();
+    let (head, rest) = line.split_once("LENGTH_MEASURE(").unwrap();
+    let (_, tail) = rest.split_once(')').unwrap();
+    let coarse = text.replace(line, &format!("{head}LENGTH_MEASURE(0.01){tail}"));
+    let imp = step_import(&coarse).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let base = box_solid(Vec3::new(0.0, -1.0, -0.5), Vec3::new(1.6, 1.4, 0.15)).unwrap();
+    let joined = boolean(&imp.bodies[0].body, &base, BoolOp::Union).unwrap_or_else(|e| panic!("{e}")).unwrap();
+    let want = 1.6 * 2.4 * 0.65 + 0.4 * 0.15 - (1.0 - std::f64::consts::PI / 4.0) * r * r * 0.4;
+    let m = measure(&joined).unwrap();
+    assert!(rel(m.volume, want) < 1e-9, "volume {} want {want}", m.volume);
 }
 
 /// A closed polyhedron record from its corners and its faces (cycles of corner indices,
@@ -8149,5 +8186,38 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "shift {shift}");
         let m = measure(body).unwrap();
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
+    }
+}
+
+/// #21738: a closed shell written consistently, but facing inward (every face's sense and its
+/// bound's orientation reversed, so the loops stay counter-clockwise on the faces and none is
+/// turned over), is an inside-out solid (negative volume). It was imported as it came, and
+/// Repair Part said nothing was to repair. The import certifies the shell's side and turns it
+/// outward.
+#[test]
+fn an_inside_out_closed_solid_is_imported_facing_out() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let text = step_export(&[&block], "box").unwrap();
+    let mut turned = 0;
+    let swap = |line: &str, from: &str, to: &str| line.strip_suffix(from).map(|head| format!("{head}{to}"));
+    let mut inverted: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let faces = line.contains("ADVANCED_FACE") || line.contains("FACE_OUTER_BOUND") || line.contains("FACE_BOUND(");
+        let swapped = if faces { swap(line, ".T.);", ".F.);").or_else(|| swap(line, ".F.);", ".T.);")) } else { None };
+        turned += usize::from(swapped.is_some());
+        inverted.push(swapped.unwrap_or_else(|| line.to_owned()));
+    }
+    assert_eq!(turned, 12, "every face's sense and its bound were turned");
+    let inverted = inverted.join("\n") + "\n";
+    for t in [&text, &inverted] {
+        let imp = step_import(t).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("faces turned over")), "{:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && !body.body.is_surface());
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, 6000.0) < 1e-6, "volume {}", m.volume);
+        assert_eq!(body.body.classify_point(Vec3::new(5.0, 10.0, 15.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(body.body.classify_point(Vec3::new(50.0, 10.0, 15.0)).unwrap(), crate::PointClass::Outside);
     }
 }

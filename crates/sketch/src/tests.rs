@@ -276,6 +276,35 @@ fn zero_length_keeps_the_line_constrained() {
 }
 
 #[test]
+fn equal_circles_tangent_to_parallel_lines_keep_their_freedom() {
+    for length in [4.0, 40.0, 400.0, 4000.0] {
+        let mut sk = Sketch::new();
+        let start = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let a = sk.add_line(v(0.0, 0.0), v(length, 0.0), Some(start), None, None).unwrap();
+        let b = sk.add_line(v(0.0, 10.0), v(length, 10.5), None, None, None).unwrap();
+        let c = sk.add_circle(v(length * 0.25, 5.0), 4.8, None, None).unwrap();
+        let d = sk.add_circle(v(length * 0.75, 5.3), 4.5, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Parallel { a, b }, None).unwrap();
+        for circle in [c, d] {
+            for line in [a, b] {
+                sk.add_constraint(ConstraintKind::Tangent { a: circle, b: line }, None).unwrap();
+            }
+        }
+        let before = solve(&mut sk);
+        assert!(before.ok(), "{length} mm: {before:?}");
+        assert_eq!(before.dof, 7, "{length} mm before Equal");
+
+        let equal = sk.add_constraint(ConstraintKind::Equal { a: c, b: d }, None).unwrap();
+        let after = solve(&mut sk);
+        assert!(after.ok(), "{length} mm: {after:?}");
+        assert_eq!(after.dof, before.dof, "{length} mm after Equal");
+        assert_eq!(after.redundant, vec![equal], "{length} mm");
+        assert_eq!(determined_by(&sk, 6), vec![1, 2, 3, 4, 5], "{length} mm");
+    }
+}
+
+#[test]
 fn under_constrained_reports_dof() {
     let mut sk = Sketch::new();
     let l = sk.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
@@ -412,6 +441,51 @@ fn circles_tangent_equal_concentric() {
     sk.add_constraint(Concentric { a: c3, b: c2 }, None).unwrap();
     assert!(solve(&mut sk).ok());
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
+}
+
+/// The major and minor half-axes of ellipse `e`.
+fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
+    let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
+    (sk.points[c].pos.dist(sk.points[m].pos), r)
+}
+
+/// #24228: Equal on two ellipses gives them one size, both half-axes, and takes two degrees of
+/// freedom. Before, it was accepted and did nothing: it read both minor radii as 0.
+#[test]
+fn equal_ellipses_take_one_size() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let (c1, m1) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(30.0, 0.0), None).unwrap());
+    let e1 = sk.add_curve(CurveKind::Ellipse { c: c1, m: m1, r: 15.0 }, None).unwrap();
+    let (c2, m2) = (sk.add_point(v(60.0, 0.0), None).unwrap(), sk.add_point(v(80.0, 5.0), None).unwrap());
+    let e2 = sk.add_curve(CurveKind::Ellipse { c: c2, m: m2, r: 8.0 }, None).unwrap();
+    sk.add_constraint(Radius { c: e1, value: 12.0 }, None).unwrap();
+    let free = solve(&mut sk).dof;
+    sk.add_constraint(Equal { a: e1, b: e2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof + 2, free, "the major and the minor half-axis");
+    let ((major1, minor1), (major2, minor2)) = (ellipse_axes(&sk, e1), ellipse_axes(&sk, e2));
+    assert!((minor1 - 12.0).abs() < 1e-7 && (minor2 - 12.0).abs() < 1e-7, "minor {minor1} {minor2}");
+    assert!((major1 - major2).abs() < 1e-7, "major {major1} {major2}");
+}
+
+/// #24228: an Equal between two splines, as designs saved before could hold it, still solves and
+/// changes nothing. The Equal command refuses such a pair now; the sketch keeps what was saved.
+#[test]
+fn a_saved_equal_between_two_splines_still_solves_and_changes_nothing() {
+    let mut sk = Sketch::new();
+    let mut spline = |y: f64| {
+        let pts = [v(0.0, y), v(10.0, y + 5.0), v(20.0, y)].map(|p| sk.add_point(p, None).unwrap()).to_vec();
+        sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+    };
+    let (s1, s2) = (spline(0.0), spline(30.0));
+    let before: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    sk.add_constraint(ConstraintKind::Equal { a: s1, b: s2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let after: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    assert!(before.iter().zip(&after).all(|(a, b)| a.dist(*b) < 1e-9), "nothing moves");
 }
 
 /// The least and greatest of `gap` over many points along a free-form curve, read from its own
@@ -1454,6 +1528,57 @@ fn large_sketch_solves_fast() {
     assert_eq!(rep.dof, 300);
     assert!(ms < 10_000, "{ms} ms");
     eprintln!("large sketch: {ms} ms");
+}
+
+/// `n` line symmetries in one fixed axis, each source line fixed at its start, dimensioned to
+/// 10 and turned from vertical to 60 degrees; returns the time of that solve.
+fn turn_mirrored_lines(n: usize) -> std::time::Duration {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let axis = sk.add_line(v(0.0, 0.0), v(0.0, 1.0), None, None, None).unwrap();
+    let (a0, a1) = sk.curves[axis].kind.ends().unwrap();
+    sk.add_constraint(Fix { p: a0 }, None).unwrap();
+    sk.add_constraint(Fix { p: a1 }, None).unwrap();
+    for i in 0..n {
+        let y = 20.0 * i as f64;
+        let a = sk.add_line(v(-3.0, y), v(-3.0, y + 10.0), None, None, None).unwrap();
+        let b = sk.add_line(v(3.0, y), v(3.0, y + 10.0), None, None, None).unwrap();
+        let (s, _) = sk.curves[a].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: s }, None).unwrap();
+        sk.add_constraint(Length { l: a, value: 10.0 }, None).unwrap();
+        sk.add_constraint(LineAngle { l: a, value: FRAC_PI_2 }, None).unwrap();
+        sk.add_constraint(SymmetricLines { a, b, l: axis }, None).unwrap();
+    }
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    for c in &mut sk.constraints {
+        if let LineAngle { value, .. } = &mut c.kind {
+            *value = 60f64.to_radians();
+        }
+    }
+    let t = std::time::Instant::now();
+    let rep = solve_after_value_edit(&mut sk, &old);
+    let took = t.elapsed();
+    assert!(rep.ok(), "{rep:?}");
+    for c in &sk.constraints {
+        if let SymmetricLines { b, .. } = c.kind {
+            let (p, q) = sk.curves[b].kind.ends().unwrap();
+            let len = sk.points[p].pos.dist(sk.points[q].pos);
+            assert!((len - 10.0).abs() < 1e-9, "mirrored line length {len}");
+        }
+    }
+    took
+}
+
+/// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
+/// times the symmetries take well under 32 times as long.
+#[test]
+fn many_line_symmetries_solve_in_linear_time() {
+    let best = |n: usize| (0..3).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
+    let small = best(40).max(std::time::Duration::from_millis(1));
+    let large = best(320);
+    eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");
+    assert!(large < small * 32, "40 symmetries in {small:?}, 320 in {large:?}");
 }
 
 #[test]
@@ -3671,4 +3796,95 @@ fn a_thin_region_touching_an_outline_at_one_corner_stays_a_region() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - thin).abs() < 1e-10, "{areas:?}");
     assert!((areas[1] - (100.0 - thin)).abs() < 1e-9, "{areas:?}");
+}
+
+/// #21119: the radius of an arc that lies on the chord of its ends is at a turning point: it
+/// does not change, to first order, when the centre moves off the chord. A radius dimension on
+/// such an arc drives the sketch all the same: it takes the centre's last freedom, and the
+/// sketch is fully constrained.
+#[test]
+fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!("the line") };
+    let arc = sk.add_arc(v(10.0, 0.0), v(20.0, 0.0), v(0.0, 0.0), [None, None, None], None).unwrap();
+    let CurveKind::Arc { c, a: start, b: end } = sk.curves[arc].kind else { panic!("the arc") };
+    sk.add_constraint(Coincident { p: b, q: start }, None).unwrap();
+    sk.add_constraint(Coincident { p: a, q: end }, None).unwrap();
+    sk.add_constraint(Horizontal { l }, None).unwrap();
+    sk.add_constraint(Length { l, value: 20.0 }, None).unwrap();
+    // The half circle: the line's place and the centre's height are free.
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 3, "{rep:?}");
+    // A radius dimension on it drives: the centre cannot keep another radius on its chord.
+    sk.add_constraint(Radius { c: arc, value: 10.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+    // The half circle did not move.
+    assert_eq!(sk.points[c].pos, v(10.0, 0.0), "the centre left the chord");
+    // Another radius moves the centre off the chord: the solver has a direction to move it in.
+    if let Some(k) = sk.constraints.last_mut() {
+        k.kind.set_value(12.0);
+    }
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    let radius = sk.radius(arc).unwrap();
+    assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
+    assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
+}
+
+// Every editor spline representation must keep the loader's handle invariant, including
+// deleting the third of six tangent lines from the reported layout (#24089).
+#[test]
+fn spline_variants_round_trip_after_deleting_guides_and_points() {
+    for (control, periodic, with_handles) in [(false, false, false), (false, false, true), (false, true, true), (true, false, false)] {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0), v(20.0, 18.0), v(3.0, 15.0)]
+            .into_iter()
+            .map(|p| sk.add_point(p, None).unwrap())
+            .collect();
+        if periodic {
+            pts.push(pts[0]);
+        }
+        let spline = sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
+        if with_handles {
+            sk.add_spline_handles(spline).unwrap();
+        } else if control {
+            sk.add_spline_control_polygon(spline).unwrap();
+        }
+        let round_trip = |sk: &Sketch| {
+            sk.validate_spline_handles().unwrap();
+            let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+            back.validate_spline_handles().unwrap();
+            assert_eq!(back.curves.len(), sk.curves.len());
+        };
+        round_trip(&sk);
+        if with_handles || control {
+            let guides: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| c.spline_guide_owner() == Some("s1")).map(|(i, _)| i).collect();
+            let mut deleted = sk.clone();
+            deleted.remove_curves(&[guides[2]]);
+            round_trip(&deleted);
+            let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
+            assert!(matches!(&parent.kind, CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
+        }
+        for handle in [false, true] {
+            let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
+            let point = if handle {
+                let Some(point) = handles.get(2) else { continue };
+                *point
+            } else {
+                pts[2]
+            };
+            let mut deleted = sk.clone();
+            deleted.remove_points(&[point]);
+            round_trip(&deleted);
+            assert!(deleted.curve_index("s1").is_none());
+        }
+    }
 }

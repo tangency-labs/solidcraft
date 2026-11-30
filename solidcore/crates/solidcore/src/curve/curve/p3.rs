@@ -11,6 +11,7 @@
 //! | [`compute_crvs_normal`]                           | `SmCurve::ComputeCrvsNormal` (static)            |
 //! | [`crvs_fix_gaps`], [`FixedGaps`]                  | `SmCurve::CrvsFixGaps` (static)                  |
 //! | [`Curve::find_parameter_at_arc_length`], [`ArcLengthParameter`] | `SmCurve::FindParameterAtArcLength` |
+//! | [`Curve::find_parameter_at_arc_length_within`] (a caller's accuracy, with its bound) | (none: solidcore) |
 //! | `Curve::find_parameter_at_arc_length_with_zone_tol` (crate helper) | `SmCurve::FindParameterAtArcLength` (edge-owned curve) |
 //! | [`Curve::local_point_solve`], [`PointSolveOptions`] | `SmCurve::LocalPointSolve`                     |
 //! | [`Curve::local_curve_solve`], [`local_curve_solve`] | `SmCurve::LocalCurveSolve`                     |
@@ -149,6 +150,29 @@ const OP_LINE_FIT: &str = "curve::curve::p3::BestLineFitEnfo::evaluate";
 /// tangent needs at most 310: its squared length overflows to infinity until each
 /// component is below about `1e154`, and then needs at most 152 more divisions.
 pub const MAX_PC_SCALE_STEPS: u64 = 400;
+
+/// Debits only private query work; a zero amount checks sticky exhaustion before
+/// an existing soft-error fallback. Ordinary geometry has no attached owner.
+pub(crate) fn charge_query_work(
+    k: &Kernel,
+    amount: Option<u64>,
+    operation: &'static str,
+) -> Result<()> {
+    if let Some(work) = k.context.proof_work() {
+        if !work.charge(amount) {
+            return Err(work.stopped(operation));
+        }
+    }
+    Ok(())
+}
+
+/// Reserves the default Newton solver's scalar/queue work, without charging
+/// native evaluations again. The same helper serves `PointInversion`'s local solve.
+pub(crate) fn charge_local_scalar_work(k: &Kernel, operation: &'static str) -> Result<()> {
+    // Queue8*32+24, <=360*8 oscillation visits,360 Newton steps,50 fallback
+    // steps, and three fixed512 record envelopes (solver/EFO/solution).
+    charge_query_work(k, Some(280 + 2880 + 360 + 50 + 3 * 512), operation)
+}
 
 /// `EvaluatePoint` whose status upstream ignores, or `None` when the point cannot be
 /// evaluated (the fork's curve-list helpers then skip the gap, tangency-labs/smlib
@@ -1033,6 +1057,43 @@ impl Curve {
         out.end_param = curr_t;
         Ok(out)
     }
+
+    /// The parameter `arc_length` (negative: backwards) along the curve from `start_param`,
+    /// enclosed to `accuracy`: a length, finite and positive, else `InvalidInput`. Returns the
+    /// parameter and a bound on how far along the curve it may lie from the exact one, proved
+    /// from [`Curve::length_bound`]'s brackets (see [`Curve::enclose_parameter_at_length`]), not
+    /// from an estimate of the length.
+    ///
+    /// `converged` is false when the parameter resolution ran out before the gap closed; the
+    /// caller judges the bound against its accuracy; a length provably past the curve's end returns the end with
+    /// `past_end` and the evaluation's rounding as its bound: the caller adds the overshoot's bound.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an accuracy not a positive length, an arc length not finite or a start
+    /// outside the curve; those of [`Curve::length_bound`] (a kind it does not enclose, a width
+    /// below its floor).
+    pub fn find_parameter_at_arc_length_within(
+        &self,
+        k: &Kernel,
+        start_param: f64,
+        arc_length: f64,
+        accuracy: f64,
+    ) -> Result<(ArcLengthParameter, f64)> {
+        if !(accuracy.is_finite() && accuracy > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the accuracy is not a positive length",
+            ));
+        }
+        if !arc_length.is_finite() {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the arc length is not finite",
+            ));
+        }
+        self.enclose_parameter_at_length(k, start_param, arc_length, accuracy)
+    }
 }
 
 // ---- SmFindPCExtremaEFO -----------------------------------------------------------------
@@ -1048,6 +1109,8 @@ impl EvalFunction for FindPcExtremaEfo<'_, Curve> {
     /// is `SM_ERR` when maximising.
     fn evaluate(&mut self, t: f64, out: &mut FunctionValue, _signal_errors: bool) -> Result<()> {
         let k = self.kernel;
+        // One actual EFO call: native D2 is separately debited by dispatch.
+        charge_query_work(k, MAX_PC_SCALE_STEPS.checked_add(32), OP_PC)?;
         // init output
         out.f = 0.0;
         out.f_prime = 0.0;
@@ -1456,6 +1519,13 @@ impl Curve {
         guess: f64,
         intersecting: bool,
     ) -> Result<(bool, Solution<O>)> {
+        if let Some(work) = k.context.proof_work() {
+            if op != SolverOperation::Minimize {
+                work.disable();
+                return Err(work.stopped(OP_POINT));
+            }
+        }
+        charge_local_scalar_work(k, OP_POINT)?;
         let mut solution = Solution::new();
 
         // Final solution will be within the interval.
@@ -1573,7 +1643,9 @@ impl Curve {
         efo.intersecting = intersecting;
         let mut ls = LocalSolve1d::with_interval(*interval, false);
         // acceptable accuracy when Func(t) < tolerance
-        let r = match ls.solve_it(&mut efo, guess, 1.0e-8) {
+        let solved = ls.solve_it(&mut efo, guess, 1.0e-8);
+        charge_query_work(k, Some(0), OP_POINT)?;
+        let r = match solved {
             Ok(r) => r,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // some solver error - return without answer
@@ -3482,5 +3554,96 @@ mod tests {
         assert!((r.my_param - 0.5).abs() < 1e-9, "{r:?}");
         assert!((r.other_param - 0.5).abs() < 1e-9, "{r:?}");
         assert!(r.deviation < 1e-9);
+    }
+
+    #[test]
+    fn optional_local_minimum_preserves_the_exact_ordinary_solution() {
+        use crate::geom::context::ProofWork;
+        let original = Kernel::default();
+        let curve = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), 3));
+        let interval = curve.natural_interval();
+        let point = Vec3::new(2.5, 2.0, 0.0);
+        let options = PointSolveOptions::default();
+        let expected = curve
+            .local_point_solve::<u64>(
+                &original,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &options,
+                0.5,
+            )
+            .unwrap();
+        assert!(expected.0);
+        assert!((expected.1.start.parameters[0] - 0.25).abs() < 1e-9);
+        assert!((expected.1.start.solution_value - 2.0).abs() < 1e-9);
+        let work = ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.optional_proof_view(&work).unwrap();
+        let actual = curve
+            .local_point_solve::<u64>(
+                &query,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &options,
+                0.5,
+            )
+            .unwrap();
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(format!("{:?}", actual.1), format!("{:?}", expected.1));
+        assert!(!work.is_disabled());
+    }
+
+    #[test]
+    fn optional_local_scalar_exhaustion_precedes_newton_and_preserves_plain_geometry() {
+        use crate::geom::context::ProofWork;
+        let original = Kernel::default();
+        let curve = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), 3));
+        let interval = curve.natural_interval();
+        let point = Vec3::new(2.5, 2.0, 0.0);
+        let options = PointSolveOptions::default();
+        let expected = curve
+            .local_point_solve::<u64>(
+                &original,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &options,
+                0.5,
+            )
+            .unwrap();
+        let allowance = crate::prism::sheet::READ_WORK;
+        let work = ProofWork::new(allowance);
+        let query = original.optional_proof_view(&work).unwrap();
+        // Full owner and actual view first, then deliberately small scalar headroom.
+        assert!(work.charge(Some(u64::try_from(allowance - 8192).unwrap())));
+        assert!(
+            !work.is_disabled(),
+            "the local invocation, not owner/view setup, must stop"
+        );
+        assert!(matches!(
+            curve.local_point_solve::<u64>(
+                &query,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &options,
+                0.5,
+            ),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+        let after = curve
+            .local_point_solve::<u64>(
+                &original,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &options,
+                0.5,
+            )
+            .unwrap();
+        assert_eq!(after.0, expected.0);
+        assert_eq!(format!("{:?}", after.1), format!("{:?}", expected.1));
     }
 }

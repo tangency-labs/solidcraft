@@ -20,7 +20,7 @@
 //! the arcs of its tube. A line is the degree-1 B-spline on its own parameter.
 //!
 //! A face that winds round its axis more than a turn (a thread's flank) has a form of as many
-//! quarters as it winds, up to 64 turns ([`wound_quarters`]): it does not close on itself, and a
+//! quarters as it winds, up to 511 turns ([`wound_quarters`]): it does not close on itself, and a
 //! turn more is four more form parameters.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
@@ -129,8 +129,10 @@ fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
     Some((grid, params(a, grid)))
 }
 
-/// The most quarters a face that winds round its axis may take (64 turns).
-const MAX_WOUND_QUARTERS: usize = 256;
+/// The most quarters a face that winds round its axis may take (511 turns and three quarters):
+/// a form of `n` quarters has `2n + 1` control points along its angle, and the record takes at
+/// most 4096 along a direction.
+pub const MAX_WOUND_QUARTERS: usize = 2047;
 
 /// The quarters of an angle interval of more than a turn (a face that winds round its axis, a
 /// thread's flank), and its domain on them. The form is not closed on itself: its quarters run
@@ -538,7 +540,7 @@ pub fn surface_within(
 }
 
 /// The NURBS form of a cylinder or cone face over `domain` (as [`surface_within`]) that winds
-/// round its axis more than a turn (a thread's flank, up to 64 turns): a form that does not
+/// round its axis more than a turn (a thread's flank, up to 511 turns): a form that does not
 /// close on itself, as many quarters as the face winds. `None` for any other surface, and for a
 /// domain of a turn or less ([`winds`]: use [`surface_within`]). Only the STEP reader's winding
 /// path takes this: [`surface`], [`surface_within`] and [`surface_on_own_arcs`] refuse more than

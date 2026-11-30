@@ -464,7 +464,8 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // radial ordering of the faceuses round a manifold or spine edge
     if tedge::is_manifold(b, e)? || tedge::is_spine(b, e)? {
-        rtn &= radial_order(k, b, cx, e, &vertices, &mut binormals)?;
+        let geo = geo || !radial_faces_clean(k, b, e)?;
+        rtn &= radial_order(k, b, cx, e, &vertices, &mut binormals, geo)?;
     }
 
     // all done
@@ -567,7 +568,28 @@ fn sector_direction(
     Ok(eval)
 }
 
-/// The radial edge-use walk of `SmEdge::AssertValid` (tests 8-11).
+/// Not upstream: whether the face of every use round edge `e` passed its geometric tests on
+/// a body before ([`crate::geom::check_memo`]). With `e`'s own neighbourhood clean too, the
+/// radial order's geometric tests (9 and 10) read nothing that is not in those digests: the
+/// binormals of `e`'s uses read `e`'s curve, the uses' trims and the faces' surfaces (`e`'s
+/// digest), and where two of them tie, the step into the faces certified past their contact
+/// band ([`super::tangent_sections`]) reads the faces' other boundaries, their edges' curves,
+/// intervals and tolerances and their vertices (the faces' digests). A use without a face
+/// counts as not clean.
+fn radial_faces_clean(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    for &eu in &b.edge(e)?.edgeuses {
+        match eu1::face(b, eu)? {
+            Some(f) if crate::geom::check_memo::face_clean(k, f) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The radial edge-use walk of `SmEdge::AssertValid` (tests 8-11). (not upstream) Without
+/// `geo` the walk runs and tests 8 and 11 with it, and the angle tests 9 and 10, which
+/// passed on the same neighbourhood before ([`radial_faces_clean`]), are skipped with the
+/// binormals they read.
 fn radial_order(
     k: &mut Kernel,
     b: &mut Brep,
@@ -575,6 +597,7 @@ fn radial_order(
     e: EdgeId,
     vertices: &[Option<crate::topology::VertexId>],
     binormals: &mut Binormals,
+    geo: bool,
 ) -> Result<bool> {
     const C: i64 = class::EDGE;
     let this = EntityRef::Edge(e);
@@ -612,7 +635,7 @@ fn radial_order(
     let mut walked: Vec<(EdgeuseId, EdgeuseId, bool)> = Vec::new();
     let mut eu = target;
     let mut sectors = 0usize;
-    while let Some(rad) = eu1::radial(b, eu)? {
+    while let Some(rad) = eu1::radial(b, eu)?.filter(|_| geo) {
         if !eu1::is_loop_edgeuse(b, eu)? || !eu1::is_loop_edgeuse(b, rad)? {
             break;
         }
@@ -654,6 +677,23 @@ fn radial_order(
             return Err(super::super::invalid(
                 "manifold edge with a non-loop edge use",
             ));
+        }
+        if !geo {
+            // 11 only, after the first sector, as below
+            if primary.is_some() {
+                for eu in [target, radial] {
+                    let v = match eu1::vertexuse(b, eu)? {
+                        Some(vu) => tvu::vertex(b, vu)?,
+                        None => None,
+                    };
+                    let ok = !need || vertices.contains(&v);
+                    rtn &= cx.rep.this_bool(b, C, this, 11, ok)?;
+                }
+            }
+            primary.get_or_insert(target);
+            target = super::super::required(eu1::mate(b, radial)?)?;
+            radial = super::super::required(eu1::radial(b, target)?)?;
+            continue;
         }
         let t = extent.evaluate(0.456);
         let certified = certified.as_deref();

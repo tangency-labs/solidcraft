@@ -22,13 +22,24 @@ use crate::{Error, Result};
 /// within `tolerance` (finite, positive, at most 1e3), then oriented; with whether the result is a
 /// closed solid (no lamina edge left and `IsManifoldSolid`).
 pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
+}
+
+/// [`stitch`] without raising the body's tolerance to cover the widest sewn item
+/// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
+pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
+}
+
+/// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
+fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into()));
     }
-    ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || solidcore_ops::stitch::stitch(body.copy()?, tolerance))
+    ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || sew(body.copy()?, tolerance))
 }
 
 /// The capi's merge contract, as solidcore-ops runs it ([`solidcore_ops::stitch::merge_faces_with`]):
