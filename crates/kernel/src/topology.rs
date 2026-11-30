@@ -319,7 +319,8 @@ mod tests {
             .collect();
         faces.reverse();
         let mut edges: Vec<HeldEdge> = t.edges.iter().map(|e| HeldEdge { id: id(e.id), vertices: e.vertices.map(id) }).collect();
-        edges.rotate_left(edges.len() / 3);
+        let third = edges.len() / 3;
+        edges.rotate_left(third);
         let regions = t
             .regions
             .iter()
@@ -346,7 +347,7 @@ mod tests {
         let lo = Vec3::new(0.0, 0.0, 0.0);
         let boxed = crate::box_solid(lo, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let tool = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
-        let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Difference).unwrap().unwrap();
+        let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Cut).unwrap().unwrap();
         let ball = crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap();
         vec![("box", boxed), ("cylinder", tool), ("drilled box", drilled), ("ball", ball)]
     }
