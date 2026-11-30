@@ -260,11 +260,11 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
 
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Component => solidcraft_ui_text::tr("ui.browser_search_components"),
-        Kind::Body => solidcraft_ui_text::tr("ui.bodies"),
-        Kind::Sketch => solidcraft_ui_text::tr("ui.sketches"),
-        Kind::Construction => solidcraft_ui_text::tr("ui.browser_search_construction"),
-        Kind::Joint => solidcraft_ui_text::tr("ui.joints"),
+        Kind::Component => tr!("ui.browser_search_components"),
+        Kind::Body => tr!("ui.bodies"),
+        Kind::Sketch => tr!("ui.sketches"),
+        Kind::Construction => tr!("ui.browser_search_construction"),
+        Kind::Joint => tr!("ui.joints"),
     }
 }
 
@@ -298,16 +298,15 @@ pub(crate) fn bar_shown(app: &SolveApp) -> bool {
 /// search and takes the box away.
 pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
     use crate::ui_kit::{PanelSearch, PanelSearchFilter, PanelSearchText};
-    use solidcraft_ui_text::tr;
     refresh(app);
     let text = PanelSearchText {
-        hint: tr("ui.browser_search_hint"),
-        tip: tr("ui.browser_search_tip"),
-        end: tr("ui.browser_search_end"),
-        clear: tr("ui.browser_search_clear"),
+        hint: tr!("ui.browser_search_hint"),
+        tip: tr!("ui.browser_search_tip"),
+        end: tr!("ui.browser_search_end"),
+        clear: tr!("ui.browser_search_clear"),
     };
     let ticked = app.tree.search.kinds.len();
-    let filter = PanelSearchFilter { icon: "find_kinds", label: tr("ui.browser_search_kinds"), handle: "kinds", picked: ticked };
+    let filter = PanelSearchFilter { icon: "find_kinds", label: tr!("ui.browser_search_kinds"), handle: "kinds", picked: ticked };
     let field = PanelSearch::new("browser", text, MAX_PATTERN_CHARS).focus(std::mem::take(&mut app.tree.search.focus)).filter(filter).show(
         ui,
         rect,
@@ -322,7 +321,7 @@ pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect)
 /// and All kinds to clear them (the filter's badge counts the `ticked` kinds).
 fn kind_list(app: &mut SolveApp, ui: &mut egui::Ui, ticked: usize) {
     // Only while the list is open: the field is there on every frame.
-    let all = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.browser_search_all_kinds"), ticked > 0);
+    let all = crate::ui_kit::text_button(ui, tr!("ui.browser_search_all_kinds"), ticked > 0);
     crate::scenario::publish_handle("browser:search:kind:all", all.rect.center());
     if all.clicked() {
         app.tree.search.kinds.clear();
@@ -379,7 +378,7 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &solidcraft_ui_text::format(key, &[("count", &hid.to_string())]),
                 crate::ui_kit::Text::Note("browser_search_hid"),
             );
-            let r = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.undo"), true);
+            let r = crate::ui_kit::text_button(ui, tr!("ui.undo"), true);
             crate::scenario::publish_handle("browser:search:undo", r.rect.center());
             if r.clicked() {
                 let _ = app.run("edit.undo", json!({}));
@@ -389,17 +388,17 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::ui_kit::text(ui, &count, crate::ui_kit::Text::Note("browser_search_count"));
         // What it selects: the listed matches.
-        let label = solidcraft_ui_text::format("ui.browser_select_all", &[("count", &listed.to_string())]);
+        let label = tr!("ui.browser_select_all", count = &listed.to_string());
         let r = crate::ui_kit::text_button(ui, &label, true);
         crate::scenario::publish_handle("browser:search:select-all", r.rect.center());
         crate::scenario::publish_rect("browser:search:select-all", r.rect);
-        if r.backing_on_hover_text(solidcraft_ui_text::tr("ui.browser_select_all_tip")).clicked() {
+        if r.backing_on_hover_text(tr!("ui.browser_select_all_tip")).clicked() {
             select_found(app);
         }
-        let r = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.browser_hide_others"), hide);
+        let r = crate::ui_kit::text_button(ui, tr!("ui.browser_hide_others"), hide);
         crate::scenario::publish_handle("browser:search:hide-others", r.rect.center());
         crate::scenario::publish_rect("browser:search:hide-others", r.rect);
-        if r.backing_on_hover_text(solidcraft_ui_text::tr("ui.browser_hide_others_tip")).clicked() {
+        if r.backing_on_hover_text(tr!("ui.browser_hide_others_tip")).clicked() {
             hide_others(app);
         }
     });
@@ -414,13 +413,13 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
         let text = app.tree.search.text.trim();
         // With kinds ticked, another kind may still have the name: say only that none matched.
         let said = if text.is_empty() || !app.tree.search.kinds.is_empty() {
-            solidcraft_ui_text::tr("ui.browser_search_none").to_string()
+            tr!("ui.browser_search_none").to_string()
         } else {
-            solidcraft_ui_text::format("ui.browser_search_nothing_named", &[("text", text)])
+            tr!("ui.browser_search_nothing_named", text = text)
         };
         crate::ui_kit::text(ui, &said, crate::ui_kit::Text::Note("browser_search_none"));
-        crate::ui_kit::text(ui, solidcraft_ui_text::tr("ui.browser_search_wildcards"), crate::ui_kit::Text::Note("browser_search_wildcards"));
-        let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.browser_search_end"), crate::ui_kit::Button::Small);
+        crate::ui_kit::text(ui, tr!("ui.browser_search_wildcards"), crate::ui_kit::Text::Note("browser_search_wildcards"));
+        let r = crate::ui_kit::button(ui, tr!("ui.browser_search_end"), crate::ui_kit::Button::Small);
         crate::scenario::publish_handle("browser:search:end", r.rect.center());
         if r.clicked() {
             app.tree.search.clear();

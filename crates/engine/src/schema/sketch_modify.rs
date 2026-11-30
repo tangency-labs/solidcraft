@@ -43,7 +43,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{LengthExpr, Point2, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Point2, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -895,7 +895,7 @@ pub struct MoveParams {
     pub entities: Option<Vec<String>>,
     /// The move, `[dx, dy]` in mm. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
+    #[schemars(with = "Move2")]
     pub translate: Option<Vec2>,
     /// The turn, in degrees (a number). Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1010,7 +1010,7 @@ pub struct TransformParams {
     pub center: Option<PointOrId>,
     /// The move, `[dx, dy]` in mm, applied after the scale and the turn. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
+    #[schemars(with = "Move2")]
     pub translate: Option<Vec2>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
@@ -1081,7 +1081,7 @@ fn direction_vector(p: &Value, key: &str) -> Read<Option<Vec2>> {
         None => Ok(None),
         // `dir2: null` is left out; `dir: null` is refused, as the handler does.
         Some(Value::Null) if key == "dir2" => Ok(None),
-        Some(v) => params::vec2(v).and_then(Vec2::normalized).map(Some).ok_or_else(|| format!("`{key}` must be a finite nonzero vector")),
+        Some(v) => params::direction2(v).and_then(Vec2::normalized).map(Some).ok_or_else(|| format!("`{key}` must be a finite nonzero vector")),
     }
 }
 
@@ -1225,11 +1225,11 @@ pub struct RectangularPatternParams {
     /// The first direction as a vector [x, y] (finite, not zero; it is normalised). Default:
     /// sketch x.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
+    #[schemars(with = "Direction2")]
     pub dir: Option<Vec2>,
     /// The second direction as a vector [x, y]. Default: perpendicular to the first.
     #[serde(default)]
-    pub dir2: Option<Point2>,
+    pub dir2: Option<Direction2>,
     /// A sketch line the first direction follows (a live reference), by id.
     #[serde(default)]
     pub direction: Option<String>,
@@ -1278,7 +1278,7 @@ impl RectangularPatternParams {
         let count2 = pattern_count(p, "count2")?;
         let spacing2 = quantity(p, "spacing2", "`spacing2` must be finite")?;
         let dir = direction_vector(p, "dir")?;
-        let dir2 = direction_vector(p, "dir2")?.map(Point2);
+        let dir2 = direction_vector(p, "dir2")?.map(Direction2);
         let direction = direction_line(p, "direction")?;
         let direction2 = direction_line(p, "direction2")?;
         let alignment_first = alignment(p, "alignment")?;

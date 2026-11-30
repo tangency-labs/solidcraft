@@ -180,6 +180,7 @@ fn specimen_layout(name: &str) -> PanelResult<(Layout, PanelRegistry)> {
             features: PanelFeatures { multi_instance: !editor, popout: false, hot_closable: editor, ..PanelFeatures::default() },
             side_height_policy: if fill { SideHeightPolicy::Fill } else { SideHeightPolicy::Content },
             fixed_bottom_height: None,
+            bottom_always_open: false,
             header_actions: if editor {
                 vec![HeaderActionSpec { id: ControlId::new("apply")?, label_key: "ui.panel_fixture.apply".into(), icon: "list".into() }]
             } else if kind == "fixture.search" {
@@ -353,13 +354,12 @@ impl VisibleSpecimen {
     /// The search box in `rect`: the header in the title's place, or the body's first row.
     fn search_box(&self, ui: &mut egui::Ui, rect: egui::Rect) -> PanelResult<()> {
         use crate::ui_kit::{PanelSearch, PanelSearchText};
-        use solidcraft_ui_text::tr;
         self.probe.edit(&self.key, |state| {
             let text = PanelSearchText {
-                hint: tr("ui.panel_fixture.search_hint"),
-                tip: tr("ui.panel_fixture.search_tip"),
-                end: tr("ui.panel_fixture.search_end"),
-                clear: tr("ui.panel_fixture.search_clear"),
+                hint: tr!("ui.panel_fixture.search_hint"),
+                tip: tr!("ui.panel_fixture.search_tip"),
+                end: tr!("ui.panel_fixture.search_end"),
+                clear: tr!("ui.panel_fixture.search_clear"),
             };
             let field = PanelSearch::new(&self.key.instance.0, text, SEARCH_QUERY_CHARS).focus(std::mem::take(&mut state.search_focus)).show(
                 ui,
@@ -410,12 +410,9 @@ impl PanelController for VisibleSpecimen {
     fn presentation(&self) -> PanelPresentation {
         let snapshot = self.probe.state(&self.key).ok();
         PanelPresentation {
-            title: solidcraft_ui_text::format(
-                "ui.panel_fixture.title",
-                &[("title", solidcraft_ui_text::tr(self.title_key)), ("id", &self.key.instance.0)],
-            ),
+            title: tr!("ui.panel_fixture.title", title = solidcraft_ui_text::tr_by_id(self.title_key), id = &self.key.instance.0),
             icon: "list".into(),
-            status: snapshot.as_ref().map(|state| solidcraft_ui_text::format("ui.panel_fixture.updates", &[("count", &state.updates.to_string())])),
+            status: snapshot.as_ref().map(|state| tr!("ui.panel_fixture.updates", count = &state.updates.to_string())),
             attention: self.editor,
             actions: if self.editor {
                 [("apply", "ui.panel_fixture.apply"), ("cancel", "ui.panel_fixture.cancel"), ("finish", "ui.panel_fixture.finish")]
@@ -423,7 +420,7 @@ impl PanelController for VisibleSpecimen {
                     .map(|(id, key)| RuntimeAction {
                         pressed: None,
                         id: ControlId(id.into()),
-                        label: solidcraft_ui_text::tr(key).into(),
+                        label: solidcraft_ui_text::tr_by_id(key).into(),
                         enabled: true,
                         disabled_reason: None,
                     })
@@ -434,13 +431,14 @@ impl PanelController for VisibleSpecimen {
                 vec![RuntimeAction {
                     pressed: None,
                     id: ControlId("magnifier".into()),
-                    label: solidcraft_ui_text::tr("ui.panel_fixture.search").into(),
+                    label: tr!("ui.panel_fixture.search").into(),
                     enabled: true,
                     disabled_reason: None,
                 }]
             } else {
                 Vec::new()
             },
+            menu_heading: None,
         }
     }
     fn header_search(&self) -> Option<HeaderSearch> {
@@ -483,7 +481,7 @@ impl PanelController for VisibleSpecimen {
         }
         match slot {
             ContentSlot::Header => {
-                ui.label(solidcraft_ui_text::tr("ui.panel_fixture.caption"));
+                ui.label(tr!("ui.panel_fixture.caption"));
             }
             ContentSlot::Body => {
                 // Content owns its scrolling; the host still clips all three slots.
@@ -495,11 +493,8 @@ impl PanelController for VisibleSpecimen {
                         ui.spacing_mut().item_spacing.y = t.space_4;
                         ui.spacing_mut().interact_size.y = t.control_height;
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        ui.add_sized(
-                            [ui.available_width(), t.control_height],
-                            egui::Label::new(solidcraft_ui_text::tr("ui.panel_fixture.explanation")).truncate(),
-                        );
-                        let draft_label = solidcraft_ui_text::tr("ui.panel_fixture.draft");
+                        ui.add_sized([ui.available_width(), t.control_height], egui::Label::new(tr!("ui.panel_fixture.explanation")).truncate());
+                        let draft_label = tr!("ui.panel_fixture.draft");
                         let label = ui.add_sized([ui.available_width(), t.control_height], egui::Label::new(draft_label).truncate());
                         let draft_id = egui::Id::unique(("specimen-draft", &context.instance, &context.owner));
                         let edit = crate::ui_kit::text_area(ui, draft_label, draft_id, &mut state.draft, 3, 1024);
@@ -514,7 +509,7 @@ impl PanelController for VisibleSpecimen {
                         );
                         let _ = edit.labelled_by(label.id);
                         if self.editor {
-                            let guard = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.panel_fixture.guard"), &mut state.reject_cancel);
+                            let guard = crate::ui_kit::checkbox(ui, tr!("ui.panel_fixture.guard"), &mut state.reject_cancel);
                             if focus_result.is_ok() {
                                 focus_result = services.local.register_focus_response(
                                     &LocalScope {
@@ -528,7 +523,7 @@ impl PanelController for VisibleSpecimen {
                             }
                             ui.add_sized(
                                 [ui.available_width(), t.control_height],
-                                egui::Label::new(solidcraft_ui_text::tr(if state.transaction_live {
+                                egui::Label::new(solidcraft_ui_text::tr_by_id(if state.transaction_live {
                                     "ui.panel_fixture.live"
                                 } else {
                                     "ui.panel_fixture.finished"
@@ -542,7 +537,7 @@ impl PanelController for VisibleSpecimen {
                 focus_result?;
             }
             ContentSlot::Footer => {
-                ui.label(solidcraft_ui_text::tr("ui.panel_fixture.footer"));
+                ui.label(tr!("ui.panel_fixture.footer"));
             }
             ContentSlot::Inline => {
                 self.render_inline(ui, context, services)?;
@@ -569,9 +564,9 @@ impl PanelController for VisibleSpecimen {
             // A real editable synthetic value occupies the same total row as
             // shared actions. This is not a production History timeline.
             ui.horizontal_centered(|ui| {
-                ui.add(egui::Label::new(solidcraft_ui_text::tr("ui.panel_fixture.inline")).truncate());
+                ui.add(egui::Label::new(tr!("ui.panel_fixture.inline")).truncate());
                 let id = egui::Id::unique(("specimen-draft", &context.instance, &context.owner));
-                let response = crate::ui_kit::cell_editor(ui, id, &mut state.draft, solidcraft_ui_text::tr("ui.panel_fixture.draft"), false);
+                let response = crate::ui_kit::cell_editor(ui, id, &mut state.draft, tr!("ui.panel_fixture.draft"), false);
                 focus_result = services.local.register_focus_response(
                     &LocalScope { workspace: context.workspace.clone(), document: context.document.clone(), viewport: context.viewport.clone() },
                     &context.instance,

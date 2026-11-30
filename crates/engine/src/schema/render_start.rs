@@ -377,6 +377,9 @@ pub enum RenderChecked {
 pub struct RuntimeChecked {
     #[serde(flatten)]
     pub checked: Checked,
+    /// Advisory messages about the captured scene and lighting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<&'static str>,
     /// The setup's controls the raster image executor leaves out: `exposure_ev`,
     /// `environment_rotation` and `environment_intensity`, those not at their neutral value. Empty
     /// for CPU ray tracing, which refuses them.

@@ -66,11 +66,12 @@ pub fn is_identity(m: &Mat) -> bool {
     m.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12)
 }
 
+pub(crate) use solidcraft_kernel::affine::linear_determinant;
+
 /// Inverse of an affine transform.
 pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     let a = |r: usize, c: usize| m[c][r];
-    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
-        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    let det = linear_determinant(m);
     if det.abs() < 1e-14 || !det.is_finite() {
         return None;
     }
@@ -579,6 +580,16 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A transform copied or transferred with its body carries its displacement as a
+        // vector, not a position. Reflecting its rotation reverses the sense of its axis.
+        if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0 {
+                rotate_axis.0 = -rotate_axis.0;
+            }
+        }
     }
 }
 
@@ -734,7 +745,8 @@ impl Document {
     }
 
     /// One placement: the component the occurrence `path` from the root leads to (the root for
-    /// an empty path) and its world transform. `None` when the path does not currently place it.
+    /// an empty path) and its world transform, as the world shows it ([`Self::placements`]).
+    /// `None` when the path does not currently place it.
     pub fn path_placement(&self, path: &[u64]) -> Option<(u64, Mat)> {
         if !path.is_empty() {
             let inactive = self.inactive_pattern_occurrences();
@@ -751,10 +763,11 @@ impl Document {
         if path.len() > MAX_PLACEMENT_DEPTH + 1 {
             return None;
         }
+        let poses = crate::joints::placed::Poses::of(self);
         let (mut m, mut c) = (IDENTITY, 0);
-        for id in path {
+        for (i, id) in path.iter().enumerate() {
             let o = self.occurrences.iter().find(|o| o.id == *id && o.parent == c)?;
-            m = mat_mul(&m, &o.transform);
+            m = mat_mul(&m, &poses.as_ref().map_or(o.transform, |p| p.local(path.get(..=i).unwrap_or_default(), o)));
             c = o.component;
         }
         Some((c, m))
@@ -766,29 +779,43 @@ impl Document {
         self.path_placement(path).and_then(|(c, m)| (c == component).then_some(m))
     }
 
-    /// Every placement of each component: (component, occurrence path ids, world transform).
+    /// Every placement of each component: (component, occurrence path ids, world transform),
+    /// as the world shows it. An occurrence inside a flexible occurrence of a linked subassembly
+    /// is where that occurrence has its own copy of it (`Assembly::poses`), which can differ
+    /// from one such occurrence to the next. Evaluation does not follow those poses: a feature
+    /// that reads another component reads it where its design has it.
     /// A branch stops past [`MAX_PLACEMENT_DEPTH`] levels, the walk past [`MAX_PLACEMENTS`] placements.
     pub fn placements(&self) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| o.transform)
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
+    }
+
+    /// [`Self::placements`] with every occurrence where the design has it: without the poses
+    /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
+    /// that what a feature builds does not depend on where a joint stands.
+    pub fn placements_as_designed(&self) -> Vec<(u64, Vec<u64>, Mat)> {
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|_, o| o.transform)
     }
 
     /// [`Document::placements`] with some occurrences' transforms (in their parents) replaced:
     /// moves not captured yet, or a joint drag's frame, drawn without copying the design.
     pub fn placements_moved(&self, moves: &std::collections::BTreeMap<u64, Mat>) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| moves.get(&o.id).copied().unwrap_or(o.transform))
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self)
+            .placements_with(|path, o| moves.get(&o.id).copied().unwrap_or_else(|| poses.as_ref().map_or(o.transform, |p| p.local(path, o))))
     }
 
     /// Every placement inside `component`, `component` itself first: (component, occurrence
     /// path ids from `component`, transform into `component`'s frame). Limited as
     /// [`Document::placements`] is.
     pub fn placements_within(&self, component: u64) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |o| o.transform)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |_, o| o.transform)
     }
 
     /// [`Document::placements_within`], or `None` when the walk stopped at a limit before it
     /// reached every placement.
     pub fn all_placements_within(&self, component: u64) -> Option<Vec<(u64, Vec<u64>, Mat)>> {
-        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |o| o.transform);
+        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |_, o| o.transform);
         complete.then_some(placements)
     }
 
@@ -823,7 +850,9 @@ impl Document {
                 }
                 let mut child = path.clone();
                 child.push(o.id);
-                let w = mat_mul(&world, &o.transform);
+                // As the world shows it: a flexible occurrence of a linked subassembly has its own
+                // copy of where the occurrences inside it are.
+                let w = mat_mul(&world, &self.posed_local(&child, o));
                 out.push((o.component, child.clone(), w));
                 stack.push((o.component, child, w));
             }
