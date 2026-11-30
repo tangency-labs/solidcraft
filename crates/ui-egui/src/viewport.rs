@@ -11338,8 +11338,12 @@ pub(crate) fn paint_toast_ext(
 /// click on any other picked item does.
 fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) {
     if !add {
-        if app.tree.picked_joints != [id] {
-            crate::dialogs_assembly::pick_joint(app, id, false);
+        // `pick_joint` clears every other pick but takes the sole joint out too. A plain click
+        // keeps that joint picked while clearing the geometry added after it.
+        let sole = app.tree.picked_joints == [id];
+        crate::dialogs_assembly::pick_joint(app, id, false);
+        if sole {
+            app.tree.picked_joints.push(id);
         }
     } else if allow_toggle {
         crate::dialogs_assembly::pick_joint(app, id, true);

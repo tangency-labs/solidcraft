@@ -157,6 +157,28 @@ fn clicking_a_glyph_picks_its_joint_over_the_geometry_under_it() {
     assert!(h.app.tree.picked_joints.is_empty(), "Ctrl+click takes the joint out");
 }
 
+/// Ctrl+click can add a face beside the sole picked joint. A plain click on the joint then
+/// replaces that geometry, as a plain click on any other pick does, and keeps the joint.
+#[test]
+fn a_plain_glyph_click_clears_geometry_added_after_the_joint() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.step(&json!({"click": {"handle": "joint-glyph:Hinge"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.frames(30);
+    // A face of the first leaf, well away from the glyph.
+    h.step(&json!({"click": {"world": [2.0, 2.0, 10.0]}, "ctrl": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tree.picked_joints, [hinge], "the joint stays picked with the face added");
+    assert!(!h.app.session.selection.is_empty(), "the Ctrl+click adds the face");
+    h.frames(30);
+    h.step(&json!({"click": {"handle": "joint-glyph:Hinge"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tree.picked_joints, [hinge], "the plain click keeps the joint picked");
+    assert!(h.app.session.selection.is_empty(), "the plain click replaces the geometry added after it");
+}
+
 /// Hovering a glyph lights the joint and leaves the face, edge or vertex under it unlit, so the
 /// click that follows has one obvious target.
 #[test]
