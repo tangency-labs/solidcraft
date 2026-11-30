@@ -378,7 +378,7 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
                 EdgeOrigin::Edge { operand, edge } => {
                     Ok(EdgeOrigin::Edge { operand: *operand, edge: index(numbering(*operand)?.map(|n| &n.edges), *edge, "edge")? })
                 }
-                EdgeOrigin::Meet { a, b } => Ok(EdgeOrigin::meet(a.try_map(&face_origin)?, b.try_map(&face_origin)?)),
+                EdgeOrigin::Meet { a, b } => Ok(EdgeOrigin::meet(a.try_map(face_origin)?, b.try_map(face_origin)?)),
             })
             .collect::<Result<Vec<_>>>()?;
         *slot = Some(origins);
