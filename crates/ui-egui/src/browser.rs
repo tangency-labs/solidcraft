@@ -689,7 +689,7 @@ pub(crate) fn scope_shows(app: &SolveApp, scope: &str, component: u64) -> bool {
 /// features, go into its component (that placement), and into the group.
 fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<u64>) -> Item {
     let mut item = Item::action("ui.paste", "Paste", "paste")
-        .key("Ctrl+V")
+        .key(&crate::ui_kit::chord_label("Ctrl+V"))
         .with(json!({ "component": component, "path": scope_path(scope), "group": group, "folder": folder }));
     item.enabled = if folder == "sketches" { crate::edit_clipboard::pasting_features(app) } else { crate::edit_clipboard::pasting_bodies(app) };
     item
@@ -2223,6 +2223,10 @@ fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth:
     cache.occurrences.insert(path, placement);
 }
 
+/// Draws the Browser row of one placement and acts on what was done to it (fold, eye, activate,
+/// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
+/// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
+/// holds out of the cache meanwhile.
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
@@ -2251,7 +2255,13 @@ fn occurrence_rows_inner(
     // A cut component has a dashed outline until Paste moves it.
     let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
-    let badges: &[&str] = if placement.grounded { &["pin"] } else { &[] };
+    // A placement a linked design made is locked where that design has it.
+    let badges: &[&str] = match (placement.grounded, placement.kept) {
+        (true, true) => &["pin", "lock"],
+        (true, false) => &["pin"],
+        (false, true) => &["lock"],
+        (false, false) => &[],
+    };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
     let appearance = if crate::render_workspace::active(app) {
@@ -2272,7 +2282,8 @@ fn occurrence_rows_inner(
         name: true,
         rename: true,
         selected,
-        dim: faded || !visible || !matches,
+        // A disabled placement (or one inside it) is greyed, as it is drawn see-through.
+        dim: faded || !visible || !matches || !app.session.occurrence_enabled(path),
         cut,
         radio: Some(active),
         badges,
@@ -2914,7 +2925,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::Canvas(id), r.name_at());
         } else if r.double && locked {
-            app.set_status(solidcraft_ui_text::tr("browser.canvas_locked"), true);
+            app.set_status(tr!("browser.canvas_locked"), true);
         } else if r.double {
             app.tree.canvas_panel = Some(CanvasPanel::new(app, id, false));
         }
@@ -2939,9 +2950,9 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let visible = canvas.is_some_and(|c| c.visible);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
-    let why = locked.then(|| solidcraft_ui_text::tr("browser.canvas_locked").to_string());
+    let why = locked.then(|| tr!("browser.canvas_locked").to_string());
     // An anchored canvas is placed by its sketch's points: change the sketch instead.
-    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| solidcraft_ui_text::tr("browser.canvas_anchored").to_string());
+    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| tr!("browser.canvas_anchored").to_string());
     let placed = why.clone().or(follows);
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
@@ -3160,11 +3171,7 @@ impl Entry {
             row_key: format!("b:{world}"),
             patterns: None,
             // A part the modelling kernel refuses says so (Repair Part is in its menu).
-            label: if b.body.smlib_refused().is_some() {
-                solidcraft_ui_text::format("browser.needs_repair", &[("name", &b.name)])
-            } else {
-                b.name.clone()
-            },
+            label: if b.body.smlib_refused().is_some() { tr!("browser.needs_repair", name = &b.name) } else { b.name.clone() },
             icon,
             tip: Some(tip),
             visible: app.body_visible(&world),
@@ -3193,9 +3200,9 @@ impl Entry {
             patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id) || crate::sketch_link_tree::has_links(app, f.id))
                 .then(|| format!("s:{}/patterns", f.id)),
             label: if lost {
-                solidcraft_ui_text::format("browser.sketch_attachment_lost", &[("name", &crate::i18n::tr_name(&f.name))])
+                tr!("browser.sketch_attachment_lost", name = &crate::i18n::tr_name(&f.name))
             } else if active {
-                solidcraft_ui_text::format("browser.sketch_editing", &[("name", &crate::i18n::tr_name(&f.name))])
+                tr!("browser.sketch_editing", name = &crate::i18n::tr_name(&f.name))
             } else {
                 f.name.clone()
             },
@@ -3583,8 +3590,7 @@ fn folder_level(
         } else {
             &group.label
         };
-        let count =
-            if render && !gopen { solidcraft_ui_text::format("render.tree_more", &[("count", &group.count.to_string())]) } else { String::new() };
+        let count = if render && !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() };
         // The top of the row puts the drop before the group; the rest puts it inside.
         let level_of = app.session.doc.group_level(id);
         let fits = |d: &ItemDrag, parent_level: usize| {
@@ -4205,7 +4211,8 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
             painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             if rect.contains(tc) {
-                drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), text: r });
+                let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+                drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r });
             }
         }
     }

@@ -273,6 +273,7 @@ fn run_importer<R>(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         let prompt = session.plugin_state.user.import_prompt.take();
         if runtime.permissions.input_folder
@@ -510,6 +511,7 @@ pub fn import_dialog(
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());

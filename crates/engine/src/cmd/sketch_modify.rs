@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCirc
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, solve_current};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec2_list};
+use crate::params::{bad, bool_, expr, num, req_expr, req_move2, req_vec2, str_, string_list, vec2, vec2_list};
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
@@ -4645,7 +4645,10 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
             foot * 2.0 - q
         };
         let on_line = move |q: Vec2| u.cross(q - a).abs() < TOL * 10.0;
-        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l).collect();
+        // Each curve once: the copies come one per curve, in this order, and each is tied to its
+        // source by position below (#24228).
+        let mut listed = std::collections::BTreeSet::new();
+        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
         let (made, map) = copy_through(sk, &cs, &ps, &refl, true, &on_line, 1.0)?;
         let mut cons = Vec::new();
         for (o, n) in &map {
@@ -4656,8 +4659,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *o, c: l })?);
             }
         }
+        // A circle's radius and an ellipse's minor radius are not points: Equal ties them (#24228).
         for (o, n) in cs.iter().zip(&made) {
-            if matches!(sk.curves.get(*o).map(|c| &c.kind), Some(CurveKind::Circle { .. })) {
+            if matches!(sk.curves.get(*o).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
                 cons.push(add_c(sk, ConstraintKind::Equal { a: *o, b: *n })?);
             }
         }
@@ -4879,7 +4883,7 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
 
 fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move";
-    let t = if p.get("translate").is_some() { req_vec2(cmd, p, "translate")? } else { Vec2::ZERO };
+    let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let ang = if p.get("angle").is_some() { num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }.to_radians();
     let copy = bool_(p, "copy").unwrap_or(false);
     let z = match p.get("z") {
@@ -5031,7 +5035,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
         None => 0.0,
     };
-    let t = if p.get("translate").is_some() { req_vec2(cmd, p, "translate")? } else { Vec2::ZERO };
+    let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let mut released = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;

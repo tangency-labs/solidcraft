@@ -148,7 +148,7 @@ pub fn corner_relief(shape: ReliefShape) -> CornerRelief {
 const ALONGSIDE: f64 = 1.0 - 1e-9;
 
 /// Relief sizes below this (mm) are not cut, as on a flanged sheet.
-const MIN_RELIEF: f64 = 0.01;
+pub(crate) const MIN_RELIEF: f64 = 0.01;
 
 /// A body converted to sheet metal: its sheet of panels and joints and their development, the body's face each panel
 /// is and where that face puts the panel's frame in space, a point on the edge of each joint,
@@ -2597,8 +2597,17 @@ fn read_surfaces(
         .collect();
     if let [rest @ .., last] = gone.as_slice() {
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
+        // with the thickness Recognize reads.
+        let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
+            Some(Ok(m)) => format!(
+                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces, or use a thinner rule",
+                m.thickness
+            ),
+            _ => "Skip those faces, or use a thinner rule".to_owned(),
+        };
         return err(format!(
-            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. Skip those faces, or use a thinner rule"
+            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
         ));
     }
     let mut conversion = SurfaceConversion {
@@ -3529,6 +3538,11 @@ pub struct SurfaceSheet {
     /// end, each ending square across its joint (see [`settle`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub junctions: Vec<[usize; 2]>,
+    /// The bend ends a flange's set-back or extension keeps where they are (see
+    /// [`SurfaceSheet::flanges_on`]): the joint and the end (false at its anchors' origin, true at
+    /// their length). No corner is closed there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_ends: Vec<(usize, bool)>,
     /// Where the flat is cut along a junction of a split edge whose two stretches bend to opposite
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
@@ -4062,6 +4076,7 @@ impl SurfaceSheet {
             bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
+            kept_ends: Vec::new(),
             slits: Vec::new(),
             notes: c.notes.clone(),
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
@@ -4290,6 +4305,7 @@ impl SurfaceSheet {
             bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
+            kept_ends: Vec::new(),
             slits: Vec::new(),
             notes: Vec::new(),
             recesses: Vec::new(),
@@ -4618,6 +4634,8 @@ impl SurfaceSheet {
         let seeds = if keep_origins { self.panel_origin_seeds() } else { Vec::new() };
         let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
+        // A flange on a hole's edge must lie clear in the hole when laid flat.
+        crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;

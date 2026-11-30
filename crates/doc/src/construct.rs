@@ -310,6 +310,14 @@ fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
     st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
 }
 
+/// The body and face a face reference picks, as the model is now.
+pub(crate) fn face_pick<'a>(st: &'a ModelState, g: &GeoRef) -> Result<(&'a ModelBody, usize)> {
+    match g {
+        GeoRef::Face { at, name } => face_of(st, *at, name).map(|(b, i, _)| (b, i)),
+        _ => Err(bad("pick a face")),
+    }
+}
+
 /// The face picked: (body, face index, point on it). A face picked with a name is the face the
 /// name finds, or the reference fails, asking for it to be picked again.
 fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec3)> {
@@ -358,7 +366,12 @@ fn edge_points(st: &ModelState, at: Vec3, name: &Option<String>) -> Result<Vec<V
 fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec<Vec3>)> {
     let mut at = at;
     if let Some(n) = name {
-        at = bodies(st).find_map(|b| crate::naming::find_edge(b, n, at).ok()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+        // Bodies one feature made share edge names (a frame's members): the named edge nearest the pick.
+        let pick = at;
+        at = bodies(st)
+            .filter_map(|b| crate::naming::find_edge(b, n, pick).ok())
+            .min_by(|p, q| p.dist(pick).total_cmp(&q.dist(pick)))
+            .ok_or_else(|| DocError::reselect(n.as_str()))?;
     }
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {

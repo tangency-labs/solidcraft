@@ -1,3 +1,59 @@
+/// Sessions made in the engine's own tests start with the time-limit clock stopped, so how busy the machine is
+/// cannot change a result; the tests of the time limit itself set it running. Cargo builds one feature set per build: building a test target beside an app (`--all-targets`
+/// with ui-egui) compiles the `test-support` hooks into the app too. So only test code may stop a
+/// plugin call's time-limit clock: then no build of the app can, because nothing it runs sets it
+/// and a session starts with the clock running. Every place that could stop it is checked here.
+#[test]
+fn only_test_code_can_stop_a_plugin_time_limit_clock() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() && name != "target" && name != "node_modules" {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // Defining the hooks: the trait's default (false), the engine's setter and getter, and the
+    // engine host reading its session's flag.
+    let definitions = [
+        ("crates/craft-plugin/src/lib.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
+        ("crates/engine/src/plugin.rs", "pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {"),
+        ("crates/engine/src/plugin.rs", "pub fn time_limit_clock_stopped(&self) -> bool {"),
+        ("crates/engine/src/plugin.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates", "apps"] {
+        rust_files(&root.join(dir), &mut files);
+    }
+    let mut found = 0;
+    let mut outside_tests = Vec::new();
+    for path in files {
+        let relative = path.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let test_file = relative.ends_with("tests.rs") || relative.contains("/tests/");
+        for (at, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if !(line.contains("set_time_limit_clock_stopped(") || line.contains("fn time_limit_clock_stopped(")) || line.starts_with("//") {
+                continue;
+            }
+            found += 1;
+            let defined = definitions.iter().any(|(file, definition)| relative == *file && line == *definition);
+            // An item marked `#[cfg(test)]` (comments and blank lines may sit between).
+            let under_cfg_test = lines[..at].iter().map(|l| l.trim()).rev().find(|l| !l.is_empty() && !l.starts_with("//")) == Some("#[cfg(test)]");
+            if !(defined || test_file || under_cfg_test) {
+                outside_tests.push(format!("{relative}:{}: {line}", at + 1));
+            }
+        }
+    }
+    assert!(found > definitions.len(), "the scan found the hooks and their test callers");
+    assert!(outside_tests.is_empty(), "only test code may stop a plugin call's time-limit clock:\n{}", outside_tests.join("\n"));
+}
+
 use super::*;
 use serde_json::{Value, json};
 
@@ -2333,7 +2389,9 @@ mod native {
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         manifest["runtime"]["limits"]["deadline_ms"] = json!(1);
         std::fs::write(path, manifest.to_string()).unwrap();
+        // The wall clock, as in the app: this test is about the time limit.
         let mut s = Session::default();
+        s.plugin_state.set_time_limit_clock_stopped(false);
         let error = f.run(&mut s).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "deadline_ms"), "{error}");
         assert!(s.undo.is_empty());
@@ -4358,6 +4416,23 @@ mod importers {
         path.to_string_lossy().into_owned()
     }
 
+    /// An importer runs on its own thread in a fresh session, which reads the clock of the session
+    /// that opens the file. 50 million fuel is far more than 1 ms of work: a 1 ms limit runs out of
+    /// fuel on a stopped clock (a test's) and out of time on the running one (the app's).
+    #[test]
+    fn an_importer_reads_the_time_limit_clock_of_the_session_that_opens_the_file() {
+        let (mut s, root) = installed("clock", &[("smp", &["smp"], false)]);
+        let mut m = importer_manifest("smp", &["smp"], false);
+        m["runtime"]["limits"] = json!({"fuel":50_000_000,"memory_mib":2,"deadline_ms":1,"stack_kib":16384});
+        std::fs::write(root.join("plugins/smp/plugin.json"), m.to_string()).unwrap();
+        for (stopped, limit) in [(true, "fuel"), (false, "deadline_ms")] {
+            s.plugin_state.set_time_limit_clock_stopped(stopped);
+            let error = s.execute("doc.open", &json!({"path": put(&root, "loop.smp", b"L")})).unwrap_err();
+            assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit: stopped_by, .. }) if stopped_by == limit), "{stopped}: {error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_claimed_file_opens_as_a_new_unsaved_design_with_its_loss_report() {
         let (mut s, root) = installed("open", &[("smp", &["smp", "stl"], false)]);
@@ -4414,6 +4489,12 @@ mod importers {
         assert!(refused.contains("configuration"), "{refused}");
         let refused = s.execute("component.insert_design", &json!({"path": "part.sc", "options": {}})).unwrap_err().to_string();
         assert!(refused.contains("options"), "{refused}");
+        // An importer's file has no components of its own to keep: it comes in as one component.
+        assert!(s.doc.links[&comp].tree.is_none());
+        for keep in [json!({"path": file, "structure": true}), json!({"path": file, "flexible": true})] {
+            let refused = s.execute("component.insert_design", &keep).unwrap_err().to_string();
+            assert!(refused.contains("one component"), "{refused}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4709,7 +4790,7 @@ mod importers {
         let mut manifest = importer_manifest("smp", &["smp"], false);
         manifest["capabilities"] = if capability { json!(["formats@0.2", "user-storage@0.1"]) } else { json!(["formats@0.2"]) };
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
-        let fixture = include_str!("../../../craft-plugin-wasm/src/importer_storage_fixture.wat");
+        let fixture = craft_plugin_wasm::IMPORTER_STORAGE_FIXTURE;
         std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(fixture.replace("__CODE__", code)).unwrap()).unwrap();
         s.plugin_state.user.user_settings_dir = Some(root.join("settings"));
         (s, root)
@@ -5155,6 +5236,7 @@ mod importers {
             "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
         );
         // The time limit, in seconds.
+        s.plugin_state.set_time_limit_clock_stopped(false);
         m["runtime"]["limits"] = json!({"fuel":100_000_000_000_u64,"memory_mib":2,"deadline_ms":50,"stack_kib":16384});
         std::fs::write(&path, m.to_string()).unwrap();
         let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
@@ -7255,12 +7337,8 @@ fn a_failed_batch_save_restores_a_formatted_record_so_the_batch_can_retry() {
 #[test]
 fn the_documented_shader_examples_compile() {
     for (folder, manifest_text, source) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json"), include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
-        (
-            "panorama",
-            include_str!("../../../../docs/plugin-examples/panorama/plugin.json"),
-            include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl"),
-        ),
+        ("dusk", crate::PLUGIN_DUSK_MANIFEST, include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
+        ("panorama", crate::PLUGIN_PANORAMA_MANIFEST, include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl")),
         (
             "trails",
             include_str!("../../../../docs/plugin-examples/trails/plugin.json"),
@@ -7285,10 +7363,7 @@ fn the_documented_tint_example_compiles() {
 /// did: no `choose`, the shipped `file` kept, nothing new in the manifest's JSON.
 #[test]
 fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
-    for (folder, text) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json")),
-        ("panorama", include_str!("../../../../docs/plugin-examples/panorama/plugin.json")),
-    ] {
+    for (folder, text) in [("dusk", crate::PLUGIN_DUSK_MANIFEST), ("panorama", crate::PLUGIN_PANORAMA_MANIFEST)] {
         let plugin = craft_plugin::parse_manifest(text.as_bytes(), folder).unwrap();
         craft_plugin::shader::validate(&plugin.shaders).unwrap();
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -7307,7 +7382,7 @@ fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
 /// bindings.
 #[test]
 fn a_plugin_without_a_state_grid_is_unchanged() {
-    let manifest_text = include_str!("../../../../docs/plugin-examples/dusk/plugin.json");
+    let manifest_text = crate::PLUGIN_DUSK_MANIFEST;
     let manifest = craft_plugin::parse_manifest(manifest_text.as_bytes(), "dusk").unwrap();
     let shader = &manifest.shaders[0];
     assert_eq!(shader.state, None);

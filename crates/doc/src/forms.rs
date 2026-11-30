@@ -14,6 +14,7 @@ mod planar_wall;
 mod preview_compaction;
 mod profile;
 mod quad_cap;
+pub mod seams;
 mod selection_frame;
 mod selection_guides;
 pub mod support;
@@ -3377,6 +3378,40 @@ mod tests {
         assert!(report.sampled_deviation_mm <= 0.01);
     }
 
+    /// Sewing a Form must not go through a record that keeps every loose patch as a shell of its
+    /// own: the record's validation cap is `MAX_SHELLS` shells, and a Form with more patches than
+    /// that is still one closed solid. 6x6x1 is 1,104 patches, just over the cap; 8x6x1 is 1,472.
+    #[test]
+    fn sphere_with_more_patches_than_the_record_shell_cap_finishes() {
+        use solidcore_record::brep::MAX_SHELLS;
+        for segments in [[6, 6, 1], [8, 6, 1]] {
+            let parameters = Parameters { kind: "sphere".into(), dimensions: [40.0; 3], segments, ..Default::default() };
+            let definition = Definition {
+                cage: parameters.build().unwrap(),
+                parameters,
+                imported: None,
+                pipe: None,
+                profile: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            };
+            assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
+            let tolerance = 0.05;
+            let (body, report) = convert(&definition, tolerance).unwrap_or_else(|error| panic!("{segments:?}: {error}"));
+            assert!(report.solid && !body.is_surface() && !body.is_mesh(), "{segments:?}");
+            assert_eq!(body.shell_count(), 1, "{segments:?}");
+            assert!(report.sampled_deviation_mm <= tolerance, "{segments:?}");
+            // The closed form: a 40 mm sphere holds 4/3 * pi * 20^3, and a fit no further than
+            // `tolerance` from it changes the volume by at most its surface area times that.
+            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.powi(3);
+            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).powi(2) * tolerance;
+            let volume = crate::kernel::measure(&body).unwrap().volume;
+            assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
+        }
+    }
+
     #[test]
     fn subdivision_box_is_a_cad_solid_and_plane_stays_open() {
         for kind in ["box", "plane"] {
@@ -3404,5 +3439,138 @@ mod tests {
                 assert_eq!(properties.faces, 6);
             }
         }
+    }
+
+    /// A Form of `cage` built from `parameters`, with nothing else.
+    fn plain_form(parameters: Parameters, cage: Cage) -> Definition {
+        Definition {
+            placement: Default::default(),
+            cage,
+            parameters,
+            symmetry: None,
+            hierarchy: None,
+            imported: None,
+            pipe: None,
+            profile: None,
+            matching: None,
+        }
+    }
+
+    /// Check Form CAD's seam rows of a Form fitted at the issue's 0.05 mm (#23996).
+    fn seam_rows(definition: &Definition) -> Vec<seams::SeamKindContinuity> {
+        let (body, report) = convert(definition, 0.05).unwrap();
+        seams::seam_continuity(definition, &body, Some(&report.patch_roots)).unwrap()
+    }
+
+    /// The largest normal angle, degrees, that two equal unit normals can read: the acos of
+    /// their dot product rounded by 8u, `sqrt(2 * 8u)` radians (solidcore's
+    /// `query::continuity::seam_angle_rounding` at 0, its floor), with that floor's `(1 + 8u)`.
+    fn equal_normals_read_deg() -> f64 {
+        let rounding = 8.0 * (f64::EPSILON / 2.0);
+        ((2.0 * rounding).sqrt() * (1.0 + rounding)).to_degrees()
+    }
+
+    /// How many cage edges meet at each cage point.
+    fn valences(cage: &Cage) -> Vec<usize> {
+        let mut edges = std::collections::BTreeSet::new();
+        for face in &cage.faces {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+                edges.insert((a.min(b), a.max(b)));
+            }
+        }
+        let mut valence = vec![0; cage.points.len()];
+        for (a, b) in edges {
+            valence[a] += 1;
+            valence[b] += 1;
+        }
+        valence
+    }
+
+    #[test]
+    fn a_torus_forms_seams_are_all_regular_and_meet_without_kink_or_curvature_jump() {
+        // The torus cage is 4 × 2 by 4 × 2 quads. Every point has four edges, so every patch is
+        // the exact bicubic B-spline of Catmull-Clark and neighbouring patches are C2: the normals
+        // agree, so the angle reads no more than their dot product's rounding gives, and the
+        // curvatures agree to rounding (1e-6 1/mm is a loose cap on it).
+        let parameters = Parameters { kind: "torus".into(), dimensions: [40.0; 3], segments: [2, 2, 1], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        assert_eq!(cage.faces.len(), 64);
+        assert!(valences(&cage).iter().all(|&n| n == 4));
+        let rows = seam_rows(&plain_form(parameters, cage));
+        let [row] = rows.as_slice() else { panic!("one kind of seam expected, got {rows:?}") };
+        assert_eq!(row.kind, seams::SeamKind::Regular);
+        // Finish makes one patch per cage face, so each of the cage's 128 edges is one seam
+        assert_eq!(row.seams, 128, "{row:?}");
+        assert_eq!((row.over_threshold, row.unmeasured), (0, 0), "{row:?}");
+        assert!(row.max_normal_angle_deg <= equal_normals_read_deg() && row.max_curvature_jump_per_mm < 1e-6, "{row:?}");
+    }
+
+    #[test]
+    fn a_box_forms_seams_ending_at_its_corners_are_flagged_and_its_creases_are_not() {
+        // The 3×3×3 box cage: its eight corners have three edges (star points), every other point
+        // four, and Finish makes one patch per cage face. Of its 108 edges, 24 end at a corner
+        // (two of the three on each box edge); each box side's 3×3 grid has 12 inner edges, of
+        // which the 8 at a corner face run beside a star point and the 4 round the centre are
+        // regular, as are the 12 middle thirds of the box edges: 48 beside, 36 regular. Regular
+        // seams are C2 as on the torus. #23996 measured the kink at this box's star points:
+        // 15.7° at 0.05% of the edge from the corner, past the 1° threshold.
+        let parameters = Parameters { dimensions: [40.0; 3], segments: [3; 3], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        let valence = valences(&cage);
+        assert_eq!(valence.iter().filter(|&&n| n == 3).count(), 8);
+        assert!(valence.iter().all(|&n| n == 3 || n == 4));
+        let rows = seam_rows(&plain_form(parameters.clone(), cage.clone()));
+        let row = |rows: &[seams::SeamKindContinuity], kind| {
+            rows.iter().find(|r| r.kind == kind).cloned().unwrap_or_else(|| panic!("no {kind:?} row in {rows:?}"))
+        };
+        let ending = row(&rows, seams::SeamKind::EndingAtStarPoint);
+        assert_eq!(ending.seams, 24, "{ending:?}");
+        assert_eq!(row(&rows, seams::SeamKind::BesideStarPoint).seams, 48, "{rows:?}");
+        assert!(ending.max_normal_angle_deg > 10.0 && ending.over_threshold > 0, "{ending:?}");
+        let regular = row(&rows, seams::SeamKind::Regular);
+        assert_eq!((regular.seams, regular.over_threshold), (36, 0), "{regular:?}");
+        assert!(regular.max_normal_angle_deg <= equal_normals_read_deg() && regular.max_curvature_jump_per_mm < 1e-6, "{regular:?}");
+        assert!(rows.iter().all(|r| r.unmeasured == 0 && r.kind != seams::SeamKind::Crease), "{rows:?}");
+
+        // Crease the three cage edges along one edge of the box: their seams are creases, sharp
+        // by design and not flagged; the two of them that end at a corner leave the 24 and the
+        // middle one the 36.
+        let low = |axis: fn(&_) -> f64| cage.points.iter().map(axis).fold(f64::INFINITY, f64::min);
+        let (x, y) = (low(|p| p.x), low(|p| p.y));
+        let on_edge = |i: usize| (cage.points[i].x - x).abs() < 1e-9 && (cage.points[i].y - y).abs() < 1e-9;
+        let mut creased = cage.clone();
+        let mut edges = std::collections::BTreeSet::new();
+        for face in &cage.faces {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+                if on_edge(a) && on_edge(b) {
+                    edges.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        assert_eq!(edges.len(), 3);
+        creased.edge_creases = edges.into_iter().map(|(a, b)| solidcraft_geom::subdivision::EdgeCrease { edge: [a, b], sharpness: 10.0 }).collect();
+        let rows = seam_rows(&plain_form(parameters, creased));
+        let crease = row(&rows, seams::SeamKind::Crease);
+        assert!(crease.seams == 3 && crease.over_threshold == 0 && crease.max_normal_angle_deg > 1.0, "{crease:?}");
+        let counts: Vec<usize> = [seams::SeamKind::Regular, seams::SeamKind::BesideStarPoint, seams::SeamKind::EndingAtStarPoint]
+            .map(|kind| row(&rows, kind).seams)
+            .to_vec();
+        assert_eq!(counts, [35, 48, 22], "{rows:?}");
+    }
+
+    #[test]
+    fn a_flat_open_forms_seams_are_regular_up_to_its_boundary_and_meet_flat() {
+        // A flat 3×3 sheet: inner points have four edges, boundary points three, corners two, so
+        // no point is a star point. Every patch lies in one plane: equal normals, no curvature.
+        let parameters = Parameters { kind: "plane".into(), dimensions: [40.0; 3], segments: [3, 3, 1], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        assert_eq!(cage.faces.len(), 9);
+        let z = cage.points[0].z;
+        assert!(cage.points.iter().all(|p| p.z == z));
+        let rows = seam_rows(&plain_form(parameters, cage));
+        let [row] = rows.as_slice() else { panic!("one kind of seam expected, got {rows:?}") };
+        // the 12 inner edges of the 3×3 grid; boundary edges have one face and are no seams
+        assert_eq!((row.kind, row.seams, row.over_threshold, row.unmeasured), (seams::SeamKind::Regular, 12, 0, 0), "{row:?}");
+        assert!(row.max_normal_angle_deg <= equal_normals_read_deg() && row.max_curvature_jump_per_mm < 1e-6, "{row:?}");
     }
 }

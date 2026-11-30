@@ -2014,7 +2014,9 @@ pub fn curve_uv_gap_lower_bound(
 /// A proved upper bound on the distance from every point of `curve` over its parameters
 /// `range` to the surface of face `face` over that surface's parameter box: no point of the
 /// curve there is farther from the surface. `floor` is the caller's scale (a hundredth of the
-/// tolerance the bound is held to, below which a tighter bound changes nothing).
+/// tolerance the bound is held to, below which a tighter bound changes nothing). Where an end
+/// of the curve lies on a side of the surface collapsed to a point, the bound is the smaller of
+/// those over the correspondence as dropped and with that end slid back ([`slid_ends`]).
 ///
 /// `None` when the gap is not enclosed: a face without a surface or whose surface is not a
 /// NURBS net ([`NetSurface::of`]), a curve point the surface cannot be dropped from, an empty
@@ -2041,12 +2043,47 @@ pub fn curve_face_gap_bound(
         return Ok(None);
     };
     let surface = surface.clone_for_evaluation()?;
-    let Some((net, correspondence)) = correspondence(k, &surface, &rec.uv_domain, curve, [lo, hi])?
+    let Some((params, uvs)) = correspondence_samples(k, &surface, &rec.uv_domain, curve, range)?
     else {
         return Ok(None);
     };
+    let gap = gap_over_samples(k, &surface, curve, &params, &uvs, range, floor)?;
+    // an end on a collapsed side, slid back to its neighbour's parameter: either correspondence
+    // is a witness, so the smaller bound holds ([`slid_ends`])
+    let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
+        return Ok(gap);
+    };
+    let other = gap_over_samples(k, &surface, curve, &params, &slid, range, floor)?;
+    Ok(match (gap, other) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+/// [`curve_face_gap_bound`]'s bound over the correspondence through the samples `uvs` at the
+/// curve parameters `params` ([`correspondence`]); `None` where the surface has no net for
+/// them, the interpolation fails or the gap is not enclosed.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn gap_over_samples(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &BSplineCurve,
+    params: &[f64],
+    uvs: &[Point2],
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    let Some(net) = NetSurface::of(k, surface, uvs)? else {
+        return Ok(None);
+    };
+    let Some(correspondence) = interpolated_correspondence(params, uvs) else {
+        return Ok(None);
+    };
     // (#20643 review: the bound is on the net's image; a cone's distance off its net added)
-    let Some(off) = cone_net_offset(k, &surface, &net, &correspondence)? else {
+    let Some(off) = cone_net_offset(k, surface, &net, &correspondence)? else {
         return Ok(None);
     };
     let gap = certified_gap(k, curve, &correspondence, &net, range, FIRST_PIECES, floor)?;
@@ -4491,9 +4528,9 @@ fn straight_over(cn: &NurbsCurve, lo: f64, hi: f64) -> bool {
 
 /// The correspondence `W` of `curve` over `[lo, hi]` on `surface` (module docs): a cubic
 /// B-spline of parameters `(u, v, 0)` on the curve's own parameter, through the nearest points
-/// in `domain` of [`CORRESPONDENCE_POINTS`] equally spaced points of the curve, with the
-/// surface's net. `None` where a nearest point is not found or the surface has no net whose
-/// parameters are the surface's ([`NetSurface::of`]).
+/// in `domain` of [`CORRESPONDENCE_POINTS`] equally spaced points of the curve
+/// ([`correspondence_samples`]), with the surface's net. `None` where a nearest point is not
+/// found or the surface has no net whose parameters are the surface's ([`NetSurface::of`]).
 ///
 /// # Errors
 ///
@@ -4503,11 +4540,53 @@ pub(crate) fn correspondence(
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
     curve: &BSplineCurve,
-    [lo, hi]: [f64; 2],
+    range: [f64; 2],
 ) -> Result<Option<(NetSurface, BSplineCurve)>> {
+    let Some((params, uvs)) = correspondence_samples(k, surface, domain, curve, range)? else {
+        return Ok(None);
+    };
+    let Some(net) = NetSurface::of(k, surface, &uvs)? else {
+        return Ok(None);
+    };
+    Ok(interpolated_correspondence(&params, &uvs).map(|w| (net, w)))
+}
+
+/// The cubic B-spline of parameters `(u, v, 0)` through `uvs` at the curve parameters
+/// `params` (a correspondence, [`correspondence`]); `None` where the interpolation fails.
+fn interpolated_correspondence(params: &[f64], uvs: &[Point2]) -> Option<BSplineCurve> {
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    let flat: Vec<crate::math::Vec3> = uvs
+        .iter()
+        .map(|uv| crate::math::Vec3::new(uv.x, uv.y, 0.0))
+        .collect();
+    BSplineCurve::interpolate_points(
+        &flat,
+        Some(params),
+        3,
+        None,
+        None,
+        false,
+        ParamMethod::ChordLength,
+    )
+    .ok()
+}
+
+/// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `curve` over `[lo, hi]` and the
+/// parameters in `domain` of their nearest points on `surface`; `None` where a nearest point is
+/// not found.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses; those of the curve's evaluation.
+fn correspondence_samples(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    [lo, hi]: [f64; 2],
+) -> Result<Option<(Vec<f64>, Vec<Point2>)>> {
     use crate::curve::curve::Curve;
     use crate::error::ignored;
-    use crate::nurbs::crv_fit::p1::ParamMethod;
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
 
@@ -4525,8 +4604,11 @@ pub(crate) fn correspondence(
     // started from its neighbour's: an end on a side of the net collapsed to one point (the apex
     // of a loft between curves that meet there) has every parameter of that side for its nearest
     // point, and a drop with nothing to start from takes any of them, so `W` would jump there
-    // and run past the net. Continued from its neighbour it takes the neighbour's; the bound holds
-    // for any `W`, only whether the bisection closes depends on this.
+    // and run past the net. Continued from its neighbour it mostly takes the neighbour's, though
+    // not always: the drop at such an end can still leave the neighbour's parameter.
+    // [`curve_face_gap_bound`] then also bounds over the end slid back to it ([`slid_ends`]);
+    // `seam_bound`, the other user of [`correspondence`], takes the samples as dropped. The
+    // bound holds for any `W`, only whether the bisection closes depends on this.
     let n = params.len();
     let mid = n / 2;
     let order: Vec<(usize, Option<usize>)> = (mid..n)
@@ -4559,25 +4641,65 @@ pub(crate) fn correspondence(
         }
     }
     let uvs: Vec<Point2> = found.into_iter().flatten().collect();
-    let Some(net) = NetSurface::of(k, surface, &uvs)? else {
+    Ok(Some((params, uvs)))
+}
+
+/// The correspondence samples `uvs` with each end slid back to its neighbour's parameter where
+/// the surface moves by at most `floor` between the end's own parameters and the slid ones;
+/// `None` where no end slides. An end on a side of the net collapsed to one point (the apex of
+/// a loft between curves that meet there) has every parameter of that side for its nearest
+/// point. A drop there can take another one than its neighbour's, and the cubic through the
+/// samples then swings across the net between the last two: a line lying on its surface to
+/// 1e-12, a side of a Boundary Surface triangle 6000 wide whose other side is collapsed, was
+/// bounded at 11.6. The end slid keeps one of its own parameters and takes its neighbour's
+/// other one. Any correspondence inside the net's box is a witness, so a bound over the slid
+/// samples holds as well, and the caller keeps the smaller of the two; `floor` (the caller's
+/// scale) only picks the ends worth that second bound: those where the surface stays put, as
+/// on a collapsed side. ([`NetSurface::collapsed_sides`] names only a side whose control
+/// points are one point exactly; a fitted net, a Gordon surface's sum of three, need not be.)
+/// An end the surface cannot be evaluated at does not slide.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn slid_ends(
+    k: &Kernel,
+    surface: &Surface,
+    uvs: &[Point2],
+    floor: f64,
+) -> Result<Option<Vec<Point2>>> {
+    use crate::error::ignored;
+    let n = uvs.len();
+    if n < 2 {
         return Ok(None);
-    };
-    let flat: Vec<crate::math::Vec3> = uvs
-        .iter()
-        .map(|uv| crate::math::Vec3::new(uv.x, uv.y, 0.0))
-        .collect();
-    let Ok(correspondence) = BSplineCurve::interpolate_points(
-        &flat,
-        Some(&params),
-        3,
-        None,
-        None,
-        false,
-        ParamMethod::ChordLength,
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((net, correspondence)))
+    }
+    let mut slid = uvs.to_vec();
+    let mut any = false;
+    for (end, next) in [(0, 1), (n - 1, n - 2)] {
+        let (Some(&r), Some(&g)) = (uvs.get(end), uvs.get(next)) else {
+            return Ok(None);
+        };
+        let Some(at) = ignored(surface.evaluate_point(k, r))? else {
+            continue;
+        };
+        // along v at the end's own u (a side at constant u), else along u at its own v
+        for c in [Point2::new(r.x, g.y), Point2::new(g.x, r.y)] {
+            if c == r {
+                continue;
+            }
+            let Some(p) = ignored(surface.evaluate_point(k, c))? else {
+                continue;
+            };
+            if (p - at).length() <= floor {
+                if let Some(slot) = slid.get_mut(end) {
+                    *slot = c;
+                }
+                any = true;
+                break;
+            }
+        }
+    }
+    Ok(any.then_some(slid))
 }
 
 // ---- a curve piece against a point, a surface or a curve ------------------------------------
@@ -11455,5 +11577,95 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
+    }
+
+    /// A ruled triangle with one side collapsed to one point: between the curves `a` and `b`,
+    /// cubic along them and linear across, both starting at that point (the patch a loft
+    /// between two curves that meet at one end gives, as Surface › Boundary builds it, at the
+    /// size of tangency-labs/solidcraft#23054: a quarter circle of radius 6 m in `z = 0` and a
+    /// line to a corner 5 m up). The curves run along `u`, at `v = 0` and `v = 1`, and the side
+    /// `u = 0` is collapsed; `transposed`, they run along `v`, at `u = 0` and `u = 1`, and the
+    /// side `v = 0` is. Every control point has `z >= 0`, so the surface (in their hull) has
+    /// too.
+    fn collapsed_triangle(transposed: bool) -> (Kernel, Surface, [[f64; 3]; 4], [[f64; 3]; 4]) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let r = 6000.0;
+        // a cubic Bezier quarter circle (its own curve: the test needs no circle)
+        let k4 = 0.552_284_749_830_793_4 * r;
+        let a = [[0.0, -r, 0.0], [k4, -r, 0.0], [r, -k4, 0.0], [r, 0.0, 0.0]];
+        let (s, e) = (a[0], [3000.0, -1500.0, 5000.0]);
+        let b: [[f64; 3]; 4] = std::array::from_fn(|i| {
+            let t = i as f64 / 3.0;
+            std::array::from_fn(|c| s[c] + t * (e[c] - s[c]))
+        });
+        let cp = |p: [f64; 3]| CPoint::new(p[0], p[1], p[2], NOW);
+        let cubic = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let linear = vec![0.0, 0.0, 1.0, 1.0];
+        let net = if transposed {
+            let rows = vec![a.map(cp).to_vec(), b.map(cp).to_vec()];
+            NlSurface::new(rows, 1, 3, linear, cubic)
+        } else {
+            let rows = (0..4).map(|i| vec![cp(a[i]), cp(b[i])]).collect();
+            NlSurface::new(rows, 3, 1, cubic, linear)
+        }
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        (Kernel::default(), surface, a, b)
+    }
+
+    /// The cubic through the control points `p` on `[0, 1]`.
+    fn bezier(p: &[[f64; 3]; 4]) -> BSplineCurve {
+        let c = NurbCurve::new(
+            p.iter()
+                .map(|q| CPoint::new(q[0], q[1], q[2], NOW))
+                .collect(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        BSplineCurve::from_nurb(c, 3, false)
+    }
+
+    /// tangency-labs/solidcraft#23054: each side of a triangle with a side collapsed to a
+    /// point is bounded by its distance from the face, not by the swing of a correspondence
+    /// whose point at that corner took another parameter of the collapsed side than its
+    /// neighbour's, with the collapsed side across either parameter. Both sides lie on the
+    /// surface (each is a row of its net at a clamped end), so their gap is 0 and a bound closes
+    /// at the end values (the drops' distances, rounding of points of size 6000, far under
+    /// `floor`) plus `floor`: at most `2 floor`, whichever way the side runs. The quarter circle
+    /// moved `d` down has its gap `d` (the surface is in `z >= 0`, and the circle's own points
+    /// are on it): its bound is at least `d`, and closes within a [`CLOSE_RELATIVE`] of its end
+    /// values (`d`) or `floor` above them.
+    #[test]
+    fn a_side_from_a_collapsed_corner_is_bounded_by_its_distance() {
+        let floor = 1e-6;
+        let rev = |p: &[[f64; 3]; 4]| [p[3], p[2], p[1], p[0]];
+        for transposed in [false, true] {
+            let (mut k, s, a, b) = collapsed_triangle(transposed);
+            let (brep, face) = crate::topology::brep::sheet::sheet_on(&mut k, s, 1e-5).unwrap();
+            let bound = |side: &[[f64; 3]; 4]| {
+                curve_face_gap_bound(&k, &brep, face, &bezier(side), [0.0, 1.0], floor)
+                    .unwrap()
+                    .unwrap()
+            };
+            for (name, side) in [
+                ("a", a),
+                ("b", b),
+                ("a reversed", rev(&a)),
+                ("b reversed", rev(&b)),
+            ] {
+                let g = bound(&side);
+                assert!(g <= 2.0 * floor, "{name} (transposed {transposed}): {g:e}");
+            }
+            let d = 0.5;
+            for (name, side) in [("a moved", a), ("a moved, reversed", rev(&a))] {
+                let g = bound(&side.map(|[x, y, z]| [x, y, z - d]));
+                assert!(
+                    g >= d && g <= d * (1.0 + 2.0 * CLOSE_RELATIVE) + 2.0 * floor,
+                    "{name} (transposed {transposed}): {g:e} against {d:e}"
+                );
+            }
+        }
     }
 }
