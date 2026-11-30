@@ -2077,6 +2077,12 @@ mod tests {
         typed_key(&mut h, egui::Key::Q, egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }, "@");
         assert!(h.app.ui.palette_open, "Ctrl+Alt+Q opens command search");
         assert_eq!(h.app.sbox.text, "", "the typed @ goes nowhere");
+        // Z and Y have their own Undo and Redo branch: a command bound there drops its text too.
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "Ctrl+Alt+Z", true).unwrap();
+        typed_key(&mut h, egui::Key::Z, egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }, "ż");
+        assert!(h.app.ui.palette_open, "Ctrl+Alt+Z opens command search");
+        assert_eq!(h.app.sbox.text, "", "the typed ż goes nowhere");
     }
 
     /// #23867 on Windows: AltGr+N runs a Ctrl+Alt+N binding, not New; AltGr+Q bound to command
