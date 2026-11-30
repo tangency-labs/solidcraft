@@ -3218,6 +3218,7 @@ fn a_point_cloud_moves_by_its_placement_in_one_undo_step() {
     assert_eq!(clouds(d), vec![cloud]);
     let label = crate::dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, &d.inputs[0], &d.inputs[0].items[0]);
     assert_eq!(label, "two", "Selection names the whole cloud, not the point it was picked by");
+    assert!(moves_cloud(&h.app, cloud), "the view draws no dot on the point it was picked by");
     type_x(&mut h, "15 mm");
     let shown = cloud_preview(&h.app, cloud).expect("the view draws the cloud moved");
     assert!((shown[3][0] - 15.0).abs() < 1e-9, "{shown:?}");

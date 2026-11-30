@@ -629,14 +629,19 @@ fn cloud_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, St
         .collect())
 }
 
+/// Whether the open Move/Copy dialog moves point cloud `id`.
+pub(crate) fn moves_cloud(app: &SolveApp, id: u64) -> bool {
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && clouds(d).contains(&id))
+}
+
 /// Where the open Move/Copy dialog shows point cloud `id` while it moves it: its placement moved
 /// by the move as it stands (the earlier types' and the current one's), or `None` when the dialog
 /// doesn't move it or the move doesn't evaluate. The view draws the cloud there (`point_clouds`).
 pub(crate) fn cloud_preview(app: &SolveApp, id: u64) -> Option<Mat> {
-    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
-    if !clouds(d).contains(&id) {
+    if !moves_cloud(app, id) {
         return None;
     }
+    let d = app.dialog.as_ref()?;
     let m = transform(app, &params(app, d).ok()?).ok()?;
     let c = app.session.doc.point_clouds.iter().find(|c| c.id == id)?;
     Some(mat_mul(&m, &c.transform))

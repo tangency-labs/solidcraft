@@ -12085,6 +12085,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         for x in items {
             if let Sel::Vertex { point, .. } | Sel::PointCloudPoint { point, .. } = x
                 && !matches!(x, Sel::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
+                // A point Move/Copy picked a cloud by stands for the whole cloud, which moves.
+                && !matches!(x, Sel::PointCloudPoint { cloud, .. } if crate::dialogs_move::moves_cloud(app, *cloud))
                 && let Some(p) = proj.to_screen(*point)
             {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
