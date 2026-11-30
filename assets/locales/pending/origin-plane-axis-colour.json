@@ -1,7 +1,7 @@
 {
   "en": {
-    "prefs.color_origin_planes_by_axis": "Colour origin planes by their normal axis",
-    "prefs.color_origin_planes_by_axis_help": "Each origin plane wears the colour of the axis normal to it: XY blue, YZ red, XZ green. Off: all three keep the neutral colour."
+    "prefs.color_origin_planes_by_axis": "Color origin planes by their normal axis",
+    "prefs.color_origin_planes_by_axis_help": "Each origin plane wears the color of the axis normal to it: XY blue, YZ red, XZ green. Off: all three keep the neutral color."
   },
   "ar": {
     "prefs.color_origin_planes_by_axis": "تلوين مستويات الأصل حسب المحور العمودي عليها",

@@ -4097,7 +4097,7 @@ pub(crate) fn origin_plane_fill(t: &Tokens, name: &str, by_axis: bool) -> Color3
         ("XZ", true) => t.axis_y,
         _ => return t.origin_plane,
     };
-    Color32::from_rgba_unmultiplied(axis.r(), axis.g(), axis.b(), t.origin_plane.a())
+    t.origin_plane_tint(axis, false)
 }
 
 /// The edge colour of an origin plane: the same axis tint as [`origin_plane_fill`], at the
@@ -4109,7 +4109,7 @@ pub(crate) fn origin_plane_edge(t: &Tokens, name: &str, by_axis: bool) -> Color3
         ("XZ", true) => t.axis_y,
         _ => return t.origin_plane_edge,
     };
-    Color32::from_rgba_unmultiplied(axis.r(), axis.g(), axis.b(), t.origin_plane_edge.a())
+    t.origin_plane_tint(axis, true)
 }
 
 /// The plane Create Sketch would put the sketch on: the origin or construction plane under the

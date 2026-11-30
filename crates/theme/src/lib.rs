@@ -1387,6 +1387,14 @@ impl Tokens {
         [self.axis_x, self.axis_y, self.axis_z]
     }
 
+    /// An origin plane tinted with an axis colour (#3722): `axis`'s colour at the alpha of the
+    /// origin-plane fill, or of its edge when `edge` is set, so the tint keeps the theme's plane
+    /// transparency.
+    pub fn origin_plane_tint(&self, axis: Color32, edge: bool) -> Color32 {
+        let alpha = if edge { self.origin_plane_edge.a() } else { self.origin_plane.a() };
+        Color32::from_rgba_unmultiplied(axis.r(), axis.g(), axis.b(), alpha)
+    }
+
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
     /// from the view's own dark or light ([`viewport_dark`]).
     pub fn get() -> Tokens {
