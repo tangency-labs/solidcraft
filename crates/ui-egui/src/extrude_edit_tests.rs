@@ -232,6 +232,15 @@ fn extrude_profiles_invert_selection_uses_one_sketch_and_preserves_the_design() 
     assert_eq!(count(&h), 2, "empty selection inverts to all drawn profiles");
     let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
     assert!(matches!(&picks[..], [Sel::Profile { sketch: a, .. }, Sel::Profile { sketch: b, .. }] if a == b));
+    let field = crate::scenario::rect_of("dialog:field:Profiles").expect("Profiles field");
+    let invert = crate::scenario::rect_of("dialog:invert_profiles").expect("Invert action");
+    assert!(!field.intersects(invert), "Invert and Profiles must have separate hit areas");
+    let center = field.center();
+    h.step(&json!({"click":[center.x,center.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:selection:Profiles:active"), Some(1.0));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picks, "clicking the picker must not clear or invert its selection");
+    assert!(h.app.dialog.as_ref().unwrap().listed.is_none(), "clicking the picker must not open the picked-items list");
     h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
     assert_eq!(count(&h), 0, "inverting all clears the selection");
 
@@ -298,7 +307,9 @@ fn profile_invert_retains_the_resolved_sketch_after_clearing_all() {
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
     assert!(h.app.dialog.as_mut().unwrap().pick_sketch(&h.app.session, later));
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: later, index: 0 }]);
-    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
     assert_eq!(
