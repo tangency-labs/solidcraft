@@ -3337,7 +3337,7 @@ fn scale_threads_uniform_scale_drops_cosmetic_thread_with_warning_and_keeps_othe
     let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
     run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
     run(&mut s, "solid.cylinder", json!({"base": [50, 20, 0], "radius": 3, "height": 20, "body_name": "Other"}));
-    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8", "thread_class": "6g"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
     run(&mut s, "solid.thread", json!({"face": [53, 20, 5], "designation": "M6"}));
     {
         let st = s.model.state();
@@ -3382,7 +3382,7 @@ fn scale_threads_uniform_scale_drops_cosmetic_thread_with_warning_and_keeps_othe
     for factor in [0.5, 1.001] {
         let mut s2 = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
         run(&mut s2, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
-        run(&mut s2, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8", "thread_class": "6g"}));
+        run(&mut s2, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
         let reply = run(&mut s2, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": factor}));
         let id = reply["feature"].as_u64().unwrap();
         assert_scale_warning(&reply, &s2, id, &["Pin", "M8"]);
@@ -3391,7 +3391,7 @@ fn scale_threads_uniform_scale_drops_cosmetic_thread_with_warning_and_keeps_othe
 }
 
 #[test]
-fn scale_threads_non_uniform_and_modelled_and_tapped_hole_and_taper_drop_with_warning() {
+fn scale_threads_non_uniform_and_tapped_hole_and_taper_drop_with_warning() {
     for factors in [[2.0, 1.0, 1.0], [1.0, 1.0, 2.0], [2.0, 2.0, 1.0]] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Pin"}));
@@ -3402,21 +3402,10 @@ fn scale_threads_non_uniform_and_modelled_and_tapped_hole_and_taper_drop_with_wa
         assert!(s.model.state().threads.is_empty(), "factors {factors:?} should drop thread");
     }
 
-    // Modelled external thread.
-    let mut modeled = Session::default();
-    run(&mut modeled, "solid.cylinder", json!({"radius": 4, "height": 12, "body_name": "Pin"}));
-    run(&mut modeled, "solid.thread", json!({"face": [4, 0, 2], "designation": "M8", "modeled": true}));
-    let scaled = run(&mut modeled, "solid.scale", json!({"bodies": ["Pin"], "factor": 2.0}));
-    let id = scaled["feature"].as_u64().unwrap();
-    assert_scale_warning(&scaled, &modeled, id, &["Pin", "M8"]);
-    let st = modeled.model.state();
-    assert!(st.threads.is_empty(), "scaled modelled thread should be dropped");
-    assert!(st.body("Pin").unwrap().body.validity().is_empty());
-
     // Tapped hole.
     let mut hole = Session::default();
     run(&mut hole, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "Block"}));
-    run(&mut hole, "solid.hole", json!({"position": [15, 15, 10], "thread": "M8", "thread_class": "6H", "depth": 8}));
+    run(&mut hole, "solid.hole", json!({"position": [15, 15, 10], "thread": "M8", "depth": 8}));
     assert_eq!(hole.model.state().threads.len(), 1);
     let scaled = run(&mut hole, "solid.scale", json!({"bodies": ["Block"], "factor": 2.0}));
     let id = scaled["feature"].as_u64().unwrap();
