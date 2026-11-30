@@ -692,3 +692,73 @@ fn hole_touches_the_floor_of_a_swept_groove() {
     assert!(again.area.is_finite(), "reopened area {}", again.area);
     assert!((again.area - m.area).abs() < 1e-9 * m.area, "reopened area {} vs {}", again.area, m.area);
 }
+
+/// The groove of `hole_touches_the_floor_of_a_swept_groove` (R = 4, L = 6, H = 20), cut by a
+/// round hole of radius `radius` whose axis lies `offset` nearer the sphere's centre than the
+/// tangent position d = R - r (a negative offset pokes the hole out past the equator).
+fn groove_with_hole(radius: f64, offset: f64) -> (Session, Result<Value, String>) {
+    let (big_r, straight, height) = (4.0_f64, 6.0_f64, 20.0_f64);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20.0, 0.0], "p1": [20.0, 40.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 20, "direction": "negative", "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 16.8], "start": [4.0, 16.8], "end": [-4.0, 16.8], "clockwise": true, "id": "cap"}));
+    run(&mut s, "sketch.line", json!({"points": [[-4.0, 16.8], [4.0, 16.8]], "infer": false, "ids": ["dia"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [0.0, 0.0, -1.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 12.8], [6.0, 12.8]], "infer": false, "ids": ["leg"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [6.0, 16.8], "start": [6.0, 12.8], "end": [10.0, 16.8], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Prof", "path_sketch": "Path", "path": ["leg", "bend"], "operation": "cut", "targets": ["B"], "name": "Groove"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Groove"], "axis": {"origin": [0.0, 16.8, 0.0], "dir": [0.0, 0.0, 1.0]}, "count": 2}));
+    let axis_y = 16.8 - (big_r - radius) + offset;
+    let drilled = s
+        .execute(
+            "solid.cylinder",
+            &json!({"radius": radius, "height": height - straight, "base": [0.0, axis_y, -20.0], "axis": "Z", "operation": "cut", "targets": ["B"]}),
+        )
+        .map_err(|e| e.to_string());
+    (s, drilled)
+}
+
+/// A hole of radius r in the groove of `hole_touches_the_floor_of_a_swept_groove`, its axis
+/// d = R - r from the hemisphere's centre, touches the sphere at one point of the equator,
+/// where the sphere/cylinder intersection crosses itself; the curve meets the equator there
+/// at a corner, since the branches above the equator lie off the hemisphere. Swept over r and
+/// over offsets `e` of the axis towards the centre, below and above the model's resolution:
+/// each is cut, in one shell, with the closed form volume of the first test at e = 0. Moving
+/// the hole does not change its own volume, only its overlap with the hemisphere, by at most
+/// the area between its disk and the moved disk (the perimeter times |e|, 2 pi r |e|) times
+/// the hemisphere's depth (at most R): within `2 pi r R |e|` of the closed form.
+#[test]
+fn hole_touching_the_groove_floor_at_any_radius() {
+    let (big_r, straight, height) = (4.0_f64, 6.0_f64, 20.0_f64);
+    let closed_form = |radius: f64| {
+        let b = (radius / big_r).sqrt().asin();
+        let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
+        32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
+            + (32.0 / 3.0) * big_r.powi(3) * k
+    };
+    // The expression above, not a measured volume (#24082).
+    assert!((closed_form(3.5) - 31_141.722_088_112).abs() < 1e-6, "closed form {}", closed_form(3.5));
+    let cases: &[(f64, &[f64])] =
+        &[(3.1, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.5, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.999, &[0.0, 1e-9, -1e-9, -1e-7])];
+    for &(radius, offsets) in cases {
+        for &offset in offsets {
+            let (s, drilled) = groove_with_hole(radius, offset);
+            assert!(drilled.is_ok(), "r {radius} offset {offset:e}: {drilled:?}");
+            let want = closed_form(radius);
+            let bound = 1e-3 + 2.0 * PI * radius * big_r * offset.abs();
+            let m = measure(&s, "B");
+            assert!((m.volume - want).abs() < bound, "r {radius} offset {offset:e}: volume {} vs {want}", m.volume);
+            assert_eq!(m.shells, 1, "r {radius} offset {offset:e}: shells {}", m.shells);
+            assert!(m.area.is_finite(), "r {radius} offset {offset:e}: area {}", m.area);
+        }
+    }
+}

@@ -61,6 +61,11 @@ const OP: &str = "intersect::surface_intersector::tangent_tracer";
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
 
+/// The most a traced curve's tangent turns over one step of [`TangentTracer::march`]:
+/// a step whose end tangent turns more is halved (down to the smallest step), so a
+/// turn above it at one point is not a smooth stretch the march traced.
+pub(crate) const STEP_TURN_DEG: f64 = 6.0;
+
 fn oob() -> SolidError {
     SolidError::invalid_input(OP, "index out of range")
 }
@@ -898,7 +903,7 @@ impl<'a> TangentTracer<'a> {
             let tn = c * 2.0 - t;
             let tn = unit(tn - nxt.n * nxt.n.dot(tn));
             let d_cos = tn.dot(t);
-            if d_cos < det::cos(deg2rad(6.0)) && h > h_min {
+            if d_cos < det::cos(deg2rad(STEP_TURN_DEG)) && h > h_min {
                 h *= 0.5;
                 continue;
             }

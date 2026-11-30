@@ -38,6 +38,7 @@ use crate::intersect::surface_intersector::p1::{
 use crate::intersect::surface_intersector::p2::TsectCurves;
 use crate::intersect::surface_intersector::tangent_tracer::{
     tc_near_poly, tc_poly_dist, tc_tangents, tc_uv_der, SolveMode, TangentTracer, TcPt,
+    STEP_TURN_DEG,
 };
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -200,6 +201,118 @@ struct NewCurve {
     sign: f64,
     /// A crossing branch between contact points (else a tangential curve).
     cross: bool,
+}
+
+/// Whether a crossing branch turns at point `i` of `pts` (a node it runs through):
+/// the tangents of the stretches on either side of it, each by the parabola through
+/// the three points ending there, differ by more than [`STEP_TURN_DEG`], the most the
+/// march lets a smooth curve turn over one step. `pts[..=i]` and `pts[i..]` each have
+/// two points at least.
+fn turns_at(pts: &[TcPt], i: usize) -> Result<bool> {
+    let before = pts
+        .get(i.saturating_sub(2)..=i)
+        .ok_or_else(|| crate::SolidError::invalid_input(OP, "corner index"))?;
+    let after = pts
+        .get(i..pts.len().min(i + 3))
+        .ok_or_else(|| crate::SolidError::invalid_input(OP, "corner index"))?;
+    let (t_in, _) = tc_tangents(before, false)?;
+    let (t_out, _) = tc_tangents(after, false)?;
+    let (Some(&a), Some(&b)) = (t_in.last(), t_out.first()) else {
+        return Ok(false);
+    };
+    Ok(a.dot(b) < det::cos(deg2rad(STEP_TURN_DEG)))
+}
+
+/// Splits each crossing branch at the nodes where it turns (not the fork's, #24082):
+/// at a node the march continues along the branch leaving it nearest the arrival
+/// direction, and the backward trace from a start node joins the nearest branch on
+/// the other side, within 45 degrees, so a branch that ends at a domain boundary
+/// through the node (a hole touching a groove's floor) is joined to the next one at
+/// a corner. One tangent there, as the flushed Hermite spans take, is the mean of the
+/// two: the spans either side of the node bend through half the corner over the
+/// shortest step the refinement makes, and the curve the boolean splits at the node
+/// ends in a radius of curvature far below the model's resolution (`Bad CurveCusp`).
+/// Each stretch between corners becomes a curve of its own, with its own end
+/// tangents; a closed branch with a corner opens there. A node the branch runs
+/// through smoothly keeps it one curve.
+fn split_at_corner_nodes(curves: Vec<NewCurve>, nodes: &[TcPt], tol: f64) -> Result<Vec<NewCurve>> {
+    let is_node = |p: &TcPt| nodes.iter().any(|m| len(m.p - p.p) < 100.0 * tol);
+    let mut out = Vec::with_capacity(curves.len());
+    for mut nc in curves {
+        if !nc.cross || nc.pts.len() < 3 {
+            out.push(nc);
+            continue;
+        }
+        if nc.closed {
+            // the start (and end) point first, then the first corner inside
+            let n = nc.pts.len();
+            let mut corner = None;
+            if nc.pts.first().is_some_and(is_node) {
+                let mut around: Vec<TcPt> = nc
+                    .pts
+                    .get(n.saturating_sub(3)..n - 1)
+                    .map(<[TcPt]>::to_vec)
+                    .unwrap_or_default();
+                around.extend(nc.pts.get(..3).map(<[TcPt]>::to_vec).unwrap_or_default());
+                if around.len() >= 5 && turns_at(&around, 2)? {
+                    corner = Some(0);
+                }
+            }
+            if corner.is_none() {
+                for i in 1..n - 1 {
+                    if nc.pts.get(i).is_some_and(is_node) && turns_at(&nc.pts, i)? {
+                        corner = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(c) = corner else {
+                out.push(nc);
+                continue;
+            };
+            // open at the corner: from it round to it again
+            let mut open: Vec<TcPt> = nc
+                .pts
+                .get(c..n - 1)
+                .map(<[TcPt]>::to_vec)
+                .unwrap_or_default();
+            open.extend(nc.pts.get(..=c).map(<[TcPt]>::to_vec).unwrap_or_default());
+            nc.pts = open;
+            nc.closed = false;
+        }
+        let mut start = 0;
+        let n = nc.pts.len();
+        for i in 1..n - 1 {
+            if nc.pts.get(i).is_some_and(is_node) && turns_at(&nc.pts, i)? {
+                out.push(NewCurve {
+                    pts: nc
+                        .pts
+                        .get(start..=i)
+                        .map(<[TcPt]>::to_vec)
+                        .unwrap_or_default(),
+                    closed: false,
+                    sign: nc.sign,
+                    cross: true,
+                });
+                start = i;
+            }
+        }
+        if start == 0 {
+            out.push(nc);
+        } else {
+            out.push(NewCurve {
+                pts: nc
+                    .pts
+                    .get(start..)
+                    .map(<[TcPt]>::to_vec)
+                    .unwrap_or_default(),
+                closed: false,
+                sign: nc.sign,
+                cross: true,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// `FindTangentCurves`: finds and traces the tangential intersection curves and the
@@ -545,6 +658,7 @@ pub(crate) fn find_tangent_curves(
         }
         in_ += 1;
     }
+    let mut new_curves = split_at_corner_nodes(new_curves, &nodes, tol)?;
     for n in &nodes {
         tangent_nodes.push([Point2::new(n.x[0], n.x[1]), Point2::new(n.x[2], n.x[3])]);
     }
