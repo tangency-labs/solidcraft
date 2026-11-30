@@ -81,9 +81,9 @@ fn an_svg_sheet_format_becomes_a_template() {
     let reads = |key: &str| d.notes.iter().find(|n| matches!(&n.content.0[..], [Part::Field { key: k, .. }] if k == key)).unwrap().id;
     let job = solidcraft_doc::ids::encode(reads("properties.project"));
     assert_eq!(run(&mut s, "drawing.note.inspect", json!({"note": job}))["text"], "J-17");
-    run(&mut s, "drawing.metadata.set", json!({"key": "project", "value": "J-18"}));
+    run(&mut s, "drawing.properties.set", json!({"key": "project", "value": "J-18"}));
     assert_eq!(run(&mut s, "drawing.note.inspect", json!({"note": job}))["text"], "J-18");
-    run(&mut s, "drawing.metadata.set", json!({"key": "part_number", "value": "D-2"}));
+    run(&mut s, "drawing.properties.set", json!({"key": "part_number", "value": "D-2"}));
     let number = solidcraft_doc::ids::encode(reads("number"));
     assert_eq!(run(&mut s, "drawing.note.inspect", json!({"note": number}))["text"], "D-2");
     // The format is read-only.
