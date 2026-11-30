@@ -3874,3 +3874,35 @@ fn closed_loops_are_the_outlines_of_whole_curves() {
     let CurveKind::Line { a: far, .. } = sk.curves[apart[0]].kind else { panic!("a line") };
     assert_eq!(sk.closed_loops(&[far]).len(), 1);
 }
+
+/// Two squares sharing a side, each drawn with its own copy of it (joined by coincident
+/// relations): a loop through either copy runs round the corners of the square whose far sides
+/// it takes, so a message about it names that square. Every loop traced runs round exactly one
+/// of them, the loops through the second square's far sides run round it whichever copy of the
+/// shared side they take, and a loop does not run round an outline of another count.
+#[test]
+fn a_loop_through_a_shared_side_runs_round_the_square_it_bounds() {
+    let mut sk = Sketch::new();
+    let left = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    let right = rect(&mut sk, [v(10.0, 10.0), v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0)]);
+    let ends = |sk: &Sketch, l: usize| {
+        let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!("a line") };
+        (a, b)
+    };
+    // The left square's side from (10, 0) to (10, 10), the right one's from (10, 10) to (10, 0).
+    let ((p, q), (r, t)) = (ends(&sk, left[1]), ends(&sk, right[0]));
+    sk.add_constraint(ConstraintKind::Coincident { p, q: t }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: q, q: r }, None).unwrap();
+    let ids = |sk: &Sketch, ls: &[usize]| -> Vec<String> { ls.iter().map(|&l| sk.curves[l].id.clone()).collect() };
+    let (left, right) = (ids(&sk, &left), ids(&sk, &right));
+    let loops = sk.closed_loops(&[p]);
+    assert!(!loops.is_empty());
+    for l in &loops {
+        let (round_left, round_right) = (l.runs_round(&sk, &left), l.runs_round(&sk, &right));
+        assert!(round_left != round_right, "{l:?}");
+        let far_right = right[1..].iter().all(|c| l.curves.contains(c));
+        assert_eq!(round_right, far_right, "{l:?}");
+        assert!(!l.runs_round(&sk, &left[..3]), "{l:?}");
+    }
+    assert!(loops.iter().any(|l| l.runs_round(&sk, &right)), "{loops:?}");
+}

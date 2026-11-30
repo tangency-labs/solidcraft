@@ -1278,6 +1278,69 @@ fn polygon_edit_turns_a_polygon_on_its_side_at_every_rotation() {
     assert!(bad.is_empty(), "{} edits left the other polygon out of place: {bad:?}", bad.len());
 }
 
+/// A polygon on a hexagon's side, and an edit of the hexagon's count, mode and turn: 3, 4, 6 or
+/// 8 sides on its first side; 3, 4, 5, 6, 7, 8 and 12 sides, inscribed, circumscribed or edge,
+/// with the rotation as it was, 0, 0.7, 2.5 or 1e10 (420 edits). A count and mode change moves
+/// the shared side's ends off the circle they were on as well as round it, and the other polygon
+/// has to grow or shrink with it. Each edit goes through, and leaves the edited polygon where
+/// its record puts it (`SketchPolygon::corners` of its centre, radius, count, mode and
+/// rotation), the other one regular, counter-clockwise and on the side they share, and undo
+/// puts the design back exactly (an edit to the polygon as it is changes nothing). Circumscribed with 7, 8 or 12 sides turned by 0.7 or 2.5 used
+/// to be refused (19 edits), naming a loop of the other polygon's far sides and the edited one's
+/// own side.
+#[test]
+fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
+    use std::f64::consts::TAU;
+    let mut bad = Vec::new();
+    for neighbour in [3usize, 4, 6, 8] {
+        for sides in [3usize, 4, 5, 6, 7, 8, 12] {
+            for mode in ["inscribed", "circumscribed", "edge"] {
+                for rotation in [None, Some(0.0), Some(0.7), Some(2.5), Some(1e10)] {
+                    let mut s = new_sketch();
+                    let (out, a) = hexagon(&mut s);
+                    let (_, b) = polygon_on_side(&mut s, &out, neighbour);
+                    let before = s.doc.to_json();
+                    let mut edit = json!({"polygon": a, "sides": sides, "mode": mode});
+                    if let Some(r) = rotation {
+                        edit["rotation"] = json!(r);
+                    }
+                    let case = (neighbour, sides, mode, rotation);
+                    if let Err(e) = s.execute("sketch.polygon.edit", &edit) {
+                        bad.push(format!("{case:?}: {e}"));
+                        continue;
+                    }
+                    let sk = sketch(&s);
+                    let record = |id: &str| sk.polygons.iter().find(|p| p.id == id).unwrap().clone();
+                    let (ra, rb) = (record(&a), record(&b));
+                    let circle = |r: &solidcraft_sketch::SketchPolygon| sk.curve_index(&r.support_circle).unwrap();
+                    let (ca, cb) = (sk.center(circle(&ra)).unwrap(), sk.center(circle(&rb)).unwrap());
+                    let expected = solidcraft_sketch::SketchPolygon::corners(ca, sk.radius(circle(&ra)).unwrap(), sides, ra.mode, ra.rotation);
+                    let (mine, theirs) = (polygon_corner_points(&s, &a), polygon_corner_points(&s, &b));
+                    let placed = mine.len() == sides && mine.iter().zip(&expected).all(|(p, e)| p.dist(*e) < 1e-6);
+                    let r = theirs[0].dist(cb);
+                    let side = theirs[0].dist(theirs[1]);
+                    let regular = theirs.iter().all(|q| (q.dist(cb) - r).abs() < 1e-6)
+                        && (0..neighbour).all(|i| (theirs[i].dist(theirs[(i + 1) % neighbour]) - side).abs() < 1e-6);
+                    let area = twice_signed_area(&theirs) / 2.0;
+                    let regular_area = neighbour as f64 / 2.0 * r * r * (TAU / neighbour as f64).sin();
+                    let shared = theirs[0].dist(mine[1]) < 1e-6 && theirs[1].dist(mine[0]) < 1e-6;
+                    if !placed || !regular || !shared || (area - regular_area).abs() > 1e-6 * regular_area {
+                        bad.push(format!("{case:?}: placed {placed}, regular {regular}, shared {shared}, area {area}"));
+                    }
+                    // An edit to the polygon as it is changes nothing and leaves nothing to undo.
+                    if s.doc.to_json() != before {
+                        run(&mut s, "edit.undo", json!({}));
+                        if s.doc.to_json() != before {
+                            bad.push(format!("{case:?}: undo"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of 420 edits went wrong:\n{}", bad.len(), bad.join("\n"));
+}
+
 /// The stepped turn keeps the design's history and parameters as a plain edit does: a hexagon
 /// whose inner radius is the parameter r (centred on the origin), with another on its side, is
 /// set to rotation 1.1; undo puts the design back exactly, redo turns it again, and r from 10 to

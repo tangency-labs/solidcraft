@@ -117,13 +117,14 @@ fn misshapen(sk: &Sketch, loops: &[ClosedLoop]) -> Vec<(usize, Misshapen)> {
 }
 
 /// Why an edit is refused that would leave `broken` (of `loops`) misshapen: each loop named, a
-/// polygon by its id and another profile by its curves, with how it would break.
+/// polygon (a loop round its corners) by its id and another profile by its curves, with how it
+/// would break.
 fn misshapen_refusal(sk: &Sketch, loops: &[ClosedLoop], broken: &[(usize, Misshapen)]) -> String {
     let named: Vec<String> = broken
         .iter()
         .filter_map(|&(i, how)| {
             let l = loops.get(i)?;
-            let polygon = sk.polygons.iter().find(|p| p.curves.len() == l.curves.len() && p.curves.iter().all(|c| l.curves.contains(c)));
+            let polygon = sk.polygons.iter().find(|p| l.runs_round(sk, &p.curves));
             let name = match polygon {
                 Some(p) => format!("the polygon `{}`", p.id),
                 None => {
@@ -363,8 +364,13 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         // The polygon goes where the edit puts it and what is joined to it follows: the solve
         // holds its corners and support circle, so a corner shared with other geometry moves
         // that geometry rather than turning the polygon back. Relations that keep the polygon
-        // from going there are named.
-        let mut hold = solidcraft_sketch::Hold { points: Vec::new(), radii: vec![circ] };
+        // from going there are named. Everything the edit places is held: the corners, the
+        // support circle and a circumscribed polygon's corner circle, so the relations among
+        // them alone move nothing. A free corner circle would leave the step walk below a
+        // relation it cannot keep partway: the corners the edit adds sit where they end up,
+        // the kept ones are still on their way there, and no one circle passes through both.
+        let corner_circle = polygon.corner_circle.as_deref().and_then(|id| sk.curve_index(id));
+        let mut hold = solidcraft_sketch::Hold { points: Vec::new(), radii: [circ].into_iter().chain(corner_circle).collect() };
         for id in &polygon.curves {
             if let Some(solidcraft_sketch::CurveKind::Line { a, b }) =
                 sk.curve_index(id).and_then(|i| sk.curves.get(i)).map(|curve| curve.kind.clone())
@@ -372,8 +378,10 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 hold.points.extend([a, b]);
             }
         }
-        if let Some(solidcraft_sketch::CurveKind::Circle { c, .. }) = sk.curves.get(circ).map(|curve| curve.kind.clone()) {
-            hold.points.push(c);
+        for index in [circ].into_iter().chain(corner_circle) {
+            if let Some(solidcraft_sketch::CurveKind::Circle { c, .. }) = sk.curves.get(index).map(|curve| curve.kind.clone()) {
+                hold.points.push(c);
+            }
         }
         let start = sk.clone();
         let held = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None);

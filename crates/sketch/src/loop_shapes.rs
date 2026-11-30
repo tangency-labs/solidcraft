@@ -258,6 +258,29 @@ impl ClosedLoop {
         Some(ClosedLoop { shape, ..self.clone() })
     }
 
+    /// Whether the loop runs round the corners of the outline `curves` (ids in `sk`): its
+    /// curves and `curves` join the same corners, one for one, by shared points or coincident
+    /// relations (an arc the same centre too). Where two outlines share a side drawn twice (a
+    /// polygon on another's side, its own side on the other's), the loop through either copy is
+    /// the outline of the polygon whose corners it runs round.
+    pub fn runs_round(&self, sk: &Sketch, curves: &[String]) -> bool {
+        let roots = sk.joined_points();
+        let root = |p: usize| roots.get(p).copied().unwrap_or(p);
+        let ends = |ids: &[String]| -> Option<Vec<(usize, usize, Option<usize>)>> {
+            let mut ends: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let p = Piece::of(sk, sk.curve_index(id)?, false)?;
+                    let (a, b) = (root(p.from), root(p.to));
+                    Some((a.min(b), a.max(b), p.centre.map(root)))
+                })
+                .collect::<Option<_>>()?;
+            ends.sort_unstable();
+            Some(ends)
+        };
+        curves.len() == self.curves.len() && ends(&self.curves).is_some_and(|mine| ends(curves) == Some(mine))
+    }
+
     /// Whether a point of one of the loop's curves in `sk` is one `moves` says moves.
     fn moves(&self, sk: &Sketch, moves: &dyn Fn(usize) -> bool) -> bool {
         self.curves.iter().filter_map(|id| sk.curves.get(sk.curve_index(id)?)).any(|c| c.kind.point_ids().into_iter().any(moves))
@@ -265,15 +288,9 @@ impl ClosedLoop {
 }
 
 impl Sketch {
-    /// The closed loops of the drawn (not construction) lines and arcs joined to any of
-    /// `through` (point indices): the curves joined at shared points or by coincident relations,
-    /// ends that lead nowhere left out. Each piece's loop is the shortest way (by length) round
-    /// from its end back to its start not along itself, so a polygon sharing a side or a corner
-    /// with another, or crossing it, is a loop of its own sides whatever the other is; loops
-    /// found from several pieces are kept once, and loops that bound no area are left out.
-    /// Empty when the curves joined to `through` are more than [`MAX_PIECES`], or the search
-    /// would take more than [`MAX_LOOP_WORK`] steps.
-    pub fn closed_loops(&self, through: &[usize]) -> Vec<ClosedLoop> {
+    /// Per point, one point of the group it is joined to by coincident relations (the same for
+    /// every point of the group).
+    fn joined_points(&self) -> Vec<usize> {
         let mut parent: Vec<usize> = (0..self.points.len()).collect();
         for c in &self.constraints {
             if let crate::ConstraintKind::Coincident { p, q } = c.kind
@@ -288,6 +305,19 @@ impl Sketch {
         for (i, r) in roots.iter_mut().enumerate() {
             *r = find(&mut parent, i);
         }
+        roots
+    }
+
+    /// The closed loops of the drawn (not construction) lines and arcs joined to any of
+    /// `through` (point indices): the curves joined at shared points or by coincident relations,
+    /// ends that lead nowhere left out. Each piece's loop is the shortest way (by length) round
+    /// from its end back to its start not along itself, so a polygon sharing a side or a corner
+    /// with another, or crossing it, is a loop of its own sides whatever the other is; loops
+    /// found from several pieces are kept once, and loops that bound no area are left out.
+    /// Empty when the curves joined to `through` are more than [`MAX_PIECES`], or the search
+    /// would take more than [`MAX_LOOP_WORK`] steps.
+    pub fn closed_loops(&self, through: &[usize]) -> Vec<ClosedLoop> {
+        let roots = self.joined_points();
         let root = |p: usize| roots.get(p).copied().unwrap_or(p);
         // Each piece once forward; its half-edges are 2k (forward) and 2k + 1 (backward).
         let mut pieces: Vec<(Piece, f64)> = Vec::new();
