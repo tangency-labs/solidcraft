@@ -1728,12 +1728,17 @@ impl Model {
                 unkept_error: errored,
                 state: state.unwrap_or_else(|| before.clone()),
             };
-            // A model saved before members laid along lines were recorded (#4003), jointed ones
-            // included, needs reevaluation for trims. Path bodies intentionally emit no such record.
+            // A model saved before every member laid along lines was recorded (#4003), jointed ones
+            // and pieces of split lines included, needs reevaluation for trims. Path bodies
+            // intentionally emit no such record.
             if !result.skipped
                 && !result.unkept
                 && super::frame_member::needs_trim_records(&result.state, &f.kind)?
-                && !result.state.frame_members.iter().any(|m| m.feature == f.id)
+                && result
+                    .state
+                    .bodies
+                    .iter()
+                    .any(|b| b.feature == f.id && !result.state.frame_members.iter().any(|m| m.feature == f.id && m.body == b.name))
             {
                 return Err(bad("saved model: frame members"));
             }

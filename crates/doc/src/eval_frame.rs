@@ -32,8 +32,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     trimming::trim(doc, vals, f, st, warning)
 }
 
-/// Members laid along lines emit the records general Trim needs, jointed or not (not a line's
-/// pieces split where tubes overlap). Path bodies deliberately keep no Trim records; their
+/// Members laid along lines emit the records general Trim needs, jointed or not, each piece of a
+/// line split where tubes cross too. Path bodies deliberately keep no Trim records; their
 /// absence is valid in saved states.
 pub(super) fn needs_trim_records(st: &ModelState, kind: &FeatureKind) -> Result<bool> {
     Ok(matches!(kind, FeatureKind::FrameMember { .. }) && !paths::uses(st, kind)?)
@@ -351,9 +351,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
                 later.into_iter().map(|(by, t)| (piece_id(member, by, &lines, &earlier_ids), t, pieces.next().unwrap_or([EndCut::Square; 2])));
             for (id, t, ends) in first.into_iter().chain(later) {
                 let name = new_name(st, f, copy_offset + k);
-                if let Some((line, ..)) = segments.get(k).filter(|s| !s.0.contains('>')) {
-                    st.frame_members.push(trimming::record(f.id, line, &name, [None, None], &t.body));
-                }
+                st.frame_members.push(trimming::record(f.id, &id, &name, [None, None], &t.body));
                 k += 1;
                 let t = own_names(f, &id, t);
                 recorded.push(MemberEnds { body: name.clone(), member: id, ends });
@@ -374,9 +372,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let mut pieces = piece_ends(finished.get(m).copied().unwrap_or([EndCut::Square; 2]), later.len()).into_iter();
         let member = ids.get(m).map_or("", String::as_str);
         if let Some(t) = t {
-            if let Some(line) = ids.get(m).filter(|l| !l.contains('>')) {
-                st.frame_members.push(trimming::record(f.id, line, name, [None, None], &t.body));
-            }
+            st.frame_members.push(trimming::record(f.id, member, name, [None, None], &t.body));
             recorded.push(MemberEnds { body: name.clone(), member: member.to_string(), ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(name.clone(), own_names(f, member, t), f.id));
         }
@@ -401,6 +397,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             let piece = (1..=MAX_MEMBERS + 1).map(|k| if k == 1 { joined.clone() } else { format!("{joined} ({k})") }).find(free);
             let body = pinned.or(piece).unwrap_or(joined);
             let t = own_names(f, &id, t);
+            st.frame_members.push(trimming::record(f.id, &id, &body, [None, None], &t.body));
             recorded.push(MemberEnds { body: body.clone(), member: id, ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(body, t, f.id));
         }

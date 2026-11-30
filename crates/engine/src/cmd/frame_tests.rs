@@ -8558,6 +8558,39 @@ fn a_piece_split_where_a_beam_crosses_trims_to_that_beam() {
     }
 }
 
+/// The same frame: the post's lower piece, split off below the diagonal, is a member as any other.
+/// The bottom channel, which crosses it, is trimmed back to it at its end, against the side it
+/// meets; then the piece, trimmed at its end (the bottom) to a plane at y = 100, is cut there, its
+/// top kept where the diagonal split it.
+#[test]
+fn a_piece_split_off_a_line_trims_and_is_trimmed_to() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    let bs = bodies(&mut s);
+    let lower = bs
+        .iter()
+        .find(|b| (b.2[0] - 275.0).abs() < 1e-6 && (b.3[0] - 325.0).abs() < 1e-6 && b.2[1] < 50.0)
+        .cloned()
+        .unwrap_or_else(|| panic!("{bs:?}"));
+    let bottom = bs.iter().find(|b| b.3[1] < 30.0 && b.3[0] - b.2[0] > 500.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    run(&mut s, "frame.trim", json!({"members": [bottom.0], "to": lower.0, "end": "end"}));
+    let back = measured(&mut s, &bottom.0);
+    // Its end moved back to the post's near side (x = 275 or 325), whichever way its line runs.
+    let kept = if back.2[0] < 0.0 { back.3[0] - 275.0 } else { back.2[0] - 325.0 };
+    assert!(kept.abs() < 1e-6, "{back:?} from {bottom:?}");
+    run(&mut s, "frame.trim", json!({"members": [lower.0], "to": {"plane": {"origin": [0, 100, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let cut = measured(&mut s, &lower.0);
+    assert!((cut.2[1] - 100.0).abs() < 1e-6 && (cut.3[1] - lower.3[1]).abs() < 1e-6, "{cut:?} from {lower:?}");
+}
+
 /// A channel frame (Auto, Fit Ends) with an I-beam butted across it (Butt, Fit Ends): both of the
 /// I-beam's ends are fitted to the channels. It is trimmed back at one end, then extended there
 /// past the frame; its other end keeps its fit throughout.

@@ -72,11 +72,13 @@ fn side_choice(side: Side) -> data::Side {
     }
 }
 
-/// Whether the feature lays out stock with no corner cuts: its members' bodies are their stock
-/// as [`build`] makes it. Anything else may also be notched where its tubes overlap.
-fn unjointed(kind: &FeatureKind) -> bool {
-    matches!(kind, FeatureKind::FrameMember { corner, corners, fit_ends: false, coped: false, .. }
-        if corner.is_none() && corners.is_empty())
+/// Whether the member on `line` of a feature of `kind` is stock with no corner cuts: its body is
+/// as [`build`] makes it. Anything else may be notched where its tubes overlap, and a piece of a
+/// line split where tubes cross (`L>X`) is only part of its line.
+fn unjointed(kind: &FeatureKind, line: &str) -> bool {
+    !line.contains('>')
+        && matches!(kind, FeatureKind::FrameMember { corner, corners, fit_ends: false, coped: false, .. }
+            if corner.is_none() && corners.is_empty())
 }
 
 /// Use the parent's actual section and orientation, including point pairs and
@@ -84,7 +86,12 @@ fn unjointed(kind: &FeatureKind) -> bool {
 fn laid_member(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Laid> {
     let (plane, _, region, _) = super::untrimmed_member_section(doc, vals, f, st, line)?;
     let (segments, ..) = super::segments(doc, vals, f, st)?;
-    let (_, a, b) = segments.iter().find(|s| s.0 == line).ok_or_else(|| DocError::Unknown(format!("line `{line}` of {}", f.name)))?;
+    // A piece of a line split where tubes cross (`L>X`) is laid along its line L.
+    let (_, a, b) = segments
+        .iter()
+        .filter(|s| line.strip_prefix(s.0.as_str()).is_some_and(|x| x.is_empty() || x.starts_with('>')))
+        .max_by_key(|s| s.0.len())
+        .ok_or_else(|| DocError::Unknown(format!("line `{line}` of {}", f.name)))?;
     // A butt cut square to the line moves the section's plane to the cut: the member is laid from
     // the line's start, its ends cut where they are.
     let dir = (*b - *a).normalized().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
@@ -185,7 +192,8 @@ pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>;
 /// Each end of the member `rec`, laid as `laid`, as a trim starts from it (normals out of the member):
 /// its record's plane, else as its Frame Member finished it ([`ModelState::member_ends`]): a corner's
 /// plane (a mitre, a butt), square at its line's end, or for an end that is no plane (coped or fitted
-/// to the tube it meets, or where a tube split the line into pieces) square at the body's own tip.
+/// to the tube it meets, or where a tube split the line into pieces) or a square end of a piece of a
+/// line (which may lie inside the line), square at the body's own tip.
 fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Plane>; 2] {
     let finished = st.member_ends(rec.feature).iter().find(|e| e.body == rec.body).map(|e| e.ends);
     // How far the body reaches along its line, from the line's start.
@@ -197,9 +205,9 @@ fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Pla
             continue;
         }
         *end = match finished {
-            EndCut::Square => None,
+            EndCut::Square if !rec.line.contains('>') => None,
             EndCut::Plane { origin, normal } => Plane::from_normal(origin, -normal),
-            EndCut::Coped | EndCut::Fitted => levels.and_then(|[lo, hi]| {
+            EndCut::Square | EndCut::Coped | EndCut::Fitted => levels.and_then(|[lo, hi]| {
                 let (level, out) = if k == 0 { (lo, -dir) } else { (hi, dir) };
                 Plane::from_normal(laid.plane.origin + dir * level, out)
             }),
@@ -454,7 +462,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let kernel_order = doc.feature(rec.feature).is_none_or(|f| !f.section_face_order);
         // An unjointed member is its stock: rebuilt between its ends. A jointed one is cut where it
         // is, end by end, so what its frame cut elsewhere stays.
-        let mut body = if doc.feature(rec.feature).is_some_and(|mf| unjointed(&mf.kind)) {
+        let mut body = if doc.feature(rec.feature).is_some_and(|mf| unjointed(&mf.kind, &rec.line)) {
             build(laid, &ends, (rec.feature, kernel_order))?
         } else {
             let mut body = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?.traced();
