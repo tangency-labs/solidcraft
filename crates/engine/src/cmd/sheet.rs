@@ -70,8 +70,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          or the bend's outer face tangent to the edge's face (below 90 deg the bend's end on that face)), \
          offset? (how far each bend moves out past its position, the panel growing by that strip; negative moves it in; default 0), \
          start_setback?, end_setback? (how far each flange, its bend with it, stops short of its edge's start and end, the start met first walking along the edge with the sheet on the left; \
-         the rule's bend relief is cut beside each end it stops short of; default 0), \
-         start_extension?, end_extension? (how far each flange's flat runs on past its bend's start and end, the bend staying as long as the edge; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
+         only at an end no other edge of the feature meets, a corner between two of its edges closing as without them; \
+         the rule's bend relief is cut beside each end it stops short of, or where the sheet runs on less than its width past the end, the sheet is cut back to the bend's tangent line; default 0), \
+         start_extension?, end_extension? (how far each flange's flat runs on past its bend's start and end, at the same ends, the bend staying as long as the edge; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
          the relief at the corners these flanges make (default: the rule's); \
          bend_relief_shape?: rectangular|obround|tear (the relief beside a bend's end where the sheet runs on past it; default: the rule's); \
          then?: [{angle?, height, flip?}] further bends (at most 16), each a flange on the far edge of the one before, flip: true turns that bend the other way (edge only); \

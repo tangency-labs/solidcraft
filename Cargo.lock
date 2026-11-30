@@ -6525,6 +6525,7 @@ version = "0.52.0"
 dependencies = [
  "egui",
  "log",
+ "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "tiny-skia",
@@ -6669,6 +6670,7 @@ version = "0.52.0"
 dependencies = [
  "arboard",
  "craft-plugin",
+ "craft-plugin-wasm",
  "ed25519-dalek",
  "eframe",
  "egui",
@@ -6693,6 +6695,7 @@ dependencies = [
  "solidcraft-control-egui",
  "solidcraft-engine",
  "solidcraft-gpu",
+ "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
  "solidcraft-panel-layout",

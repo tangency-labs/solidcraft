@@ -22,6 +22,7 @@ mod layers;
 mod licences;
 mod lists;
 mod mesh_decisions;
+mod package_includes;
 mod parallel;
 mod params;
 mod pending;
@@ -40,6 +41,7 @@ mod ui_containers;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
+mod web_size;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -61,6 +63,7 @@ commands:
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
                   (target/xtask-shared): it would build after extraction
+  package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
@@ -178,6 +181,11 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  web-size [--site DIR] [--budget FILE]
+                  the web build's wasm files (default: dist/web): raw, gzip and code-section sizes,
+                  code by crate when a name section is left, against xtask/web-size-budget.toml;
+                  fails on a wasm over its budget and prints the table to commit. Pages runs it on
+                  the release build it publishes
   perf-big [-- TEST ARGS]
                   the big-design benchmark: a generated robot of about 2,500 bodies opened in
                   the headless app, each common interaction timed frame by frame (stalls over
@@ -222,6 +230,7 @@ fn main() -> ExitCode {
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
+        Some("package-includes") => package_includes::run(&root()),
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
@@ -266,6 +275,7 @@ fn main() -> ExitCode {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("web-size") => web_size::run(&root(), &rest),
         Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
@@ -704,6 +714,28 @@ fn wasm_check() -> Result<(Command, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_includes_resolves_literals_concat_and_test_cfg() {
+        let package = Path::new("/package");
+        let file = Path::new("/package/src/lib.rs");
+        for source in [
+            "const X: &str = include_str!(\"../../outside\");",
+            "#[path = \"../../outside.rs\"] mod outside;",
+            "const X: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../outside\"));",
+        ] {
+            let errors = package_includes::scan(package, file, source).unwrap();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("lib.rs:1:"));
+        }
+        for source in [
+            "const X: &str = include_str!(\"../local\");",
+            "#[cfg(test)] mod tests { const X: &str = include_str!(\"../../outside\"); }",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));",
+        ] {
+            assert!(package_includes::scan(package, file, source).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn root_prefers_the_runtime_manifest_dir() {
