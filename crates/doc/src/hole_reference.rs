@@ -209,10 +209,10 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
         .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
         .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
     let (x, y) = (Vec3::from(x), Vec3::from(y));
-    // The circle's axis meets the face's plane (through the hole's point) at the centre.
-    let face = solidcore_record::Plane::new(at, x, y).ok_or_else(|| DocError::Invalid("the reference circle's plane".into()))?;
-    let centre = solidcraft_kernel::points::line_plane_point(&face, c.center, down)
-        .ok_or_else(|| DocError::Invalid("the reference circle's axis does not meet the hole's face".into()))?;
+    // The circle's axis (along the drill) meets the face's plane through the hole's point at the
+    // centre: the circle's centre moved along the drill by the hole point's distance along it.
+    let lift = solidcraft_kernel::affine::distance_along(c.center.into(), down.into(), at.into());
+    let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(c.center.into(), down.into(), x.into(), lift, 0.0).into();
     Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, radius: c.radius })
 }
 
