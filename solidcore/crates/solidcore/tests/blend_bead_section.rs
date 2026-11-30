@@ -4580,17 +4580,20 @@ mod corners {
         refused_at_a_vertex(&mut k, &mut part, &edges, &sizes, SQUARE);
     }
 
-    /// Round an outside corner the profiles' gap refuses what the walls' offsets pass. One wall
-    /// leans 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
+    /// Round an outside corner, a wall leaning within the fit tolerance. One wall leans
+    /// 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
     /// floor's normal through the root, within the fit tolerance (0.01 mm), so the offset check
-    /// passes. A flat bead's turned profile leaves the other's by about that too, and the corner
-    /// is built. With a convex sagitta of 2.5 the arc's middle control point turns with its
-    /// chord and moves about 0.016 mm, and the weights' spread adds to it (the bound about
-    /// 0.038 mm), so the bound on the profiles' gap (`turned_gap`) passes the tolerance and the
-    /// corner is refused naming the vertex. Between square walls the same sagitta is built:
-    /// the refusal is the gap's alone.
+    /// passes; a flat bead's turned profile leaves the other's by about that too, and the
+    /// corner is built, the part unchanged. A convex arc there is refused before the corner is
+    /// looked at: the leaning wall's joint is not the planar bead's straight edge between two
+    /// planes, so the arc is gated ([`WeldGap::ConvexNotProved`]) as on any support where its
+    /// bound is not proved, at every sagitta from 0.5 to 2.5 and at a lean of 0.0015 too
+    /// (swept on the PC, 30 Nov). Between square walls a sagitta of 2.5 is built. A convex
+    /// corner whose profiles' gap alone passes the tolerance is therefore not reachable
+    /// through `bead_body` today; the gap's bound is tested on the profiles themselves
+    /// (`weld_bead`'s `a_wall_foot_off_the_axis_and_low_is_caught_by_the_gap`).
     #[test]
-    fn a_profile_gap_past_the_tolerance_is_refused_where_the_walls_offsets_pass() {
+    fn a_wall_leaning_within_the_fit_tolerance_builds_flat_round_an_outside_corner() {
         let sizes = [ChamferSize::Distances([L; 2]); 2];
         let mut k = kernel();
         let mut part = outside(&mut k, 90.0);
@@ -4610,8 +4613,7 @@ mod corners {
             .err()
             .unwrap_or_else(|| panic!("the convex beads round the leaning wall were built"));
         assert!(smb(&k, &part) == before, "the part changed");
-        assert!(err.site().and_then(|s| s.vertex).is_some(), "{err:?}");
-        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+        assert_not_built(&err, WeldGap::ConvexNotProved);
     }
 
     /// In an inside corner below 90 degrees a wall leaning off square to the floor is refused
