@@ -729,8 +729,8 @@ fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
     let row = |name: &str| rows.iter().find(|e| e.key == name).unwrap_or_else(|| panic!("no {name} row in {:?}", body_rows(&h.app)));
     assert_eq!((row("Mesh").icon, row("Mesh").tip), ("mesh_body", Some("ui.body_kind_mesh")));
     assert_eq!((row("Solid").icon, row("Solid").tip), ("body", Some("ui.body_kind_solid")));
-    assert_eq!(solidcraft_ui_text::tr("ui.body_kind_mesh"), "Mesh body");
-    assert_eq!(solidcraft_ui_text::tr("ui.body_kind_solid"), "Solid body");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.body_kind_mesh"), "Mesh body");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.body_kind_solid"), "Solid body");
     // Its own drawing in the mesh colours, not the solid body's grey cube.
     let icon = crate::icon_svg::resolve("mesh_body");
     assert!(!icon.placeholder);
@@ -908,6 +908,47 @@ fn three_bodies(h: &mut Harness) {
 
 fn body_hidden(h: &Harness, name: &str) -> bool {
     h.app.session.visibility.hidden_bodies.iter().any(|b| b == name)
+}
+
+/// Ctrl-clicking a body eye isolates it, while plain clicks retain their normal toggle.
+/// Each gesture is undoable as one visibility change (#17864).
+#[test]
+fn ctrl_click_body_eye_isolates_while_plain_click_toggles() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Two"},"ctrl":true})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "Two"));
+    assert!(body_hidden(&h, "One") && body_hidden(&h, "Three"), "only Two remains visible");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "isolation is one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "One") && !body_hidden(&h, "Two") && !body_hidden(&h, "Three"));
+    h.step(&json!({"click":{"handle":"eye:Two"}})).unwrap();
+    h.settle();
+    assert!(body_hidden(&h, "Two") && !body_hidden(&h, "One") && !body_hidden(&h, "Three"), "plain click toggles only Two");
+}
+
+/// Ctrl-clicking a placement eye isolates that occurrence without hiding its own bodies.
+#[test]
+fn ctrl_click_placement_eye_isolates_the_selected_copy() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let a = h.app.run("component.create", json!({"name":"First"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"First body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let b = h.app.run("component.create", json!({"name":"Second"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Second body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":format!("eye:occurrence:{a}")},"ctrl":true})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]));
+    assert!(h.app.session.occurrence_hidden(&[b]), "other placement is hidden");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
@@ -2248,6 +2289,51 @@ fn the_browser_lists_one_body_per_placement() {
     assert_eq!(body_rows, 2, "a body row per placement: {rows:?}");
 }
 
+/// A body dropped on the row of a component placed twice, or on that placement's Bodies folder,
+/// moves into the component, placed by that placement, so it stays where it is in the world: the
+/// move refuses a component placed more than once unless the drop names the placement.
+#[test]
+fn a_body_dropped_on_a_placements_row_moves_into_its_component() {
+    for on_folder in [false, true] {
+        let (mut h, component, _) = crate::test_support::component_box();
+        h.app.preferences.browser_components_open = true;
+        if on_folder {
+            h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
+        }
+        let second = h.app.run("occurrence.copy", json!({"component": "Block", "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,40],"operation":"new_body","body_name":"Loose"})).unwrap();
+        h.settle();
+        let centre = |h: &mut Harness, body: &str| {
+            h.app.session.selection = vec![Sel::Body { name: body.into() }];
+            let c = crate::viewport::selection_bounds(&h.app).unwrap().center();
+            h.app.session.selection.clear();
+            [c.x, c.y, c.z]
+        };
+        let before = centre(&mut h, "Loose");
+        let owners = [ContentOwner::BROWSER];
+        for _ in 0..3 {
+            semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
+        }
+        let row = semantic_occurrence_at(ContentOwner::BROWSER, second);
+        let to = if on_folder {
+            let rows = semantic_content::output(ContentOwner::BROWSER).rows;
+            rows.iter().find(|(name, rect, ..)| name == "Bodies" && rect.min.y > row.y).map(|(_, rect, ..)| rect.center()).unwrap()
+        } else {
+            row
+        };
+        let from = semantic_at(ContentOwner::BROWSER, "Loose");
+        semantic_drag_start(&mut h, &owners, from);
+        semantic_frame(&mut h, &owners, vec![egui::Event::PointerMoved(to)], egui::Modifiers::NONE);
+        semantic_frame(&mut h, &owners, vec![semantic_button(to, egui::PointerButton::Primary, false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        let state = h.app.session.model.state();
+        let moved = state.bodies.iter().find(|b| b.name == "Loose").map(|b| h.app.session.doc.model_body_component(b));
+        assert_eq!(moved, Some(component), "dropped on the Bodies folder: {on_folder}");
+        let placed = h.app.session.occurrence_bodies(&[second], false).unwrap();
+        let kept = placed.iter().any(|body| centre(&mut h, body).iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(kept, "seen through the placement it was dropped on, the body is where it was: {placed:?}");
+    }
+}
+
 /// Frames until the link badges' answer is back.
 fn link_answer(h: &mut Harness) {
     h.frames(1);
@@ -2366,6 +2452,96 @@ fn a_saved_designs_linked_component_shows_its_badge() {
     assert_eq!((link.state, link.note), (LinkState::Linked, None));
     h.frames(5);
     assert!(!h.app.tree.links.busy(), "one answer, no asking again every frame");
+}
+
+/// The option is a ticked or unticked row in the View section of the Browser panel's ⋯ menu,
+/// and a click on the row turns the saved setting over.
+#[test]
+fn the_hide_folder_options_are_rows_of_the_browser_menu() {
+    let mut h = Harness::new();
+    assert!(!h.app.preferences.browser_hide_sketches_folder, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("hide-sketches-folder", "prefs.browser_hide_sketches_folder", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "hide-sketches-folder").unwrap();
+    assert!(h.app.preferences.browser_hide_sketches_folder, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-sketches-folder", "prefs.browser_hide_sketches_folder", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "hide-sketches-folder").unwrap();
+    assert!(!h.app.preferences.browser_hide_sketches_folder, "a second click turns it off");
+    assert!(!h.app.preferences.browser_hide_construction_folder, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("hide-construction-folder", "prefs.browser_hide_construction_folder", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "hide-construction-folder").unwrap();
+    assert!(h.app.preferences.browser_hide_construction_folder, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-construction-folder", "prefs.browser_hide_construction_folder", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "hide-construction-folder").unwrap();
+    assert!(!h.app.preferences.browser_hide_construction_folder, "a second click turns it off");
+}
+
+/// "Hide the Sketches folder": the History lists the sketches, so the Browser leaves its Sketches
+/// folder out, except while searching.
+#[test]
+fn the_sketches_folder_hides_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY", "name":"Outline"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Sketches").is_some(), "off by default: the folder is there");
+    h.app.preferences.browser_hide_sketches_folder = true;
+    h.settle();
+    assert!(handle_at("row:Sketches").is_none(), "on: no Sketches folder");
+    assert!(handle_at("row:Bodies").is_some() || handle_at("row:Origin").is_some(), "the rest of the tree still draws");
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Outline".to_string();
+    h.frames(2);
+    assert!(handle_at("row:Sketches").is_some(), "a search still finds sketches in their folder");
+}
+
+/// "Hide the Construction folder": the History lists the construction planes, axes and points, so
+/// the Browser leaves its Construction folder out, except while searching.
+#[test]
+fn the_construction_folder_hides_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Lid plane"})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_some(), "off by default: the folder is there");
+    h.app.preferences.browser_hide_construction_folder = true;
+    h.settle();
+    assert!(handle_at("row:Construction").is_none(), "on: no Construction folder");
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Lid plane".to_string();
+    h.frames(2);
+    assert!(handle_at("row:Construction").is_some(), "a search still finds the plane in its folder");
+}
+
+/// With the Construction folder hidden, Find in Browser on a plane goes to its History row instead
+/// of waiting for a folder that is not drawn, with the History in the Browser or in its own panel;
+/// and a Construction folder hidden by its own eye stays listed, so that eye can show its planes again.
+#[test]
+fn a_hidden_construction_folder_leaves_find_and_its_eye_working() {
+    let mut h = Harness::new();
+    let plane = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Lid plane"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.preferences.browser_hide_construction_folder = true;
+    for dock in ["left", "browser"] {
+        h.app.run("view.history_layout", json!({ "dock": dock })).unwrap();
+        h.settle();
+        reveal_construction(&mut h.app, plane);
+        assert!(h.app.tree.reveal_construction.is_none(), "{dock}: no request left waiting for the hidden folder");
+        h.frames(8);
+        assert!(h.app.tree.reveal_feature.is_none(), "{dock}: the plane's History row in the Browser was reached");
+        assert!(h.app.tree.timeline_reveal.is_none(), "{dock}: the plane's History row was reached");
+    }
+
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/construction"], "visible": false})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_some(), "hidden by its eye, the folder stays listed");
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/construction"], "visible": true})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_none(), "shown again, the option hides it");
 }
 
 /// The option is a ticked or unticked row in the View section of the Browser panel's ⋯ menu,

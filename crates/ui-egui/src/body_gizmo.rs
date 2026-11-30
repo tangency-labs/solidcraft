@@ -4,7 +4,7 @@
 //! body's own appearance with the view's edge colour, the hovered face lit as the view lights a
 //! face under the pointer (modeled); orbit and roll arrows and a Home button go around it when
 //! the `navigator_arrows` and `navigator_home` preferences say so, and the world axes stand
-//! beside the body as the view cube's triad did. While the Custom View Navigator panel is open it
+//! beside the body. While the Custom View Navigator panel is open it
 //! shows the panel's choices.
 //! A click on a face looks straight at it; a drag orbits.
 //!
@@ -427,7 +427,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         }
     }
 
-    // The world axes beside the body, as the view cube's triad was: X, Y and Z as the camera
+    // The world axes beside the body: X, Y and Z as the camera
     // poses them, in the axis colours, named at their tips. The letters scale with the gizmo,
     // so they stay inside its rectangle at every size.
     let axes = view_axes(&cam);
@@ -615,7 +615,7 @@ mod tests {
         custom(&mut h);
         h.call("ui.view", json!({"view": "iso"}));
         h.frames(2);
-        // The world axes stand beside the body as the view cube's triad did — X, Y and Z as
+        // The world axes stand beside the body: X, Y and Z as
         // the camera poses them, in the axis colours, named at their tips.
         for letter in ["x", "y", "z"] {
             assert!(crate::scenario::handle_at(&format!("body_gizmo:axis:{letter}")).is_some(), "{letter} stands beside the body");

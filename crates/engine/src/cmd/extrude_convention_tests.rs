@@ -383,6 +383,40 @@ fn through_all_follows_the_sign_of_the_saved_distance() {
     }
 }
 
+/// Designs saved before a negative distance turned Through All over (format 51 and older) took
+/// the side from Direction alone; opening one keeps that side, and saving it again too (#13198).
+/// The cube and hole of the test above, with a negative saved distance: 10 mm deep is the side
+/// above the sketch, 30 mm the side below it.
+#[test]
+fn an_older_through_all_with_a_negative_distance_keeps_its_side() {
+    let hole = std::f64::consts::PI * 25.0;
+    let deep = |s: &Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let st = s.model.state();
+        (64000.0 - solidcraft_kernel::measure(&st.body("Box").unwrap().body).unwrap().volume) / hole
+    };
+    for (direction, today, older) in [("negative", 10.0, 30.0), ("positive", 30.0, 10.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":"Box"}));
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
+        run(&mut s, "sketch.create", json!({"plane":"Above","name":"Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"sketch":"Hole","through_all":true,"distance":"-5 mm","direction":direction,"operation":"cut","targets":["Box"]});
+        run(&mut s, "solid.extrude", cut);
+        assert!((deep(&s) - today).abs() < 0.05, "{direction}: {} deep, want {today}", deep(&s));
+        let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((deep(&reopened) - today).abs() < 0.05, "{direction} reopened: {} deep, want {today}", deep(&reopened));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        saved["format"] = json!("solidcraft/51");
+        saved.as_object_mut().unwrap().remove("format_pending");
+        let old = Session::new(Document::from_json(&saved.to_string()).unwrap());
+        assert!((deep(&old) - older).abs() < 0.05, "{direction} format 51: {} deep, want {older}", deep(&old));
+        let again = Session::new(Document::from_json(&old.doc.to_json()).unwrap());
+        assert!((deep(&again) - older).abs() < 0.05, "{direction} saved again: {} deep, want {older}", deep(&again));
+    }
+}
+
 /// Designs saved before #2700 ignored `direction` on a two-sided extrude; opening one keeps its
 /// shape: its first distance still goes along the normal.
 #[test]

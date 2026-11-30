@@ -864,6 +864,33 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
 }
 
+/// The status of a copied component names its paste keys the way the platform names them:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn copied_component_status_names_paste_keys_as_the_platform_names_them() {
+    let mut app = plain_app();
+    let at = app.run("component.create", json!({"name": "Part", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [at]}));
+    assert!(super::copy(&mut app));
+    let said = app.status.as_ref().expect("copy reports what happened").0.clone();
+    let (paste, paste_new) = (crate::ui_kit::chord_label("Ctrl+V"), crate::ui_kit::chord_label("Ctrl+Shift+V"));
+    assert_eq!(said, format!("Copied Part:1 ({paste} pastes an instance, {paste_new} a new copy)"));
+}
+
+/// Why a copy, cut or paste can't be done is told in the interface language (#22114).
+#[test]
+fn clipboard_refusals_are_translated() {
+    let mut app = plain_app();
+    app.preferences.language = "es".into();
+    let said = |app: &crate::SolveApp| app.status.as_ref().expect("it says why").0.clone();
+    assert!(!super::copy(&mut app));
+    assert_eq!(said(&app), "Seleccione geometría de boceto, cuerpos u operaciones de la cronología para copiar");
+    assert!(!super::cut(&mut app));
+    assert_eq!(said(&app), "Seleccione componentes, cuerpos, bocetos u operaciones de la cronología para cortar");
+    assert!(!super::paste(&mut app, None));
+    assert_eq!(said(&app), "No hay nada que pegar: copie antes cuerpos u operaciones de la cronología");
+}
+
 /// Whatever was copied last is what pastes: a component copied after a body replaces it, and a
 /// body copied after that replaces the component.
 #[test]

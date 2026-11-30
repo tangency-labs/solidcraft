@@ -39,8 +39,9 @@
 //! the dimension line.
 //!
 //! The rules, beside the record's: a dimension is on one of the drawing's views; a reference names
-//! a body and its feature, and 1 to [`MAX_REFERENCE_NAME_BYTES`] bytes in each name, without control
-//! characters; a corner names 2 to [`MAX_VERTEX_EDGES`] edges, a centre one; a chain has 3 to
+//! a body and its feature, 1 to [`MAX_REFERENCE_NAME_BYTES`] bytes in the body's and a face's name
+//! and 1 to [`MAX_REFERENCE_EDGE_NAME_BYTES`] in an edge's, without control characters; a corner
+//! names 2 to [`MAX_VERTEX_EDGES`] edges, a centre one; a chain has 3 to
 //! [`MAX_CHAIN_POINTS`] points, a baseline set 2 to [`MAX_SET_TARGETS`] targets and an ordinate set 1
 //! to [`MAX_SET_TARGETS`], and each shows its members' numbers, never a text instead; an occurrence
 //! path is at most [`MAX_PLACEMENT_DEPTH`] ids, none 0; a true length is measured aligned; a
@@ -87,7 +88,7 @@ use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
-use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds};
+use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
 };
@@ -209,7 +210,7 @@ pub const MAX_MODEL_NAME_BYTES: usize = 256;
 pub const MAX_SET_TARGETS: usize = 64;
 /// What a diameter's number follows: Ø (U+00D8), as tolerance texts write it. The diameter sign
 /// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
-const DIAMETER_SIGN: &str = "Ø";
+pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -549,7 +550,7 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 /// An edge reference's rules (a balloon's edge keeps them too).
 pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
     check_body(&edge.body, edge.origin_feature, &edge.path)?;
-    check_reference_name(&edge.name)
+    check_edge_name(&edge.name)
 }
 
 /// A point reference's rules.
@@ -565,7 +566,7 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
     } else {
         require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet"))?;
     }
-    point.edges.iter().try_for_each(|name| check_reference_name(name))
+    point.edges.iter().try_for_each(|name| check_edge_name(name))
 }
 
 /// The body a reference is on: its name, the feature that made it, and its occurrence path.
@@ -577,7 +578,21 @@ fn check_body(body: &str, origin_feature: u64, path: &[u64]) -> Result<()> {
     })
 }
 
-/// A body's or an edge's name in a reference.
+/// The longest edge name a reference keeps, in bytes: the longest name the model's names are read
+/// in at all ([`MAX_NAME_LEN`]), so every edge name a model gives is one a reference keeps (#24361).
+/// An edge is named after the faces on its sides, two or more, and a fillet's face after the whole
+/// edge it rounds, so a face's name can pass a face's limit and no multiple of that limit bounds
+/// every edge's name. A longer one couldn't be read to find the edge again.
+pub const MAX_REFERENCE_EDGE_NAME_BYTES: usize = MAX_NAME_LEN;
+
+/// An edge's name in a reference, alone or as one of a corner's edges.
+fn check_edge_name(name: &str) -> Result<()> {
+    require(!name.is_empty() && name.len() <= MAX_REFERENCE_EDGE_NAME_BYTES && !name.chars().any(char::is_control), || {
+        format!("an edge's name in a reference is 1 to {MAX_REFERENCE_EDGE_NAME_BYTES} bytes, without control characters")
+    })
+}
+
+/// A body's or a face's name in a reference.
 fn check_reference_name(name: &str) -> Result<()> {
     require(!name.is_empty() && name.len() <= MAX_REFERENCE_NAME_BYTES && !name.chars().any(char::is_control), || {
         format!("a name in a reference is 1 to {MAX_REFERENCE_NAME_BYTES} bytes, without control characters")
@@ -825,7 +840,7 @@ impl Document {
         require(gap > tol, || {
             format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
         })?;
-        let extent = body_extent(b, &frame, axis)?;
+        let extent = body_extent_in_view(b, &frame, basis, vertical)?;
         require((extent - gap).abs() <= tol * 10.0, || {
             format!(
                 "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
@@ -1625,6 +1640,29 @@ impl<'a> Lookup<'a> {
 fn body_extent(b: &ModelBody, frame: &Mat, axis: [f64; 3]) -> Result<f64> {
     let bounds = b.body.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
     solidcraft_kernel::affine::extent_along(bounds.min.into(), bounds.max.into(), frame, axis).map_err(axis_refusal)
+}
+
+/// How far body `b`, placed by `frame`, reaches along the view through `basis`: along its height
+/// when `vertical`, else its width. Exact: from the body's exact box when the axis runs along one
+/// of the body's own axes (the box is tight there), else from the exact box of the body turned so
+/// that the view's width runs along X and its height along Y: a plate turned in the model and
+/// drawn square to it has a box that is loose along the view's axes.
+fn body_extent_in_view(b: &ModelBody, frame: &Mat, basis: &Plane, vertical: bool) -> Result<f64> {
+    let axis: [f64; 3] = (if vertical { basis.y } else { basis.x }).into();
+    if solidcraft_kernel::affine::along_own_axes(frame, axis).map_err(axis_refusal)? {
+        return body_extent(b, frame, axis);
+    }
+    // Rows: the view's width, height and normal, so the turn takes the design's frame to the view's.
+    let rows = [basis.x, basis.y, basis.normal()];
+    let column = |c: usize| {
+        let at = |v: Vec3| [v.x, v.y, v.z][c];
+        [at(rows[0]), at(rows[1]), at(rows[2]), 0.0]
+    };
+    let turn: Mat = [column(0), column(1), column(2), [0.0, 0.0, 0.0, 1.0]];
+    let turned = solidcraft_kernel::transform_matrix(&b.body, crate::mat_mul(&turn, frame)).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let bounds = turned.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let extent = if vertical { bounds.max.y - bounds.min.y } else { bounds.max.x - bounds.min.x };
+    if extent.is_finite() { Ok(extent) } else { Err(axis_refusal(solidcraft_kernel::affine::AxisRefusal::NotFinite)) }
 }
 
 /// The refusal of one of solidcore's axis ops, in the words of a dimension on a view.
