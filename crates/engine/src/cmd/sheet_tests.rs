@@ -11799,45 +11799,49 @@ fn panel_overlaps(s: &Session, at: &[[f64; 3]], within: f64, step: f64) -> Vec<S
     let sh = &s.model.state().surface_sheets[0];
     let t = sh.thickness;
     let places = sh.folded_places().expect("the sheet folds");
-    let inside = |q: solidcore_record::Vec2, poly: &[solidcore_record::Vec2]| {
+    // Points in a panel's chart as (x, y), so that the test names no kernel type.
+    let inside = |q: (f64, f64), poly: &[(f64, f64)]| {
         let n = poly.len();
         let mut odd = false;
         for k in 0..n {
             let (a, b) = (poly[k], poly[(k + 1) % n]);
-            let d = b - a;
-            let u = ((q - a).dot(d) / d.dot(d).max(1e-30)).clamp(0.0, 1.0);
-            if (a + d * u).dist(q) < 1e-6 {
+            let d = (b.0 - a.0, b.1 - a.1);
+            let u = (((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / (d.0 * d.0 + d.1 * d.1).max(1e-30)).clamp(0.0, 1.0);
+            if (a.0 + d.0 * u - q.0).hypot(a.1 + d.1 * u - q.1) < 1e-6 {
                 return false;
             }
-            if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            if (a.1 > q.1) != (b.1 > q.1) && q.0 < a.0 + (q.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) {
                 odd = !odd;
             }
         }
         odd
     };
-    let flat: Vec<(usize, solidcraft_develop::Rigid3, Vec<solidcore_record::Vec2>)> = sh
+    let flat: Vec<(usize, solidcraft_develop::Rigid3, Vec<(f64, f64)>)> = sh
         .sheet
         .panels
         .iter()
         .enumerate()
         .filter(|(_, p)| matches!(p.surface, solidcraft_develop::Surface::Plane))
-        .filter_map(|(i, p)| Some((i, places.get(i).copied().flatten()?, p.region.outer.segs.iter().map(|g| g.start()).collect())))
+        .filter_map(|(i, p)| {
+            let poly = p.region.outer.segs.iter().map(|g| g.start()).map(|v| (v.x, v.y)).collect();
+            Some((i, places.get(i).copied().flatten()?, poly))
+        })
         .collect();
     let mut out = Vec::new();
     for (i, pi, poly) in &flat {
         for c in at {
-            let o = pi.inverse().point(solidcore_record::Vec3::new(c[0], c[1], c[2]));
+            let o = pi.inverse().point((*c).into());
             let n = (within / step).ceil() as i64;
             for (u, v) in (-n..=n).flat_map(|u| (-n..=n).map(move |v| (u, v))) {
-                let q = solidcore_record::Vec2::new(o.x + (u as f64 + 0.5) * step, o.y + (v as f64 + 0.5) * step);
+                let q = (o.x + (u as f64 + 0.5) * step, o.y + (v as f64 + 0.5) * step);
                 if !inside(q, poly) {
                     continue;
                 }
                 for depth in [0.05, 0.25, 0.5, 0.75, 0.95] {
-                    let w = pi.point(solidcore_record::Vec3::new(q.x, q.y, t * depth));
+                    let w = pi.point([q.0, q.1, t * depth].into());
                     for (k, pk, other) in &flat {
                         let l = pk.inverse().point(w);
-                        if k != i && l.z > 1e-6 && l.z < t - 1e-6 && inside(solidcore_record::Vec2::new(l.x, l.y), other) {
+                        if k != i && l.z > 1e-6 && l.z < t - 1e-6 && inside((l.x, l.y), other) {
                             out.push(format!("panel {i} at ({:.3}, {:.3}, {:.3}) is inside panel {k}", w.x, w.y, w.z));
                         }
                     }
