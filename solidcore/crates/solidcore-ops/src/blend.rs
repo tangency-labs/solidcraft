@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
+use solidcore::blend::blend_corner::mixed_ends::plan as mixed_end_plan;
 use solidcore::blend::blend_corner::rollover::{
     chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
     RollOverKind,
@@ -1455,9 +1456,10 @@ fn separated_end_passes(
     groups.build(k, b, pass_group).map(Some)
 }
 
-/// Chamfers whose Ends meet across an unblended edge, built in the kernel's two passes
-/// ([`solidcore::blend::blend_corner::crossing_ends`]), each the ordinary chamfer pass;
-/// `None` where the kernel plans no passes.
+/// Chamfers built in the kernel's two passes, each the ordinary chamfer pass: Ends that meet
+/// across an unblended edge ([`solidcore::blend::blend_corner::crossing_ends`]), or a convex
+/// and a concave chamfer at a vertex of three edges whose third is not chamfered
+/// ([`solidcore::blend::blend_corner::mixed_ends`]); `None` where the kernel plans no passes.
 fn crossing_end_passes(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1467,8 +1469,12 @@ fn crossing_end_passes(
     chamfer_corner: ChamferCorner,
     contract: Contract,
 ) -> solidcore::Result<Option<Result<()>>> {
-    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes)? else {
-        return Ok(None);
+    let passes = match crossing_end_plan(k, b, picked, sizes)? {
+        CrossingEndPlan::Passes(passes) => passes,
+        CrossingEndPlan::NotApplicable => match mixed_end_plan(k, b, picked, sizes)? {
+            CrossingEndPlan::Passes(passes) => passes,
+            CrossingEndPlan::NotApplicable => return Ok(None),
+        },
     };
     let pass_group = |k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], sizes: &[f64]| {
         let chamfers: Vec<_> = sizes
@@ -2684,7 +2690,8 @@ fn blend_on_body(
         Blend::Curvature => |s| Section::Curvature(s),
         Blend::Chord => |s| Section::Chord(s),
         Blend::Chamfer => {
-            // chamfers whose Ends meet across an unblended edge: two passes (#17026)
+            // chamfers whose Ends meet across an unblended edge (#17026), or a convex and a
+            // concave chamfer at a vertex whose third edge is sharp (#23136): two passes
             if let Some(made) =
                 crossing_end_passes(k, b, &picked, each, turn, options.chamfer_corner, contract)?
             {

@@ -77,6 +77,7 @@ pub mod crossing_ends;
 pub mod end;
 pub mod join_gap;
 pub mod mixed;
+pub mod mixed_ends;
 pub mod on_face;
 pub(crate) mod piece;
 pub(crate) mod proved_trim;
