@@ -43,13 +43,45 @@ fn out_dir(test: &str) -> std::path::PathBuf {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let keys = ["axes", "back", "camera", "fps", "from", "grid", "height", "index", "joint", "path", "samples", "study", "to", "view", "width"];
+    let keys = [
+        "axes",
+        "back",
+        "camera",
+        "camera_keys",
+        "fps",
+        "from",
+        "grid",
+        "height",
+        "index",
+        "joint",
+        "path",
+        "samples",
+        "study",
+        "to",
+        "view",
+        "width",
+    ];
     assert_keys(input_schema_for::<ExportAnimationParams>(), &keys);
     let schema = input_schema_for::<ExportAnimationParams>();
     let schema = schema.as_value();
     assert_eq!(schema["required"], json!(["path"]));
     assert_eq!(schema["dependentRequired"], json!({"back": ["view"], "joint": ["from", "to"]}));
-    assert_eq!(schema["oneOf"], json!([{"required": ["view"]}, {"required": ["study"]}, {"required": ["joint"]}]));
+    assert_eq!(
+        schema["oneOf"],
+        json!([
+            {"required": ["view"]},
+            {"required": ["study"]},
+            {"required": ["joint"]},
+            {
+                "allOf": [
+                    {"required": ["camera_keys"]},
+                    {"not": {"required": ["view"]}},
+                    {"not": {"required": ["study"]}},
+                    {"not": {"required": ["joint"]}}
+                ]
+            }
+        ])
+    );
 }
 
 /// #13310: calls that fail today get the same message in strict: the handler's for `path`, the
@@ -137,6 +169,13 @@ fn strict_keeps_todays_errors() {
         push(json!({"width": 4096, "height": 4096, "samples": 65})),
         push(json!({"width": 2000, "height": 2000, "samples": 300})),
         json!({"study": "Push", "path": frames, "width": 4095.6, "height": 4096, "samples": 65}),
+        json!({"path": gif, "camera_keys": [{"at": 0}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0.5}, {"at": 0.5}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0}, {"at": 1.2}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0, "easing": "bounce"}, {"at": 1}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0, "zoom": 2}, {"at": 1}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0, "distance": 0}, {"at": 1}]}),
+        json!({"path": gif, "camera_keys": [{"at": 0}, {"at": 1}], "back": true}),
     ] {
         let error = |level: ParamCheck| {
             let mut s = rail();
@@ -168,9 +207,21 @@ fn the_check_takes_what_the_schema_allows() {
         (json!({"path": "a.gif", "view": "Apart", "back": true, "samples": 81}), true),
         (json!({"path": "a.gif", "study": "Push", "camera": full_camera}), true),
         (json!({"path": "a.gif", "study": "Push", "camera": {}}), true),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0, "yaw": 0}, {"at": 1, "yaw": std::f64::consts::TAU}]}), true),
+        (
+            json!({"path": "a.gif", "study": "Push", "camera_keys": [{"at": 0, "easing": "ease_in_out", "yaw": 0}, {"at": 0.5, "easing": "step", "distance": 150}, {"at": 1, "yaw": std::f64::consts::PI}]}),
+            true,
+        ),
         // Read only with a joint, as the handler reads them.
         (json!({"path": "a.gif", "study": "Push", "index": null, "from": [], "to": false}), true),
         (json!({"path": "", "study": "Push"}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"yaw": 1}, {"at": 1}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": -0.1}, {"at": 1}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0}, {"at": 1.1}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0, "easing": "bounce"}, {"at": 1}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0, "zoom": 1}, {"at": 1}]}), false),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0, "distance": 0}, {"at": 1}]}), false),
         (json!({"path": 5, "study": "Push"}), false),
         (json!({"path": "a.gif", "study": "Push", "width": 15}), false),
         (json!({"path": "a.gif", "study": "Push", "height": 4097}), false),
