@@ -290,6 +290,7 @@ pub struct WorkCounters {
     move_trim_bisection_pieces: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    ball_sections: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -773,6 +774,15 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Ball sections solved square to a blended edge
+    /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
+    /// check how many the refusals before a blend's construction solve per edge. Not the
+    /// fork's (#21435).
+    #[must_use]
+    pub fn ball_sections(&self) -> u64 {
+        self.ball_sections.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -833,6 +843,7 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.ball_sections.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -845,6 +856,12 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts one ball section solved square to a blended edge.
+    pub(crate) fn add_ball_section(&self) {
+        self.ball_sections
+            .set(self.ball_sections.get().saturating_add(1));
     }
 
     /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
