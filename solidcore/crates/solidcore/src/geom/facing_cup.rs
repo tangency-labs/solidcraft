@@ -412,7 +412,7 @@ pub const CHECK_CLEARANCE: f64 = 10.0;
 /// Enlarging by `S` multiplies a length's ulp by `S`. A length `L` from the enlargement centre
 /// keeps the intersection tolerance `t` strictly resolved (`ulp(S L) < t`) while `S < t / (L ε)`,
 /// where `ε = f64::EPSILON` (`2^-52 ≈ 2.22e-16`) and `ulp(x) ≤ ε |x|` for a normal `x`. At the
-/// kernel's record tolerance `t = 2e-5` mm and `S = 1e4`, that is `L` below 9007 mm for one ulp.
+/// kernel's record tolerance `t = 2e-5` mm and `S = 1e4`, that is `L` below `9.007e6` mm for one ulp.
 /// On the default size class (0.5 to 500 mm) the same tolerance is about `1.8e8` ulps of a
 /// 500 mm length (`t / (L ε)`), and that is also the largest `S` that leaves one ulp there.
 /// `1e4` is inside that bound.
