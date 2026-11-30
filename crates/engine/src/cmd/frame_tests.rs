@@ -1088,6 +1088,35 @@ fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resi
     assert!(rel(grown, tubes) < 1e-3, "{grown} vs {tubes}");
 }
 
+/// #23812: every face of a Frame Member made now has a name no other body has, the pieces of a tube split where
+/// another overlaps it too, so a reference finds its face by name alone, not by the point it was picked at (which
+/// a resize can move off it). The brace of [`rail_and_brace`] is built whole and then cut where the rail overlaps it
+/// (`resolve_overlaps`), into two pieces, `T (2)` and `T (2) · T`.
+#[test]
+fn every_piece_of_a_split_tube_has_face_names_of_its_own() {
+    let mut s = rail_and_brace(0.0, "auto", json!({}));
+    let faces = built(&mut s).1;
+    assert_eq!(faces.keys().collect::<Vec<_>>(), ["T", "T (2)", "T (2) · T"]);
+    // Each face named after its own tube: `F<n>:<member>:…`, never a bare `F<n>:face:…`, `F<n>:overlap:…` or
+    // `F<n>:corner_…` that every tube of the frame can have.
+    for (body, names) in &faces {
+        for name in names {
+            let own = name.split_once(':').map_or("", |(_, r)| r);
+            assert!(!["face:", "overlap:", "corner_"].iter().any(|bare| own.starts_with(bare)), "{body}: `{name}` in {names:?}");
+        }
+    }
+    let mut owner: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (body, names) in &faces {
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            if let Some(other) = owner.insert(name, body)
+                && other != body
+            {
+                panic!("`{name}` names a face of both `{other}` and `{body}`");
+            }
+        }
+    }
+}
+
 /// Edit Feature keeps how a Frame Member names its faces (#23812): one made now keeps `section_face_order` and its
 /// tubes' own names when a setting changes, and one of an older design keeps neither, so its stored names keep their
 /// meaning.
