@@ -1298,7 +1298,9 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
                     continue;
                 }
                 let got = b.volume(1e-10).unwrap();
-                if rel(got, want) >= 1e-9 {
+                // Written to accept, so a NaN volume fails.
+                let close = rel(got, want) < 1e-9;
+                if !close {
                     failed.push(format!("{case}: volume {got}, want {want}"));
                 }
             }
