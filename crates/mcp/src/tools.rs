@@ -2275,6 +2275,7 @@ fn changes_design(step: &Value) -> bool {
             spec.id,
             "doc.open"
                 | "doc.recover"
+                | "file.import"
                 | "file.new"
                 | "document.activate"
                 | "document.close"

@@ -1719,7 +1719,7 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
 /// shell already fails, and the feature ids of the design the batch started on say nothing about it.
 #[test]
 fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
-    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-failing-{}", std::process::id()));
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-opened-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("thick-wall.sc");
     let mut saved = solidcraft_engine::Session::default();
@@ -1735,7 +1735,8 @@ fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
     let mut s = server();
     let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "open", "params": {"path": path}}]}));
     assert_ne!(r["result"]["isError"], true, "{r}");
-    assert!(!r.to_string().contains("failing"), "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["ok"] == true && body.get("failing").is_none(), "{body}");
     let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
     assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "the opened shell fails: {d}");
     let _ = std::fs::remove_dir_all(&folder);
@@ -4108,8 +4109,7 @@ fn bridged_rollback_batch_refuses_commands_that_can_switch_design_tabs() {
 
         let (b, body, is_error) = recorded_batch(unavailable, json!({"commands": steps, "rollback": false}));
         assert!(!is_error, "{body}");
-        // Step by step: every feature's error is read before the first step and after the last (#24349).
-        assert_eq!(methods(&b), ["engine.batch", "document.inspect", "engine.execute", "engine.execute", "document.inspect"]);
+        assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute"]);
         assert_eq!(body["results"][1]["ran"].as_str().unwrap().trim().to_ascii_lowercase(), command, "{body}");
     }
 
