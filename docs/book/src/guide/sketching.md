@@ -526,8 +526,9 @@ the second; the curve the second click would make shows before you click. The en
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
 sketch. The result is a 3D control point spline of four control points, joined to both ends, so
 it follows an end that moves. It keeps the shape it was made with: after you change the direction
-of one of the curves, delete the blend and make it again. Scripts call `sketch.blend_curve3d`
-with the two ends as `a` and `b`, each a curve's id and `.start` or `.end`, such as `w1.end`.
+of one of the curves or move an end the blend is joined to, delete the blend and make it again.
+Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
+`.start` or `.end`, such as `w1.end`.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.

@@ -50,9 +50,11 @@ const BLEND: &str = "sketch.blend_curve3d";
 /// How near the cursor a curve end is picked by the 3D Blend Curve tool (screen px).
 const END_REACH: f32 = 10.0;
 
-/// An end of a 3D curve of the sketch being edited: the curve, which end, and where it is.
+/// An end of a 3D curve of the sketch being edited: the sketch, the curve, which end, and where
+/// it is.
 #[derive(Clone, Debug, PartialEq)]
 struct CurveEnd {
+    sketch: u64,
     curve: String,
     end: WireEnd,
     at: Vec3,
@@ -210,7 +212,8 @@ fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
 /// an end of a curve drawn in 3D or of a model edge included in the sketch.
 fn end_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<CurveEnd> {
     let st = crate::open_meshing::session_world(&app.session);
-    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
+    let sketch = app.session.active_sketch?;
+    let ss = st.sketch(sketch)?;
     ss.sketch
         .wires
         .iter()
@@ -219,10 +222,26 @@ fn end_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<CurveEnd> {
         .filter_map(|(w, end, at)| {
             let at = *at?;
             let away = (proj.to_screen(at)? - pos).length();
-            (away < END_REACH).then(|| (away, CurveEnd { curve: w.id.clone(), end, at }))
+            (away < END_REACH).then(|| (away, CurveEnd { sketch, curve: w.id.clone(), end, at }))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, end)| end)
+}
+
+/// The end the 3D Blend Curve tool took first, where it is now: its curve may have moved since
+/// (an undo, a constraint solved). It is let go when its curve is gone or another sketch is being
+/// edited, so the next click takes a first end again.
+fn first_end(app: &SolveApp) -> Option<CurveEnd> {
+    let first = BLEND_FIRST.with(|f| f.borrow().clone())?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = if app.session.active_sketch == Some(first.sketch) { st.sketch(first.sketch) } else { None };
+    let at = ss.and_then(|ss| {
+        let w = ss.sketch.wires.iter().find(|w| w.id == first.curve && w.pts.len() >= 2)?;
+        if first.end == WireEnd::Start { w.pts.first().copied() } else { w.pts.last().copied() }
+    });
+    let now = at.map(|at| CurveEnd { at, ..first });
+    BLEND_FIRST.with(|f| f.borrow_mut().clone_from(&now));
+    now
 }
 
 /// The curve a 3D Blend Curve from `a` to `b` would be, as world points: what the command makes.
@@ -242,7 +261,8 @@ fn blend_click(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
         app.set_status(tr!(app, "sketch.blend_curve3d.no_end"), true);
         return;
     };
-    let first = BLEND_FIRST.with(|f| f.borrow_mut().take());
+    let first = first_end(app);
+    BLEND_FIRST.with(|f| *f.borrow_mut() = None);
     match first {
         // A second click on the end just taken (a double-click, say) keeps it.
         Some(first) if first.curve != end.curve || first.end != end.end => {
@@ -259,7 +279,7 @@ fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
-    let first = BLEND_FIRST.with(|f| f.borrow().clone());
+    let first = first_end(app);
     let hover = BLEND_HOVER.with(|h| h.borrow().clone());
     for end in first.iter().chain(&hover) {
         if let Some(s) = proj.to_screen(end.at) {
