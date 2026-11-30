@@ -1853,6 +1853,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             } else if section_turns_off(&app.session, d.extra.contains_key("plane"), &d.inputs) {
                 ui_kit::text(ui, tr!("section.off_hint"), ui_kit::Text::Hint("section_off"));
             }
+            section_plane_rows(app, d, ui);
             add_plane_row(app, d, ui);
             saved_section_rows(app, d, ui);
         }
@@ -1890,6 +1891,11 @@ fn add_plane_row(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         app.set_status(why, true);
         return;
     }
+    next_plane(app, d);
+}
+
+/// The dialog empty, adding the next plane to the section.
+fn next_plane(app: &SolveApp, d: &mut Dialog) {
     let offset = length_default(&app.session, "0");
     if let Kind::Section { offset: o, flip, add, edit, .. } = &mut d.kind {
         (*o, *flip, *add, *edit) = (offset, false, true, None);
@@ -1898,6 +1904,71 @@ fn add_plane_row(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         input.items.clear();
     }
     d.extra.remove("plane");
+}
+
+/// The section's planes, a row each: a box to show or hide it, its name and what it was picked
+/// on (a click loads it into the dialog to edit it), and × to take it out of the section (the
+/// same actions as its row in the Analysis folder). The plane the dialog is making has its own
+/// row, highlighted, from the start: the next free number when adding, else Section 1, as OK
+/// then makes the section anew (the planes it replaces are not listed).
+fn section_plane_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+    let Kind::Section { edit, add, .. } = &d.kind else { return };
+    let (edit, add) = (*edit, *add);
+    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
+        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
+    if !add && edit.is_none() {
+        planes.clear();
+    }
+    let free = (1..).find(|id| !planes.iter().any(|(c, _)| c.id == *id)).unwrap_or(1);
+    let making = edit.is_none().then_some(free);
+    let mut rows: Vec<(u64, Option<(solidcraft_engine::SectionPlane, bool)>)> = planes.into_iter().map(|p| (p.0.id, Some(p))).collect();
+    rows.extend(making.map(|id| (id, None)));
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    ui_kit::text(ui, tr!("section.planes_title"), ui_kit::Text::Hint("section_planes"));
+    let (mut act, mut load) = (None, None);
+    for (id, plane) in rows {
+        ui.horizontal_wrapped(|ui| {
+            let Some((plane, cutting)) = plane else {
+                let picked = d.inputs.first().and_then(|input| input.items.first());
+                ui_kit::button(ui, plane_row_label(app, id, picked), ui_kit::Button::SmallSelected);
+                return;
+            };
+            let mut shown = cutting;
+            ui_kit::checkbox(ui, "", &mut shown).backing_on_hover_text(tr!("section.plane_shown"));
+            if shown != cutting {
+                act = Some(if shown { json!({ "show": id }) } else { json!({ "hide": id }) });
+            }
+            let look = if edit == Some(id) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+            let picked = crate::dialogs::section_draft(app, plane).and_then(|last| last.plane.first());
+            if ui_kit::button(ui, plane_row_label(app, id, picked), look).clicked() {
+                load = Some(id);
+            }
+            if ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("section.plane_remove")).clicked() {
+                act = Some(json!({ "remove": id }));
+            }
+        });
+    }
+    if let Some(params) = act {
+        if let Err(why) = app.run("inspect.section", params) {
+            app.set_status(why, true);
+        }
+        // The plane the dialog was editing is gone: the dialog adds a new one instead.
+        let gone = |id: u64| !app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+        if matches!(&d.kind, Kind::Section { edit: Some(id), .. } if gone(*id)) {
+            next_plane(app, d);
+        }
+    } else if let Some(id) = load {
+        crate::dialogs::load_section_plane(app, d, Some(id));
+    }
+}
+
+/// A plane's row in the dialog: "Section 2 · XZ Plane", with what was picked for it, if anything.
+fn plane_row_label(app: &SolveApp, id: u64, picked: Option<&solidcraft_engine::Sel>) -> String {
+    let name = tr!("section.plane_row", n = &id.to_string()).to_string();
+    match picked {
+        Some(sel) => format!("{name} · {}", crate::select_other::label(app, sel)),
+        None => name,
+    }
 }
 
 /// What the saved-sections list keeps between frames: the name being typed, the saved section

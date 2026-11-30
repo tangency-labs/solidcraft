@@ -938,3 +938,36 @@ fn add_plane_keeps_the_dialog_open_for_the_next_plane() {
     assert_eq!(normals.len(), 2, "both planes cut: {normals:?}");
     assert!(normals[0].y.abs() > 0.99 && normals[1].x.abs() > 0.99, "XZ, then YZ: {normals:?}");
 }
+
+/// The dialog lists the section's planes by what they were picked on, the one being made from
+/// the start; a click on one already in the section loads it to edit.
+#[test]
+fn the_dialog_lists_its_planes_and_a_click_edits_one() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let (xz, yz) = (solidcraft_engine::Sel::Plane { name: "XZ".into() }, solidcraft_engine::Sel::Plane { name: "YZ".into() });
+    let first = format!("Section 1 · {}", crate::select_other::label(&h.app, &xz));
+    h.app.session.selection = vec![xz.clone()];
+    h.app.start("inspect.section");
+    h.frames(3);
+    // The plane being made has its row before it is in the section.
+    h.step(&json!({"widget": first})).unwrap();
+    h.step(&json!({"widget": "Add plane"})).unwrap();
+    h.frames(3);
+    if let Some(input) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+        input.items = vec![yz];
+    }
+    h.frames(2);
+    h.step(&json!({"widget": "Add plane"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.section.len(), 2, "both planes cut");
+
+    h.step(&json!({"widget": first})).unwrap();
+    h.frames(3);
+    assert_eq!(section_dialog(&h).2, vec![xz], "plane 1 is in the dialog to edit");
+    assert!(
+        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { edit: Some(1), add: false, .. })),
+        "the dialog edits plane 1"
+    );
+}

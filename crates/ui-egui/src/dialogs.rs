@@ -7197,9 +7197,19 @@ pub fn edit_section(app: &mut SolveApp) {
 /// does (a new section, in place of the old). A plane of several moves in place, keeping the
 /// others; a hidden one is shown by OK.
 pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
+    app.start_section_edit();
+    let Some(mut d) = app.dialog.take() else { return };
+    if matches!(d.kind, Kind::Section { .. }) {
+        load_section_plane(app, &mut d, plane);
+    }
+    app.dialog = Some(d);
+}
+
+/// Load one plane of the section (`plane`, else its last) into an open Section Analysis dialog,
+/// as Edit opens it (the dialog's plane list clicks it in place).
+pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u64>) {
     let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
     planes.sort_by_key(|c| c.id);
-    app.start_section_edit();
     let Some(plane) = (match plane {
         Some(id) => planes.iter().find(|c| c.id == id),
         None => planes.last(),
@@ -7208,10 +7218,9 @@ pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
         return;
     };
     let edit = (planes.len() > 1).then_some(plane.id);
-    let last = app.tree.section_dialog.iter().rev().find(|last| last.id == plane.id && same_cut((plane.origin, plane.normal), last.cut)).cloned();
+    let last = section_draft(app, plane).cloned();
     let section_hatch = app.session.section_hatch;
     let geometry = app.preferences.viewport_section_status;
-    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Section { .. })) else { return };
     match last {
         Some(last) => {
             let hatch = if edit.is_some() { section_hatch } else { last.hatch };
@@ -7226,6 +7235,11 @@ pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
         }
         None => {}
     }
+}
+
+/// What the dialog that made this plane left (none: the plane was made some other way, or moved).
+pub(crate) fn section_draft(app: &SolveApp, plane: solidcraft_engine::SectionPlane) -> Option<&SectionDraft> {
+    app.tree.section_dialog.iter().rev().find(|last| last.id == plane.id && same_cut((plane.origin, plane.normal), last.cut))
 }
 
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
