@@ -3221,6 +3221,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // removed key never falls into the other one.
                 Key::Z | Key::Y => {
                     let key = crate::keymap::key_name(k, mods);
+                    // As below: a bound chord doesn't type, so AltGr+Z's character goes nowhere.
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
                     if crate::keymap::commands_for(app, &key).contains(&"edit.undo") && crate::tools::undo_spline_point(app) {
                         continue;
                     }

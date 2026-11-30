@@ -502,6 +502,7 @@ sketch.constraint.midpoint        2D sketch only (the sketch solver and engine t
 sketch.constraint.on_plane        3D sketch solve only (the 3D solver and engine tests, sketch_3d_frame_tests.rs); no kernel operation
 sketch.constraint.parallel        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.perpendicular   2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.constraint.pierce          2D sketch constraint on another sketch's curve (crates/engine/src/cmd/sketch_pierce_tests.rs); the plane crossings come from the existing kernel query curves::piece_plane_crossings
 sketch.constraint.polygon         2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.symmetry        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.vertical        2D sketch only (the sketch solver and engine tests, sketch_constraints_tests.rs); no kernel operation
