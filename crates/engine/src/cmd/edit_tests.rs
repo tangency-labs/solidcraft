@@ -2090,7 +2090,7 @@ fn timeline_joint_folders_are_mixed_saved_and_undoable() {
     assert_eq!(s.doc.timeline_groups[0].joints, [joint]);
     run(&mut s, "component.delete", json!({"component":"Part"}));
     assert!(s.doc.assembly.joints.is_empty());
-    assert!(s.doc.timeline_groups[0].joints.is_empty());
+    assert!(s.doc.timeline_groups.is_empty(), "the joint-only folder the delete emptied goes with it (#24529)");
     assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
 }
 
