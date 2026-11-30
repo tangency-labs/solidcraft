@@ -15,7 +15,7 @@
 //! |------------------------------|----------|
 //! | [`LENGTH_SLACK`], [`MAX_TABS`] | none   |
 //! | [`Layout`], [`StretchSkip`], [`place`] | none |
-//! | [`laser_g_min`]              | none     |
+//! | [`laser_g_min`], [`router_g_min`], [`relief_reach`] | none |
 //! | [`TabSkip`], [`tab_outline`] | none     |
 //! | [`slot_outline`], [`slot_outline_split`], [`slot_outline_along`] | none |
 //! | [`SlotRelief`], [`relieved_slot_outline`], [`relieved_slot_outline_along`] | none |
@@ -100,6 +100,23 @@ pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
         ));
     }
     Ok(2.0 * clearance + min_land)
+}
+
+/// The least space between two router-cut tabs (relief design 6): [`laser_g_min`] with each
+/// slot's clearance grown by its relief's reach `s` past the slot's short wall along `u`
+/// ([`relief_reach`]), `2(c + s) + min_land`.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a clearance, land or reach that is not finite and
+/// non-negative.
+pub fn router_g_min(clearance: f64, min_land: f64, reach: f64) -> Result<f64> {
+    if !(non_negative(clearance) && non_negative(min_land) && non_negative(reach)) {
+        return Err(invalid(
+            "clearance, land and relief reach must be finite and non-negative",
+        ));
+    }
+    Ok(2.0 * (clearance + reach) + min_land)
 }
 
 /// The tab starts `u_k` of the stretch `[a, b]` (design 6.2, 6.3), in increasing order, or why
@@ -669,6 +686,49 @@ pub fn relieved_slot_outline(
         outer: Loop2 { segs },
         holes: Vec::new(),
     }))
+}
+
+/// How far a slot's reliefs reach past its short walls along `u` (relief design 6): the most of
+/// `max(0, r − centre · n)` over the 4 corners of [`slot_outline_split`]'s rectangle, `centre`
+/// the circle's centre from the corner ([`dogbone::corner_centre`]) and `n` the unit direction
+/// of the corner's wall along `u`, into the slot. For a 90° corner: a dogbone `r (1 − 1/√2)`, a
+/// T-bone biting the walls along `u` 0, one biting the walls across `r`. The slot's place along
+/// the strip does not change it, so it takes no start.
+///
+/// # Errors
+///
+/// Those of [`slot_outline_split`] and [`dogbone::Options::checked`];
+/// [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`] relief or a corner the options
+/// do not relieve.
+pub fn relief_reach(
+    width: f64,
+    faces: (f64, f64),
+    clearance: f64,
+    thickness_clearance: f64,
+    relief: &SlotRelief,
+) -> Result<f64> {
+    let options = relief.options.checked()?;
+    if matches!(options.style, dogbone::Style::Minimal { .. }) {
+        return Err(invalid("a slot relief is a dogbone or a T-bone"));
+    }
+    let rect = slot_outline_split(0.0, width, faces, clearance, thickness_clearance)?;
+    let corners: Vec<Point2> = rect.outer.segs.iter().map(Seg2::start).collect();
+    let n = corners.len();
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let nexts = corners.iter().cycle().skip(1);
+    let prevs = corners.iter().cycle().skip(n.saturating_sub(1));
+    let mut reach = 0.0_f64;
+    for ((&p, &next), &prev) in corners.iter().zip(nexts).zip(prevs) {
+        let (a, la) = wall(p, next);
+        let (b, lb) = wall(p, prev);
+        let Ok(centre) = dogbone::corner_centre(a, b, axis, la, lb, &options)? else {
+            return Err(invalid("a slot corner the relief options do not relieve"));
+        };
+        // The corner's wall along u: the one of `a`, `b` running more along x.
+        let along = if a.x.abs() >= b.x.abs() { a } else { b };
+        reach = reach.max(options.radius - centre.dot(along));
+    }
+    Ok(reach)
 }
 
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.

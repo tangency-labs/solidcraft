@@ -716,10 +716,49 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
     // A skip comes through unturned, a direction that is not unit is refused.
     let d = crate::math::Vec2::new(0.0, 1.0);
     assert_eq!(
-        relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &relief(dogbone::Style::Normal, 3.15), d)
-            .unwrap(),
+        relieved_slot_outline_along(
+            0.0,
+            10.0,
+            (0.0, 6.0),
+            0.1,
+            0.1,
+            &relief(dogbone::Style::Normal, 3.15),
+            d
+        )
+        .unwrap(),
         Err(SlotSkip::BitTooWide)
     );
     let skew = crate::math::Vec2::new(1.0, 1.0);
     assert!(relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, skew).is_err());
+}
+
+#[test]
+fn a_relief_reaches_past_the_slot_end_by_its_style() {
+    // Relief design 8: Normal r (1 − 1/√2) = 0.43934, T-bone longer (bites the 10.2 walls) 0,
+    // shorter (bites the 6.2 walls) r = 1.5.
+    let reach = |style| relief_reach(10.0, (0.0, 6.0), 0.1, 0.1, &relief(style, 1.5)).unwrap();
+    let normal = reach(dogbone::Style::Normal);
+    assert!(
+        (normal - 1.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-12,
+        "{normal}"
+    );
+    assert!((normal - 0.43934).abs() < 5e-6, "{normal}");
+    assert!(reach(TBONE_LONGER).abs() < 1e-12);
+    assert!((reach(TBONE_SHORTER) - 1.5).abs() < 1e-12);
+    // A slot turned the other way round (across longer than along) swaps the T-bone sides.
+    let tall = |style| relief_reach(4.0, (0.0, 8.0), 0.1, 0.1, &relief(style, 1.5)).unwrap();
+    assert!((tall(TBONE_LONGER) - 1.5).abs() < 1e-12);
+    assert!(tall(TBONE_SHORTER).abs() < 1e-12);
+    // g_min = 2 (c + s) + min_land: 1.57868, 0.7, 3.7.
+    let g = |s| router_g_min(0.1, 0.5, s).unwrap();
+    assert!((g(normal) - 1.57868).abs() < 5e-6, "{}", g(normal));
+    assert!((g(0.0) - 0.7).abs() < 1e-12);
+    assert!((g(1.5) - 3.7).abs() < 1e-12);
+    assert_eq!(g(0.0), laser_g_min(0.1, 0.5).unwrap());
+    assert!(router_g_min(0.1, 0.5, -0.1).is_err());
+    assert!(router_g_min(0.1, f64::NAN, 0.0).is_err());
+    let bad = |w, style, r| relief_reach(w, (0.0, 6.0), 0.1, 0.1, &relief(style, r)).is_err();
+    assert!(bad(10.0, dogbone::Style::Minimal { gap: 0.1 }, 1.5));
+    assert!(bad(10.0, dogbone::Style::Normal, 0.0));
+    assert!(bad(0.0, dogbone::Style::Normal, 1.5));
 }
