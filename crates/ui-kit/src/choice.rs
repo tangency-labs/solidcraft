@@ -880,6 +880,11 @@ pub struct PopupOption<'a> {
 /// Rows a completion list shows before it scrolls.
 const POPUP_LIST_ROWS: usize = 8;
 
+/// Content width for a suggestion list, including a bound for the frame's margins.
+pub(super) fn suggestion_width(anchor: f32, minimum: f32, content: f32, screen: f32, chrome: f32) -> f32 {
+    anchor.max(minimum).max(content).min((screen - chrome).max(0.0))
+}
+
 /// Focus-neutral suggestion popup. The owner handles navigation and completion semantics;
 /// `selected` is the highlighted row, or `None` when no row is picked yet (#3663). Its rows
 /// take no focus, and where they were drawn is kept under `id.with("rows")`, so an owner can
@@ -896,7 +901,8 @@ pub fn popup_list(
     let t = solidcraft_theme::Tokens::get();
     let mut chosen = None;
     let mut rows = Vec::with_capacity(options.len());
-    // Wide enough for the longest suggestion; still capped so a hostile name cannot fill the screen (#8533).
+    // Fit the longest suggestion, including its kind and any scrollbar. Use the
+    // screen rather than a fixed multiple of the form width as the upper bound.
     let mono = egui::FontId::monospace(t.font_body);
     let kind_font = egui::FontId::proportional(t.font_small);
     let content_w = options
@@ -905,23 +911,28 @@ pub fn popup_list(
             let text_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(option.text.to_owned(), mono.clone(), option.color)).size().x;
             let kind = solidcraft_ui_text::tr_label(option.kind);
             let kind_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x;
-            text_w + kind_w + t.space_8 * 3.0
+            text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
         })
         .fold(0.0_f32, f32::max);
-    let width = anchor.width().max(t.form_card_width - t.space_16 * 2.0 - t.space_2).max(content_w).min(t.form_card_width * 2.5);
+    let scrolls = options.len() > POPUP_LIST_ROWS;
+    let style = ctx.style();
+    let frame = Container::popup_frame(&style)
+        .fill(t.control_fill)
+        .stroke(t.primary_border(t.dialog_border))
+        .corner_radius(t.radius_lg)
+        .inner_margin(t.space_4);
+    let scrollbar = if scrolls { style.spacing.scroll.allocated_width() } else { 0.0 };
+    let screen = ctx.content_rect().shrink(t.space_4);
+    let chrome = frame.total_margin().sum().x;
+    let width = suggestion_width(anchor.width(), t.form_card_width - t.space_16 * 2.0 - t.space_2, content_w + scrollbar, screen.width(), chrome);
+    let left = anchor.left().min((screen.right() - width - chrome).max(screen.left())).max(screen.left());
     let popup = Container::new(ctx, Surface::Popup).area(id);
-    let area = popup.order(egui::Order::Tooltip).fixed_pos(anchor.left_bottom() + egui::vec2(0.0, t.space_2)).show(ctx, |ui| {
-        let frame = Container::popup_frame(ui.style())
-            .fill(t.control_fill)
-            .stroke(t.primary_border(t.dialog_border))
-            .corner_radius(t.radius_lg)
-            .inner_margin(t.space_4);
+    let area = popup.order(egui::Order::Tooltip).fixed_pos(egui::pos2(left, anchor.bottom() + t.space_2)).show(ctx, |ui| {
         Container::show_backing(ui, frame, |ui| {
             super::scope(ui, |ui| {
                 ui.set_width(width);
                 // A long list (every parameter, #9246) scrolls past its first rows and keeps
                 // the chosen row in view.
-                let scrolls = options.len() > POPUP_LIST_ROWS;
                 let followed = id.with("followed");
                 let follow = scrolls && selected.is_some() && ctx.data(|d| d.get_temp::<Option<usize>>(followed)) != Some(selected);
                 ctx.data_mut(|d| d.insert_temp(followed, selected));
@@ -944,18 +955,21 @@ pub fn popup_list(
                         }
                         let inner = rect.shrink2(vec2(t.space_8, 0.0));
                         let kind = solidcraft_ui_text::tr_label(option.kind);
-                        let kind_width = super::metrics::label_width(ui, kind);
+                        let kind_width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x.ceil();
                         let text_rect = egui::Rect::from_min_max(
                             inner.min,
                             egui::pos2((inner.right() - kind_width - t.space_8).max(inner.left()), inner.bottom()),
                         );
-                        super::text::paint_text(
+                        // When even the screen cannot fit the full name, preserve its
+                        // distinguishing suffix as well as its prefix.
+                        super::text::paint_text_aligned(
                             ui,
                             text_rect,
                             option.text,
                             mono.clone(),
                             if picked { crate::layout::ink_on(&t, t.selected_bg, t.form_primary, 4.5) } else { option.color },
                             false,
+                            true,
                         );
                         ui.painter().text(inner.right_center(), egui::Align2::RIGHT_CENTER, kind, kind_font.clone(), t.form_dim);
                         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, option.text));
