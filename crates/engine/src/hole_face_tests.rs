@@ -2656,7 +2656,8 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
                 let mut s = Session::default();
                 run(&mut s, cmd.as_str().unwrap(), solid.clone());
                 let start = *face + *dir * off;
-                let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
+                let hole =
+                    json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
                 match s.execute("solid.hole", &hole) {
                     Err(e) => {
                         assert_eq!(expect, "in", "{what}: refused: {e}");

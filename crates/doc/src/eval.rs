@@ -13010,14 +13010,11 @@ pub(crate) fn hole_spots<'a>(
                 };
                 // Named face tracking may have already moved a literal position. Report it
                 // only when that new start is also the first face ahead of the authored point.
-                // A start corrected onto the face it is on (a display facet's pick) moved too, and
-                // says how far once that is more than the model's tolerance.
-                let (entry, snapped) = if authored == p {
-                    (start, ahead || advanced || start.dist(p) > START_MOVE_NOTED)
-                } else {
-                    hole_surface_start(st, f, authored, dir)
-                };
-                (snapped && entry.dist(start) <= 1e-6).then(|| start.dist(authored))
+                let (entry, snapped) = if authored == p { (start, ahead || advanced) } else { hole_surface_start(st, f, authored, dir) };
+                // A start corrected onto the face it is on (a pick on a display facet) moved too,
+                // and says how far once that is more than the model's tolerance.
+                let corrected = start.dist(authored) > START_MOVE_NOTED;
+                ((snapped || corrected) && entry.dist(start) <= 1e-6).then(|| start.dist(authored))
             } else {
                 None
             };
