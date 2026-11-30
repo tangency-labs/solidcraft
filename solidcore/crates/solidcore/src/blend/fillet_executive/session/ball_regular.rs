@@ -1481,7 +1481,7 @@ mod tests {
     fn tube_angle(j: &FaceJet) -> f64 {
         let planar = Vec3::new(j.s.x, j.s.y, 0.0).unitize().unwrap();
         let n_radial = j.n.dot(planar);
-        j.n.z.atan2(n_radial)
+        det::atan2(j.n.z, n_radial)
     }
 
     /// An edge support's jet at fan parameters 0.25, 0.5 and 0.75 (u its middle) lies on its
@@ -1502,7 +1502,7 @@ mod tests {
             assert!((jet.s.z - 10.0).abs() < 1e-9);
             assert!(((centre - jet.s) - jet.n * 10.0).length() < 1e-9);
             let kk = edge_curvature_toward_ball(&jet);
-            assert!((kk + tube_angle(&jet).cos() / 7.0).abs() < 1e-9);
+            assert!((kk + det::cos(tube_angle(&jet)) / 7.0).abs() < 1e-9);
             assert!(1.0 - 10.0 * kk > 0.0);
         }
     }
@@ -1524,9 +1524,9 @@ mod tests {
         let a = tube_angle(&jet);
         assert!((a - 105.0_f64.to_radians()).abs() < 1e-9);
         let kk = edge_curvature_toward_ball(&jet);
-        assert!((kk + a.cos() / 7.0).abs() < 1e-9);
+        assert!((kk + det::cos(a) / 7.0).abs() < 1e-9);
         let margin = 1.0 - 10.0 * kk;
-        assert!((margin - (1.0 + 10.0 * 105.0_f64.to_radians().cos() / 7.0)).abs() < 1e-9);
+        assert!((margin - (1.0 + 10.0 * det::cos(105.0_f64.to_radians()) / 7.0)).abs() < 1e-9);
         assert!(margin > 0.0);
     }
 

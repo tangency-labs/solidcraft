@@ -4228,7 +4228,7 @@ mod tests {
             (tube.kind, tube.radius, tube.side),
             (QuadricKind::Cylinder, 10.0, 1.0)
         );
-        assert!(ring.offset(1e-9, 1e-6).kind == QuadricKind::Circle);
+        assert_eq!(ring.offset(1e-9, 1e-6).kind, QuadricKind::Circle);
         let foot = ring.foot(Point3::new(15.5, 0.0, 15.2678)).unwrap();
         assert!(foot.distance(Point3::new(7.0, 0.0, 10.0)) < 1e-12, "{foot:?}");
         assert!(ring.foot(Point3::new(0.0, 0.0, 30.0)).is_none());

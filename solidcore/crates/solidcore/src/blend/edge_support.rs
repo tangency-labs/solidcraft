@@ -237,6 +237,7 @@ mod tests {
     use super::*;
     use crate::curve::ellipse::Ellipse;
     use crate::curve::line::Line;
+    use crate::math::det;
 
     fn k() -> Kernel {
         Kernel::default()
@@ -288,7 +289,7 @@ mod tests {
             .unwrap();
         let dist = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
-            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+            (det::powi(rho - 7.0, 2) + det::powi(q.z - 10.0, 2)).sqrt()
         };
         let in_fan = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
@@ -306,7 +307,7 @@ mod tests {
         let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0)
             .unwrap()
             .unwrap();
-        let dist = |q: Point3| ((q.x - 1.5).powi(2) + q.y * q.y).sqrt();
+        let dist = |q: Point3| (det::powi(q.x - 1.5, 2) + q.y * q.y).sqrt();
         let in_fan = |q: Point3| q.x >= 1.5 - 1e-12 && q.y >= -1e-12;
         check_support(&k, &e, 3.0, dist, in_fan);
     }
@@ -381,12 +382,12 @@ mod tests {
         .unwrap();
         let dist = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
-            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+            (det::powi(rho - 7.0, 2) + det::powi(q.z - 10.0, 2)).sqrt()
         };
         check_support(&k, &e, 10.0, dist, |q: Point3| q.z >= 10.0 - 1e-12);
         let d = e.surface.natural_uv_domain_with_nurb(&k).unwrap();
         for v in [d.min().y, d.max().y] {
-            assert!(7.0 + 10.0 * v.to_radians().cos() >= -1e-9);
+            assert!(7.0 + 10.0 * det::cos(v.to_radians()) >= -1e-9);
         }
     }
 
@@ -419,7 +420,10 @@ mod tests {
         let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
             .unwrap()
             .into();
-        let (c, s) = (10.0_f64.to_radians().cos(), 10.0_f64.to_radians().sin());
+        let (c, s) = (
+            det::cos(10.0_f64.to_radians()),
+            det::sin(10.0_f64.to_radians()),
+        );
         let normals = [Vec3::new(-c, 0.0, s), Vec3::new(-c, 0.0, -s)];
         let e = edge_support(
             &k,
@@ -433,7 +437,7 @@ mod tests {
         .unwrap();
         let dist = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
-            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+            (det::powi(rho - 7.0, 2) + det::powi(q.z - 10.0, 2)).sqrt()
         };
         let in_fan = |q: Point3| {
             let rho = (q.x * q.x + q.y * q.y).sqrt();
