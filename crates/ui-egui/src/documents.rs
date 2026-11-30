@@ -2320,6 +2320,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         return reply(serde_json::to_value(DocumentListResult {
             active_document_id: app.session.document_id.clone(),
             documents,
+            // The File / Start page hides every design tab (#24254).
+            start_page: app.home.open,
             param_warnings: Vec::new(),
         }));
     }
@@ -2347,6 +2349,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: the design could not be shown".into());
         }
     }
+    // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
+    app.home.open = false;
     let s = &app.session;
     reply(serde_json::to_value(DocumentActivateResult {
         document_id: s.document_id.clone(),
@@ -7324,6 +7328,23 @@ mod tests {
         }
         a.run("document.activate", json!({"document_id": ids[1]})).unwrap();
         assert_eq!(a.docs.active, 1);
+    }
+
+    /// #24254: while the File / Start page covers the designs, `document.list` says so, and
+    /// `document.activate` on the active design brings it into view without changing tabs.
+    #[test]
+    fn document_list_says_the_start_page_covers_the_designs_and_activate_closes_it() {
+        let (mut a, ids) = three_sheets();
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+        let revision = a.session.revision;
+        a.home.show(revision);
+        assert!(a.home.open);
+        let listed = a.run("document.list", json!({})).unwrap();
+        assert_eq!(listed["start_page"], true, "{listed}");
+        a.run("document.activate", json!({"document_id": ids[2]})).unwrap();
+        assert!(!a.home.open, "showing the design closes the Start page");
+        assert_eq!(a.docs.active, 2, "the active design stays active");
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
     }
 
     /// A caller kept to some folders sees no path for a design saved outside them and cannot show

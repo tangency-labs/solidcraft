@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{EdgeOnFace, KernelError, Result, SideEdges, guard};
+use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
@@ -2967,6 +2967,20 @@ impl Body {
         let form = self.exact_form("edges on faces")?;
         let (body, order) = &*form;
         body.edges_on_faces(order, edges, reach, tol).map_err(|e| ops_failure("edges on faces", e))
+    }
+
+    /// The stretches of another body's contact `run` (from [`Body::edges_on_faces`] or
+    /// [`crate::flush_edges`]) that this body leaves open beside it, `air` that contact's own
+    /// ([`solidcore_ops::Body::open_stretches`]): where this body does not stand on it. This body
+    /// is only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate that
+    /// is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn open_stretches(&self, run: [[f64; 3]; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+        let form = self.exact_form("open stretches")?;
+        let (body, _) = &*form;
+        body.open_stretches(run, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
