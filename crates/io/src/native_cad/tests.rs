@@ -933,6 +933,18 @@ fn iges_kernel_cases_with_either_reader() {
     }
 }
 
+#[test]
+fn a_byte_counted_legacy_file_name_preserves_the_iges_producer_and_solid() {
+    // Replace the seven data bytes of the global file name, keeping its length and the
+    // following producer field. The old text-first reader lost the G card after decoding it.
+    let mut bytes = box_iges("Example CAD").into_bytes();
+    let start = bytes.windows(9).position(|w| w == b"7Hbox.igs").unwrap() + 2;
+    bytes[start..start + 7].copy_from_slice(&[0xa5, 0x44, 0xb6, 0x62, b'.', b'i', b'g']);
+    let feature = read_iges(&bytes, "box.igs", crate::StepReader::SolidCraft);
+    assert_eq!(feature.import.bodies.len(), 1);
+    assert_eq!(feature.import.system, "Example CAD");
+}
+
 /// The cadmpeg IGES reader reads only IGES: STEP text named `.igs`, garbage and an empty file
 /// are refused with a message naming the file, and IGES contents are not read as STEP.
 #[test]

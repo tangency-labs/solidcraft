@@ -532,6 +532,24 @@ fn step_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
+    let encoding = legacy_encoding(bytes);
+    let single_byte = encoding.is_single_byte();
+    let mixed = single_byte
+        || step_pieces(bytes).any(|piece| {
+            !piece.is_ascii() && std::str::from_utf8(piece).is_ok() && encoding.decode_without_bom_handling_and_without_replacement(piece).is_none()
+        });
+    let reads_as_utf8 = |utf8: &str| utf8.is_ascii() || (mixed && (single_byte || utf8.chars().any(|c| c.len_utf8() == 3)));
+    let mut text = String::with_capacity(bytes.len());
+    for piece in step_pieces(bytes) {
+        match std::str::from_utf8(piece) {
+            Ok(utf8) if reads_as_utf8(utf8) => text.push_str(utf8),
+            _ => text.push_str(&encoding.decode_without_bom_handling(piece).0),
+        }
+    }
+    text
+}
+
+fn legacy_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let mut detector = chardetng::EncodingDetector::new();
     let mut fed = 0;
     let legacy_lines = step_pieces(bytes)
@@ -548,21 +566,14 @@ fn step_text(bytes: &[u8]) -> String {
         fed += line.len() + 1;
     }
     detector.feed(&[], true);
-    let encoding = detector.guess(None, false);
-    let single_byte = encoding.is_single_byte();
-    let mixed = single_byte
-        || step_pieces(bytes).any(|piece| {
-            !piece.is_ascii() && std::str::from_utf8(piece).is_ok() && encoding.decode_without_bom_handling_and_without_replacement(piece).is_none()
-        });
-    let reads_as_utf8 = |utf8: &str| utf8.is_ascii() || (mixed && (single_byte || utf8.chars().any(|c| c.len_utf8() == 3)));
-    let mut text = String::with_capacity(bytes.len());
-    for piece in step_pieces(bytes) {
-        match std::str::from_utf8(piece) {
-            Ok(utf8) if reads_as_utf8(utf8) => text.push_str(utf8),
-            _ => text.push_str(&encoding.decode_without_bom_handling(piece).0),
-        }
-    }
-    text
+    detector.guess(None, false)
+}
+
+/// Fixed IGES columns and Hollerith lengths count bytes, including in a legacy encoding.
+/// Select one decoder for the file; the reader applies it to complete field values.
+fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+    let encoding = if std::str::from_utf8(bytes).is_ok() { encoding_rs::UTF_8 } else { legacy_encoding(bytes) };
+    move |value| encoding.decode_without_bom_handling(value).0.into_owned()
 }
 
 /// `bytes` cut so that each quoted string (with its quotes) and each `/* */` comment is a piece
@@ -651,9 +662,10 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
         native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+    } else if is_iges_path(file) {
+        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {
-        let text = step_text(bytes);
-        if is_iges_path(file) { solidcraft_kernel::iges_to_step(&text).map_err(IoError::Invalid)? } else { (text, Vec::new()) }
+        (step_text(bytes), Vec::new())
     };
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
