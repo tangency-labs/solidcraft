@@ -559,9 +559,18 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
     // file counters before scanning values to select either representation.
     layered_array_budget::<Vec2>(count, bytes, work)?;
     let nonzero_bulge = entity.f.iter().any(|(code, value)| *code == 42 && *value != 0.0);
-    if flags == 129 || nonzero_bulge {
-        if !matches!(flags, 128 | 129) {
-            return Err(IoError::Invalid("not supported yet: bulged/closed DXF polyline requires flag128/129".into()));
+    // Flag 128 (the linetype pattern runs on through the vertices) matters only for a patterned
+    // linetype. On a continuous layer, a closed (flag 1) or bulged polyline without it is the
+    // same drawing, so it reads as flag 128/129 does.
+    let continuous = linetype == DxfLinetype::Continuous;
+    if flags & !129 != 0 {
+        return Err(IoError::Invalid("invalid layered DXF polyline flags".into()));
+    }
+    if flags & 1 == 1 || nonzero_bulge {
+        if flags & 128 == 0 && !continuous {
+            return Err(IoError::Invalid(
+                "not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into(),
+            ));
         }
         layered_array_count(entity, 10, count)?;
         layered_array_count(entity, 20, count)?;
@@ -578,13 +587,13 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
             .checked_add(extra)
             .filter(|total| *total <= MAX_DRAWING_BYTES)
             .ok_or_else(|| IoError::Invalid("layered DXF geometry byte budget exceeded".into()))?;
-        let closed = flags == 129;
+        let closed = flags & 1 == 1;
         return Ok(DxfShape::BulgedPolyline { vertices: layered_bulged_vertices(entity, count, k, closed)?, closed });
     }
     // All-zero/open records keep the prior Polyline representation and flags.
     // Its wire cannot retain the original variant or signed-zero bulge bits.
-    if flags != 128 && !(flags == 0 && linetype == DxfLinetype::Continuous) {
-        return Err(IoError::Invalid("not supported yet: closed DXF polyline or unrepresented per-segment dash restart".into()));
+    if flags != 128 && !(flags == 0 && continuous) {
+        return Err(IoError::Invalid("not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into()));
     }
     layered_array_count(entity, 10, count)?;
     layered_array_count(entity, 20, count)?;
@@ -2795,6 +2804,27 @@ mod tests {
     }
 
     #[test]
+    fn layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128() {
+        // The slot of `round_trip_and_polyline_bulges`, flag 1 (closed) without 128, in inches.
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n4\n70\n1\n10\n0\n20\n0\n10\n2\n20\n0\n42\n1\n10\n2\n20\n1\n10\n0\n20\n1\n42\n1\n0\nENDSEC\n0\nEOF\n";
+        let file = read_dxf_file(dxf).unwrap();
+        let v = |x: f64, y: f64, bulge: f64| crate::DxfVertex { at: Vec2::new(x * 25.4, y * 25.4), bulge };
+        assert_eq!(
+            file.entities()[0].geometry(),
+            &DxfShape::BulgedPolyline { vertices: vec![v(0.0, 0.0, 0.0), v(2.0, 0.0, 1.0), v(2.0, 1.0, 0.0), v(0.0, 1.0, 1.0)], closed: true }
+        );
+        // Open with a bulge, flag 0; and closed without bulges.
+        let open = dxf.replacen("70\n1\n10", "70\n0\n10", 1).replacen("42\n1\n0\nENDSEC", "0\nENDSEC", 1);
+        assert!(matches!(read_dxf_file(&open).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: false, .. }));
+        let square = dxf.replace("42\n1\n", "");
+        assert!(
+            matches!(read_dxf_file(&square).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: true, vertices } if vertices.len() == 4)
+        );
+        // Flags other than 1 and 128 are not polyline flags.
+        assert!(read_dxf_file(&dxf.replacen("70\n1\n10", "70\n3\n10", 1)).unwrap_err().to_string().contains("flags"));
+    }
+
+    #[test]
     fn layered_geometry_budgets_are_cumulative_before_array_reservation() {
         let poly_pairs = pairs("0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n2\n70\n128\n10\n0\n20\n0\n10\n1\n20\n1\n0\nENDSEC\n");
         let poly = section(&poly_pairs, 1).unwrap();
@@ -3509,7 +3539,9 @@ mod tests {
                     closed: true
                 }
             );
-            assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).is_err());
+            // Flag 1 without 128 used to be refused. On a continuous layer it is the same drawing
+            // as 129 (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
+            assert_eq!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).unwrap().entities()[0].geometry(), file.entities()[0].geometry());
             assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n128\n", 1)).is_err());
             assert!(read_dxf_file(&text.replacen("10\n2\n", "10\n-2\n", 1)).is_err());
         }
@@ -3564,9 +3596,9 @@ mod tests {
             ("90\n2\n", "90\n2\n90\n2\n"),
             ("90\n2\n", "90\n2.0000000000000001\n"),
             ("90\n2\n", "90\n2147483648\n"),
+            // Flags 0 and 1 used to be refused. On this continuous layer they read now
+            // (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
             ("70\n128\n", ""),
-            ("70\n128\n", "70\n0\n"),
-            ("70\n128\n", "70\n1\n"),
             ("70\n128\n", "70\n130\n"),
             ("70\n128\n", "70\n128\n70\n128\n"),
             ("70\n128\n", "70\n128.0000000000000001\n"),
