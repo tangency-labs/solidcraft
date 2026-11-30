@@ -2073,3 +2073,52 @@ fn a_corner_round_tangent_a_hair_inside_the_edge_cuts_and_takes_a_later_hole() {
         assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(1), "d {d}");
     }
 }
+
+/// #22817: a small blind hole drilled from the top of a flat 60 x 40 x 1.5 sheet is a pocket of
+/// its flat. The pocket's floor fills the hole in the top face: the same circle, one of the two a
+/// rounding larger. Where the floor came out the smaller, the sheet took the two for faces apart
+/// and refused the cut ("the holes take all the material"). The rows are the sizes and places
+/// the issue found refused.
+#[test]
+fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
+    let t = 1.5;
+    for (center, r, depth) in [
+        ([0.0, 0.0], 0.3, 0.6),
+        ([0.0, 0.0], 0.3, 0.3),
+        ([0.0, 0.0], 0.3, 0.2),
+        ([0.0, 0.0], 0.3, 0.15),
+        ([0.0, 0.0], 0.3, 0.1),
+        ([0.0, 0.0], 0.15, 0.6),
+        ([5.0, 3.0], 0.1, 0.6),
+        ([5.0, 3.0], 0.9, 0.6),
+        ([-18.0, -0.9], 0.3, 0.6),
+    ] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.5 mm", "k_factor": 0.44, "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-30, -20], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+        let base = [center[0], center[1], t - depth];
+        let hole = json!({"radius": r, "height": depth, "base": base, "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+        let case = format!("centre {center:?}, radius {r}, depth {depth}");
+        if let Err(e) = s.execute("solid.cylinder", &hole) {
+            panic!("{case}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{case}: {m}");
+        // The sheet less the hole. The bound is far above the rounding of the volume integral and
+        // far below the smallest hole here (0.0188 mm³).
+        let want = 60.0 * 40.0 * t - PI * r * r * depth;
+        assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{case}: {} vs {want}", volume(&mut s));
+        let p = pockets(&mut s);
+        assert!(
+            p.len() == 1
+                && p[0]["side"] == "top"
+                && (p[0]["depth_mm"].as_f64().unwrap_or(f64::NAN) - depth).abs() < 1e-9
+                && p[0]["cutouts"].as_array().is_some_and(Vec::is_empty),
+            "{case}: {p:?}"
+        );
+        assert!(flat_circles(&mut s).is_empty(), "{case}");
+    }
+}
