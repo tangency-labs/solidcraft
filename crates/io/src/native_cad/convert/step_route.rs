@@ -4,12 +4,11 @@
 //! the Preferences switch "Import with cadmpeg", off by default) reads the same model straight
 //! into B-rep records instead.
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth};
+use cadmpeg_core::decode::DecodeDepth;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-use cadmpeg_ir::validate::validate_neutral_for_decode;
 use cadmpeg_registry::{Format, build_encoder};
 
-use super::{ACCEPTED, decode_at, hide_body_members, policy};
+use super::{ACCEPTED, decode_at, hide_body_members};
 
 /// Restate a FreeCAD or Rhino file (`file` is its name) as STEP text, with the losses
 /// and warnings cadmpeg reported. Panics inside cadmpeg become errors.
@@ -50,7 +49,6 @@ fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
         return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
     }
     let (format, decoded) = decode_at(name, &ext, bytes, &ACCEPTED, DecodeDepth::Full)?;
-    let policy = policy();
     let (mut ir, report, fidelity) = decoded.into_parts();
     hide_body_members(&mut ir);
     if !report.geometry_transferred() {
@@ -58,15 +56,7 @@ fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
     }
     let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
-    // Validate the neutral model, as cadmpeg's own conversion does.
-    let arena = DecodeArena::new();
-    let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
-    let validation = validate_neutral_for_decode(&ctx, &ir, Vec::new()).map_err(|e| e.to_string())?;
-    ctx.finish_session().map_err(|e| e.to_string())?;
-    warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
-    if !validation.is_ok() {
-        return Err(format!("{name}: the {format} model is invalid ({} errors)", validation.error_count()));
-    }
+    super::validated(name, &format, &mut ir, bytes, &mut warnings)?;
 
     // Write it as STEP AP214.
     let plan = build_encoder(Format::Step)
