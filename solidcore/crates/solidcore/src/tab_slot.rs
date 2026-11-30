@@ -812,6 +812,61 @@ pub fn root_reliefs(
     .collect()
 }
 
+/// [`root_reliefs`] of a planned tab, as [`tab_outline_for`] reads it: the tab's length `h` is
+/// the slot plate's thickness under it plus the protrusion.
+///
+/// # Errors
+///
+/// Those of [`root_reliefs`], and [`SolidError::InvalidInput`] for a protrusion that is not
+/// finite.
+pub fn root_reliefs_for(
+    start: f64,
+    width: f64,
+    slot_thickness: f64,
+    protrusion: f64,
+    level: f64,
+    lands: (f64, f64),
+    relief: &SlotRelief,
+) -> Result<Vec<Region2>> {
+    if !protrusion.is_finite() {
+        return Err(invalid("the protrusion must be finite"));
+    }
+    root_reliefs(
+        start,
+        width,
+        level,
+        lands,
+        slot_thickness + protrusion,
+        relief,
+    )
+}
+
+/// The lands of T's end face beside each tab `(u_k, W_k)` of a stretch `[a, b]` (relief design
+/// 4.2), in order along it: before the first tab back to `a`, between neighbours from one's end
+/// to the next's start, after the last on to `b`. A land is never below 0.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a stretch or a tab that is not finite.
+pub fn tab_lands(stretch: (f64, f64), tabs: &[(f64, f64)]) -> Result<Vec<(f64, f64)>> {
+    let finite = |(x, y): (f64, f64)| x.is_finite() && y.is_finite();
+    if !(finite(stretch) && tabs.iter().all(|&t| finite(t))) {
+        return Err(invalid("a stretch and its tabs must be finite"));
+    }
+    let ends = std::iter::once(stretch.0).chain(tabs.iter().map(|&(s, w)| s + w));
+    let starts = tabs
+        .iter()
+        .skip(1)
+        .map(|&(s, _)| s)
+        .chain(std::iter::once(stretch.1));
+    Ok(tabs
+        .iter()
+        .zip(ends)
+        .zip(starts)
+        .map(|((&(s, w), before), after)| ((s - before).max(0.0), (after - (s + w)).max(0.0)))
+        .collect())
+}
+
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
 fn wall(p: Point2, q: Point2) -> (Vec3, f64) {
     let (dx, dy) = (q.x - p.x, q.y - p.y);

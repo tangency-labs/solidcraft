@@ -945,3 +945,25 @@ fn root_reliefs_off_or_bad_inputs() {
     // A land of 0 (a tab at the stretch's end) still gets its reliefs.
     assert_eq!(roots(n, (0.0, 0.0)).len(), 2);
 }
+
+/// Relief design 4.2 (O3): a stretch [20, 140] with tabs at 25 and 125, 10 wide, has lands of 5,
+/// 90 and 5; tabs that touch or pass a neighbour or the stretch's end get a land of 0. `root_reliefs_for`
+/// is `root_reliefs` of the tab's length, thickness plus protrusion.
+#[test]
+fn tab_lands_and_root_reliefs_for_a_planned_tab() {
+    let lands = tab_lands((20.0, 140.0), &[(25.0, 10.0), (125.0, 10.0)]).unwrap();
+    assert_eq!(lands, vec![(5.0, 90.0), (90.0, 5.0)]);
+    assert_eq!(
+        tab_lands((20.0, 40.0), &[(19.0, 10.0), (29.0, 12.0)]).unwrap(),
+        vec![(0.0, 0.0), (0.0, 0.0)]
+    );
+    assert!(tab_lands((20.0, 40.0), &[]).unwrap().is_empty());
+    assert!(tab_lands((20.0, f64::NAN), &[(25.0, 10.0)]).is_err());
+    assert!(tab_lands((20.0, 40.0), &[(25.0, f64::INFINITY)]).is_err());
+    let r = relief(TBONE_SHORTER, 1.5);
+    assert_eq!(
+        root_reliefs_for(20.0, 10.0, 5.0, 1.0, 0.5, (20.0, 20.0), &r).unwrap(),
+        root_reliefs(20.0, 10.0, 0.5, (20.0, 20.0), 6.0, &r).unwrap()
+    );
+    assert!(root_reliefs_for(20.0, 10.0, 5.0, f64::NAN, 0.5, (20.0, 20.0), &r).is_err());
+}
