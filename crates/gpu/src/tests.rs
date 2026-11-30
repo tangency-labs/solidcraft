@@ -1,7 +1,7 @@
-use solidcraft_kernel_api::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
+use solidcraft_kernel_api::Vec3;
 
 use solidcraft_kernel::services::tess::EvalSurface;
 use solidcraft_kernel::services::tess::TessPlan;

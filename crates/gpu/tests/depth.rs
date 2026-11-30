@@ -10,11 +10,11 @@
 #![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcraft_kernel_api::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::view::{self, Guides};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};

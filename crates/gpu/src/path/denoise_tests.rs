@@ -1,8 +1,8 @@
 use super::super::{Executor, JobOptions, Task, open_headless};
 use super::*;
-use solidcraft_kernel_api::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::MeshGeom;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{CancelToken, ImageRequest, ImageWork, TaskPoll},
