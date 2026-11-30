@@ -1423,7 +1423,7 @@ impl FaceHit {
         use solidcraft_kernel::{Members, point_closest};
         let b = st.bodies.get(self.body)?;
         let record = b.body.record();
-        let tolerance = record.tolerance.max(1e-7);
+        let tolerance = on_tolerance(b);
         let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
         if nearest.distance <= tolerance {
             return Some(p);
@@ -1433,6 +1433,14 @@ impl FaceHit {
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
         Some(if clear { nearest.to } else { self.pick_point(st, p) })
     }
+}
+
+/// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
+/// (the record's intersection tolerance, to which the kernel meets its faces in its edges), and no less than
+/// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
+/// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
+pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
+    b.body.record().tolerance.max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).

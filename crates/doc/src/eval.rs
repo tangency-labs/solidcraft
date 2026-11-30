@@ -20143,16 +20143,22 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
-/// How near an edge a pick lies for it to be on it: the body's own tolerance, ten times. A pick is exact
-/// (it is kept where it was made, `Extent::pick_clamped`), so near is not on.
+/// How near an edge a To pick lies for it to be on it: the body's own tolerance `t`
+/// ([`crate::name_lookup::on_tolerance`]), once. Designs saved before exact picks (marked
+/// `Extent::pick_clamped` and, with an extended To, `Extent::to_snapped_face`) never ask. A pick that does is
+/// either where it was made ([`crate::name_lookup::FaceHit::exact_pick`] keeps one within `t` of its face),
+/// and one made at a point of an edge's exact curve is off that curve only by the rounding of the kernel's
+/// closest-point solve, far under `t`; or its face moved, and `exact_pick` put it on the face more than `t`
+/// from each of the face's edges. A reach of `t` takes the first for the edge and never the second; a wider
+/// one would read a pick that `exact_pick` has just moved off an edge as on it. No share of the body's size
+/// counts: the pick tolerance (5% of it) is wider than `t` on any body more than 20 `t` across.
 fn pick_reach(st: &ModelState, face: (usize, usize)) -> f64 {
-    st.bodies.get(face.0).map_or(0.0, |b| 10.0 * b.body.record().tolerance.max(1e-7))
+    st.bodies.get(face.0).map_or(0.0, crate::name_lookup::on_tolerance)
 }
 
 /// What a To pick `p` on face `face` stands for when it is made on or near an edge between faces:
 /// the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the body's edges within
-/// the pick's own reach (the pick tolerance, [`crate::appearance::pick_tolerance`], and no more than
-/// [`pick_reach`]), from the faces' exact surfaces, which of them the extrusion along `n` runs along,
+/// [`pick_reach`], from the faces' exact surfaces, which of them the extrusion along `n` runs along,
 /// and the kernel's exact tangency test, whether several that can end it meet smoothly. A mesh body,
 /// or a record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
 /// did before edge picks took the face that ends the cut.
@@ -20161,7 +20167,7 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel:
     if b.body.is_mesh() {
         return kernel::points::EdgeEnd::NotEdge;
     }
-    let reach = crate::appearance::pick_tolerance(b).min(pick_reach(st, face));
+    let reach = pick_reach(st, face);
     kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 

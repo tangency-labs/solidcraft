@@ -1935,6 +1935,30 @@ fn to_on_the_edge_of_a_wall_along_the_extrusion_ends_on_the_face_that_ends_the_c
     }
 }
 
+/// An edge pick's reach is the body's own tolerance `t` (its record's, no less than 1e-7), once: on the cone-and-wall
+/// part above, a plain To on the wall r = 6 at z = -4 - d lies d from the edge where the cone meets the wall
+/// (the edge is the circle r 6 at z = -4, the pick on the wall's surface right under it). At d = 0.99 t it is on
+/// the edge, so the post ends on the cone (the integral of 8 + r over the profile, as above); at d = 1.01 t it is
+/// a pick on the wall, whose own level ends the post: the 2 x 1 profile from z = 10 down to z = -4 - d, so
+/// 2 * (14 + d). Ten times `t` read the second as on the edge too.
+#[test]
+fn an_edge_pick_reaches_the_bodys_own_tolerance_and_no_farther() {
+    let on_cone = simpson(|x, y| 8.0 + (x * x + y * y).sqrt(), [3.0, 5.0], [-0.5, 0.5], 100);
+    let outline = [[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]];
+    let mut probe = Session::default();
+    turned(&mut probe, "Part", &outline);
+    let t = probe.model.state().body("Part").map(|b| b.body.record().tolerance.max(1e-7)).unwrap_or(f64::NAN);
+    assert!(t.is_finite() && t < 1e-3, "the part's tolerance {t}");
+    for (share, want) in [(0.99, Some(on_cone)), (1.01, None)] {
+        let d = share * t;
+        let mut s = Session::default();
+        turned(&mut s, "Part", &outline);
+        rectangle_at(&mut s, 10.0, [3.0, -0.5], [5.0, 0.5]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": [6.0, 0.0, -4.0 - d], "body_name": "Tool"}));
+        near(volume(&mut s, "Tool"), want.unwrap_or(2.0 * (14.0 + d)), &format!("d = {share} t"));
+    }
+}
+
 /// A plain To pick on a wall near its edge ends at the pick, not moved clear of the edge by a share of the
 /// body's size: a block 20 x 20 x 20 (z -20 to 0) under a post 2 x 2 from z = 10 ends at the pick's level, so
 /// 4 * (10 - z). A design saved before that (its extent marked `pick_clamped`) keeps the pick moved clear of
@@ -1987,8 +2011,12 @@ fn posts_on_a_block() -> Session {
 }
 
 /// A To, From or To2 pick follows its face by any move, however small beside the body: the block's top moved
-/// up by dz, each post starts on it, at z = 10 + dz. A move under a thousandth of the body's size left the end
-/// at the old top, with no word of it.
+/// up by dz, each post starts on it, at z = 10 + dz. A pick kept where it was while it lay within a share of
+/// the body's size of its face would leave the end at the old top, with no word of it.
+/// A face moved sideways takes a pick near its edge along at the pick's place on it: the wall x = 10 of a
+/// block 20 x 20 x 20 (z -20 to 0, its length `w` along x) moved out by dx, a plain To on it at z = -0.02,
+/// 0.02 under the top edge, ends the 2 x 2 post from z = 10 at z = -0.02, so 4 * 10.02, not moved clear of
+/// the top edge as a pick on a face it no longer lies on is.
 #[test]
 fn a_picked_face_moved_by_any_amount_is_followed() {
     for dz in [1e-6, 1e-4, 1e-3, 0.01, 0.03, 0.1, 1.0] {
@@ -1999,6 +2027,16 @@ fn a_picked_face_moved_by_any_amount_is_followed() {
             let zmin = body(&mut s, post)["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
             assert!((zmin - (10.0 + dz)).abs() < 1e-7, "{post}, dz {dz}: starts at {zmin}");
         }
+    }
+    for dx in [1e-6, 1e-4, 1e-3, 0.01, 0.1, 1.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, -20], "length": "w", "width": 20, "height": 20, "body_name": "Block"}));
+        rectangle_at(&mut s, 10.0, [-1.0, -1.0], [1.0, 1.0]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10, 0, -0.02], "body_name": "Post", "operation": "new"}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": format!("{} mm", 20.0 + dx)}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "dx {dx}: {:?}", s.model.results);
+        near(volume(&mut s, "Post"), 4.0 * 10.02, &format!("the wall moved out by {dx}"));
     }
 }
 
