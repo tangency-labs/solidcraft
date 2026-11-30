@@ -2877,9 +2877,8 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let e = body.record().edges.get(index)?;
-    let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = body.edge_curve(index)?;
+    let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
     }

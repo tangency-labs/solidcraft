@@ -639,6 +639,10 @@ mod tests {
         fn tolerance(&self) -> Option<f64> {
             Some(self.0.tolerance())
         }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], solidcraft_kernel_api::BackendError>> {
+            let vertex = usize::try_from(vertex.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.vertex_point(vertex).map(|p| Ok([p.x, p.y, p.z]))
+        }
         fn face_surface(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
             // the inverse of `scrambled`'s ids
             let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
@@ -655,11 +659,43 @@ mod tests {
             let arr = |v: Vec3| [v.x, v.y, v.z];
             Some(Ok(self.0.planar_face(face).map(|p| solidcraft_kernel_api::HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
         }
+        fn edge_curve(
+            &self,
+            edge: u64,
+        ) -> Option<std::result::Result<Box<dyn solidcraft_kernel_api::HeldCurve>, solidcraft_kernel_api::BackendError>> {
+            let edge = usize::try_from(edge.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.edge_curve(edge).map(|c| Ok(Box::new(Curved(c)) as Box<dyn solidcraft_kernel_api::HeldCurve>))
+        }
+        fn edge_tolerance(&self, edge: u64) -> Option<std::result::Result<f64, solidcraft_kernel_api::BackendError>> {
+            let edge = usize::try_from(edge.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.edge_tolerance(edge).map(Ok)
+        }
+        fn vertex_tolerance(&self, vertex: u64) -> Option<std::result::Result<f64, solidcraft_kernel_api::BackendError>> {
+            let vertex = usize::try_from(vertex.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.vertex_tolerance(vertex).map(Ok)
+        }
+    }
+
+    /// An edge curve [`Surfaced`] gives: its body's, in the record's parameter.
+    #[derive(Debug)]
+    struct Curved(crate::EdgeCurve);
+
+    impl solidcraft_kernel_api::HeldCurve for Curved {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval()
+        }
+        fn point(&self, t: f64) -> Option<[f64; 3]> {
+            self.0.point(t).map(|p| [p.x, p.y, p.z])
+        }
+        fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+            self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
     /// its topology, with no record read: the same surface, kind and plane, face by face, as the
-    /// record's, and the same tolerance and count of lumps.
+    /// record's, the same vertex points and tolerances, the same edge curves, tolerances,
+    /// distances and middles, and the same tolerance and count of lumps.
     #[test]
     fn a_held_body_gives_its_face_surfaces_and_planes_without_its_record() {
         let mut all = bodies();
@@ -673,6 +709,31 @@ mod tests {
                 assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
             }
+            for v in 0..=body.record().vertices.len() {
+                assert_eq!(held.vertex_point(v), body.vertex_point(v), "{what}: vertex {v}");
+                assert_eq!(held.vertex_tolerance(v), body.vertex_tolerance(v), "{what}: vertex {v}");
+            }
+            let probe = Vec3::new(3.0, -4.0, 5.0);
+            for e in 0..=body.edge_count() {
+                assert_eq!(held.edge_tolerance(e), body.edge_tolerance(e), "{what}: edge {e}");
+                let (h, b) = (held.edge_curve(e), body.edge_curve(e));
+                assert_eq!(h.is_some(), b.is_some(), "{what}: edge {e}");
+                if let (Some(h), Some(b)) = (h, b) {
+                    let [t0, t1] = b.interval();
+                    assert_eq!(h.interval(), [t0, t1], "{what}: edge {e}");
+                    for k in 0..=8 {
+                        let t = t0 + (t1 - t0) * f64::from(k) / 8.0;
+                        assert_eq!(h.point(t), b.point(t), "{what}: edge {e} at {t}");
+                        assert_eq!(h.tangent(t), b.tangent(t), "{what}: edge {e} at {t}");
+                    }
+                }
+                let distance = |b: &crate::Body| crate::curvature_comb::edge_distance(b, e, probe).unwrap();
+                assert_eq!(distance(&held), distance(&body), "{what}: edge {e}");
+                let middle = |b: &crate::Body| crate::curvature_comb::edge_middle(b, e).unwrap();
+                assert_eq!(middle(&held), middle(&body), "{what}: edge {e}");
+            }
+            let near = |b: &crate::Body| crate::curvature_comb::comb_edge_near(b, probe).unwrap();
+            assert_eq!(near(&held), near(&body), "{what}");
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
