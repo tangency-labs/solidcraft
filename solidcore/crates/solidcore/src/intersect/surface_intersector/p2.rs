@@ -979,6 +979,12 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         }
 
+        // A trace with singular points whose other points all lie on curves already found
+        // repeats those curves (#24082)
+        if self.repeats_found_curves(k, &pnts, &out.curves_3d)? {
+            return Ok(());
+        }
+
         // A run of singular points at a singular end of the trace that all lie within the
         // tolerance of that end makes spans too short to be curves of their own (their control
         // points coincide, and their tangents are not the surfaces' crossing direction): the
@@ -1212,6 +1218,39 @@ impl SurfaceIntersector<'_> {
         }
         let dropped = n - kept.len();
         Ok((kept, deviation, angle, dropped))
+    }
+
+    /// Whether a trace with singular points repeats curves already found: every point of
+    /// it that is not singular lies within `this_approx_tol_3d` of one of `curves_3d`
+    /// ([`SurfaceIntersector::is_point_near_found_curve`]), and there is one such point at
+    /// least (#24082). The normals are parallel at a singular point, so where the surfaces
+    /// pass within the tolerance of each other without meeting (a hole 1e-7 inside a
+    /// groove's equator) a singular point can lie far from the intersection, along the
+    /// tangency, and its distance from a found curve says nothing; only the trace's
+    /// crossing points can be judged by the tolerance. A trace whose crossing points the
+    /// found curves already hold adds only a repeat of a stretch of one, which became an
+    /// edge shorter than its own tolerance. The tolerance is not widened. No singular
+    /// point, or no other point: `false`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::is_point_near_found_curve`].
+    fn repeats_found_curves(
+        &self,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        curves_3d: &[Curve],
+    ) -> Result<bool> {
+        let singular = |p: &TsectPnt| p.point_type == IntersectionPointType::Singularity;
+        if curves_3d.is_empty() || !pnts.iter().any(singular) || pnts.iter().all(singular) {
+            return Ok(false);
+        }
+        for p in pnts.iter().filter(|p| !singular(p)) {
+            if !self.is_point_near_found_curve(k, p.crv_pos(), curves_3d)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or
@@ -2284,6 +2323,35 @@ mod tests {
         for &i in idx {
             si.point_mut(ids[i]).unwrap().point_type = IntersectionPointType::Singularity;
         }
+    }
+
+    /// A trace between two singular points whose crossing points all lie on a curve already
+    /// found repeats a stretch of it and is dropped; one with a crossing point beyond the
+    /// found curve is kept (#24082).
+    #[test]
+    fn a_singular_trace_along_a_found_curve_is_dropped() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let mut out = TsectCurves::default();
+        trace_along_x(k, &mut si, &[0.0, 0.25, 0.5], false);
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        // along the found curve: dropped
+        trace_along_x(k, &mut si, &[0.1, 0.2, 0.3, 0.4], false);
+        mark_singular(&mut si, &[0, 3]);
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        // on past its end: kept
+        trace_along_x(k, &mut si, &[0.3, 0.4, 0.7, 0.9], false);
+        mark_singular(&mut si, &[0, 3]);
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 2);
+        // no singular point: kept, as before
+        trace_along_x(k, &mut si, &[0.1, 0.2, 0.3], false);
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 3);
     }
 
     /// A zero tangent at a trace end (a tangency) makes the collapse's accuracy test

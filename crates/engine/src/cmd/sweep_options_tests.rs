@@ -748,7 +748,7 @@ fn hole_touching_the_groove_floor_at_any_radius() {
     // The expression above, not a measured volume (#24082).
     assert!((closed_form(3.5) - 31_141.722_088_112).abs() < 1e-6, "closed form {}", closed_form(3.5));
     let cases: &[(f64, &[f64])] =
-        &[(3.1, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.5, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.999, &[0.0, 1e-9, -1e-9, -1e-7])];
+        &[(3.1, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.5, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7]), (3.999, &[0.0, 1e-9, -1e-9, 1e-7, -1e-7])];
     for &(radius, offsets) in cases {
         for &offset in offsets {
             let (s, drilled) = groove_with_hole(radius, offset);
