@@ -731,6 +731,87 @@ pub fn relief_reach(
     Ok(reach)
 }
 
+/// The root reliefs of tab `k` on the tab plate (relief design 4.2), in T's frame `(u, z)`: one
+/// full circle of the bit's radius (two half arcs, counter-clockwise) at each of the tab's roots
+/// `(u_k, δ)` and `(u_k + W, δ)`, `δ = level`, placed by [`dogbone::corner_centre`] in the void
+/// wedge between T's end face (`∓u`, `lands.0` long before the tab and `lands.1` after it, to the
+/// next tab's root or the stretch's end) and the tab's side (`−z`, the tab's length `h + δ`).
+/// The corners are lifted to `(x, y, 0)` about `+z`, as the slot's are. Left root first.
+/// Empty when `relief.tab_roots` is off. The circles are cut from T only; they may overlap in a
+/// short land, which only scallops T's end face, so no land is refused for it.
+///
+/// # Errors
+///
+/// [`dogbone::Options::checked`]'s; [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`]
+/// relief, a start or level that is not finite, a width that is not finite and positive, lands
+/// that are not finite and non-negative, a tab whose side `h + δ` is not finite and positive, or
+/// a root the options do not relieve.
+pub fn root_reliefs(
+    start: f64,
+    width: f64,
+    level: f64,
+    lands: (f64, f64),
+    h: f64,
+    relief: &SlotRelief,
+) -> Result<Vec<Region2>> {
+    let options = relief.options.checked()?;
+    if matches!(options.style, dogbone::Style::Minimal { .. }) {
+        return Err(invalid("a slot relief is a dogbone or a T-bone"));
+    }
+    if !(start.is_finite() && level.is_finite()) {
+        return Err(invalid("a tab's start and level must be finite"));
+    }
+    if !(width.is_finite() && width > 0.0) {
+        return Err(invalid("the tab width must be finite and positive"));
+    }
+    if !(non_negative(lands.0) && non_negative(lands.1)) {
+        return Err(invalid(
+            "the lands beside a tab must be finite and non-negative",
+        ));
+    }
+    let side = h + level;
+    if !(side.is_finite() && side > 0.0) {
+        return Err(invalid("a relieved tab's side must be finite and positive"));
+    }
+    if !relief.tab_roots {
+        return Ok(Vec::new());
+    }
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    let r = options.radius;
+    [
+        (start, Vec3::new(-1.0, 0.0, 0.0), lands.0),
+        (start + width, Vec3::new(1.0, 0.0, 0.0), lands.1),
+    ]
+    .into_iter()
+    .map(|(u, along, land)| {
+        let Ok(centre) = dogbone::corner_centre(along, down, axis, land, side, &options)? else {
+            return Err(invalid("a tab root the relief options do not relieve"));
+        };
+        let center = Point2::new(u + centre.x, level + centre.y);
+        Ok(Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Arc {
+                        center,
+                        radius: r,
+                        start: 0.0,
+                        sweep: std::f64::consts::PI,
+                    },
+                    Seg2::Arc {
+                        center,
+                        radius: r,
+                        start: std::f64::consts::PI,
+                        sweep: std::f64::consts::PI,
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        })
+    })
+    .collect()
+}
+
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
 fn wall(p: Point2, q: Point2) -> (Vec3, f64) {
     let (dx, dy) = (q.x - p.x, q.y - p.y);

@@ -822,3 +822,126 @@ fn a_relief_crossing_into_a_hole_is_over_hole() {
         None
     );
 }
+
+// Relief design 4.2, 8 (K8): a tab from u = 20 to 30, T's end face at δ = 0.5, length h = 6
+// (side 6.5), r = 1.5.
+
+fn roots(style: dogbone::Style, lands: (f64, f64)) -> Vec<Region2> {
+    root_reliefs(20.0, 10.0, 0.5, lands, 6.0, &relief(style, 1.5)).unwrap()
+}
+
+/// The circle's centre and radius: two half arcs about one centre, counter-clockwise.
+fn centre_and_radius(region: &Region2) -> (Point2, f64) {
+    let segs = &region.outer.segs;
+    assert_eq!(segs.len(), 2, "{segs:?}");
+    let Seg2::Arc { center, radius, .. } = segs[0] else {
+        panic!("{segs:?}");
+    };
+    for (s, next) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+        let Seg2::Arc {
+            center: c,
+            radius: rr,
+            sweep,
+            ..
+        } = *s
+        else {
+            panic!("{s:?}");
+        };
+        assert_eq!((c, rr), (center, radius), "{segs:?}");
+        assert!((sweep - std::f64::consts::PI).abs() < 1e-15, "{s:?}");
+        let gap = s.end() - next.start();
+        assert!(gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12, "{segs:?}");
+    }
+    let area = region.signed_area().unwrap().value;
+    assert!(
+        (area - std::f64::consts::PI * radius * radius).abs() < 1e-9,
+        "{area}"
+    );
+    (center, radius)
+}
+
+#[test]
+fn root_reliefs_sit_in_both_roots_by_style() {
+    let h = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
+    // Normal: on the bisector of each root, r/√2 out along T's end face and down the tab.
+    // T-bone longer with lands of 20 (> 6.5): bites T's end face, r out along it; shorter
+    // bites the tab's sides, r down them.
+    for (style, want) in [
+        (
+            dogbone::Style::Normal,
+            [(20.0 - h, 0.5 - h), (30.0 + h, 0.5 - h)],
+        ),
+        (TBONE_LONGER, [(18.5, 0.5), (31.5, 0.5)]),
+        (TBONE_SHORTER, [(20.0, -1.0), (30.0, -1.0)]),
+    ] {
+        let got = roots(style, (20.0, 20.0));
+        assert_eq!(got.len(), 2, "{style:?}");
+        for (region, (x, y)) in got.iter().zip(want) {
+            let (c, radius) = centre_and_radius(region);
+            assert_eq!(radius, 1.5);
+            assert!(
+                (c.x - x).abs() < 1e-12 && (c.y - y).abs() < 1e-12,
+                "{style:?}: {c:?} vs ({x}, {y})"
+            );
+        }
+    }
+    // A land of 3 (< 6.5) before the tab makes the tab's side the longer wall at the left root.
+    let got = roots(TBONE_LONGER, (3.0, 20.0));
+    let (left, _) = centre_and_radius(&got[0]);
+    let (right, _) = centre_and_radius(&got[1]);
+    assert!(
+        (left.x - 20.0).abs() < 1e-12 && (left.y + 1.0).abs() < 1e-12,
+        "{left:?}"
+    );
+    assert!(
+        (right.x - 31.5).abs() < 1e-12 && (right.y - 0.5).abs() < 1e-12,
+        "{right:?}"
+    );
+    // An overlap joint's roots sit on P (δ = 0).
+    let flat = root_reliefs(
+        20.0,
+        10.0,
+        0.0,
+        (20.0, 20.0),
+        6.0,
+        &relief(TBONE_SHORTER, 1.5),
+    )
+    .unwrap();
+    let (c, _) = centre_and_radius(&flat[1]);
+    assert!(
+        (c.x - 30.0).abs() < 1e-12 && (c.y + 1.5).abs() < 1e-12,
+        "{c:?}"
+    );
+}
+
+#[test]
+fn root_reliefs_off_or_bad_inputs() {
+    let mut off = relief(dogbone::Style::Normal, 1.5);
+    off.tab_roots = false;
+    assert!(root_reliefs(20.0, 10.0, 0.5, (20.0, 20.0), 6.0, &off)
+        .unwrap()
+        .is_empty());
+    let bad = |start, width, level, lands, h, style, r| {
+        root_reliefs(start, width, level, lands, h, &relief(style, r)).is_err()
+    };
+    let n = dogbone::Style::Normal;
+    assert!(bad(
+        20.0,
+        10.0,
+        0.5,
+        (20.0, 20.0),
+        6.0,
+        dogbone::Style::Minimal { gap: 0.1 },
+        1.5
+    ));
+    assert!(bad(20.0, 10.0, 0.5, (20.0, 20.0), 6.0, n, 0.0));
+    assert!(bad(f64::NAN, 10.0, 0.5, (20.0, 20.0), 6.0, n, 1.5));
+    assert!(bad(20.0, 0.0, 0.5, (20.0, 20.0), 6.0, n, 1.5));
+    assert!(bad(20.0, 10.0, f64::INFINITY, (20.0, 20.0), 6.0, n, 1.5));
+    assert!(bad(20.0, 10.0, 0.5, (-1.0, 20.0), 6.0, n, 1.5));
+    assert!(bad(20.0, 10.0, 0.5, (20.0, f64::NAN), 6.0, n, 1.5));
+    assert!(bad(20.0, 10.0, 0.5, (20.0, 20.0), -0.5, n, 1.5));
+    assert!(bad(20.0, 10.0, 0.5, (20.0, 20.0), f64::NAN, n, 1.5));
+    // A land of 0 (a tab at the stretch's end) still gets its reliefs.
+    assert_eq!(roots(n, (0.0, 0.0)).len(), 2);
+}
