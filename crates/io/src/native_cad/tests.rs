@@ -7,6 +7,9 @@ const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// is a compound of the solid and the same solid moved 100 along y, whose faces are placed again
 /// (`fixtures/make_swept_fcstd.py`, FreeCAD 26.3).
 const SWEPT_FCSTD: &[u8] = include_bytes!("fixtures/swept.FCStd");
+/// One object holding a compound of the same box and, again, the box's own 12 edges, as a
+/// compound made from a vendor STEP can (`fixtures/make_edged_block_fcstd.py`, FreeCAD 26.3).
+const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -14,7 +17,7 @@ const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
 
 /// A PartDesign body from sketches: a 40 × 20 × 10 mm pad, a 6 mm hole pocketed through it and
 /// its four vertical edges filleted 2 mm (`fixtures/make_bracket_fcstd.py`, FreeCAD 26.3).
-const BRACKET_FCSTD: &[u8] = include_bytes!("fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = crate::BRACKET_FCSTD;
 
 /// A PartDesign body placed off the origin and turned: a sketch on its XZ plane revolved 270°, a
 /// groove and a chamfer (`fixtures/make_knob_fcstd.py`, FreeCAD 26.3).
@@ -107,6 +110,21 @@ fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
     volumes.sort_by(f64::total_cmp);
     for (v, want) in volumes.iter().zip([3945.430093, 3945.430093, 10461.076454, 10461.076454]) {
         assert!((v - want).abs() < 1e-3, "volumes {volumes:?}");
+    }
+}
+
+/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
+/// its own check refuses; they are left out with a warning, and the box imports alone.
+#[test]
+fn a_compound_listing_its_solids_edges_again_imports_the_solid() {
+    let (step, warnings) = native_cad_to_step(EDGED_BLOCK_FCSTD, "edged.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
+    assert!(warnings.iter().any(|w| w.contains("12 loose edges and points")), "{warnings:?}");
+    for reader in READERS {
+        let sf = read(EDGED_BLOCK_FCSTD, "dir/edged.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
+        let v = sf.import.bodies.first().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume));
+        assert!(matches!(v, Some(Ok(v)) if (v - 6000.0).abs() < 1e-6), "{reader:?}: volume {v:?}");
     }
 }
 

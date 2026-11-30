@@ -58,6 +58,7 @@ component.delete                  removes a component: no geometry built
 component.edit_in_place           component links
 component.finish_edit             component links
 component.hide_history            the History bar: which features it lists
+component.link_mode               component links
 component.links                   component links
 component.list                    a listing
 component.metadata                component metadata
@@ -210,6 +211,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/src/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
