@@ -1,6 +1,9 @@
 //! The Plugins menu and its entry dialog: schema fields, selection fields picked in the viewport,
 //! required gating, and a run through the dialog matching `plugin.run`.
 use super::*;
+use crate::scenario::Harness;
+#[path = "../tests/support/raster.rs"]
+mod raster;
 use std::collections::BTreeSet;
 
 /// Wait on the validator's channel, without timing or driving the design. A cancelled old
@@ -96,7 +99,7 @@ fn prefilled_validation_runs_off_thread_and_discards_changed_inputs() {
     dialog.validation_gate = Some(Arc::new(std::sync::Mutex::new(wait)));
     dialog.preview = false;
     // This returns while the worker waits on the channel: the window can edit or cancel.
-    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap_err(), h.app.tr("ui.plugin_edit_checking"));
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap_err(), tr!(h.app, "ui.plugin_edit_checking"));
     let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
     dialog.fields.as_mut().unwrap().iter_mut().find(|(f, _)| f.key == "depth").unwrap().1 = Input::Number(9.0);
     dialog.validation_gate = None;
@@ -197,7 +200,7 @@ fn validation_worker_disconnect_retries_and_field_errors_stay_cached() {
         validation.cached = None;
         validation.running = Some(Checking { key: key.clone(), progress: Default::default(), reply });
     }
-    assert_eq!(dialog.field_errors(&h.app)["params"], h.app.tr("ui.plugin_start_failed"));
+    assert_eq!(dialog.field_errors(&h.app)["params"], tr!(h.app, "ui.plugin_start_failed"));
     checked_prefill(&h.app);
     assert!(!dialog.field_errors(&h.app).contains_key("params"), "a stopped worker must be retryable without editing inputs");
     let errors = [("edges".into(), solidcraft_engine::schema::plugin::FormFieldError::MissingPick)].into();
@@ -357,8 +360,8 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let output = output.unwrap();
     let immediate = "The design changed. Review the inputs against the current design.";
     assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == immediate));
-    assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == h.app.tr("ui.plugin_edit_checking")));
-    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == h.app.tr("ui.plugin_edit_revalidated")));
+    assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_checking")));
+    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
     dialog.validation_gate = None;
     release.send(()).unwrap();
     h.app.plugin_menu.dialogs.push(dialog);
@@ -370,7 +373,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let output = form_frame(&h.ctx, |ui| {
         show_dialog(&mut h.app, ui.ctx(), &mut dialog);
     });
-    assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == h.app.tr("ui.plugin_edit_revalidated")));
+    assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
     let id = dialog.id;
     h.app.plugin_menu.dialogs.push(dialog);
     run_dialog(&mut h.app, id).unwrap();
@@ -378,7 +381,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let output = form_frame(&h.ctx, |ui| {
         show_dialog(&mut h.app, ui.ctx(), &mut dialog);
     });
-    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == h.app.tr("ui.plugin_edit_revalidated")));
+    assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
 }
 
 #[test]
@@ -391,7 +394,7 @@ fn empty_forms_draw_checking_and_worker_failure_status() {
     open_form(&mut h.app, "empty", "empty", &json!({})).unwrap();
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     for key in ["ui.plugin_edit_checking", "ui.plugin_start_failed"] {
-        let why = h.app.tr(key).to_owned();
+        let why = h.app.tr_by_id(key).to_owned();
         let output = form_frame(&h.ctx, |ui| {
             let _ = body(&h.app, ui, &mut dialog, Some(&why), &mut None, &mut None);
         });
@@ -492,7 +495,7 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
             assert_eq!(picks(&h)[0].len(), 1);
             assert!(dialog.field_errors(&h.app).is_empty());
             assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text().contains("7.5")), "prefilled depth is drawn");
-            let selected = solidcraft_ui_text::format("dialog.selected_count", &[("count", "1")]);
+            let selected = tr!("dialog.selected_count", count = "1");
             assert!(
                 crate::test_support::text_shapes(&output).any(|t| t.galley.text() == selected.strip_prefix("↖ ").unwrap_or(&selected)),
                 "stored picks are drawn in the shared pick control"
@@ -500,7 +503,7 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
         } else {
             assert!(dialog.ready(&h.app).is_err());
             assert!(
-                crate::test_support::text_shapes(&output).any(|t| t.galley.text() == h.app.tr("ui.plugin_edit_missing_pick")),
+                crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_missing_pick")),
                 "field error is drawn"
             );
             assert!(dialog.field_errors(&h.app).contains_key("edges"));
@@ -1430,6 +1433,26 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     assert!(message.contains("bracket.smp") && message.contains("export note"));
 }
 
+/// An exporter says where it wrote. A file named like an English engine sentence keeps its name in
+/// German, and the plugin's own note after it is still translated on its own.
+#[cfg(unix)]
+#[test]
+fn german_exporter_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut h = hook_dialog_harness();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let path = format!("/work/{sentence}smp");
+    h.app.plugin_menu.dialogs.last_mut().unwrap().writes = Some(vec!["smp".into()]);
+    deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path": path, "warnings":[sentence]}}));
+    poll(&mut h.app);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, format!("{} · {stitch}", tr!("plugin_export.done", path = &path)));
+}
+
 #[test]
 fn export_save_callback_queues_for_the_dialogs_original_session() {
     let mut h = hook_dialog_harness();
@@ -1479,7 +1502,7 @@ fn dialog_hook_prefilled_values_stay_protected_and_hidden_values_are_validated()
     let (width, value) = fields.iter().find(|(field, _)| field.key == "width").unwrap();
     assert!(!width.visible && width.prefilled && width.edited);
     assert_eq!(*value, Input::Number(42.0), "a hook default must not replace a stored value");
-    assert_eq!(width.tip.as_deref(), Some("Computed width"));
+    assert_eq!(width.hint.as_deref(), Some("Computed width"));
     let (size, value) = fields.iter().find(|(field, _)| field.key == "size").unwrap();
     assert!(!size.enabled);
     assert_eq!(size.available, [1]);
@@ -1493,6 +1516,36 @@ fn dialog_hook_prefilled_values_stay_protected_and_hidden_values_are_validated()
     set_input(dialog.fields.as_mut().unwrap(), "size", Input::Choice(Some(1)));
     checked_prefill(&h.app);
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap(), json!({"width":42.0,"size":"large"}));
+}
+
+/// #23623: a dialog hook's `hint` is drawn under its field while the reply stands, where the user
+/// sees it, and leaves with a reply that drops it; the field's `description` stays its tooltip.
+#[test]
+fn dialog_hook_hints_show_under_their_field_while_the_reply_stands() {
+    let mut h = hook_dialog_harness();
+    let hint = "The part is d25 and the pipe d110: reducers are added";
+    let reply = |dialog: &EntryDialog, patch: &str| {
+        let hook = dialog.hook.as_ref().unwrap();
+        solidcraft_engine::plugin::dialog::apply(&hook.schema, &json!({"width":1,"size":"large"}), &Default::default(), Some(patch), false).unwrap()
+    };
+    let drawn = |h: &crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, dialog, None, &mut None, &mut None);
+        });
+        crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>()
+    };
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
+    let update = reply(&dialog, &format!(r#"{{"width":{{"hint":"{hint}"}}}}"#));
+    assert!(apply_hook_reply(&mut dialog, 0, update));
+    let width = &dialog.fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "width").unwrap().0;
+    assert_eq!((width.hint.as_deref(), width.tip.as_deref()), (Some(hint), None), "the hint is not the tooltip");
+    assert!(drawn(&h, &mut dialog).iter().any(|t| t == hint), "the hint is visible text under the field");
+    // A later reply without it takes it away.
+    dialog.hook.as_mut().unwrap().generation = 1;
+    let update = reply(&dialog, r#"{"width":{"default":24}}"#);
+    assert!(apply_hook_reply(&mut dialog, 1, update));
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
 }
 
 #[test]
@@ -2120,6 +2173,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         groups: BTreeSet::new(),
         entries,
         ribbon_groups: Vec::new(),
+        panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
         swatches: Default::default(),
@@ -2147,15 +2201,43 @@ fn grouped_gears() -> Listed {
 }
 
 #[test]
+fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
+    let mut plugin = grouped_gears();
+    plugin.description = "Package description".into();
+    plugin.entries[0].input_schema = json!({"type":"object","title":"  Engrenage droit  ","description":"  Entry-specific help  "});
+    plugin.entries[1].slots = entry("bevel", "read", json!([{"kind":"ribbon","name":"Bevel Tool"}])).slots;
+    assert_eq!(command_title(&plugin, &plugin.entries[0]), "Engrenage droit");
+    assert_eq!(command_title(&plugin, &plugin.entries[1]), "Bevel Tool");
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "inspect");
+    assert_eq!(command_description(&plugin, "spur"), "Entry-specific help");
+    assert_eq!(command_description(&plugin, "bevel"), "Package description");
+    // A standalone button without a ribbon slot keeps its menu label and hover name.
+    plugin.entries[2].slots = entry("inspect", "read", json!([{"kind":"menu","name":"Inspect Tool"}])).slots;
+    plugin.entries[2].input_schema = json!({"type":"object","title":"Inspection"});
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "Inspection");
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![plugin];
+    let buttons = ribbon_buttons(&app);
+    let standalone = buttons.iter().find(|b| b.id == "plugin_entry:gears:inspect").unwrap();
+    assert_eq!(standalone.label, "Inspect Tool");
+    assert_eq!(standalone.name, format!("{}: Inspect Tool", app.plugin_menu.listed[0].name));
+    let menu = ribbon_group_rows(&app, "plugin_group:gears:0");
+    let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Tool"), ("entry:0:0", "Engrenage droit")]);
+    open_entry(&mut app, 0, 0);
+    assert_eq!(app.plugin_menu.dialog().unwrap().label, "Engrenage droit");
+    assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
+}
+
+#[test]
 fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
-    use crate::app_bar::FileRow;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     app.plugin_menu.listed = vec![grouped_gears()];
     let buttons = ribbon_buttons(&app);
     assert_eq!(buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_group:gears:0", "plugin_entry:gears:inspect"]);
     assert_eq!((buttons[0].label.as_str(), buttons[0].icon.as_str()), ("Gears", "prefs_plugins"));
     let menu = ribbon_group_rows(&app, &buttons[0].id);
-    let items: Vec<_> = menu.iter().filter_map(|r| if let FileRow::Item(i) = r { Some((i.id.as_str(), i.label.as_str())) } else { None }).collect();
+    let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
     assert_eq!(items, [("entry:0:1", "Bevel Gear"), ("entry:0:0", "Spur Gear")]);
     assert_eq!(rows(&app).len(), 4, "the full Plugins menu still contains the plugin submenu");
     assert!(app.plugin_menu.dialogs.is_empty(), "listing a group runs and opens nothing");
@@ -2164,6 +2246,39 @@ fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     assert!(ribbon_group_rows(&app, &buttons[0].id).is_empty());
     choose_ribbon(&mut app, "plugin_entry:gears:spur");
     assert!(app.plugin_menu.dialogs.is_empty(), "disabling applies to grouped entries too");
+}
+
+#[test]
+fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungrouped_entries_flat() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![grouped_gears()];
+    let menu = rows(&app);
+    assert_eq!(menu.len(), 4);
+    let plugin_rows = &menu[3].children;
+    assert_eq!(menu[3].label, "gears plugin");
+    assert_eq!(menu[3].id, "plugin:0");
+    assert_eq!(plugin_rows.len(), 2, "one nested group, one flat entry");
+    let group_rows = &plugin_rows[0].children;
+    assert_eq!(plugin_rows[0].label, "Gears");
+    assert_eq!(plugin_rows[0].id, "plugin:0:group:0");
+    let items: Vec<_> = group_rows.iter().map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Gear…"), ("entry:0:0", "Spur Gear…")], "the group's own order");
+    assert_eq!(plugin_rows[1].id, "entry:0:2");
+    assert_eq!(plugin_rows[1].label, "inspect…");
+    assert!(plugin_rows[1].children.is_empty(), "ungrouped entry stays flat");
+    assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
+}
+
+#[test]
+fn plugins_menu_without_ribbon_groups_is_unchanged() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups.clear();
+    app.plugin_menu.listed = vec![plugin];
+    let menu = rows(&app);
+    let plugin_rows = &menu[3].children;
+    let labels: Vec<_> = plugin_rows.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Spur Gear…", "Bevel Gear…", "inspect…"]);
 }
 
 #[test]
@@ -2200,6 +2315,74 @@ fn multiple_entries_without_ribbon_groups_keep_the_original_buttons() {
     assert!(buttons.iter().all(|b| b.icon == "prefs_plugins"));
     choose_ribbon(&mut app, &buttons[1].id);
     assert_eq!(app.plugin_menu.dialog().unwrap().entry, "bevel", "the original button still opens its entry directly");
+}
+
+/// A panel plugin with a docked panel whose buttons, form, list and table run helper entries.
+fn panel_bins() -> Listed {
+    let mut plugin = listed(
+        "bins",
+        vec![
+            entry("bin", "read", json!([{"kind":"menu","name":"Bin"}])),
+            entry("panel", "read", json!([{"kind":"ribbon","name":"Model"}])),
+            entry("refresh", "read", json!([])),
+            entry("quick", "read", json!([])),
+            entry("settings-change", "read", json!([])),
+            entry("pick", "read", json!([])),
+            entry("row-edit", "read", json!([])),
+            entry("inspect", "read", json!([])),
+        ],
+    );
+    let ui: solidcraft_engine::plugin::ui::Declarations = serde_json::from_value(json!({
+        "ui_version": 1,
+        "panels": [{
+            "id": "bins", "title": "Bins", "zones": ["right"],
+            "layout": {"root": 0, "nodes": [
+                {"widget": {"group": [1, 2, 3, 4, 5]}},
+                {"widget": {"button": {"label": "Refresh", "icon": null, "entry": "refresh"}}},
+                {"widget": {"toolbar": [
+                    {"label": "Quick", "icon": null, "entry": "quick"},
+                    {"label": "Bin", "icon": null, "entry": "bin"},
+                    {"label": "Panel", "icon": null, "entry": "panel"}
+                ]}},
+                {"widget": {"form": {"bind": "/settings", "fields": [
+                    {"key": "size", "label": "Size", "kind": "number", "choices": [], "on_change": "settings-change"}
+                ]}}},
+                {"widget": {"item-list": {"bind": "/bins", "on_select": "pick"}}},
+                {"widget": {"table": {"bind": "/rows", "row_id": "id", "columns": [], "select": "none", "on_select": null, "on_edit": "row-edit"}}}
+            ]}
+        }],
+        "workspaces": []
+    }))
+    .unwrap();
+    plugin.panel_entries = crate::plugins::panel_entries(&ui);
+    plugin
+}
+
+#[test]
+fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![panel_bins()];
+    assert_eq!(
+        app.plugin_menu.listed[0].panel_entries.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["bin", "panel", "pick", "quick", "refresh", "row-edit", "settings-change"],
+        "buttons, toolbar items, form changes, list picks and table edits name panel entries"
+    );
+    let buttons = ribbon_buttons(&app);
+    assert_eq!(
+        buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+        ["plugin_entry:bins:bin", "plugin_entry:bins:panel", "plugin_entry:bins:inspect"],
+        "panel helpers leave the Plugins group; entries with a slot or no panel use stay"
+    );
+    let Some(menu) = rows(&app).pop().map(|row| row.children).filter(|children| !children.is_empty()) else { panic!("the plugin keeps its submenu") };
+    let labels: Vec<_> = menu.iter().map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(labels, [("entry:0:0", "Bin…"), ("entry:0:1", "panel…"), ("entry:0:7", "inspect…")], "the menu keeps each entry's index");
+    app.toolbar_custom.load(&json!({"version":4,"panels":{"DESIGN/MODEL/CREATE":["bins.refresh"]}}));
+    assert!(ribbon_buttons(&app).iter().any(|b| b.id == "plugin_entry:bins:refresh"), "a saved individual pin keeps its button");
+    app.toolbar_custom.panels.clear();
+    let helpers = ["refresh", "quick", "settings-change", "pick", "row-edit"];
+    app.plugin_menu.listed[0].entries.retain(|e| helpers.contains(&e.name.as_str()));
+    assert!(ribbon_buttons(&app).is_empty());
+    assert_eq!(rows(&app).len(), 3, "a plugin with only panel helpers adds no empty submenu");
 }
 
 #[test]
@@ -2270,29 +2453,48 @@ fn a_numeric_plugin_editor_interrupts_external_joint_drive() {
 
 #[test]
 fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
-    use crate::app_bar::FileRow;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let empty = rows(&app);
-    assert!(matches!(&empty[0], FileRow::Item(i) if i.id == INSTALL));
-    assert!(matches!(&empty[1], FileRow::Item(i) if i.id == LAST_REPORT && !i.enabled), "no import yet: nothing to show again");
-    assert!(matches!(&empty[2], FileRow::Separator));
-    assert!(matches!(&empty[3], FileRow::Item(i) if i.label == app.tr("ui.plugin_menu_empty") && !i.enabled));
+    assert!({
+        let i = &empty[0];
+        i.id == INSTALL
+    });
+    assert!(
+        {
+            let i = &empty[1];
+            i.id == LAST_REPORT && !i.enabled
+        },
+        "no import yet: nothing to show again"
+    );
+    assert!(&empty[2].is_sep());
+    assert!({
+        let i = &empty[3];
+        i.label == tr!(app, "ui.plugin_menu_empty") && !i.enabled
+    });
     app.plugin_menu.listed = vec![
         listed("gears", vec![entry("spur", "edit", json!([{"kind":"menu","name":"Spur Gear"}]))]),
         listed("tools", vec![entry("measure", "read", json!([])), entry("tidy", "edit", json!([{"kind":"ribbon","name":"x"}]))]),
     ];
     let listed_rows = rows(&app);
     assert_eq!(listed_rows.len(), 5);
-    assert!(matches!(&listed_rows[3], FileRow::Item(i) if i.id == "entry:0:0" && i.label == "Spur Gear…"), "menu slot names the row");
-    let FileRow::Sub { label, rows: sub } = &listed_rows[4] else { panic!("several entries: a submenu") };
+    assert!(
+        {
+            let i = &listed_rows[3];
+            i.id == "entry:0:0" && i.label == "Spur Gear…"
+        },
+        "menu slot names the row"
+    );
+    let menu_node = &listed_rows[4];
+    assert!(!menu_node.children.is_empty(), "several entries: a submenu");
+    let label = &menu_node.label;
+    let sub = &menu_node.children;
     assert_eq!(label, "tools plugin");
-    let labels: Vec<&str> = sub.iter().map(|r| if let FileRow::Item(i) = r { i.label.as_str() } else { "" }).collect();
-    assert_eq!(labels, ["measure…", "tidy…"]);
+    let labels: Vec<&str> = sub.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["measure…", "x…"], "a ribbon slot name titles its menu row too");
 }
 
 #[test]
 fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() {
-    use crate::app_bar::FileRow;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let importer = |name: &str| {
         serde_json::from_value(json!({"name":name,"kind":"importer","extensions":["sample"],
@@ -2302,18 +2504,37 @@ fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() 
     let mut plugin = listed("imports", vec![importer("convert")]);
     plugin.images.insert("format.svg".into(), "checked-format-icon".into());
     app.plugin_menu.listed = vec![plugin];
-    assert!(matches!(&rows(&app)[3], FileRow::Item(item) if item.icon == "checked-format-icon"));
+    assert!({
+        let item = &rows(&app)[3];
+        item.icon == "checked-format-icon"
+    });
     app.plugin_menu.listed[0].entries.push(importer("other"));
     let menu = rows(&app);
-    let FileRow::Sub { rows, .. } = &menu[3] else { panic!("several importers have a submenu") };
-    assert!(rows.iter().all(|row| matches!(row, FileRow::Item(item) if item.icon == "checked-format-icon")));
+    let menu_node = &menu[3];
+    assert!(!menu_node.children.is_empty(), "several importers have a submenu");
+    let rows = &menu_node.children;
+    assert!(rows.iter().all(|row| {
+        let item = row;
+        item.icon == "checked-format-icon"
+    }));
     app.plugin_menu.listed[0].images.clear();
     let menu = super::rows(&app);
-    let FileRow::Sub { rows, .. } = &menu[3] else { panic!("several importers have a submenu") };
-    assert!(rows.iter().all(|row| matches!(row, FileRow::Item(item) if item.icon == crate::plugin_images::GENERIC)));
+    let menu_node = &menu[3];
+    assert!(!menu_node.children.is_empty(), "several importers have a submenu");
+    let rows = &menu_node.children;
+    assert!(rows.iter().all(|row| {
+        let item = row;
+        item.icon == crate::plugin_images::GENERIC
+    }));
     app.plugin_menu.listed[0].entries.truncate(1);
     app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object"});
-    assert!(matches!(&super::rows(&app)[3], FileRow::Item(item) if item.icon.is_empty()), "no annotation keeps the old menu row");
+    assert!(
+        {
+            let item = &super::rows(&app)[3];
+            item.icon.is_empty()
+        },
+        "no annotation keeps the old menu row"
+    );
     assert_eq!(ribbon_buttons(&app)[0].icon, crate::plugin_images::GENERIC);
 }
 
@@ -2321,7 +2542,6 @@ fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() 
 /// name) and its own ribbon button, and a plugin turned off in Preferences shows in neither.
 #[test]
 fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plugin_is_hidden() {
-    use crate::app_bar::FileRow;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     app.plugin_menu.listed = vec![
         listed("gears", vec![entry("spur", "edit", json!([]))]),
@@ -2336,13 +2556,21 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     assert!(app.plugin_menu.dialogs.is_empty(), "listing opens nothing");
 
     let menu = rows(&app);
-    assert!(matches!(&menu[3], FileRow::Item(i) if i.id == "entry:0:0" && i.label == "gears plugin…"));
-    assert!(matches!(&menu[4], FileRow::Sub { label, rows } if label == "tools plugin" && rows.len() == 2));
+    assert!({
+        let i = &menu[3];
+        i.id == "entry:0:0" && i.label == "gears plugin…"
+    });
+    assert!({
+        let menu_node = &menu[4];
+        let label = &menu_node.label;
+        let rows = &menu_node.children;
+        !menu_node.children.is_empty() && (label == "tools plugin" && rows.len() == 2)
+    });
 
     // The ribbon button opens that one command's dialog, titled by it alone.
     assert!(choose_ribbon(&mut app, "plugin_entry:tools:tidy"));
     let dialog = app.plugin_menu.dialogs.pop().expect("its dialog");
-    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "tidy"));
+    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "Tidy up"));
     assert!(!choose_ribbon(&mut app, "sketch.line"), "a command's id is not a plugin's");
 
     // The ribbon group's label opens the same menu below it (a narrow ribbon trims buttons).
@@ -2359,14 +2587,21 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     assert_eq!(ids, ["plugin_entry:tools:measure", "plugin_entry:tools:tidy"], "off: no ribbon button");
     let menu = rows(&app);
     assert_eq!(menu.len(), 4, "off: no menu row");
-    assert!(matches!(&menu[3], FileRow::Sub { label, .. } if label == "tools plugin"));
+    assert!({
+        let menu_node = &menu[3];
+        let label = &menu_node.label;
+        !menu_node.children.is_empty() && (label == "tools plugin")
+    });
     choose_ribbon(&mut app, "plugin_entry:gears:spur");
     choose(&mut app, "entry:0:0");
     assert!(app.plugin_menu.dialogs.is_empty(), "a plugin turned off opens nothing");
 
     app.preferences.disabled_plugins.insert("tools".into());
     assert!(ribbon_buttons(&app).is_empty());
-    assert!(matches!(&rows(&app)[3], FileRow::Item(i) if i.label == app.tr("ui.plugin_menu_all_off") && !i.enabled));
+    assert!({
+        let i = &rows(&app)[3];
+        i.label == tr!(app, "ui.plugin_menu_all_off") && !i.enabled
+    });
 }
 
 #[test]
@@ -2457,15 +2692,29 @@ fn plugin_dialog_titles_are_the_command_alone_and_plugin_text_has_no_long_dashes
 fn file_plugins_row_opens_preferences_on_the_plugins_page() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let rows = crate::toolbar::file_rows(&app);
-    let item = rows
+    let settings = rows
+        .iter()
+        .find_map(|row| match row {
+            node if node.label == "Settings" => Some(&node.children),
+            _ => None,
+        })
+        .expect("File has Settings");
+    let item = settings
         .iter()
         .find_map(|r| match r {
-            crate::app_bar::FileRow::Item(i) if i.id == "plugins.preferences" => Some(i),
+            i if i.id == "plugins.preferences" => Some(i),
             _ => None,
         })
         .expect("File has a Plugins… row");
-    assert_eq!(item.label, format!("{}…", app.tr("ui.plugins")));
-    assert!(!rows.iter().any(|r| matches!(r, crate::app_bar::FileRow::Sub { label, .. } if label == app.tr("ui.plugins"))), "no Plugins submenu");
+    assert_eq!(item.label, format!("{}…", tr!(app, "ui.plugins")));
+    assert!(
+        !rows.iter().any(|r| {
+            let menu_node = r;
+            let label = &menu_node.label;
+            !menu_node.children.is_empty() && (label == tr!(app, "ui.plugins"))
+        }),
+        "no Plugins submenu"
+    );
     crate::toolbar::run_file_row(&mut app, "plugins.preferences");
     assert!(app.prefs_window.shell.open);
 }
@@ -2621,7 +2870,7 @@ fn the_selection_fills_only_the_first_field_and_a_design_change_clears_the_picks
     h.frames(2);
     assert!(picks(&h).iter().all(Vec::is_empty), "references into the old model are dropped");
     assert!(h.app.plugin_menu.dialog().unwrap().picks_cleared);
-    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app), Err(solidcraft_ui_text::format("ui.plugin_dialog_missing", &[("field", "Edges")])));
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app), Err(tr!("ui.plugin_dialog_missing", field = "Edges")));
     // Turning the view changes nothing.
     h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
     h.frames(2);
@@ -2668,7 +2917,7 @@ fn an_open_tool_keeps_the_viewport_until_it_is_done() {
     h.step(&json!({"click":{"handle":"plugin_dialog:field:edges"}})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Fillet { .. })), "the click asks; it does not cancel Fillet");
-    assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((h.app.tr("ui.plugin_dialog_finish_tool"), true)));
+    assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((h.app.tr_by_id("ui.plugin_dialog_finish_tool"), true)));
     // Fillet is done: the field picks once clicked.
     h.app.dialog = None;
     h.frames(2);
@@ -2681,6 +2930,73 @@ fn an_open_tool_keeps_the_viewport_until_it_is_done() {
     h.frames(2);
     assert!(h.app.dialog.is_none());
     assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn a_files_export_dialog_offers_folder_and_zip_pickers_and_queues_file_export() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    for zip_target in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        let entry = serde_json::from_value(json!({"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files"})).unwrap();
+        h.app.plugin_menu.listed = vec![listed("cabinet", vec![entry])];
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let folder_picked = picked.clone();
+        h.app.services.pick_folder = Some(Box::new(move |_| {
+            folder_picked.borrow_mut().push("folder".to_string());
+            Box::pin(std::future::ready(Some("/tmp/sheets".to_string())))
+        }));
+        let zip_picked = picked.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            assert!(name.ends_with(".zip"));
+            assert_eq!(extensions, ["zip"]);
+            zip_picked.borrow_mut().push("zip".to_string());
+            Box::pin(std::future::ready(Some("/tmp/sheets.zip".to_string())))
+        }));
+        open_entry(&mut h.app, 0, 0);
+        h.app.home.open = false;
+        h.ctx = egui::Context::default();
+        crate::fonts::setup_bundled_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        for _ in 0..8 {
+            raster::paint(&mut h, &mut textures, vec![]);
+        }
+        let out = raster::paint(&mut h, &mut textures, vec![]);
+        let image = raster::raster(&mut h, &textures, out);
+        let card = crate::scenario::rect_of("dialog:window").unwrap();
+        let ppp = h.ctx.pixels_per_point();
+        let image = image::imageops::crop_imm(
+            &image,
+            (card.left() * ppp).max(0.0) as u32,
+            (card.top() * ppp).max(0.0) as u32,
+            (card.width() * ppp) as u32,
+            (card.height() * ppp) as u32,
+        )
+        .to_image();
+        let review = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin-export-files");
+        std::fs::create_dir_all(&review).unwrap();
+        image.save(review.join("dialog.png")).unwrap();
+        assert!(crate::scenario::handle_at("dialog:ok").is_some());
+        assert!(crate::scenario::handle_at("dialog:apply").is_some());
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        dialog.zip_target = zip_target;
+        dialog.replace_existing = !zip_target;
+        let id = dialog.id;
+        run_dialog(&mut h.app, id).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert_eq!(*picked.borrow(), [if zip_target { "zip" } else { "folder" }]);
+        let request = h.app.control_held.front().unwrap();
+        assert_eq!(request.params["command"], "file.export");
+        assert_eq!(request.params["params"]["format"], "cabinet.sheets");
+        assert_eq!(request.params["params"]["path"], if zip_target { "/tmp/sheets.zip" } else { "/tmp/sheets" });
+        // Only a folder export the user chose to replace into carries the consent.
+        if zip_target {
+            assert!(request.params["params"].get("overwrite").is_none());
+        } else {
+            assert_eq!(request.params["params"]["overwrite"], true);
+        }
+    }
 }
 
 #[test]
@@ -2734,7 +3050,7 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     h.app.preferences.plugin_grants.insert("files".into(), grants);
     open_entry(&mut h.app, 0, 0);
     h.frames(2);
-    let browse = h.app.tr("ui.plugin_dialog_browse").to_owned();
+    let browse = tr!(h.app, "ui.plugin_dialog_browse").to_owned();
     assert!(h.widgets(&browse).is_empty(), "without a folder picker, Browse is not shown");
     assert!(!h.widgets("Folder").is_empty(), "the folder field stays a text box");
     let folder_text = |h: &crate::scenario::Harness| match &h
@@ -3377,7 +3693,7 @@ mod native {
         // Another tab, then Run: refused at once, nothing queued.
         crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
         assert_ne!(h.app.session.uid, first);
-        assert_eq!(run(&mut h.app), Err(h.app.tr("ui.plugin_dialog_other_design").to_string()));
+        assert_eq!(run(&mut h.app), Err(h.app.tr_by_id("ui.plugin_dialog_other_design").to_string()));
         assert!(h.app.control_held.is_empty());
         // Back on its design it runs; a switch while the request waits in the queue refuses it.
         crate::documents::switch(&mut h.app, 0);
@@ -3387,7 +3703,7 @@ mod native {
         let other = h.app.session.doc.clone();
         settle(&mut h);
         let error = h.app.plugin_menu.dialog().and_then(|d| d.error.clone()).expect("refused in the dialog");
-        assert!(error.contains(h.app.tr("ui.plugin_dialog_other_design")), "{error}");
+        assert!(error.contains(h.app.tr_by_id("ui.plugin_dialog_other_design")), "{error}");
         assert!(std::sync::Arc::ptr_eq(&other, &h.app.session.doc), "the other design is untouched");
         crate::documents::switch(&mut h.app, 0);
         assert!(h.app.session.undo.is_empty(), "nor is its own");
@@ -3528,7 +3844,7 @@ mod native {
         let error = h.app.preview.error.clone().expect("the failed run's error");
         assert!(!h.app.preview.active, "nothing is drawn for a run that failed");
         h.frames(2);
-        let line = solidcraft_ui_text::format("ui.plugin_dialog_preview_failed", &[("error", &error)]);
+        let line = tr!("ui.plugin_dialog_preview_failed", error = &error);
         let shown = solidcraft_ui_registry::rect_of(&format!("dialog:status:{line}")).expect("the dialog shows the preview's error");
         // Above the Preview box, which comes after the fields.
         let preview_box = h.widget("Preview").expect("the Preview box");
@@ -4140,7 +4456,7 @@ fn importer_file_conditions_and_general_patches_share_defaults_without_overwriti
     let fields = dialog.fields.as_ref().unwrap();
     let detail = &fields.iter().find(|(field, _)| field.key == "detail").unwrap().0;
     assert!(!detail.visible && !detail.enabled);
-    assert_eq!(detail.tip.as_deref(), Some("Header detail"));
+    assert_eq!(detail.hint.as_deref(), Some("Header detail"));
     assert_eq!(params(fields).unwrap()["width"], 24.0);
     assert_eq!(params(fields).unwrap()["part"], "chosen");
     assert!(!dialog.has_hook, "general patches do not resubmit the file-aware schema hook");
@@ -4508,7 +4824,7 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::pending())));
     open_entry(&mut h.app, 0, 0);
     h.frames(2);
-    let note = h.app.tr("ui.plugin_dialog_folder_read_once").to_owned();
+    let note = tr!(h.app, "ui.plugin_dialog_folder_read_once").to_owned();
     assert!(!h.widgets(&note).is_empty(), "the field explains the run-only read permission");
     assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err(), "a default is not consent");
     let id = h.app.plugin_menu.dialog().unwrap().id;
@@ -4619,7 +4935,7 @@ fn scoped_ui_file_import_keeps_its_caller_scope_when_submitted_from_a_normal_fra
 fn every_plugin_dialog_message_has_text() {
     crate::i18n::install();
     let mut missing: Vec<&str> =
-        include_str!("plugin_menu.rs").split('"').filter(|s| s.starts_with("ui.plugin_dialog_") && solidcraft_ui_text::tr(s) == *s).collect();
+        include_str!("plugin_menu.rs").split('"').filter(|s| s.starts_with("ui.plugin_dialog_") && solidcraft_ui_text::tr_by_id(s) == *s).collect();
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");

@@ -1,37 +1,42 @@
 {
   "en": {
-    "Primitives": "Primitives",
-    "Along Path": "Along Path",
-    "At Face": "At Face"
+    "ui.model_create_family_primitives": "Primitives",
+    "ui.model_create_family_along_path": "Along Path",
+    "ui.model_create_family_at_face": "At Face"
   },
   "de": {
-    "Primitives": "Grundkörper",
-    "Along Path": "Entlang Pfad",
-    "At Face": "An Fläche"
+    "ui.model_create_family_primitives": "Grundkörper",
+    "ui.model_create_family_along_path": "Entlang Pfad",
+    "ui.model_create_family_at_face": "An Fläche"
   },
   "ar": {
-    "Primitives": "الأشكال الأولية",
-    "Along Path": "على طول المسار",
-    "At Face": "عند الوجه"
+    "ui.model_create_family_primitives": "الأشكال الأولية",
+    "ui.model_create_family_along_path": "على طول المسار",
+    "ui.model_create_family_at_face": "عند الوجه"
   },
   "he": {
-    "Primitives": "צורות בסיסיות",
-    "Along Path": "לאורך מסלול",
-    "At Face": "על פאה"
+    "ui.model_create_family_primitives": "צורות בסיסיות",
+    "ui.model_create_family_along_path": "לאורך מסלול",
+    "ui.model_create_family_at_face": "על פאה"
   },
   "ja": {
-    "Primitives": "基本形状",
-    "Along Path": "パスに沿って",
-    "At Face": "面上"
+    "ui.model_create_family_primitives": "基本形状",
+    "ui.model_create_family_along_path": "パスに沿って",
+    "ui.model_create_family_at_face": "面上"
   },
   "vi": {
-    "Primitives": "Khối nguyên thủy",
-    "Along Path": "Dọc theo đường dẫn",
-    "At Face": "Trên mặt"
+    "ui.model_create_family_primitives": "Khối nguyên thủy",
+    "ui.model_create_family_along_path": "Dọc theo đường dẫn",
+    "ui.model_create_family_at_face": "Trên mặt"
   },
   "zh": {
-    "Primitives": "基本体",
-    "Along Path": "沿路径",
-    "At Face": "在面上"
+    "ui.model_create_family_primitives": "基本体",
+    "ui.model_create_family_along_path": "沿路径",
+    "ui.model_create_family_at_face": "在面上"
+  },
+  "ko": {
+    "ui.model_create_family_primitives": "기본 형상",
+    "ui.model_create_family_along_path": "경로 따라",
+    "ui.model_create_family_at_face": "면에서"
   }
 }
