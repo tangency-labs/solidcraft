@@ -3155,3 +3155,84 @@ fn a_section_past_a_corner_far_from_the_origin_is_refused() {
         got => panic!("{}", built(&got)),
     }
 }
+
+/// The hexagon of tangency-labs/solidcraft#24712, circumradius 20 in the plane y = 0 (x, z),
+/// corners as the sketch solver left them (up to 1.4e-10 off the exact ones), or exact.
+fn hexagon_24712(exact: bool) -> [[f64; 3]; 6] {
+    let xz = if exact {
+        let s = 20.0 * (PI / 3.0).sin();
+        [
+            [s, -10.0],
+            [s, 10.0],
+            [0.0, 20.0],
+            [-s, 10.0],
+            [-s, -10.0],
+            [0.0, -20.0],
+        ]
+    } else {
+        [
+            [17.320508075768473, -10.00000000013016],
+            [17.320508075769897, 9.999999999991259],
+            [2.320731563091557e-11, 20.000000000133557],
+            [-17.320508075785835, 10.000000000098659],
+            [-17.320508075828922, -10.00000000002355],
+            [-6.130231604787143e-11, -20.00000000013283],
+        ]
+    };
+    xz.map(|[x, z]| [x, 0.0, z])
+}
+
+/// tangency-labs/solidcraft#24712: a hexagon of circumradius 20 with a hole of diameter 22,
+/// swept along a line of 15 in y, a quarter turn of radius 20 about x up to z = 20 and a line
+/// of 15 in z. The turn's axis, x through (0, 15, 20), touches the hexagon's top corner. With
+/// the corners the sketch solver left (that corner 1.3e-10 above the axis), as with exact
+/// ones, it is the solid of the profile's area times the way its centroid goes (Pappus):
+/// `A 30 + A (20 - zc) pi / 2`, the area and centroid from the corners (shoelace).
+#[test]
+fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
+    rig_fixes();
+    let path = [
+        line([0.0, 0.0, 0.0], [0.0, 15.0, 0.0]),
+        Curve::Arc {
+            center: [0.0, 15.0, 20.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 20.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([0.0, 35.0, 20.0], [0.0, 35.0, 35.0]),
+    ];
+    for exact in [true, false] {
+        let corners = hexagon_24712(exact);
+        let (mut twice_area, mut moment) = (0.0, 0.0);
+        for i in 0..6 {
+            let (a, b) = (corners[i], corners[(i + 1) % 6]);
+            let cross = a[0] * b[2] - b[0] * a[2];
+            twice_area += cross;
+            moment += cross * (a[2] + b[2]);
+        }
+        let hexagon = twice_area / 2.0;
+        let zc_hexagon = moment / (3.0 * twice_area);
+        let area = hexagon - PI * 121.0;
+        let zc = hexagon * zc_hexagon / area;
+        let want = area * 30.0 + area * (20.0 - zc) * FRAC_PI_2;
+        let mut profile = polygon(&corners);
+        profile.push(circle([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 11.0));
+        let got = sweep_placed(&profile, &path, SweepFrame::Follow, true);
+        let Ok((b, _, route)) = &got else {
+            panic!("exact corners {exact}: {}", built(&got));
+        };
+        let volume = b.volume(1e-10).unwrap();
+        let check = b.check(CheckLevel::All).unwrap();
+        eprintln!(
+            "PROBE exact {exact}: route {route:?}, counts {:?}, volume {volume}, want {want}",
+            b.counts().unwrap()
+        );
+        assert!(check.is_valid(), "exact corners {exact}: {check:?}");
+        assert!(
+            rel(volume, want) < 1e-9,
+            "exact corners {exact}: volume {volume} vs {want}"
+        );
+    }
+}
