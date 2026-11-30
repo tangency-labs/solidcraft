@@ -2017,7 +2017,24 @@ fn a_cut_to_a_sphere_with_a_to_offset_it_cannot_end_on_is_refused_in_words() {
         let (res, removed) = ball_cut_to(big, 0.0, a, [pick, 0.0, 0.0], d);
         let e = res.as_ref().err().cloned().unwrap_or_default();
         assert!(e.contains("to_offset") && removed.abs() < 1e-6, "pick {pick} d {d}: {res:?} removed {removed}");
+        // 1e9 itself is out of the range, and the words say the range is open.
+        assert!(e.contains("`to_offset` must be a number greater than -1e9 and less than 1e9"), "pick {pick} d {d}: {e}");
     }
+    // The second side's offset alike.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [big, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": a}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s
+        .execute(
+            "solid.extrude",
+            &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "distance": 1, "to2": [-big, 0, 0], "to_offset2": 1e9}),
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("`to_offset2` must be a number greater than -1e9 and less than 1e9"), "{e}");
     let (res, removed) = ball_cut_to(big, 0.0, a, [big, 0.0, 0.0], 1e-9);
     assert!(res.is_ok() && removed.abs() < 1e-9, "d 1e-9, an offset of 0: {res:?} removed {removed}");
     for d in [1.9e-5f64, 2e-5, 1e-4, 1e-3] {
@@ -2144,6 +2161,108 @@ fn a_to_offset_from_a_sphere_shorter_than_the_tolerance_ends_on_it_or_is_refused
         check(&format!("off far d {}", -d), &res, removed, sphere_cap_off_axis(big, a, cy) + sphere_cap_off_axis(big - d, a, cy));
         let (res, removed) = ball_cut_to(big, cy, a, [-big, 0.0, 0.0], d);
         check(&format!("off far d {d}"), &res, removed, 2.0 * sphere_cap_off_axis(big, a, cy));
+    }
+}
+
+/// A ball of radius 2.5 about the origin cut by the ring between circles of radius `outer` and
+/// `inner` about the x axis on a sketch at x = 3, clear of the ball, run along -x To the near
+/// pole [2.5, 0, 0] with offset `d`: the result and the volume removed.
+fn ball_ring_cut_to(outer: f64, inner: f64, d: f64) -> (Result<Value, String>, f64) {
+    let big = 2.5f64;
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [3, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": outer}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": inner}));
+    run(&mut s, "sketch.finish", json!({}));
+    let res = s.execute("solid.extrude", &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": [big, 0, 0], "to_offset": d}));
+    let left = body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    (res.map_err(|e| e.to_string()), 4.0 / 3.0 * PI * big.powi(3) - left)
+}
+
+/// The same ball cut by the strip `y0 - w/2 <= y <= y0 + w/2`, `-1 <= z <= 1` on that sketch,
+/// run To the near pole with offset `d`: the result and the volume removed.
+fn ball_strip_cut_to(y0: f64, w: f64, d: f64) -> (Result<Value, String>, f64) {
+    let big = 2.5f64;
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [3, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, y0 - w / 2.0], "p1": [1, y0 + w / 2.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let res = s.execute("solid.extrude", &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": [big, 0, 0], "to_offset": d}));
+    let left = body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    (res.map_err(|e| e.to_string()), 4.0 / 3.0 * PI * big.powi(3) - left)
+}
+
+/// The volume of the ball of radius `r` about the origin on the +x side over the strip
+/// `y0 - w/2 <= y <= y0 + w/2`, `-1 <= z <= 1`: the height `sqrt(r² - y² - z²)` integrated over
+/// z in closed form, `∫ sqrt(b² - z²) dz` over `[-1, 1]` being `sqrt(b² - 1) + b² asin(1 / b)`
+/// with `b² = r² - y²`, then over y by Simpson's rule on 64 steps, the integrand being smooth
+/// across so narrow a strip.
+fn ball_over_strip(r: f64, y0: f64, w: f64) -> f64 {
+    let across = |y: f64| {
+        let b2 = r * r - y * y;
+        (b2 - 1.0).sqrt() + b2 * (1.0 / b2.sqrt()).asin()
+    };
+    let n = 64usize;
+    let h = w / n as f64;
+    let lo = y0 - w / 2.0;
+    let mut sum = across(lo) + across(lo + w);
+    for i in 1..n {
+        sum += across(lo + i as f64 * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
+/// A thin ring cut To the near side of a ball with a To offset within the bodies' tolerance
+/// (2e-5) ends on the offset sphere, or is refused in words; it never succeeds having cut nothing
+/// (#23669). The end was checked at the points of a 5 by 5 grid over the tool and its axis: a ring
+/// that misses every one of them (radii 1.25 and 1.2, the grid at multiples of 1.25/3 about the
+/// axis) was never checked, and inside the tolerance the kernel took the end for the face and
+/// removed nothing, without a word (d 1e-7 to 5e-6; at 1e-5 the kernel's own text). The end is
+/// now checked by the same boolean set clear of the tolerance, its volume and its end faces. The
+/// ring removes the shell between the ball and the offset sphere of radius `r = R - d` over the
+/// ring: [`sphere_cap`] between the two radii on each, `[cap(R, a) - cap(R, b)] - [cap(r, a) -
+/// cap(r, b)]`. Swept over rings from 0.05 wide down to 1e-3, strips from 0.05 down to 1e-4, and offsets
+/// from 1e-7 to 3e-5.
+#[test]
+fn a_thin_ring_cut_to_a_sphere_within_the_tolerance_ends_on_it_or_is_refused_in_words() {
+    let big = 2.5f64;
+    let outer = 1.25f64;
+    let thin = "within the bodies' tolerance of 0.00002 mm, where a boolean may take the two for one surface";
+    let shell = |inner: f64, d: f64| {
+        let r = big - d;
+        (sphere_cap(big, outer) - sphere_cap(big, inner)) - (sphere_cap(r, outer) - sphere_cap(r, inner))
+    };
+    // Thinner rings are not rings to the sketch: its circles are told apart on polylines 1e-3 from
+    // them, and two circles nearer than that cut as two discs, with a Distance too.
+    for width in [0.05f64, 0.01, 1e-3] {
+        let inner = outer - width;
+        for d in [1e-7f64, 1e-6, 2e-6, 5e-6, 1e-5, 1.9e-5, 3e-5] {
+            let (res, removed) = ball_ring_cut_to(outer, inner, d);
+            let want = shell(inner, d);
+            let ctx = format!("width {width} d {d}: {res:?} removed {removed}, want {want}");
+            match &res {
+                Ok(_) => assert!((removed - want).abs() <= want * 1e-6 + 1e-12, "{ctx}"),
+                Err(e) => assert!(e.contains(thin) && !e.contains("SMLib") && removed.abs() < 1e-12, "{ctx}"),
+            }
+            // Clear of the tolerance, built.
+            assert!(res.is_ok() || d < 2e-5, "{ctx}");
+        }
+    }
+    // A straight strip 0.6 off the axis, from 0.05 wide down to 1e-4: the shell between the two
+    // spheres over it, [`ball_over_strip`] of the ball less that of the offset sphere.
+    for width in [0.05f64, 0.01, 1e-3, 1e-4] {
+        for d in [1e-7f64, 1e-6, 2e-6, 5e-6, 1e-5, 1.9e-5, 3e-5] {
+            let (res, removed) = ball_strip_cut_to(0.6, width, d);
+            let want = ball_over_strip(big, 0.6, width) - ball_over_strip(big - d, 0.6, width);
+            let ctx = format!("strip {width} d {d}: {res:?} removed {removed}, want {want}");
+            match &res {
+                Ok(_) => assert!((removed - want).abs() <= want * 1e-6 + 1e-12, "{ctx}"),
+                Err(e) => assert!(e.contains(thin) && !e.contains("SMLib") && removed.abs() < 1e-12, "{ctx}"),
+            }
+            assert!(res.is_ok() || d < 2e-5, "{ctx}");
+        }
     }
 }
 

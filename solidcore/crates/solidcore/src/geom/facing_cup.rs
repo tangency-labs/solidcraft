@@ -16,7 +16,11 @@
 //! (the sum of their zone tolerances, [`pair_tolerance`]) may be one surface to a boolean of those
 //! bodies, or not: whether a boolean tells a shell that thin from the face depends on the side and
 //! the thickness, not on one number. No offset is refused for its size here; the caller builds the
-//! end and checks what it built (the end measured on the result). An offset sphere whose radius is
+//! end and checks what it built exactly: against the same boolean of the bodies enlarged until
+//! the end lies clear of the tolerance ([`check_scale`]), by volume ([`volumes_agree`]) and by
+//! its faces on the end's sphere, never at sample points. A face of free form is a sphere to it
+//! only where its control net proves it within the tolerance everywhere
+//! ([`sphere_deviation_bound`]). An offset sphere whose radius is
 //! within the tolerance of a round side of the tool about the same line (a circle of the profile
 //! whose axis is within the tolerance of the line through the sphere's centre along the travel)
 //! meets that side all along a band, not across it: it is the sphere about that side's own axis of
@@ -205,52 +209,6 @@ pub fn cup_point(
     (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
 }
 
-/// Points the lines along `travel` that cross a tool's end go through: `center` (on the end's
-/// axis) and an `n - 1` by `n - 1` grid over the box `box_min`..`box_max` seen along the travel,
-/// in the plane through `center` square to it, inside its edges. `None` for a travel of no length
-/// or a value that is not finite.
-#[must_use]
-pub fn end_lines(
-    center: Point3,
-    travel: Vec3,
-    box_min: Point3,
-    box_max: Point3,
-    n: u32,
-) -> Option<Vec<Point3>> {
-    let t = travel.unitize().ok()?;
-    let helper = if t.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let u = (helper - t * helper.dot(t)).unitize().ok()?;
-    let v = t.cross(u);
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for i in 0..8u8 {
-        let pick = |bit: u8, a: f64, b: f64| if i & bit == 0 { a } else { b };
-        let c = Vec3::new(
-            pick(1, box_min.x, box_max.x),
-            pick(2, box_min.y, box_max.y),
-            pick(4, box_min.z, box_max.z),
-        );
-        let w = c - center;
-        for ((l, h), d) in lo.iter_mut().zip(hi.iter_mut()).zip([w.dot(u), w.dot(v)]) {
-            *l = l.min(d);
-            *h = h.max(d);
-        }
-    }
-    let [lu, lv] = lo;
-    let [hu, hv] = hi;
-    if !(lu.is_finite() && lv.is_finite() && hu.is_finite() && hv.is_finite()) {
-        return None;
-    }
-    let mut out = vec![center];
-    let n = n.max(1);
-    for i in 1..n {
-        for j in 1..n {
-            let (a, b) = (f64::from(i) / f64::from(n), f64::from(j) / f64::from(n));
-            out.push(center + u * (lu + (hu - lu) * a) + v * (lv + (hv - lv) * b));
-        }
-    }
-    Some(out)
-}
-
 /// The foot on the plane through `start` square to `travel` of the point `center`. `None` for a
 /// travel of no length or a value that is not finite.
 #[must_use]
@@ -260,11 +218,39 @@ pub fn foot_on_start(center: Point3, travel: Vec3, start: Point3) -> Option<Poin
     (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
 }
 
-/// Whether a face whose outward normal at its point `at` is `normal` holds its material inside
-/// the sphere about `center` it lies on (a ball) rather than outside it (a cavity).
+/// The point of the sphere about `center` of `radius` toward the middle `(lo + hi) / 2` of a
+/// box: where to look for a point of a face on that sphere within the box. `None` for a middle
+/// at the centre or a value that is not finite.
 #[must_use]
-pub fn material_inside(center: Point3, at: Point3, normal: Vec3) -> bool {
-    normal.dot(at - center) > 0.0
+pub fn toward_middle(center: Point3, radius: f64, lo: Point3, hi: Point3) -> Option<Point3> {
+    let toward = (lo + hi) * 0.5 - center;
+    let len = toward.length();
+    if !(len.is_finite() && radius.is_finite()) || len <= 0.0 {
+        return None;
+    }
+    let q = center + toward * (radius / len);
+    (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
+}
+
+/// Whether the point `p` lies in a body's material, given `foot`, the nearest point of the
+/// body's boundary to it, and `normal`, the boundary's outward normal there: inside when the
+/// normal points from `p` to the foot. Nothing of the boundary lies nearer `p` than the foot, so
+/// the open ball about `p` that reaches it lies wholly on one side, however near `p` is: exact,
+/// at any distance above rounding (`1e-12` of `scale`). `None` for a point that near the boundary,
+/// a line to the foot more than 60 degrees off the normal (a foot on an edge, where the normal
+/// is one face's), a normal of no length or a value that is not finite.
+#[must_use]
+pub fn inside_by_foot(p: Point3, foot: Point3, normal: Vec3, scale: f64) -> Option<bool> {
+    let away = p - foot;
+    let (dist, n) = (away.length(), normal.length());
+    if !(dist.is_finite() && n.is_finite() && scale.is_finite())
+        || dist <= 1e-12 * (1.0 + scale.abs())
+        || n <= 0.0
+    {
+        return None;
+    }
+    let along = away.dot(normal) / (dist * n);
+    (along.abs() >= 0.5).then_some(along < 0.0)
 }
 
 /// The sphere nearest points of a surface ([`fit_sphere`]) and how far they stray from it.
@@ -322,6 +308,302 @@ pub fn fit_sphere(points: &[Point3]) -> Option<SphereFit> {
         radius,
         deviation,
     })
+}
+
+/// How many intersection tolerances apart a To offset's end and the face it is offset from are
+/// set for the boolean that checks the end ([`check_scale`]).
+pub const CHECK_CLEARANCE: f64 = 10.0;
+
+/// The most [`check_scale`] enlarges the bodies by.
+pub const MAX_CHECK_SCALE: f64 = 1.0e4;
+
+/// The factor two bodies are enlarged by, about any one point, so that two of their surfaces
+/// `gap` apart lie [`CHECK_CLEARANCE`] intersection tolerances `tolerance` apart ([`pair_tolerance`],
+/// which an enlargement keeps): `1` where they already do. A boolean of the enlarged bodies tells
+/// the two surfaces apart, and its result enlarged is the result the bodies' own boolean must
+/// have, so it checks that one exactly where the gap is within the tolerance. `None` where that
+/// takes more than [`MAX_CHECK_SCALE`], for a gap that is not more than 0, or a value that is not
+/// finite: such a gap cannot be checked.
+#[must_use]
+pub fn check_scale(gap: f64, tolerance: f64) -> Option<f64> {
+    if !(gap.is_finite() && gap > 0.0 && tolerance.is_finite() && tolerance >= 0.0) {
+        return None;
+    }
+    let s = (CHECK_CLEARANCE * tolerance / gap).max(1.0);
+    (s <= MAX_CHECK_SCALE).then_some(s)
+}
+
+/// Whether a boolean of a body of volume `before` that built a body of volume `built` (0 for no
+/// body) made the change `want - before` it must: the two changes agree within a millionth of the
+/// change plus 1e-12 of the volumes (the exact mass properties' own rounding). A boolean that
+/// takes an end for the face it lies near changes the volume by nothing, or by the wrong amount,
+/// and does not agree. `false` for a value that is not finite.
+#[must_use]
+pub fn volumes_agree(before: f64, built: f64, want: f64) -> bool {
+    let (got, must) = (built - before, want - before);
+    let slack = 1e-6 * must.abs() + 1e-12 * (before.abs() + built.abs() + want.abs());
+    got.is_finite() && must.is_finite() && (got - must).abs() <= slack
+}
+
+/// The most patches [`sphere_deviation_bound`] measures, its pieces split in halves among them.
+pub const MAX_BOUND_PATCHES: usize = 1 << 16;
+
+/// The most times [`sphere_deviation_bound`] halves a patch each way.
+pub const MAX_BOUND_DEPTH: u32 = 16;
+
+/// A bound on how far a B-spline surface strays from the sphere about `center` of `radius` over
+/// its whole domain: the surface on `u_knots` by `v_knots` with homogeneous control points `net`
+/// (`[x w, y w, z w, w]`, `net[i][j]` the `i`th along u and `j`th along v, every weight above 0).
+/// Exact, not sampled: the surface is taken apart into its Bézier patches by knot insertion, and on
+/// each `g = |S - c|² - r²` is the polynomial `G = |N - c w|² - r² w²` over `w²` (`N` the
+/// homogeneous point, `w` its weight): `g` is an average of the ratios of `G`'s Bernstein
+/// coefficients to those of `w²`, with weights not below 0, so the largest ratio bounds it; then
+/// `|‖S - c‖ - r| = |g| / (‖S - c‖ + r)`, at most `|g| / (r + sqrt(r² - |g|))`. A patch whose
+/// bound is above `enough` is split
+/// in halves each way and its halves bounded (the coefficients close on the polynomial as the
+/// patches shrink), at most [`MAX_BOUND_PATCHES`] in all and [`MAX_BOUND_DEPTH`] halvings deep;
+/// the rounding of the coefficients is added. A patch corner (a point of the surface) further off
+/// than `enough` ends the search with its distance. The value returned is then above `enough`,
+/// or the largest patch's bound: at most `enough` proves the surface within it of the sphere
+/// everywhere, above it that it is not, or not proven within. `None` for a net that is not a valid B-spline surface, a
+/// weight not above 0, or a value that is not finite.
+#[must_use]
+pub fn sphere_deviation_bound(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    net: &[Vec<[f64; 4]>],
+    center: Point3,
+    radius: f64,
+    enough: f64,
+) -> Option<f64> {
+    use crate::eval::query::bezier_spans;
+    if !(radius.is_finite() && radius > 0.0 && enough.is_finite()) {
+        return None;
+    }
+    let full = [f64::NEG_INFINITY, f64::INFINITY];
+    // Each row along v in its Bézier pieces, then each piece's columns along u in theirs.
+    let rows: Vec<Vec<Vec<Hom>>> = net
+        .iter()
+        .map(|row| {
+            bezier_spans(v_knots, row, full).map(|s| s.into_iter().map(|(_, p)| p).collect())
+        })
+        .collect::<Option<_>>()?;
+    let pieces_v = rows.first()?.len();
+    let q1 = rows.first()?.first()?.len();
+    if q1 < 2
+        || rows
+            .iter()
+            .any(|r| r.len() != pieces_v || r.iter().any(|p| p.len() != q1))
+    {
+        return None;
+    }
+    let c = center;
+    let mut budget = MAX_BOUND_PATCHES;
+    let mut worst = 0.0f64;
+    for j in 0..pieces_v {
+        let cols: Vec<Vec<Vec<Hom>>> = (0..q1)
+            .map(|k| {
+                let col: Vec<Hom> = rows
+                    .iter()
+                    .map(|r| r.get(j).and_then(|p| p.get(k)).copied())
+                    .collect::<Option<_>>()?;
+                bezier_spans(u_knots, &col, full)
+                    .map(|s| s.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+            })
+            .collect::<Option<_>>()?;
+        let pieces_u = cols.first()?.len();
+        let p1 = cols.first()?.first()?.len();
+        if p1 < 2
+            || cols
+                .iter()
+                .any(|c| c.len() != pieces_u || c.iter().any(|p| p.len() != p1))
+        {
+            return None;
+        }
+        for l in 0..pieces_u {
+            // The patch about the centre: `N - c w`, `w`.
+            let patch: Patch = (0..p1)
+                .map(|a| {
+                    (0..q1)
+                        .map(|b| {
+                            let h = *cols.get(b)?.get(l)?.get(a)?;
+                            Some([
+                                h[0] - c.x * h[3],
+                                h[1] - c.y * h[3],
+                                h[2] - c.z * h[3],
+                                h[3],
+                            ])
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<_>>()?;
+            worst = worst.max(patch_bound(&patch, radius, enough, &mut budget, 0)?);
+            if worst > enough {
+                return Some(worst);
+            }
+        }
+    }
+    worst.is_finite().then_some(worst)
+}
+
+/// A homogeneous control point.
+type Hom = [f64; 4];
+
+/// A Bézier patch's homogeneous control points about the sphere's centre, `[a][b]` along u and v.
+type Patch = Vec<Vec<Hom>>;
+
+/// The binomial coefficient `n choose k`, as a float (`n` a spline's degree doubled, so small).
+fn choose(n: usize, k: usize) -> f64 {
+    (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
+}
+
+/// [`sphere_deviation_bound`] on one patch, split in halves while its bound is above `enough`
+/// and the budget lasts.
+fn patch_bound(
+    patch: &Patch,
+    radius: f64,
+    enough: f64,
+    budget: &mut usize,
+    depth: u32,
+) -> Option<f64> {
+    *budget = budget.checked_sub(1)?;
+    let p = patch.len().checked_sub(1)?;
+    let q = patch.first()?.len().checked_sub(1)?;
+    if patch
+        .iter()
+        .flatten()
+        .any(|h| !(h.iter().all(|x| x.is_finite()) && h[3] > 0.0))
+    {
+        return None;
+    }
+    // The corners are points of the surface: one further off than `enough` settles it.
+    let corner = |h: Option<&Hom>| {
+        h.map_or(0.0, |h| {
+            ((Vec3::new(h[0], h[1], h[2]) * (1.0 / h[3])).length() - radius).abs()
+        })
+    };
+    let (top, bottom) = (patch.first(), patch.last());
+    let off = [
+        corner(top.and_then(|r| r.first())),
+        corner(top.and_then(|r| r.last())),
+        corner(bottom.and_then(|r| r.first())),
+        corner(bottom.and_then(|r| r.last())),
+    ]
+    .into_iter()
+    .fold(0.0f64, f64::max);
+    if off > enough {
+        return Some(off);
+    }
+    let r2 = radius * radius;
+    // G's and w²'s Bernstein coefficients, of degree (2p, 2q), and alongside them the sums of
+    // G's terms' magnitudes, for the rounding.
+    let (n, m) = (2 * p + 1, 2 * q + 1);
+    let mut g = vec![0.0f64; n * m];
+    let mut w2 = vec![0.0f64; n * m];
+    let mut mag = vec![0.0f64; n * m];
+    for (a, ra) in patch.iter().enumerate() {
+        for (b, x) in ra.iter().enumerate() {
+            for (a2, rb) in patch.iter().enumerate() {
+                for (b2, y) in rb.iter().enumerate() {
+                    let (i, j) = (a + a2, b + b2);
+                    let f = choose(p, a) * choose(p, a2) / choose(2 * p, i)
+                        * choose(q, b)
+                        * choose(q, b2)
+                        / choose(2 * q, j);
+                    let dot = x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+                    let ww = x[3] * y[3];
+                    let k = i * m + j;
+                    if let (Some(gk), Some(wk), Some(mk)) =
+                        (g.get_mut(k), w2.get_mut(k), mag.get_mut(k))
+                    {
+                        *gk += f * (dot - r2 * ww);
+                        *wk += f * ww;
+                        *mk += f * (dot.abs() + r2 * ww);
+                    }
+                }
+            }
+        }
+    }
+    // `g = G / w² = Σ (G_k / W_k) W_k B_k / Σ W_k B_k`, an average of the `G_k / W_k` with
+    // weights `W_k B_k >= 0` (every `W_k > 0`, the weights being): `|g| <= max |G_k| / W_k`. Each
+    // coefficient sums at most `terms²` products of a few roundings each.
+    let terms = ((p + 1) * (q + 1)) as f64;
+    let ulps = 8.0 * (terms * terms + 4.0) * f64::EPSILON;
+    let mut gb = 0.0f64;
+    for ((gk, wk), mk) in g.iter().zip(&w2).zip(&mag) {
+        let wk = wk * (1.0 - ulps);
+        if wk.is_nan() || wk <= 0.0 {
+            return None;
+        }
+        gb = gb.max((gk.abs() + ulps * mk) / wk);
+    }
+    // `x = |‖S - c‖ - r|` has `x (2r - x) <= x (‖S - c‖ + r) = |g|`, so
+    // `x <= r - sqrt(r² - gb) = gb / (r + sqrt(r² - gb))` (`gb / r` past `r²`).
+    let bound = gb / (radius + (r2 - gb).max(0.0).sqrt());
+    if !bound.is_finite() {
+        return None;
+    }
+    if bound <= enough || *budget < 4 || depth >= MAX_BOUND_DEPTH {
+        return Some(bound);
+    }
+    let (lo, hi) = split_u(patch);
+    let mut worst = 0.0f64;
+    for half in [lo, hi] {
+        let (left, right) = split_v(&half);
+        for piece in [left, right] {
+            worst = worst.max(patch_bound(&piece, radius, enough, budget, depth + 1)?);
+            if worst > enough {
+                return Some(worst);
+            }
+        }
+    }
+    Some(worst)
+}
+
+/// A Bézier control polygon split at its middle (de Casteljau): its two halves.
+fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+    let mut row = c.to_vec();
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
+        left.push(first);
+        right.push(last);
+        row = row
+            .iter()
+            .zip(row.iter().skip(1))
+            .map(|(a, b)| {
+                [
+                    0.5 * (a[0] + b[0]),
+                    0.5 * (a[1] + b[1]),
+                    0.5 * (a[2] + b[2]),
+                    0.5 * (a[3] + b[3]),
+                ]
+            })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// A patch split at the middle of u.
+fn split_u(patch: &Patch) -> (Patch, Patch) {
+    let q1 = patch.first().map_or(0, Vec::len);
+    let (mut lo, mut hi) = (vec![Vec::new(); patch.len()], vec![Vec::new(); patch.len()]);
+    for b in 0..q1 {
+        let col: Vec<Hom> = patch.iter().filter_map(|r| r.get(b).copied()).collect();
+        let (l, h) = halves(&col);
+        for (a, (x, y)) in l.into_iter().zip(h).enumerate() {
+            if let (Some(rl), Some(rh)) = (lo.get_mut(a), hi.get_mut(a)) {
+                rl.push(x);
+                rh.push(y);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// A patch split at the middle of v.
+fn split_v(patch: &Patch) -> (Patch, Patch) {
+    patch.iter().map(|r| halves(r)).unzip()
 }
 
 /// The solution of the 4x4 system in `m`'s first four columns with right side its fifth, by
@@ -619,34 +901,56 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_through_an_end_cross_the_box_and_the_foot_lies_on_the_start() {
-        let t = Vec3::new(-1.0, 0.0, 0.0);
-        // A box 2 square about C seen along x.
-        let (lo, hi) = (
-            C + Vec3::new(-2.0, -1.0, -1.0),
-            C + Vec3::new(2.5, 1.0, 1.0),
+    fn a_point_is_inside_where_the_outward_normal_at_its_foot_points_away() {
+        // A ball of radius 2.5 about C: a point 1e-7 inside its pole and one 1e-7 outside.
+        let foot = C + Vec3::new(2.5, 0.0, 0.0);
+        let out = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(
+            inside_by_foot(foot - out * 1e-7, foot, out, 2.5),
+            Some(true)
         );
-        let lines = end_lines(C, t, lo, hi, 4).unwrap_or_default();
-        // The axis, then a 3 by 3 grid at -0.5, 0 and 0.5 each way across it, on x = C.x.
-        assert_eq!(lines.len(), 10);
-        assert_eq!(lines.first().copied(), Some(C));
-        for k in [-0.5f64, 0.0, 0.5] {
-            for l in [-0.5f64, 0.0, 0.5] {
-                let p = C + Vec3::new(0.0, k, l);
-                assert!(
-                    lines.iter().skip(1).any(|q| (*q - p).length() < 1e-15),
-                    "{p:?} in {lines:?}"
-                );
-            }
-        }
-        assert_eq!(end_lines(C, Vec3::ZERO, lo, hi, 4), None);
+        assert_eq!(
+            inside_by_foot(foot + out * 1e-7, foot, out, 2.5),
+            Some(false)
+        );
+        // On the boundary, a foot on an edge, a normal of no length: undecided.
+        assert_eq!(inside_by_foot(foot, foot, out, 2.5), None);
+        assert_eq!(
+            inside_by_foot(foot + Vec3::new(0.0, 1e-7, 0.0), foot, out, 2.5),
+            None
+        );
+        assert_eq!(
+            inside_by_foot(foot - out * 1e-7, foot, Vec3::ZERO, 2.5),
+            None
+        );
+        // Toward the middle of a box off the centre, on the sphere.
+        let q = toward_middle(
+            C,
+            2.0,
+            C + Vec3::new(1.0, -1.0, -1.0),
+            C + Vec3::new(3.0, 1.0, 1.0),
+        );
+        assert!(
+            q.is_some_and(|q| (q - (C + Vec3::new(2.0, 0.0, 0.0))).length() < 1e-15),
+            "{q:?}"
+        );
+        assert_eq!(
+            toward_middle(
+                C,
+                2.0,
+                C - Vec3::new(1.0, 1.0, 1.0),
+                C + Vec3::new(1.0, 1.0, 1.0)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_foot_lies_on_the_start() {
+        let t = Vec3::new(-1.0, 0.0, 0.0);
         let start = Vec3::new(2.5, 0.7, -0.3);
         assert_eq!(foot_on_start(C, t, start), Some(Vec3::new(2.5, C.y, C.z)));
         assert_eq!(foot_on_start(C, Vec3::ZERO, start), None);
-        // A ball's face points out from the centre; a cavity's in towards it.
-        let at = C + Vec3::Y * 2.5;
-        assert!(material_inside(C, at, Vec3::Y));
-        assert!(!material_inside(C, at, -Vec3::Y));
     }
 
     #[test]
@@ -708,5 +1012,84 @@ mod tests {
             Vec3::new(f64::INFINITY, 0.0, 0.0)
         )
         .is_none());
+    }
+    /// A rational quadratic patch of the sphere about C of radius `r`: the quarter arc from the
+    /// equator to the pole on xz, turned a quarter about z (each way's middle weight `√½`).
+    fn octant(r: f64) -> Vec<Vec<[f64; 4]>> {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(r, 0.0, 1.0), (r, r, h), (0.0, r, 1.0)];
+        let turn = [(1.0, 0.0, 1.0), (1.0, 1.0, h), (0.0, 1.0, 1.0)];
+        arc.iter()
+            .map(|&(rho, z, wa)| {
+                turn.iter()
+                    .map(|&(cx, cy, wb)| {
+                        let w = wa * wb;
+                        [(C.x + rho * cx) * w, (C.y + rho * cy) * w, (C.z + z) * w, w]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spline_on_a_sphere_is_bounded_on_it_and_one_off_it_is_not() {
+        let k = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let tol = 2e-5;
+        // On it: `G` is 0, its coefficients 0 to rounding; the bound is the rounding's.
+        let on = sphere_deviation_bound(&k, &k, &octant(2.5), C, 2.5, tol);
+        assert!(on.is_some_and(|b| b < 1e-10), "{on:?}");
+        // Against a sphere 1e-6 larger: `|g| = r'² - r²`, the bound then the gap itself.
+        let near = sphere_deviation_bound(&k, &k, &octant(2.5), C, 2.5 + 1e-6, tol);
+        assert!(near.is_some_and(|b| (b - 1e-6).abs() < 1e-10), "{near:?}");
+        // The middle control point pushed 1e-3 along z: the patch's middle moves by
+        // `δ = B₁(½)² w₁₁ 1e-3 / w(½,½)` along z (Bernstein `B₁(½) = ½`, the point's weight
+        // `w₁₁ = ½`, the middle's `w(½,½) = (½ + ½√½)²`), at 45° to the sphere's normal there:
+        // `δ √½` off it to first order, far above the tolerance; the bound is at least that.
+        let mut pushed = octant(2.5);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        if let Some(pt) = pushed.get_mut(1).and_then(|r| r.get_mut(1)) {
+            pt[2] += 1e-3 * pt[3];
+        }
+        let w_mid = (0.5 + 0.5 * h) * (0.5 + 0.5 * h);
+        let middle = 0.25 * 0.5 * 1e-3 / w_mid * h;
+        let off = sphere_deviation_bound(&k, &k, &pushed, C, 2.5, tol);
+        assert!(
+            off.is_some_and(|b| b >= middle * 0.99 && b > tol),
+            "{off:?} against {middle}"
+        );
+        // No size, and knots that are no B-spline's: no bound.
+        assert_eq!(
+            sphere_deviation_bound(&k, &k, &octant(2.5), C, -1.0, tol),
+            None
+        );
+        assert_eq!(
+            sphere_deviation_bound(&[0.0, 1.0], &k, &octant(2.5), C, 2.5, tol),
+            None
+        );
+    }
+
+    #[test]
+    fn a_gap_within_the_tolerance_is_enlarged_clear_of_it() {
+        assert_eq!(check_scale(1.0, 2e-5), Some(1.0));
+        assert_eq!(check_scale(2e-4, 2e-5), Some(1.0));
+        assert!(check_scale(1e-7, 2e-5).is_some_and(|s| (s * 1e-7 - 2e-4).abs() < 1e-18));
+        assert_eq!(check_scale(1e-9, 2e-5), None);
+        assert_eq!(check_scale(0.0, 2e-5), None);
+        assert_eq!(check_scale(f64::NAN, 2e-5), None);
+    }
+
+    #[test]
+    fn a_boolean_that_changes_the_volume_by_nothing_does_not_agree_with_one_that_must() {
+        let ball = 4.0 / 3.0 * PI * 2.5 * 2.5 * 2.5;
+        // A cut of 4.4e-8 mm³ from the ball: built, it agrees; not built, it does not.
+        assert!(volumes_agree(
+            ball,
+            ball - 4.4e-8,
+            ball - 4.4e-8 * (1.0 + 1e-7)
+        ));
+        assert!(!volumes_agree(ball, ball, ball - 4.4e-8));
+        assert!(!volumes_agree(ball, ball - 8.8e-8, ball - 4.4e-8));
+        assert!(volumes_agree(ball, ball, ball));
+        assert!(!volumes_agree(ball, f64::NAN, ball));
     }
 }

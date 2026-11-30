@@ -19760,21 +19760,27 @@ fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centr
     }
     // A curved or slanted face: where the profile's middle meets it. A surface round the sketch
     // plane is met both ways, and the end is on the side the pick is on (#23614): the level nearer
-    // the pick's, the one along the normal when they are as near. A face the line crosses more
-    // than once (a sphere, met going in and coming out) ends at the crossing nearer the pick's
-    // level, not the first one each way (#23669): every exact crossing ahead of the middle, a
-    // meeting at the middle itself (a sketch on the face, within the body's tolerance of it) not
-    // being an end. A mesh body has no exact crossings: its first hit each way.
+    // the pick's, the one along the normal when they are as near. A sphere's face (one that is a
+    // sphere, or lies within the body's tolerance of one, [`kernel::face_sphere`]), which the line
+    // crosses going in and coming out, ends at the crossing nearer the pick's level, not the first
+    // one each way (#23669): every exact crossing ahead of the middle, a meeting at the middle
+    // itself (a sketch on the face, within the body's tolerance of it) not being an end. Every
+    // other face, and a mesh body, which has no exact crossings: its first hit each way.
     let on_face = b.body.record().tolerance;
+    let sphere = !b.body.is_mesh() && kernel::face_sphere(&b.body, fi).ok().flatten().is_some();
+    let first = |dir: Vec3| ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t));
     let nearest = |dir: Vec3| -> Option<f64> {
         let away = |level: f64| (level - h(p)).abs();
+        if !sphere {
+            return first(dir);
+        }
         match b.body.face_hits_by_ray(centre.into(), dir.into()) {
             Ok(hits) => hits
                 .into_iter()
                 .filter(|hit| hit.face == fi && hit.distance > on_face)
                 .map(|hit| h(centre + dir * hit.distance))
                 .min_by(|x, y| away(*x).total_cmp(&away(*y))),
-            Err(_) => ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t)),
+            Err(_) => first(dir),
         }
     };
     let [along, against] = [n, n * -1.0].map(nearest);
@@ -20183,7 +20189,7 @@ fn trim_to_offset_face(
                 continue;
             }
             if let (Some(end), Some(op)) = (end.as_ref(), check) {
-                kernel::check_sphere_end(&target.body, face, near, &part, end, travel, op).map_err(|e| match e {
+                kernel::check_sphere_end(&target.body, &part, end, op).map_err(|e| match e {
                     e @ kernel::KernelError::Internal(_) => DocError::Kernel(e),
                     kernel::KernelError::Invalid(why) => DocError::Invalid(why),
                     e => DocError::Kernel(e),

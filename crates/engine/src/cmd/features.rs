@@ -2001,10 +2001,15 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
     // A To offset given that isn't a number in range or an expression is refused, not read as no
-    // offset: the extrude would end on the face itself (#23669).
+    // offset: the extrude would end on the face itself (#23669). The range is open: 1e9 itself is
+    // out of it, and the words say so.
     for key in ["to_offset", "to_offset2"] {
         if p.get(key).is_some_and(|v| !v.is_null()) && expr(p, key).is_none() {
-            return Err(bad(cmd, format!("`{key}` {}", expr_problem(p.get(key)))));
+            let why = match p.get(key) {
+                Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => "must be a number greater than -1e9 and less than 1e9",
+                v => expr_problem(v),
+            };
+            return Err(bad(cmd, format!("`{key}` {why}")));
         }
     }
     let to_offset2 = expr(p, "to_offset2");

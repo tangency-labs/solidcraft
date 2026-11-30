@@ -137,33 +137,6 @@ pub fn coaxial_round(
     })
 }
 
-/// Where the line through `through` along `travel` meets the sphere about `center` of `radius`
-/// at the crossing `leaving` (the kernel's [`k::cup_point`]). `None` where it misses it.
-#[must_use]
-pub fn cup_point(
-    center: [f64; 3],
-    radius: f64,
-    through: [f64; 3],
-    travel: [f64; 3],
-    leaving: bool,
-) -> Option<[f64; 3]> {
-    k::cup_point(vec(center), radius, vec(through), vec(travel), leaving).map(arr)
-}
-
-/// Points the lines along `travel` crossing a tool's end go through: `center` and an `n - 1` by
-/// `n - 1` grid over the box seen along the travel (the kernel's [`k::end_lines`]).
-#[must_use]
-pub fn end_lines(
-    center: [f64; 3],
-    travel: [f64; 3],
-    box_min: [f64; 3],
-    box_max: [f64; 3],
-    n: u32,
-) -> Option<Vec<[f64; 3]>> {
-    k::end_lines(vec(center), vec(travel), vec(box_min), vec(box_max), n)
-        .map(|v| v.into_iter().map(arr).collect())
-}
-
 /// The foot of `center` on the plane through `start` square to `travel` (the kernel's
 /// [`k::foot_on_start`]).
 #[must_use]
@@ -171,11 +144,54 @@ pub fn foot_on_start(center: [f64; 3], travel: [f64; 3], start: [f64; 3]) -> Opt
     k::foot_on_start(vec(center), vec(travel), vec(start)).map(arr)
 }
 
-/// Whether a face with outward `normal` at `at` on the sphere about `center` holds its material
-/// inside the sphere (the kernel's [`k::material_inside`]).
+/// The point of the sphere about `center` of `radius` toward the middle of the box `lo`..`hi`
+/// (the kernel's [`k::toward_middle`]).
 #[must_use]
-pub fn material_inside(center: [f64; 3], at: [f64; 3], normal: [f64; 3]) -> bool {
-    k::material_inside(vec(center), vec(at), vec(normal))
+pub fn toward_middle(
+    center: [f64; 3],
+    radius: f64,
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<[f64; 3]> {
+    k::toward_middle(vec(center), radius, vec(lo), vec(hi)).map(arr)
+}
+
+/// Whether `p` lies in a body's material by `foot`, the nearest point of its boundary, and the
+/// outward `normal` there (the kernel's [`k::inside_by_foot`]).
+#[must_use]
+pub fn inside_by_foot(p: [f64; 3], foot: [f64; 3], normal: [f64; 3], scale: f64) -> Option<bool> {
+    k::inside_by_foot(vec(p), vec(foot), vec(normal), scale)
+}
+
+/// The factor two bodies are enlarged by so two of their surfaces `gap` apart lie clear of their
+/// intersection tolerance `tolerance` for a boolean to tell apart (the kernel's
+/// [`k::check_scale`]). `None` where the gap is too small to check.
+#[must_use]
+pub fn check_scale(gap: f64, tolerance: f64) -> Option<f64> {
+    k::check_scale(gap, tolerance)
+}
+
+/// Whether a boolean of a body of volume `before` that built one of volume `built` made the
+/// change `want - before` it must (the kernel's [`k::volumes_agree`]).
+#[must_use]
+pub fn volumes_agree(before: f64, built: f64, want: f64) -> bool {
+    k::volumes_agree(before, built, want)
+}
+
+/// A bound on how far the B-spline surface on `u_knots` by `v_knots` with homogeneous control
+/// points `net` strays from the sphere about `center` of `radius` anywhere, its patches split
+/// while their bound is above `enough` (the kernel's [`k::sphere_deviation_bound`]). `None` for
+/// a net that is not a valid B-spline surface.
+#[must_use]
+pub fn sphere_deviation_bound(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    net: &[Vec<[f64; 4]>],
+    center: [f64; 3],
+    radius: f64,
+    enough: f64,
+) -> Option<f64> {
+    k::sphere_deviation_bound(u_knots, v_knots, net, vec(center), radius, enough)
 }
 
 /// The sphere nearest `points` and the most they stray from it: `(centre, radius, deviation)`
