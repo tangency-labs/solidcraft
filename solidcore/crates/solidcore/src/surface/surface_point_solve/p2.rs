@@ -1036,9 +1036,9 @@ impl SurfPtGlobalSolver<'_> {
             let (lo, hi) = (domain.min(), domain.max());
             if ![lo.x, lo.y, hi.x, hi.y].iter().all(|v| v.is_finite()) || lo.x > hi.x || lo.y > hi.y
             {
-                return Err(SolidError::invalid_input(
+                return Err(SolidError::surface(
                     OP_SOLVE,
-                    "invalid planar UV domain",
+                    SurfaceFailure::PlanarMaximumDomainInvalid,
                 ));
             }
             let mut best: Option<(Point2, f64)> = None;
@@ -1049,9 +1049,9 @@ impl SurfPtGlobalSolver<'_> {
                     .evaluate_point(k, uv)?
                     .distance(self.base.test_point());
                 if !distance.is_finite() {
-                    return Err(SolidError::invalid_input(
+                    return Err(SolidError::surface(
                         OP_SOLVE,
-                        "nonfinite planar distance",
+                        SurfaceFailure::PlanarMaximumDistanceNotFinite,
                     ));
                 }
                 if best.is_none_or(|(_, d)| distance > d) {
