@@ -307,6 +307,43 @@ fn a_rib_along_a_tube_is_reported_not_joined() {
     assert!(warning.contains("a joint with the round wall"), "{warning}");
 }
 
+/// A floor 100 x 100 x 4 with two ribs 3 thick and 20 tall through it, one along x and one along
+/// y, crossing at the origin. The analysis lists the joints the build makes between them: a T of
+/// each rib on the floor's halfway plane z = 2, the floor's four pairs and the rib's two on it,
+/// the rib's whole length; and the X where the ribs cross, on x = y = 0 from z = 2 to z = 24 (the
+/// ribs' four pairs). Built: the floor 100 x 100 and each rib 100 x 22, 14400 in all, with no
+/// joint left unmade. The reply fits its schema.
+#[test]
+fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
+        ("solid.box", json!({"length": 100, "width": 3, "height": 24, "corner": [-50, -1.5, 0], "operation": "join", "targets": ["Part"]})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 24, "corner": [-1.5, -50, 0], "operation": "join", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &analysis), "{analysis}");
+    let ends = |j: &Value| -> Vec<Vec<f64>> {
+        let mut e: Vec<Vec<f64>> = serde_json::from_value(j.get("ends").cloned().unwrap_or(Value::Null)).unwrap_or_else(|e| panic!("{e}: {j}"));
+        e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        e
+    };
+    let pairs = |j: &Value| j.get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
+    let near = |got: Vec<Vec<f64>>, want: [[f64; 3]; 2]| {
+        got.len() == 2 && got.iter().zip(want).all(|(g, w)| g.len() == 3 && g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-9))
+    };
+    let tees = joints_of(&analysis, "t");
+    assert_eq!(tees.len(), 2, "{analysis}");
+    assert!(tees.iter().any(|j| pairs(j) == 6 && near(ends(j), [[-50.0, 0.0, 2.0], [50.0, 0.0, 2.0]])), "{analysis}");
+    assert!(tees.iter().any(|j| pairs(j) == 6 && near(ends(j), [[0.0, -50.0, 2.0], [0.0, 50.0, 2.0]])), "{analysis}");
+    let crosses = joints_of(&analysis, "x");
+    assert!(crosses.len() == 1 && pairs(&crosses[0]) == 4 && near(ends(&crosses[0]), [[0.0, 0.0, 2.0], [0.0, 0.0, 24.0]]), "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "l").is_empty(), "{analysis}");
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 14400.0).abs() < 1e-6, "{area}");
+    assert!(!warning.contains("a joint"), "{warning}");
+}
+
 #[test]
 fn replies_match_the_output_schemas() {
     let check = |schema: schemars::Schema, reply: &Value| {

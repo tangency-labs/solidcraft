@@ -842,8 +842,23 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                     mid::JointKind::Tangent => ("tangent", None, None, None),
                     mid::JointKind::Open(why) => ("not_joined", None, None, Some(why.clone())),
                 };
-                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre, radius, why }
+                MidsurfaceJoint { pairs: j.pairs.to_vec(), kind: kind.into(), centre, radius, ends: None, warning: None, why }
             })
+            .chain(mid::flat_joints(&input.body, &a).into_iter().map(|j| {
+                let (kind, ends, warning, why) = match j.kind {
+                    mid::FlatJointKind::Made { meet, ends, warning } => {
+                        let kind = match meet {
+                            mid::WallsMeet::Corner => "l",
+                            mid::WallsMeet::Tee => "t",
+                            mid::WallsMeet::Cross => "x",
+                            mid::WallsMeet::Star => "star",
+                        };
+                        (kind, Some(ends), warning, None)
+                    }
+                    mid::FlatJointKind::Open(why) => ("not_joined", None, None, Some(why)),
+                };
+                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre: None, radius: None, ends, warning, why }
+            }))
             .collect(),
         completeness: MidsurfaceCompleteness {
             faces: c.faces,

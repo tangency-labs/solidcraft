@@ -840,6 +840,446 @@ pub fn area_left(regions: &[Region2], tol: f64) -> Result<f64> {
     Ok(if left > tol * tol { left } else { 0.0 })
 }
 
+const LINES: &str = "surface::mid_joint::joint_lines";
+const ANGLE: &str = "surface::mid_joint::planes_angle";
+
+/// The most sheets or meetings [`joint_lines`] reads (each meeting is matched against the lines
+/// found so far, so the work grows with the square of the meetings).
+pub const MAX_SHEETS: usize = 10_000;
+
+/// A flat sheet as [`joint_lines`] reads it: its corners in order (a polygon in one plane, as
+/// [`move_edge_onto_line`] leaves it) and the halfway plane it lies in.
+#[derive(Debug, Clone, Copy)]
+pub struct SheetOnPlane<'a> {
+    /// The polygon's corners, in order.
+    pub corners: &'a [Point3],
+    /// The halfway plane the sheet lies in.
+    pub plane: OutwardPlane,
+}
+
+/// Where two walls' sheets were joined, or tried: the line their halfway planes meet in
+/// ([`planes_meeting`]) and the sheets of both walls there (indices into the sheets given).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Meeting {
+    /// The line the two halfway planes meet in.
+    pub line: Line3,
+    /// The sheets of both walls, as indices into the sheets given.
+    pub sheets: Vec<usize>,
+}
+
+/// How the walls on a joint line meet, read from the sides of the line their sheets lie on (a
+/// wall is the sheets in one plane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallsMeet {
+    /// Two walls, each ending on the line: a corner (an L).
+    Corner,
+    /// Two walls, one ending on the line and one running on past it on both sides: a T (a rib
+    /// standing on a floor).
+    Tee,
+    /// Two walls, each running on past the line on both sides: an X (two ribs crossing).
+    Cross,
+    /// Three walls or more on the line.
+    Star,
+}
+
+/// Sheets that meet on one joint line ([`joint_lines`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointLine {
+    /// The sheets on the line, as indices into the sheets given, in increasing order.
+    pub sheets: Vec<usize>,
+    /// The line's two ends: where the stretch on which the same walls meet the same way, at
+    /// least two of them and one sheet's edge on it all along, starts and ends; the first at
+    /// the start of the line's direction.
+    pub ends: [Point3; 2],
+    /// How the walls meet on it.
+    pub meet: WallsMeet,
+}
+
+/// The angle between two planes ([`planes_angle`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanesAngle {
+    /// The angle between the planes, radians, from 0 to a right angle.
+    pub angle: f64,
+    /// Whether they are square to each other: at a right angle within the angular tolerance.
+    pub square: bool,
+}
+
+/// The angle between planes `a` and `b`, from 0 (parallel) to a right angle, and whether they
+/// are square to each other within the angular tolerance ([`Tolerances::ang_tol_rad`]).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a normal that is not finite or of zero length.
+///
+/// [`Tolerances::ang_tol_rad`]: crate::kernel::Tolerances::ang_tol_rad
+pub fn planes_angle(kernel: &Kernel, a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
+    if !(finite(a.outward) && finite(b.outward)) {
+        return Err(SolidError::InvalidInput {
+            operation: ANGLE,
+            reason: "a plane's normal must be finite",
+        });
+    }
+    let (ua, ub) = (a.outward.unitize()?, b.outward.unitize()?);
+    let between = ua.angle_between(ub)?;
+    let angle = if between > crate::math::PI * 0.5 {
+        crate::math::PI - between
+    } else {
+        between
+    };
+    let square = ua.dot(ub).abs() <= det::sin(kernel.tolerances.ang_tol_rad());
+    Ok(PlanesAngle { angle, square })
+}
+
+/// An edge of a sheet lying on a joint line: how far along the line its two ends lie, and the
+/// direction into the sheet from it (in the sheet's plane, square to the edge).
+#[derive(Debug, Clone, Copy)]
+struct OnLine {
+    from: f64,
+    to: f64,
+    inward: Vec3,
+}
+
+/// A sheet read against one joint line: its unit normal, its edges on the line, and the stretches
+/// of the line inside it (where the line crosses its interior), each as distances along the line.
+struct Reading {
+    normal: Vec3,
+    edges: Vec<OnLine>,
+    inside: Vec<(f64, f64)>,
+}
+
+/// Sheet `s` read against the line through `point` along the unit `along`; `None` when the line
+/// does not lie in the sheet's plane, or the sheet has no area (its corners all on one line).
+fn read_sheet(
+    s: &SheetOnPlane,
+    point: Point3,
+    along: Vec3,
+    zone: f64,
+    sine: f64,
+) -> Result<Option<Reading>> {
+    let normal = s.plane.outward.unitize()?;
+    if normal.dot(along).abs() > sine || point.distance_along(s.plane.point, normal).abs() > zone {
+        return Ok(None);
+    }
+    let count = s.corners.len();
+    let corner = |i: usize| {
+        i.checked_rem(count)
+            .and_then(|j| s.corners.get(j))
+            .copied()
+            .ok_or(SolidError::InvalidInput {
+                operation: LINES,
+                reason: "a sheet has three corners or more",
+            })
+    };
+    // The polygon's own turn (Newell's normal): its interior lies to the left of each edge seen
+    // from the side this points to.
+    let mut turn = Vec3::new(0.0, 0.0, 0.0);
+    for i in 0..count {
+        turn += corner(i)?.cross(corner(i + 1)?);
+    }
+    let sense = turn.dot(normal);
+    if sense.abs() <= zone * zone {
+        return Ok(None);
+    }
+    let sense = if sense > 0.0 { 1.0 } else { -1.0 };
+    let across = normal.cross(along);
+    let off_line = |p: Point3| ((p - point).cross(along)).length();
+    let mut edges = Vec::new();
+    let mut crossings = Vec::new();
+    for i in 0..count {
+        let (a, b) = (corner(i)?, corner(i + 1)?);
+        if off_line(a) <= zone && off_line(b) <= zone {
+            if (b - a).length() > zone {
+                edges.push(OnLine {
+                    from: a.distance_along(point, along),
+                    to: b.distance_along(point, along),
+                    inward: normal.cross(b - a) * sense,
+                });
+            }
+            continue;
+        }
+        // Where the edge crosses the line, read on the side each end lies: an end within the
+        // zone tolerance of the line is on it, and counts with the side below it, so a corner the
+        // line touches is crossed twice or not, and the ends of an edge on the line (skipped
+        // above) lie on one side. Every corner then has one side, and a closed outline changes
+        // side an even number of times.
+        let on_line = |h: f64| if h.abs() <= zone { 0.0 } else { h };
+        let (ha, hb) = (
+            on_line(a.distance_along(point, across)),
+            on_line(b.distance_along(point, across)),
+        );
+        if (ha > 0.0) != (hb > 0.0) {
+            let t = ha / (ha - hb);
+            let at = a + ((b - a) * t);
+            crossings.push(at.distance_along(point, along));
+        }
+    }
+    if crossings.len() % 2 != 0 {
+        return Err(SolidError::InvalidInput {
+            operation: LINES,
+            reason: "a sheet's outline crosses the line an odd number of times",
+        });
+    }
+    crossings.sort_by(f64::total_cmp);
+    let inside = crossings
+        .chunks_exact(2)
+        .filter_map(|c| match c {
+            [x, y] => Some((*x, *y)),
+            _ => None,
+        })
+        .collect();
+    Ok(Some(Reading {
+        normal,
+        edges,
+        inside,
+    }))
+}
+
+/// A wall on a stretch of a joint line: a unit normal of its plane, a point of it, and whether
+/// its sheets there lie on the line's plus and minus sides (square to the line, in the wall's
+/// plane, the sides read from `normal`).
+#[derive(Debug, Clone, Copy)]
+struct WallOn {
+    normal: Vec3,
+    point: Point3,
+    plus: bool,
+    minus: bool,
+}
+
+impl WallOn {
+    /// Whether the plane through `point` with the unit normal `normal` is this wall's, within
+    /// the angular (`sine`) and zone tolerances.
+    fn holds(&self, normal: Vec3, point: Point3, zone: f64, sine: f64) -> bool {
+        self.normal.cross(normal).length() <= sine
+            && point.distance_along(self.point, self.normal).abs() <= zone
+    }
+
+    /// Whether the wall runs on past the line on both sides.
+    fn through(&self) -> bool {
+        self.plus && self.minus
+    }
+}
+
+/// A stretch `[lo, hi]` of a joint line (distances along it) with the same walls on it all
+/// along: the sheets on it and how the walls meet.
+struct Piece {
+    lo: f64,
+    hi: f64,
+    walls: Vec<WallOn>,
+    sheets: Vec<usize>,
+    meet: WallsMeet,
+}
+
+/// Whether `a` and `b` are the same walls, each ending on the line or running on past it alike.
+fn same_walls(a: &[WallOn], b: &[WallOn], zone: f64, sine: f64) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|w| {
+            b.iter()
+                .any(|v| v.holds(w.normal, w.point, zone, sine) && v.through() == w.through())
+        })
+}
+
+/// The stretch `[lo, hi]` of the line through `point` along the unit `along`, read from the
+/// sheets `read`, no edge on the line or stretch inside a sheet starting or ending within it:
+/// the sheets with an edge all along it, or whose interior the line crosses all along it,
+/// grouped into walls. `None` when no sheet has an edge there (no joint was made on it) or fewer
+/// than two walls are on it.
+fn piece(
+    sheets: &[SheetOnPlane],
+    read: &[(usize, Reading)],
+    point: Point3,
+    along: Vec3,
+    (lo, hi): (f64, f64),
+    zone: f64,
+    sine: f64,
+) -> Option<Piece> {
+    let mid = (lo + hi) * 0.5;
+    let covers = |a: f64, b: f64| a.min(b) < mid && mid < a.max(b);
+    let mut walls: Vec<WallOn> = Vec::new();
+    let mut on: Vec<usize> = Vec::new();
+    let mut edged = false;
+    for (i, r) in read {
+        let edges: Vec<&OnLine> = r.edges.iter().filter(|e| covers(e.from, e.to)).collect();
+        let through = edges.is_empty() && r.inside.iter().any(|(a, b)| covers(*a, *b));
+        if edges.is_empty() && !through {
+            continue;
+        }
+        edged |= !edges.is_empty();
+        let plane_point = sheets.get(*i).map_or(point, |s| s.plane.point);
+        let at = if let Some(w) = walls
+            .iter()
+            .position(|w| w.holds(r.normal, plane_point, zone, sine))
+        {
+            w
+        } else {
+            walls.push(WallOn {
+                normal: r.normal,
+                point: plane_point,
+                plus: false,
+                minus: false,
+            });
+            walls.len() - 1
+        };
+        let Some(wall) = walls.get_mut(at) else {
+            continue;
+        };
+        let across = wall.normal.cross(along);
+        if through {
+            wall.plus = true;
+            wall.minus = true;
+        }
+        for e in edges {
+            if e.inward.dot(across) > 0.0 {
+                wall.plus = true;
+            } else {
+                wall.minus = true;
+            }
+        }
+        on.push(*i);
+    }
+    if !edged {
+        return None;
+    }
+    let meet = match walls.as_slice() {
+        [a, b] => match (a.through(), b.through()) {
+            (false, false) => WallsMeet::Corner,
+            (true, true) => WallsMeet::Cross,
+            _ => WallsMeet::Tee,
+        },
+        [] | [_] => return None,
+        _ => WallsMeet::Star,
+    };
+    Some(Piece {
+        lo,
+        hi,
+        walls,
+        sheets: on,
+        meet,
+    })
+}
+
+/// The joint lines `meetings` make among `sheets`: meetings on one line (within the angular and
+/// zone tolerances) are read together. The line is cut wherever a sheet's edge on it, or a
+/// stretch of it inside a sheet, starts or ends, and each stretch between two cuts is read on
+/// its own. A sheet is on a stretch when one of its edges lies all along it (the sheet ends
+/// there, on the side its interior lies), or when the line crosses its interior all along it
+/// (the sheet runs on past it on both sides: a floor a rib's edge was moved onto). Sheets in one
+/// plane are one wall; how the walls meet is read from the sides of the line they lie on
+/// ([`WallsMeet`]). A stretch where no sheet has an edge (no joint was made there), or with
+/// fewer than two walls on it (a sheet moved onto a line the other wall's sheet does not reach,
+/// or past the end of the other wall), is no joint and is left out. Neighbouring stretches with
+/// the same walls, meeting the same way, are one joint line (a floor split where a rib crosses
+/// it, along the other rib).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] sheets or meetings, a meeting
+/// naming more sheets than are given or a sheet past them, a sheet with fewer than three or more
+/// than [`MAX_CORNERS`] corners, a corner, plane or line that is not finite, or a normal or
+/// direction of zero length.
+pub fn joint_lines(
+    kernel: &Kernel,
+    sheets: &[SheetOnPlane],
+    meetings: &[Meeting],
+) -> Result<Vec<JointLine>> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: LINES,
+        reason,
+    };
+    if sheets.len() > MAX_SHEETS || meetings.len() > MAX_SHEETS {
+        return Err(bad("too many sheets or meetings"));
+    }
+    for s in sheets {
+        if !(3..=MAX_CORNERS).contains(&s.corners.len()) {
+            return Err(bad("a sheet has three corners or more, and not too many"));
+        }
+        if !(s.corners.iter().all(|p| finite(*p))
+            && finite(s.plane.point)
+            && finite(s.plane.outward))
+        {
+            return Err(bad("corners and planes must be finite"));
+        }
+    }
+    for m in meetings {
+        if !(finite(m.line.point) && finite(m.line.direction)) {
+            return Err(bad("a line must be finite"));
+        }
+        if m.sheets.len() > sheets.len() || m.sheets.iter().any(|i| *i >= sheets.len()) {
+            return Err(bad(
+                "a meeting names more sheets than are given, or a sheet past them",
+            ));
+        }
+    }
+    let zone = kernel.tolerances.zone_tol_3d;
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    // The meetings on one line, read together: the line (a point and its unit direction) and the
+    // sheets of every meeting on it.
+    let mut lines: Vec<(Point3, Vec3, Vec<usize>)> = Vec::new();
+    for m in meetings {
+        let along = m.line.direction.unitize()?;
+        let same = lines.iter_mut().find(|(p, d, _)| {
+            along.cross(*d).length() <= sine && (m.line.point - *p).cross(*d).length() <= zone
+        });
+        match same {
+            Some((_, _, on)) => on.extend_from_slice(&m.sheets),
+            None => lines.push((m.line.point, along, m.sheets.clone())),
+        }
+    }
+    let mut out = Vec::new();
+    for (point, along, mut candidates) in lines {
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut read: Vec<(usize, Reading)> = Vec::new();
+        for i in candidates {
+            let Some(s) = sheets.get(i) else { continue };
+            if let Some(r) = read_sheet(s, point, along, zone, sine)? {
+                read.push((i, r));
+            }
+        }
+        // Every place along the line where a sheet's edge on it, or a stretch of the line inside
+        // a sheet, starts or ends (within the zone tolerance, one place): between two of them
+        // the same sheets lie on the line all along.
+        let mut cuts: Vec<f64> = read
+            .iter()
+            .flat_map(|(_, r)| {
+                r.edges
+                    .iter()
+                    .flat_map(|e| [e.from, e.to])
+                    .chain(r.inside.iter().flat_map(|(a, b)| [*a, *b]))
+            })
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|later, kept| *later - *kept <= zone);
+        // Each stretch read on its own; neighbours with the same walls, meeting the same way, are
+        // one joint line.
+        let mut pieces: Vec<Piece> = Vec::new();
+        for w in cuts.windows(2) {
+            let [lo, hi] = w else { continue };
+            let Some(p) = piece(sheets, &read, point, along, (*lo, *hi), zone, sine) else {
+                continue;
+            };
+            match pieces.last_mut() {
+                Some(last)
+                    if p.lo <= last.hi + zone
+                        && last.meet == p.meet
+                        && same_walls(&last.walls, &p.walls, zone, sine) =>
+                {
+                    last.hi = p.hi;
+                    last.sheets.extend(p.sheets);
+                }
+                _ => pieces.push(p),
+            }
+        }
+        for mut p in pieces {
+            p.sheets.sort_unstable();
+            p.sheets.dedup();
+            out.push(JointLine {
+                sheets: p.sheets,
+                ends: [point + (along * p.lo), point + (along * p.hi)],
+                meet: p.meet,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1744,5 +2184,460 @@ mod tests {
             band_coverage(&[short(2e-7)], &b.outside, 1e-7).unwrap(),
             Coverage::Part
         );
+    }
+
+    /// A rectangle's four corners in order.
+    fn quad(a: Point3, b: Point3, c: Point3, d: Point3) -> Vec<Point3> {
+        vec![a, b, c, d]
+    }
+
+    /// The joint lines of `sheets` (each with its halfway plane) where each of `meetings` (two
+    /// sheet indices each) meets, the line from the two sheets' planes.
+    fn lines_of(sheets: &[(Vec<Point3>, OutwardPlane)], meetings: &[[usize; 2]]) -> Vec<JointLine> {
+        let k = kernel();
+        let on: Vec<SheetOnPlane> = sheets
+            .iter()
+            .map(|(c, p)| SheetOnPlane {
+                corners: c,
+                plane: *p,
+            })
+            .collect();
+        let m: Vec<Meeting> = meetings
+            .iter()
+            .map(|[a, b]| Meeting {
+                line: planes_meeting(&k, &sheets[*a].1, &sheets[*b].1)
+                    .unwrap()
+                    .unwrap(),
+                sheets: vec![*a, *b],
+            })
+            .collect();
+        joint_lines(&k, &on, &m).unwrap()
+    }
+
+    /// Whether the line's ends are `p` and `q`, either way round.
+    fn ends_are(j: &JointLine, p: Point3, q: Point3) -> bool {
+        let [a, b] = j.ends;
+        let at = |x: Point3, y: Point3| (x - y).length() < 1e-9;
+        (at(a, p) && at(b, q)) || (at(a, q) && at(b, p))
+    }
+
+    #[test]
+    fn two_sheets_ending_on_one_line_are_a_corner_from_end_to_end() {
+        // A floor sheet at z = 1 and a wall sheet at x = 1, each with an edge on x = 1, z = 1
+        // from y = 1 to 40 (as an L's joint leaves them): one corner, those ends.
+        let floor = (
+            quad(
+                v(1.0, 1.0, 1.0),
+                v(40.0, 1.0, 1.0),
+                v(40.0, 40.0, 1.0),
+                v(1.0, 40.0, 1.0),
+            ),
+            plane(v(0.0, 0.0, 1.0), v(0.0, 0.0, -1.0)),
+        );
+        let wall = (
+            quad(
+                v(1.0, 1.0, 1.0),
+                v(1.0, 40.0, 1.0),
+                v(1.0, 40.0, 30.0),
+                v(1.0, 1.0, 30.0),
+            ),
+            plane(v(1.0, 0.0, 0.0), v(-1.0, 0.0, 0.0)),
+        );
+        let got = lines_of(&[floor, wall], &[[0, 1]]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Corner, vec![0, 1])
+        );
+        assert!(
+            ends_are(&got[0], v(1.0, 1.0, 1.0), v(1.0, 40.0, 1.0)),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn crossing_ribs_on_a_split_floor_are_two_tees_and_a_cross() {
+        // The sheets two ribs crossing on a floor leave: the floor's four quarters at z = 2 and
+        // the ribs' halves, all reaching the lines x = 0, y = 0 and z = 2 (from x, y = -50 to 50;
+        // the ribs up to z = 24). Each quarter meets the rib halves beside it, and each rib half
+        // the two across.
+        let floor = plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, -1.0));
+        let (along_x, along_y) = (
+            plane(v(0.0, 0.0, 0.0), v(0.0, -1.0, 0.0)),
+            plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)),
+        );
+        let sq = |x0: f64, y0: f64| {
+            quad(
+                v(x0, y0, 2.0),
+                v(x0 + 50.0, y0, 2.0),
+                v(x0 + 50.0, y0 + 50.0, 2.0),
+                v(x0, y0 + 50.0, 2.0),
+            )
+        };
+        let rib_x = |x0: f64| {
+            quad(
+                v(x0, 0.0, 2.0),
+                v(x0 + 50.0, 0.0, 2.0),
+                v(x0 + 50.0, 0.0, 24.0),
+                v(x0, 0.0, 24.0),
+            )
+        };
+        let rib_y = |y0: f64| {
+            quad(
+                v(0.0, y0, 2.0),
+                v(0.0, y0 + 50.0, 2.0),
+                v(0.0, y0 + 50.0, 24.0),
+                v(0.0, y0, 24.0),
+            )
+        };
+        let sheets = [
+            (sq(-50.0, 0.0), floor),
+            (sq(0.0, 0.0), floor),
+            (sq(-50.0, -50.0), floor),
+            (sq(0.0, -50.0), floor),
+            (rib_x(-50.0), along_x),
+            (rib_x(0.0), along_x),
+            (rib_y(0.0), along_y),
+            (rib_y(-50.0), along_y),
+        ];
+        let meetings = [
+            [0, 4],
+            [2, 4],
+            [1, 5],
+            [3, 5],
+            [0, 6],
+            [1, 6],
+            [2, 7],
+            [3, 7],
+            [4, 6],
+            [4, 7],
+            [5, 6],
+            [5, 7],
+        ];
+        let got = lines_of(&sheets, &meetings);
+        assert_eq!(got.len(), 3, "{got:?}");
+        let find = |p: Point3, q: Point3| {
+            got.iter()
+                .find(|j| ends_are(j, p, q))
+                .unwrap_or_else(|| panic!("{got:?}"))
+        };
+        let tee_x = find(v(-50.0, 0.0, 2.0), v(50.0, 0.0, 2.0));
+        assert_eq!(
+            (tee_x.meet, tee_x.sheets.clone()),
+            (WallsMeet::Tee, vec![0, 1, 2, 3, 4, 5])
+        );
+        let tee_y = find(v(0.0, -50.0, 2.0), v(0.0, 50.0, 2.0));
+        assert_eq!(
+            (tee_y.meet, tee_y.sheets.clone()),
+            (WallsMeet::Tee, vec![0, 1, 2, 3, 6, 7])
+        );
+        let cross = find(v(0.0, 0.0, 2.0), v(0.0, 0.0, 24.0));
+        assert_eq!(
+            (cross.meet, cross.sheets.clone()),
+            (WallsMeet::Cross, vec![4, 5, 6, 7])
+        );
+    }
+
+    #[test]
+    fn a_line_across_a_sheet_runs_on_past_both_sides_and_a_sheet_out_of_reach_is_no_joint() {
+        // A whole floor at z = 2 and a rib from x = -20 to 20 carried down onto it: the line
+        // y = 0, z = 2 runs across the floor's interior, so the floor runs on past it on both
+        // sides: a T, from the rib's one end to its other.
+        let floor = (
+            quad(
+                v(-50.0, -50.0, 2.0),
+                v(50.0, -50.0, 2.0),
+                v(50.0, 50.0, 2.0),
+                v(-50.0, 50.0, 2.0),
+            ),
+            plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0)),
+        );
+        let rib = (
+            quad(
+                v(-20.0, 0.0, 2.0),
+                v(20.0, 0.0, 2.0),
+                v(20.0, 0.0, 24.0),
+                v(-20.0, 0.0, 24.0),
+            ),
+            plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+        );
+        let got = lines_of(&[floor.clone(), rib], &[[0, 1]]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Tee, vec![0, 1])
+        );
+        assert!(
+            ends_are(&got[0], v(-20.0, 0.0, 2.0), v(20.0, 0.0, 2.0)),
+            "{got:?}"
+        );
+        // The rib's sheet stopping at z = 4, short of the floor's plane, and the floor with no
+        // edge on the line: no sheet's edge lies on it, so there is no joint.
+        let short = (
+            quad(
+                v(-20.0, 0.0, 4.0),
+                v(20.0, 0.0, 4.0),
+                v(20.0, 0.0, 24.0),
+                v(-20.0, 0.0, 24.0),
+            ),
+            plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+        );
+        assert!(lines_of(&[floor.clone(), short.clone()], &[[0, 1]]).is_empty());
+        // The floor's two halves moved onto the line from either side, the rib short of it:
+        // one wall on the line, no joint.
+        let half = |y0: f64, y1: f64| {
+            (
+                quad(
+                    v(-50.0, y0, 2.0),
+                    v(50.0, y0, 2.0),
+                    v(50.0, y1, 2.0),
+                    v(-50.0, y1, 2.0),
+                ),
+                floor.1,
+            )
+        };
+        assert!(lines_of(
+            &[half(-50.0, 0.0), half(0.0, 50.0), short],
+            &[[0, 2], [1, 2]]
+        )
+        .is_empty());
+    }
+
+    /// A floor half at z = 2 from y = `y0` to `y1`, x -50 to 50.
+    fn floor_half(y0: f64, y1: f64) -> (Vec<Point3>, OutwardPlane) {
+        (
+            quad(
+                v(-50.0, y0, 2.0),
+                v(50.0, y0, 2.0),
+                v(50.0, y1, 2.0),
+                v(-50.0, y1, 2.0),
+            ),
+            plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0)),
+        )
+    }
+
+    /// A rib sheet in the plane y = 0 from x = `x0` to `x1` and z = `z0` to `z1`.
+    fn rib_on_y0(x0: f64, x1: f64, z0: f64, z1: f64) -> (Vec<Point3>, OutwardPlane) {
+        (
+            quad(
+                v(x0, 0.0, z0),
+                v(x1, 0.0, z0),
+                v(x1, 0.0, z1),
+                v(x0, 0.0, z1),
+            ),
+            plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+        )
+    }
+
+    #[test]
+    fn a_joint_line_is_only_as_long_as_two_walls_share_it() {
+        // A floor split on y = 0 (its halves' edges on y = 0, z = 2 from x = -50 to 50) and a rib
+        // from x = -20 to 20 standing on that line: the floor alone lies on it past the rib's
+        // ends, so the T is the rib's 40, (-20, 0, 2) to (20, 0, 2), as for the floor unsplit.
+        let got = lines_of(
+            &[
+                floor_half(-50.0, 0.0),
+                floor_half(0.0, 50.0),
+                rib_on_y0(-20.0, 20.0, 2.0, 24.0),
+            ],
+            &[[0, 2], [1, 2]],
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Tee, vec![0, 1, 2])
+        );
+        assert!(
+            ends_are(&got[0], v(-20.0, 0.0, 2.0), v(20.0, 0.0, 2.0)),
+            "{got:?}"
+        );
+        // A rib under the whole split floor (z = -20 to 2, x = -50 to 50) and a short one above
+        // it (x = -20 to 20, z = 2 to 24), both in the plane y = 0: one wall, running on past the
+        // line on both sides only from x = -20 to 20. An X there, a T either side of it.
+        let got = lines_of(
+            &[
+                floor_half(-50.0, 0.0),
+                floor_half(0.0, 50.0),
+                rib_on_y0(-50.0, 50.0, -20.0, 2.0),
+                rib_on_y0(-20.0, 20.0, 2.0, 24.0),
+            ],
+            &[[0, 2], [1, 2], [0, 3], [1, 3]],
+        );
+        assert_eq!(got.len(), 3, "{got:?}");
+        let find = |p: Point3, q: Point3| {
+            got.iter()
+                .find(|j| ends_are(j, p, q))
+                .map_or_else(|| panic!("{got:?}"), |j| (j.meet, j.sheets.clone()))
+        };
+        assert_eq!(
+            find(v(-50.0, 0.0, 2.0), v(-20.0, 0.0, 2.0)),
+            (WallsMeet::Tee, vec![0, 1, 2])
+        );
+        assert_eq!(
+            find(v(-20.0, 0.0, 2.0), v(20.0, 0.0, 2.0)),
+            (WallsMeet::Cross, vec![0, 1, 2, 3])
+        );
+        assert_eq!(
+            find(v(20.0, 0.0, 2.0), v(50.0, 0.0, 2.0)),
+            (WallsMeet::Tee, vec![0, 1, 2])
+        );
+        // Two walls whose edges on one line only touch end to end (x = 0 to 10 and 10 to 20)
+        // share no length of it: no joint.
+        let floor = (
+            quad(
+                v(0.0, 0.0, 2.0),
+                v(10.0, 0.0, 2.0),
+                v(10.0, 30.0, 2.0),
+                v(0.0, 30.0, 2.0),
+            ),
+            plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0)),
+        );
+        assert!(lines_of(&[floor, rib_on_y0(10.0, 20.0, 2.0, 24.0)], &[[0, 1]]).is_empty());
+    }
+
+    #[test]
+    fn a_corner_a_rounding_error_off_the_line_does_not_lose_the_sheets_inside() {
+        // An L-shaped floor at z = 0: (0, e), (10, -e), (10, -10), (20, -10), (20, 10), (0, 10),
+        // e = 1e-12, within the zone tolerance of y = 0. Its edge from (0, e) to (10, -e) lies on
+        // the line y = 0, and the line runs across its interior from x = 10 to 20. A rib in the
+        // plane y = 0 from x = 10 to 20 stands there: a T from (10, 0, 0) to (20, 0, 0), the floor
+        // running on past it on both sides. The same with e the other way round.
+        for e in [1e-12, -1e-12] {
+            let floor = (
+                vec![
+                    v(0.0, e, 0.0),
+                    v(10.0, -e, 0.0),
+                    v(10.0, -10.0, 0.0),
+                    v(20.0, -10.0, 0.0),
+                    v(20.0, 10.0, 0.0),
+                    v(0.0, 10.0, 0.0),
+                ],
+                plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0)),
+            );
+            let got = lines_of(&[floor, rib_on_y0(10.0, 20.0, 0.0, 20.0)], &[[0, 1]]);
+            assert_eq!(got.len(), 1, "{e}: {got:?}");
+            assert_eq!(
+                (got[0].meet, got[0].sheets.clone()),
+                (WallsMeet::Tee, vec![0, 1]),
+                "{e}"
+            );
+            assert!(
+                ends_are(&got[0], v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)),
+                "{e}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonsense_for_joint_lines_is_refused() {
+        let k = kernel();
+        let corners = quad(
+            v(0.0, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(1.0, 1.0, 0.0),
+            v(0.0, 1.0, 0.0),
+        );
+        let p = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let sheet = SheetOnPlane {
+            corners: &corners,
+            plane: p,
+        };
+        let line = Line3 {
+            point: v(0.0, 0.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let meet = |sheets: Vec<usize>| Meeting { line, sheets };
+        // A meeting naming a sheet past those given, or more sheets than are given.
+        assert!(joint_lines(&k, &[sheet], &[meet(vec![0, 1])]).is_err());
+        assert!(joint_lines(&k, &[sheet], &[meet(vec![0, 0])]).is_err());
+        // More sheets or meetings than MAX_SHEETS.
+        let many = vec![sheet; MAX_SHEETS + 1];
+        assert!(joint_lines(&k, &many, &[meet(vec![0])]).is_err());
+        let meetings = vec![meet(vec![0]); MAX_SHEETS + 1];
+        assert!(joint_lines(&k, &[sheet], &meetings).is_err());
+        assert!(joint_lines(&k, &many[..MAX_SHEETS], &[meet(vec![0])]).is_ok());
+        // Two corners are no sheet.
+        let two = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
+        let thin = SheetOnPlane {
+            corners: &two,
+            plane: p,
+        };
+        assert!(joint_lines(&k, &[thin], &[meet(vec![0])]).is_err());
+        // A corner or a line that is not finite.
+        let bad = quad(
+            v(f64::NAN, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(1.0, 1.0, 0.0),
+            v(0.0, 1.0, 0.0),
+        );
+        let nan = SheetOnPlane {
+            corners: &bad,
+            plane: p,
+        };
+        assert!(joint_lines(&k, &[nan], &[meet(vec![0])]).is_err());
+        let far = Meeting {
+            line: Line3 {
+                point: v(f64::INFINITY, 0.0, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            },
+            sheets: vec![0],
+        };
+        assert!(joint_lines(&k, &[sheet], &[far]).is_err());
+        // A direction of zero length.
+        let still = Meeting {
+            line: Line3 {
+                point: v(0.0, 0.0, 0.0),
+                direction: v(0.0, 0.0, 0.0),
+            },
+            sheets: vec![0],
+        };
+        assert!(joint_lines(&k, &[sheet], &[still]).is_err());
+        // Nothing given, nothing found.
+        assert!(joint_lines(&k, &[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_angle_between_planes_is_read_up_to_a_right_angle_and_square_within_tolerance() {
+        let k = kernel();
+        let floor = plane(v(0.0, 0.0, 2.0), v(0.0, 0.0, 1.0));
+        // Square: a wall's plane x = 0, whichever way it faces.
+        for n in [v(1.0, 0.0, 0.0), v(-3.0, 0.0, 0.0)] {
+            let got = planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), n)).unwrap();
+            assert!(
+                got.square && (got.angle - crate::math::PI * 0.5).abs() < 1e-12,
+                "{got:?}"
+            );
+        }
+        // The normal (0, 3, 4) / 5 is cos = 0.8 from the floor's: acos 0.8 = 0.6435011087932844,
+        // whichever way either faces; not square.
+        for n in [v(0.0, 3.0, 4.0), v(0.0, -3.0, -4.0)] {
+            let got = planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), n)).unwrap();
+            assert!(
+                !got.square && (got.angle - 0.643_501_108_793_284_4).abs() < 1e-12,
+                "{got:?}"
+            );
+        }
+        // Parallel: 0. Within the angular tolerance (0.5 degrees) of square: square.
+        let got = planes_angle(&k, &floor, &plane(v(0.0, 0.0, 9.0), v(0.0, 0.0, -1.0))).unwrap();
+        assert!(!got.square && got.angle.abs() < 1e-12, "{got:?}");
+        // (1, 0, 0.005) is atan(1 / 0.005) = pi / 2 - atan(0.005) = 1.5657963684609383 from the
+        // floor's normal: 0.29 degrees off square, square.
+        let nearly =
+            planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.005))).unwrap();
+        assert!(
+            nearly.square && (nearly.angle - 1.565_796_368_460_938_3).abs() < 1e-12,
+            "{nearly:?}"
+        );
+        // Square means |cos| <= sin 0.5 degrees = 0.0087265: (1, 0, 0.0085) has cos 0.0084997
+        // (just inside), (1, 0, 0.0090) cos 0.0089996 (just outside).
+        let inside =
+            planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0085))).unwrap();
+        assert!(inside.square, "{inside:?}");
+        let outside =
+            planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0090))).unwrap();
+        assert!(!outside.square, "{outside:?}");
+        // Nonsense is refused.
+        assert!(planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0))).is_err());
+        assert!(planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(f64::NAN, 0.0, 1.0))).is_err());
     }
 }
