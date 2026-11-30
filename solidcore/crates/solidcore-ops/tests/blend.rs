@@ -6573,6 +6573,157 @@ fn both_flat_face_rims_of_a_large_half_torus_blend_to_their_closed_forms() {
     }
 }
 
+/// #19689 (stress corpus S9875): the upper half of a torus (ring radius 1.8, tube radius 0.6)
+/// with a R0.07 notch 0.3 deep centred on the outer rim of its flat face, `gap` from the
+/// torus's seam (the meridian at angle 0) to the notch's nearest side, both loops of the flat
+/// face rounded r 0.084 with their tangent chain. The seam splits the outer rim at (2.4, 0, 0)
+/// and leaves a piece of the rim `gap` long between the seam and the notch; below
+/// gap* = 2.4 sin(phi) - 0.07 = 0.0567020 (phi from the triangle of sides 2.4, 2.3091169 and
+/// 0.154: the axis, the outer round's plane rail and the notch round's) the corner at the notch
+/// lies past the seam, on the next piece's rail, and the round failed ("Unable to Trim Rail
+/// Curve"). The blend now turns the torus's seam into the widest gap the chain's arcs leave
+/// (the notch) first, so every gap builds. The sweep runs across gap*, and the far case puts
+/// the notch a quarter turn from the seam.
+///
+/// The body is the same solid turned about the axis for every gap, so each result is the same
+/// volume (up to rounding); and by parts:
+/// - the half torus, pi^2 1.8 0.6^2 = 6.3955037;
+/// - less the notch, the disc's part inside the tube, under min(0.3, the tube's height), by
+///   quadrature: 0.0013302 (6.3941735 unrounded);
+/// - less the inner rim's round, the whole turn by Pappus ([`half_torus_rim_blend_takes`]):
+///   0.0148199;
+/// - less the outer rim's round over the rim's 2 pi - 2 beta, 2 beta = 4 asin(0.07 / 4.8) =
+///   0.0583354 the angle the notch's chord takes off it: 0.0286071;
+/// - less the notch's round: the plane and the notch's wall meet square, the section
+///   r^2 (1 - pi/4) = 1.51433e-3 outside the wall with its centroid
+///   0.07 + r (10 - 3 pi) / (12 - 3 pi) = 0.0886671 from the notch's axis, over the notch arc's
+///   2 acos(0.07 / 4.8) = 3.1124250 rad inside the rim: 0.0004183.
+///
+/// V = 6.3503282. At each of the notch's two corners the rounds' sweeps, ended at the vertices'
+/// sections, differ from the corner's own volume only within the larger setback s = r of the
+/// vertex along each edge (the plane rails cross 0.0568 along the rim and 0.0450 along the
+/// notch's arc from it): at most 2 (`a_rim` + `a_notch`) 2 s a corner, `a_rim` the outer round's
+/// section (1.93174e-3) and `a_notch` the notch round's.
+#[test]
+fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let (ring, tube, notch_r, depth, r) = (1.8, 0.6, 0.07, 0.3, 0.084);
+    let rim = ring + tube;
+    let height = |rho: f64| (tube * tube - det::powi(rho - ring, 2)).max(0.0).sqrt();
+    // the notch's volume: the disc about (rim, 0) in polar coordinates about its centre
+    let notch = {
+        let (nt, ns) = (2000, 400);
+        let mut v = 0.0;
+        for i in 0..nt {
+            let t = (f64::from(i) + 0.5) * 2.0 * PI / f64::from(nt);
+            for j in 0..ns {
+                let s = (f64::from(j) + 0.5) * notch_r / f64::from(ns);
+                let (x, y) = (rim + s * det::cos(t), s * det::sin(t));
+                let rho = (x * x + y * y).sqrt();
+                v += height(rho).min(depth) * s;
+            }
+        }
+        v * (2.0 * PI / f64::from(nt)) * (notch_r / f64::from(ns))
+    };
+    // the outer round's section area, as `half_torus_rim_blend_takes` integrates its moment
+    let rim_area = {
+        let x = ring + (det::powi(tube - r, 2) - r * r).sqrt();
+        let foot_z = r * tube / (tube - r);
+        let n = 20_000;
+        let mut area = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+            let z = foot_z * (1.0 - det::cos(t)) / 2.0;
+            let dz = foot_z * det::sin(t) / 2.0 * PI / f64::from(n);
+            let outer = ring + (tube * tube - z * z).sqrt();
+            let blend = x + (r * r - det::powi(z - r, 2)).max(0.0).sqrt();
+            area += (outer - blend).abs() * dz;
+        }
+        area
+    };
+    let chord = 4.0 * det::asin(notch_r / (2.0 * rim));
+    let notch_arc = 2.0 * det::acos(notch_r / (2.0 * rim));
+    let notch_section = r * r * (1.0 - PI / 4.0);
+    let notch_centroid = notch_r + r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let expected = PI * PI * ring * tube * tube
+        - notch
+        - half_torus_rim_blend_takes(ring, tube, r, -1.0, false)
+        - half_torus_rim_blend_takes(ring, tube, r, 1.0, false) * (2.0 * PI - chord) / (2.0 * PI)
+        - notch_section * notch_centroid * notch_arc;
+    let corners = 2.0 * (2.0 * (rim_area + notch_section) * 2.0 * r);
+    assert!((expected - 6.3503282).abs() < 5e-7, "{expected}");
+    assert!((corners - 2.3157e-3).abs() < 1e-6, "{corners}");
+    let gap_star = 0.056_702;
+    let mut volumes = Vec::new();
+    for gap in [
+        9e-5,
+        0.01,
+        0.05,
+        gap_star - 1e-3,
+        gap_star + 1e-3,
+        0.065,
+        0.1,
+        2.33,
+    ] {
+        let ring_body = revolve(
+            &[Curve::Arc {
+                center: [ring, 0.0, 0.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: tube,
+                start: 0.0,
+                end: 2.0 * PI,
+            }],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        let below = make_box([-3.4, -3.4, -1.6], [6.8, 6.8, 1.6]).unwrap();
+        let half = boolean(ring_body, below, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the notch's centre on the rim, its nearest side `gap` from the seam's plane y = 0
+        let phi = det::asin((gap + notch_r) / rim);
+        let (c, s) = (det::cos(phi), det::sin(phi));
+        let cutter = make_cylinder([rim * c, rim * s, 0.0], notch_r, depth).unwrap();
+        let body = boolean(half, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let picks: Vec<_> = [
+            [0.0, -(ring - tube), 0.0],
+            [0.0, -rim, 0.0],
+            [(rim - notch_r) * c, (rim - notch_r) * s, 0.0],
+        ]
+        .into_iter()
+        .map(|point| nearest_edge(&body, point))
+        .collect();
+        let edges = tangent_chain(&body, None, &picks, &[], 2.0 * PI / 180.0)
+            .unwrap()
+            .members;
+        let result = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        let result = result.unwrap_or_else(|e| panic!("gap {gap}: {e:?}"));
+        assert!(result.dropped.iter().all(|dropped| !dropped), "gap {gap}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "gap {gap}: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "gap {gap}");
+        let actual = volume(&body);
+        assert!(
+            (actual - expected).abs() <= corners,
+            "gap {gap}: {actual} vs {expected} +/- {corners}"
+        );
+        volumes.push((gap, actual));
+    }
+    // the same solid turned about the axis
+    let (_, first) = volumes[0];
+    for &(gap, v) in &volumes {
+        assert!(rel(v, first) < 1e-7, "gap {gap}: {v} vs {first}");
+    }
+}
+
 /// A revolved r8 corner, clipped on x = +/-10. Its torus support must survive the
 /// round's definition record and reload, including the partial generator's parameters.
 #[test]

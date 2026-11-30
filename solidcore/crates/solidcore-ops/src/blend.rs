@@ -62,7 +62,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::seam_pieces::chain_off_short_seam_pieces;
+use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2545,6 +2545,22 @@ fn blend_on_body(
         }
         None => (picked, each.to_vec()),
     };
+    // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
+    // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
+    // pieces joined (#19691, #23648, #19689)
+    let (picked, sizes, asked) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+        Some(off) => {
+            *b = off.body;
+            let sizes = off
+                .kept
+                .iter()
+                .filter_map(|&(i, _)| sizes.get(i).copied())
+                .collect();
+            let picks = off.kept.iter().map(|&(_, e)| e).collect();
+            (picks, sizes, off.asked)
+        }
+        None => (picked, sizes, asked),
+    };
     let each = sizes.as_slice();
     let may_go_first = OVERFLOW_GOES_FIRST
         && !merged
@@ -2784,6 +2800,68 @@ fn blend_on_body(
         holes,
         made: Vec::new(),
     }))
+}
+
+/// What [`off_short_seam_pieces`] gives: the copy with its seams turned, each pick as it is on
+/// the copy now with its place in the picks asked, and the asked edges as the copy's.
+struct OffSeamPieces {
+    body: Brep,
+    kept: Vec<(usize, EdgeId)>,
+    asked: Vec<EdgeId>,
+}
+
+/// A copy of `b` with the chain `picked` (blended at `sizes`, one an edge) taken off the seams
+/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size
+/// ([`chain_off_short_seam_pieces`]; a size is how far a round reaches from its edge at a right
+/// wedge), with each pick as it is on the copy and its place in `picked`, and `asked` as the
+/// copy's edges.
+/// `None`, nothing copied, where no seam cuts off such a piece; `None` too where the turn
+/// fails: a seam is only the surface's parameterisation, and the body is blended as it is.
+///
+/// # Errors
+/// The kernel's, finding the pieces and copying the body; a cancellation of the turn.
+fn off_short_seam_pieces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    asked: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Option<OffSeamPieces>> {
+    if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
+        return Ok(None);
+    }
+    if short_seam_piece_faces(k, b, picked, sizes)?.is_empty() {
+        return Ok(None);
+    }
+    // a copy's ids are its own: the picks are mapped through the copy
+    let (mut c, map) = brep_copy_mapped(k, b)?;
+    let edge_of = |e: EntityRef| match e {
+        EntityRef::Edge(x) => Some(x),
+        _ => None,
+    };
+    let Some(picks) = crate::split::copies_of(&map, picked, EntityRef::Edge, edge_of) else {
+        return Ok(None);
+    };
+    // the asked edges are read only where no pick was merged into another, so all are on `b`;
+    // one that is not keeps its id
+    let asked = asked
+        .iter()
+        .map(|&a| {
+            crate::split::copies_of(&map, &[a], EntityRef::Edge, edge_of)
+                .and_then(|c| c.first().copied())
+                .unwrap_or(a)
+        })
+        .collect();
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes) {
+        Ok(Some(kept)) => Ok(Some(OffSeamPieces {
+            body: c,
+            kept,
+            asked,
+        })),
+        Err(e) if e.is_cancelled() => Err(e),
+        // none moved, or a turn that failed: the body is blended as it is
+        Ok(None) | Err(_) => Ok(None),
+    }
 }
 
 /// How far apart, in radians, two edges' wedges may be and still be one wedge
@@ -3988,13 +4066,14 @@ fn chamfer_sides_impl(
         let expect = Expect::under(k, b, Proof::default(), contract)?;
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)
-        let off = chain_off_short_seam_pieces(k, b, &picked, size.right_wedge_reach());
+        let reach = size.right_wedge_reach();
+        let off = chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach));
         let (picked, faces) = match off? {
             Some(kept) => (
+                kept.iter().map(|&(_, e)| e).collect(),
                 kept.iter()
-                    .filter_map(|&i| picked.get(i).copied())
+                    .filter_map(|&(i, _)| faces.get(i).copied())
                     .collect(),
-                kept.iter().filter_map(|&i| faces.get(i).copied()).collect(),
             ),
             None => (picked, faces),
         };
