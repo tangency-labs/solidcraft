@@ -997,22 +997,20 @@ fn tube_faces_keep_their_names_when_the_frame_is_resized() {
     run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "fit_ends": true}));
     // The middle of each side of each tube: the four lines' midpoints, 20 out across the line in the
     // sketch plane and 20 up and down.
-    let sides = |w: f64, h: f64| -> Vec<solidcore_record::Vec3> {
-        let p = solidcore_record::Vec3::new;
-        let mids = [
-            (p(w / 2.0, 0.0, 0.0), p(0.0, 1.0, 0.0)),
-            (p(w, h / 2.0, 0.0), p(1.0, 0.0, 0.0)),
-            (p(w / 2.0, h, 0.0), p(0.0, 1.0, 0.0)),
-            (p(0.0, h / 2.0, 0.0), p(1.0, 0.0, 0.0)),
-        ];
-        let up = p(0.0, 0.0, 1.0);
-        mids.iter().flat_map(|&(m, across)| [m + across * 20.0, m - across * 20.0, m + up * 20.0, m - up * 20.0]).collect()
+    let sides = |w: f64, h: f64| -> Vec<[f64; 3]> {
+        // Each line's midpoint, and the sketch-plane direction across it (x across a vertical line, else y).
+        let mids = [([w / 2.0, 0.0], [0.0, 1.0]), ([w, h / 2.0], [1.0, 0.0]), ([w / 2.0, h], [0.0, 1.0]), ([0.0, h / 2.0], [1.0, 0.0])];
+        mids.iter()
+            .flat_map(|&([x, y], [ax, ay])| [[x + 20.0 * ax, y + 20.0 * ay, 0.0], [x - 20.0 * ax, y - 20.0 * ay, 0.0], [x, y, 20.0], [x, y, -20.0]])
+            .collect()
     };
-    let before = solidcraft_doc::naming::face_names_at(&s.model.state(), &sides(977.9, 469.9));
+    let names_at =
+        |s: &Session, pts: &[[f64; 3]]| solidcraft_doc::naming::face_names_at(&s.model.state(), &pts.iter().map(|&p| p.into()).collect::<Vec<_>>());
+    let before = names_at(&s, &sides(977.9, 469.9));
     assert!(before.iter().all(|n| n.contains("face:")), "{before:?}");
     run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
     run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
-    let after = solidcraft_doc::naming::face_names_at(&s.model.state(), &sides(1000.0, 490.0));
+    let after = names_at(&s, &sides(1000.0, 490.0));
     assert_eq!(after, before);
 }
 
@@ -1064,8 +1062,10 @@ fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resi
     run(&mut s, "sketch.create", json!({"plane": {"face": [400, 489.9, 0]}, "name": "OnTop"}));
     // A pin of radius 5 at x = 400, z = 0 on that side, in the sketch's own coordinates.
     let plane = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().plane;
-    let at = solidcore_record::Vec3::new(400.0, 489.9, 0.0) - plane.origin;
-    run(&mut s, "sketch.circle.center", json!({"center": [at.dot(plane.x), at.dot(plane.y)], "radius": 5}));
+    let ([ox, oy, oz], x, y): ([f64; 3], [f64; 3], [f64; 3]) = (plane.origin.into(), plane.x.into(), plane.y.into());
+    let at = [400.0 - ox, 489.9 - oy, -oz];
+    let dot = |d: [f64; 3]| at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+    run(&mut s, "sketch.circle.center", json!({"center": [dot(x), dot(y)], "radius": 5}));
     run(&mut s, "sketch.finish", json!({}));
     let frame = total_volume(&mut s);
     run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "to": [400, 449.9, 0], "operation": "join", "name": "Pin"}));
