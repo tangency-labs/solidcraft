@@ -1318,8 +1318,12 @@ fn legs_along_line(start: Point3, end: Point3, legs: &[(Point3, Point3)], tol: f
 ///
 /// # Errors
 ///
-/// Those of the pieces' B-spline queries and the line construction.
+/// [`SolidError::invalid_input`] for a `tol` that is not finite; those of the pieces' B-spline
+/// queries and the line construction.
 pub fn join_collinear_path_lines(pieces: &[BSplineCurve], tol: f64) -> Result<Vec<BSplineCurve>> {
+    if !tol.is_finite() {
+        return Err(SolidError::invalid_input(OP, "path join tolerance not finite"));
+    }
     let mut straight = Vec::new();
     for b in pieces {
         straight.push(line_segment_ends(b)?);
