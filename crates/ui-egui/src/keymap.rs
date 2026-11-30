@@ -2085,6 +2085,34 @@ mod tests {
         assert_eq!(h.app.sbox.text, "", "the typed ż goes nowhere");
     }
 
+    /// #23867: the shortcut pass takes the character a Ctrl+Alt chord typed out of the frame when
+    /// the chord runs a command, so nothing drawn later in the frame gets it. Z and Y go through
+    /// their own Undo and Redo branch, Q through the general one.
+    #[test]
+    fn the_shortcut_pass_drops_the_text_of_a_ctrl_alt_chord_that_runs_a_command() {
+        let ctrl_alt = egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        for (key, chord, text) in [(egui::Key::Q, "Ctrl+Alt+Q", "@"), (egui::Key::Z, "Ctrl+Alt+Z", "ż"), (egui::Key::Y, "Ctrl+Alt+Y", "ÿ")] {
+            let mut h = box_harness();
+            bind(&mut h.app, "ui.palette", chord, true).unwrap();
+            let ctx = crate::fonts::test_context();
+            let events = vec![
+                egui::Event::ModifiersChanged(ctrl_alt),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl_alt },
+                egui::Event::Text(text.into()),
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: ctrl_alt },
+            ];
+            let mut left = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::toolbar::shortcuts(&mut h.app, ui.ctx());
+                left = ui
+                    .input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect::<Vec<_>>());
+            });
+            out.textures_delta.clear();
+            assert!(h.app.ui.palette_open, "{chord} opens command search");
+            assert!(left.is_empty(), "{chord}: the typed {text} is still in the frame: {left:?}");
+        }
+    }
+
     /// #23867 on Windows: AltGr+N runs a Ctrl+Alt+N binding, not New; AltGr+Q bound to command
     /// search opens it empty; and with a menu open, AltGr+Q runs the menu's Show/Hide when that
     /// is on Ctrl+Alt+Q.
