@@ -3302,7 +3302,6 @@
     "thread.fits_the_face": "passer til fladen, f.eks. {example}",
     "thread.form_bspp": "Rørgevind G (ISO 228-1)",
     "thread.form_bspt": "Konisk rørgevind R, Rc (ISO 7-1)",
-    "thread.form_custom": "Brugerdefineret (diameter x stigning x vinkel)",
     "thread.form_npt": "Konisk rørgevind NPT (ASME B1.20.1)",
     "thread.form_rp": "Rørgevind Rp (ISO 7-1)",
     "thread.form_unified": "Unified (ASME B1.1)",
