@@ -1830,6 +1830,26 @@ mod tests {
     }
 
     #[test]
+    fn package_without_history_keeps_the_bodies_only_each_as_brep_or_mesh() {
+        let dir = folder("package-flat");
+        let mut s = linked_assembly(&dir);
+        let bodies = s.world_state().unwrap().bodies.len();
+        let package = dir.join("flat.sc");
+        // Meshes are for a package without history only.
+        let e = s.execute("file.package", &json!({"path": package, "as_mesh": ["Base"]})).unwrap_err().to_string();
+        assert!(e.contains("keep_history"), "{e}");
+        let out = run(&mut s, "file.package", json!({"path": package, "keep_history": false, "as_mesh": ["Base"]}));
+        assert_eq!(out["meshes"], json!(["Base"]), "{out}");
+        assert_eq!(out["breps"].as_array().unwrap().len(), bodies - 1, "{out}");
+        assert_eq!(out["not_included"], json!([]), "{out}");
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": package}));
+        assert!(opened.doc.links.is_empty() && opened.doc.params.is_empty(), "no links and no history to drive");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn package_keeps_a_missing_linked_design_as_its_bodies_and_names_it() {
         let dir = folder("package-missing");
         let mut s = linked_assembly(&dir);

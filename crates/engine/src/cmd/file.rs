@@ -3648,7 +3648,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
     }
-    let _quality = mesh_quality(p, cmd)?;
+    let quality = mesh_quality(p, cmd)?;
     // The package is a new file: never the design it is made from, nor a file that design links.
     let target = std::path::Path::new(&path);
     if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
@@ -3658,11 +3658,16 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
     }
-    if !keep_history {
-        return Err(bad(cmd, "a package without history isn't available in this build yet; package with `keep_history: true`"));
-    }
     let unlinked = super::component_link::unlinked(s)?;
-    let mut package = unlinked.session;
+    // Without history: the bodies only, each exact B-rep or a mesh (#23179).
+    let (mut package, breps, meshes, left_out) = if keep_history {
+        (unlinked.session, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        use super::package_flatten::{BodyKind, FlattenOptions, flattened};
+        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
+        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
+        (flat.session, flat.breps, flat.meshes, flat.left_out)
+    };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
     let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
@@ -3674,9 +3679,9 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         brought_in: unlinked.brought_in,
         not_included: unlinked.not_included,
         notices: unlinked.notices,
-        breps: Vec::new(),
-        meshes: Vec::new(),
-        left_out: Vec::new(),
+        breps,
+        meshes,
+        left_out,
         warnings,
         param_warnings: Vec::new(),
     })
