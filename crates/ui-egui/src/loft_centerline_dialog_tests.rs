@@ -61,7 +61,8 @@ fn a_centerline_picked_in_the_loft_dialog_is_kept_through_an_edit() {
 }
 
 /// A centerline is one chain: with the type set to Centerline and no curves picked, or curves in
-/// two rail rows, OK says what to pick and the dialog stays open.
+/// two rail rows, the inputs make no loft: OK is not offered, Enter says what to pick, and the
+/// dialog stays open with the design as it was.
 #[test]
 fn a_centerline_needs_exactly_one_rail_row() {
     let mut h = Harness::new();
@@ -74,15 +75,18 @@ fn a_centerline_needs_exactly_one_rail_row() {
     *rail_type = 1;
     let features = h.app.session.doc.features.len();
     h.frames(2);
-    h.step(&json!({"widget":"OK"})).unwrap();
-    let error = |h: &Harness| h.app.dialog.as_ref().map(|d| d.error.clone());
-    assert!(error(&h).is_some_and(|e| format!("{e:?}").contains("pick the centerline's curves")), "{:?}", error(&h));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    let error = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone());
+    assert!(error(&h).is_some_and(|e| e.contains("pick the centerline's curves")), "{:?}", error(&h));
     let bend = Sel::SketchCurve { id: "bend".into(), sketch: Some(path) };
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[1].items = vec![bend.clone()];
     d.inputs[2].items = vec![bend];
     h.frames(2);
-    h.step(&json!({"widget":"OK"})).unwrap();
-    assert!(error(&h).is_some_and(|e| format!("{e:?}").contains("one chain of curves")), "{:?}", error(&h));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(error(&h).is_some_and(|e| e.contains("one chain of curves")), "{:?}", error(&h));
+    assert!(h.app.dialog.is_some());
     assert_eq!(h.app.session.doc.features.len(), features);
 }

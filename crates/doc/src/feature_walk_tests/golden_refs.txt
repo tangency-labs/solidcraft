@@ -78,7 +78,7 @@ hole_hardware
 thread
 shaft_spline
 loft
-  sketches: [4, 5, 6]
+  sketches: [4, 5, 6, 7]
   remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch
   remap_bodies: targets[0]
 sweep
