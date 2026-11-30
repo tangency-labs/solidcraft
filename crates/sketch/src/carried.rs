@@ -25,10 +25,9 @@
 //! of its members' middle. [`Moments`] gives the axis ends' columns the damping the members'
 //! moves added.
 
-use super::{Block, Layout, State, max_abs, set_point, system};
+use super::{Block, Layout, State, Vec2, max_abs, set_point, system};
 use crate::linalg::Reduced;
 use crate::model::Sketch;
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 
 /// What moving a block's axis ends costs LM's damping for the members left out of the solve.

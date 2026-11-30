@@ -527,6 +527,7 @@ fn dragging_one_member_of_a_block_moves_the_whole_block_rigidly() {
         for (a, b) in spans(&s).iter().zip(&before) {
             assert!((a - b).abs() < 1e-9, "{entity}, live {live}: {a} != {b}");
         }
-        assert!(pt(&s, "l1.start").dist(solidcore_record::Vec2::new(10.0, 5.0)) > 1.0, "{entity}: the block moved");
+        let start = pt(&s, "l1.start");
+        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the block moved");
     }
 }

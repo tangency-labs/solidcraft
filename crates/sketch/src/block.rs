@@ -13,11 +13,10 @@
 //! captures the new shape into the same block, with the curves drawn while it was open as members.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, in_range};
+use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, Vec2, in_range};
 
 /// Whether a block keeps its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
