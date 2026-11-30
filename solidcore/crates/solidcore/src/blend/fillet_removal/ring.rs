@@ -2316,7 +2316,7 @@ mod tests {
         let a = 1.0_f64.to_radians();
         let tilted = Surface::from(Plane::from_normal(
             Point3::ZERO,
-            Vec3::new(crate::math::det::sin(a), 0.0, crate::math::det::cos(a)),
+            Vec3::new(det::sin(a), 0.0, det::cos(a)),
         ));
         assert_eq!(profile_line(&tilted, &z_axis(), 1e-6), None);
     }
