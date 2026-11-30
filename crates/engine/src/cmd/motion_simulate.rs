@@ -7,8 +7,9 @@
 //! with the mate (`flip_of`) taken off, so `B's frame = A's frame · motion(values)` as the joint
 //! solver has it and the solver's values are the joint's. A joint inside one group, or between
 //! two fixed groups, holds nothing that moves and is left out. Motion links between simulated
-//! joints become linear links at their ratio, keeping the offset they have now. The run starts
-//! where the assembly is, at rest; the design does not move.
+//! joints become linear links at their ratio, keeping the offset they have now. A joint's motion
+//! limits become end-stops of the solver, and end-of-stroke dampers can be added at them
+//! (`motion_limits.rs`). The run starts where the assembly is, at rest; the design does not move.
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -59,7 +60,17 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
-         include_reactions?: bool (default false: per sample reactions: [{joint, force: [N], torque: [N·m]}], what the joint puts on its B side, world, about the joint frame's origin; the torque leaves out what drives, motors and joint springs apply about the joint's free axis); \
+         end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
+         limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \
+         stiffness they are one-sided spring-dampers that only push back, both limits of a value alike, and one a value starts past pushes it \
+         back at once; a driven or linked value keeps its rigid stops, with a warning); \
+         dampers?: [{joint, index?, bound: min|max, stroke (mm or deg, at most the travel between the limits), model?: linear|quadratic|table, c? \
+         (N·s/mm, N·s²/mm²; N·m·s/rad, N·m·s²/rad² on an angle), table?: [[stroke, force], ...] (mm or deg, N or N·m), return_spring?: {stiffness, preload?}, \
+         max_energy_per_impact_j?, max_energy_per_hour_j?}] (an end-of-stroke damper starts a stroke before the limit it is at: while the compression \
+         grows it resists with c·v, c·v² or the table's force (which ramps up from nothing over the first mm/s or deg/s of speed, longer with a long fixed step on a light mass), only then, and the return spring pushes back; the limit's stop takes over where \
+         the stroke is used up (bottomed out); a damper on a driven or linked value is left out with a warning; a warning says when an impact absorbs more \
+         than the per-impact capacity, or the energy absorbed over the run, extrapolated to an hour, more than the per-hour one); \
+         include_reactions?: bool (default false: per sample reactions: [{joint, force: [N], torque: [N·m]}], what the joint puts on its B side, world, about the joint frame's origin; the torque leaves out what drives, motors, joint springs, end-stops and dampers apply about the joint's free axis); \
          summary_only?: bool (default false: no samples, only the summary); \
          output_path?: file path (also writes the whole result, samples included, as JSON; the files an agent may write only) \
          → groups: [{group, occurrences, mass_kg}] (the moving rigid groups, as \
@@ -67,15 +78,18 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          origin, x, y, z}] (each moving group's frame, world mm), joints: [{joint, values, at_stop?}] (deg and mm; at_stop: which of the \
          joint's values sit at a saved limit), energy: {kinetic, \
          potential (gravity only), input? (J of work put in by drives, motors and loads, when there are any), spring?, dissipated? (J stored in springs and taken out by \
-         dampers, with forces or use_joint_dynamics)}, drives?: [{joint, index, effort (N·m or N), velocity (deg/s or mm/s), power_w}] (what each \
+         dampers and stops, with forces, use_joint_dynamics, compliant end_stops or dampers)}, drives?: [{joint, index, effort (N·m or N), velocity (deg/s or mm/s), power_w}] (what each \
          drive takes), reactions? (with include_reactions)}], summary? (with drives, forces, include_reactions or summary_only: {joints: [{joint, max_force_n, \
          rms_force_n, max_torque_nm, rms_torque_nm}], drives: [{joint, index, max_effort, rms_effort, max_power_w, rms_power_w}]}, peaks are absolute values and \
-         RMS values are over the output samples), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
+         RMS values are over the output samples), impacts? (each arrival on a limit's stop, a compliant end-stop or a damper, by time: [{time, joint, index, \
+         bound: min|max, element: end_stop|compliant_stop|damper, arrival_speed (deg/s or mm/s), peak_force? (N or N·m, dampers and compliant stops), impulse? \
+         (N·s or N·m·s, rigid stops), absorbed_energy_j (a rigid stop takes the kinetic energy of what it stops, also counted as dissipated), stroke_used? (deg or \
+         mm), bottomed_out? (dampers)}]), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
          in mm for translations, radians for angular links and dimensionless for axis alignment), redundant_equations, warnings. \
          Starts where the assembly is, at rest, \
          every body at its material's density; revolute, slider, cylindrical, planar, ball and rigid joints between rigid groups, \
          and gear, rack-and-pinion and screw links; a joint's saved limits stop and hold its values in the run (a hard stop with no \
-         bounce; a ball joint's limits are left out with a warning); a joint inside one rigid group or between fixed groups is left out. Read-only: \
+         bounce, unless end_stops makes them compliant; a ball joint's limits are left out with a warning); a joint inside one rigid group or between fixed groups is left out. Read-only: \
          the design does not move",
     )];
 
@@ -118,6 +132,8 @@ pub(crate) struct Mapping {
     names: BTreeMap<u64, String>,
     /// The simulated joints' `joint.dynamics`, by id and value index.
     dynamics: BTreeMap<u64, Vec<Option<JointDynamics>>>,
+    /// The simulated joints' motion limits (radians and mm), by id and value index, for the joints that have any.
+    limits: BTreeMap<u64, Vec<Option<(f64, f64)>>>,
 }
 
 fn arr(v: [f64; 3]) -> Vec3 {
@@ -147,6 +163,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         group_of: group_of.clone(),
         names: BTreeMap::new(),
         dynamics: BTreeMap::new(),
+        limits: BTreeMap::new(),
     };
     for g in &mass.groups {
         if g.fixed {
@@ -198,8 +215,10 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         if ga == gb || (!map.bodies.contains_key(&ga) && !map.bodies.contains_key(&gb)) {
             continue;
         }
-        // A saved limit stops the joint's value in the run. A ball joint's cone limits have no
-        // joint value to stop, so they are left out with a warning.
+        // A saved limit stops the joint's value in the run (end-stop elements and dampers can be
+        // added at it, `motion_limits.rs`). A ball joint's cone limits have no joint value to
+        // stop, so they are left out with a warning.
+        let limited = j.kind != JointKind::Ball && j.limits.iter().take(j.kind.dofs().len()).any(Option::is_some);
         if j.kind == JointKind::Ball {
             if j.limits.iter().take(j.kind.dofs().len()).any(Option::is_some) {
                 map.warnings.push(format!("ball joint `{}`: its limits are not simulated", j.name));
@@ -239,6 +258,9 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         map.joints.push((j.id, j.kind));
         map.names.insert(j.id, j.name.clone());
         map.dynamics.insert(j.id, j.dynamics.clone());
+        if limited {
+            map.limits.insert(j.id, j.limits.iter().take(j.kind.dofs().len()).copied().collect());
+        }
     }
     // Keep the indices from the saved assembly, omitting links to inactive joints.
     for (i, l) in s.doc.assembly.links.iter().enumerate() {
@@ -317,7 +339,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let summary_only = params.summary_only.unwrap_or(false);
     let reactions = params.include_reactions.unwrap_or(false);
     let (mut model, map) = model_of(s, gravity)?;
-    let inputs = inputs::apply(s, &params, &map, duration, &mut model)?;
+    let mut inputs = inputs::apply(s, &params, &map, duration, &mut model)?;
+    // The joints' limits and the dampers asked for (their energies are reported like the springs').
+    let stops = limits::apply(s, &params, &map, &mut model)?;
+    inputs.has_energy |= stops.any();
     // The samples are built when they are returned or written.
     let keep = !summary_only || output_path.is_some();
     let samples = (duration / output_interval).ceil() + 1.0;
@@ -350,6 +375,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
     warnings.extend(stop_warnings(&map, &traj.samples));
+    warnings.extend(stops.warnings.iter().cloned());
+    let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
+    warnings.extend(impact_warnings);
     let mut out = SimulateResult {
         groups: map.groups.clone(),
         joints: map.joints.iter().map(|(id, _)| *id).collect(),
@@ -361,6 +389,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
         summary,
+        impacts,
         output_path: None,
     };
     if let Some(path) = output_path {
@@ -456,6 +485,14 @@ fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut
 
 #[path = "motion_simulate_inputs.rs"]
 mod inputs;
+
+#[path = "motion_limits.rs"]
+mod limits;
+
+#[cfg(test)]
+#[path = "motion_limits_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod limits_tests;
 
 #[cfg(test)]
 #[path = "motion_simulate_tests.rs"]

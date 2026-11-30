@@ -5,10 +5,12 @@
 //! inertia about the centre of mass, starting pose and velocities), joints between frames on
 //! them ([`JointKind`]: rigid, revolute, slider, cylindrical, planar, ball), force elements
 //! (point and joint spring-dampers, motors along joint values, loads), drives that make a joint
-//! value follow a [`Profile`] in time, motion links (gears, racks, screws) between values, and
-//! joint value ranges that stop and hold a value at its limit ([`Stop`]);
+//! value follow a [`Profile`] in time, motion links (gears, racks, screws) between values,
+//! joint value ranges that stop and hold a value at its limit ([`Stop`]), and compliant
+//! end-stops and end-of-stroke dampers on joint values ([`StopLaw`], see `endstop.rs`);
 //! [`simulate`] returns a [`Trajectory`] of poses, joint values and rates, joint reactions and
-//! energies at a fixed output interval. The assembly layer maps occurrences and joints to it.
+//! energies at a fixed output interval, with every impact on a stop ([`Impact`]). The assembly
+//! layer maps occurrences and joints to it.
 //!
 //! The formulation is the textbook one for constrained rigid bodies in maximal coordinates
 //! (Lagrange multipliers, index-1 form, see `system.rs`), stepped by Runge–Kutta 4 or
@@ -22,6 +24,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod endstop;
 mod integrate;
 mod linalg;
 pub mod math;
@@ -32,6 +35,12 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
+pub use endstop::Bound;
+pub use endstop::DamperForce;
+pub use endstop::Impact;
+pub use endstop::ImpactOn;
+pub use endstop::MAX_IMPACTS;
+pub use endstop::StopLaw;
 pub use integrate::simulate;
 pub use math::Mat3;
 pub use math::Quat;
@@ -135,7 +144,7 @@ pub struct Energy {
     /// Work put in since the start by motors, drives and loads.
     #[serde(default)]
     pub input: f64,
-    /// Energy taken out since the start by dampers.
+    /// Energy taken out since the start by dampers, end-stops and the impacts on stops.
     #[serde(default)]
     pub dissipated: f64,
 }
@@ -185,7 +194,17 @@ pub struct Stats {
 pub struct Trajectory {
     pub samples: Vec<Sample>,
     pub stats: Stats,
+    /// Every impact on a stop ([`Model::stops`]) or an end-stop element ([`Force::EndStop`]), by
+    /// time of arrival.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impacts: Vec<Impact>,
+    /// The energy each end-stop element (in the order of [`ImpactOn::EndStop`]) took out over the
+    /// whole run (µJ), whether or not its impacts were all recorded ([`MAX_IMPACTS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_energy: Vec<f64>,
 }
 
+#[cfg(test)]
+mod endstop_tests;
 #[cfg(test)]
 mod tests;

@@ -21,6 +21,10 @@
 //! A stop adds the same equation while its value is beyond its limit (`value − limit = 0`), and
 //! a one-sided velocity projection when the value sits at a limit moving further out. A drive
 //! asking past a stop follows it to the limit and no further.
+//!
+//! Compliant end-stops and end-of-stroke dampers are force elements along joint values
+//! (`endstops.rs`): generalized forces like the joint springs', with their own energy kept in the
+//! state after the work.
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -28,10 +32,16 @@ use std::f64::consts::TAU;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
+use crate::endstop::Bound;
 use crate::linalg::{Sym, solve_psd};
 use crate::math::{Mat3, Quat, cross2};
 use crate::model::{Coord, Force, JointKind, MAX_MAGNITUDE, MAX_PROJECTION_ITERATIONS, Model, Profile, marker_axes};
 use crate::{BodyState, DynamicsError, Energy, JointResult, Result};
+
+mod endstops;
+
+pub(crate) use endstops::StopPush;
+use endstops::{STOP_STRIDE, StopConst};
 
 /// Numbers per body in the flat state: x (3), q (4), v (3), ω (3).
 pub(crate) const STRIDE: usize = 13;
@@ -169,7 +179,8 @@ struct LinkConst {
 /// A model ready to integrate.
 ///
 /// The flat state holds every body (`STRIDE` numbers each), then the tracked joint values,
-/// then the work put in (motors, drives, loads) and the energy dissipated (dampers).
+/// then the work put in (motors, drives, loads) and the energy dissipated (dampers, end-stops),
+/// then two numbers per end-stop element (`endstops.rs`).
 pub(crate) struct System {
     bodies: Vec<BodyConst>,
     joints: Vec<JointConst>,
@@ -189,6 +200,8 @@ pub(crate) struct System {
     stops: Vec<(usize, f64, f64)>,
     /// The same ranges by the joint and value they stop.
     stops_by_value: BTreeMap<(usize, usize), (f64, f64)>,
+    /// Compliant end-stops and dampers, in the model's order.
+    end_stops: Vec<StopConst>,
 }
 
 /// `θ` turned by whole turns to lie nearest `near`.
@@ -269,6 +282,7 @@ impl System {
             links: Vec::new(),
             stops: Vec::new(),
             stops_by_value: BTreeMap::new(),
+            end_stops: Vec::new(),
         };
         let mut found: Vec<Coord> = Vec::new();
         let mut index = |c: Coord, sys: &mut System| -> Result<usize> {
@@ -295,6 +309,10 @@ impl System {
                 Force::Motor { at, effort } => {
                     let i = index(*at, &mut sys)?;
                     sys.motors.push((i, effort.clone()));
+                }
+                Force::EndStop { at, bound, position, reference, law } => {
+                    let i = index(*at, &mut sys)?;
+                    sys.end_stops.push(StopConst::new(i, *bound, *position, *reference, law.clone()));
                 }
                 Force::Spring { .. } | Force::Load { .. } => {}
             }
@@ -361,6 +379,7 @@ impl System {
             }
         }
         sys.stops_by_value = stops_by_value;
+        sys.align_stops(&y);
         Ok(sys)
     }
 
@@ -372,7 +391,7 @@ impl System {
     }
     /// Numbers in the flat state.
     pub(crate) fn state_len(&self) -> usize {
-        self.work_base() + 2
+        self.work_base() + 2 + STOP_STRIDE * self.end_stops.len()
     }
 
     /// The flat state of the model's starting conditions.
@@ -393,6 +412,7 @@ impl System {
             }
         }
         self.resync(&mut y);
+        self.start_contacts(&mut y);
         Ok(y)
     }
 
@@ -603,6 +623,11 @@ impl System {
             along(&row, q);
             input += q * row.rate(kin);
         }
+        for load in self.stop_loads(kin, y) {
+            let row = self.coord_row(kin, y, load.coord);
+            along(&row, load.force);
+            dissipated += load.power;
+        }
         (out, input, dissipated)
     }
 
@@ -643,7 +668,7 @@ impl System {
                     add(Some(body), r, force, torque);
                     *input += force.dot(k.v + k.w.cross(r)) + torque.dot(k.w);
                 }
-                Force::JointSpring { .. } | Force::Motor { .. } => {}
+                Force::JointSpring { .. } | Force::Motor { .. } | Force::EndStop { .. } => {}
             }
         }
         out
@@ -703,6 +728,12 @@ impl System {
                 *s = p;
             }
         }
+        // What each end-stop element dissipates, kept apart for the impact report.
+        for load in self.stop_loads(&kin, y) {
+            if let Some(s) = ydot.get_mut(self.stop_slot(load.stop) + 1) {
+                *s = load.power;
+            }
+        }
         if !ydot.iter().all(|x| x.is_finite()) {
             return Err(DynamicsError::Diverged { time: f64::NAN });
         }
@@ -759,32 +790,62 @@ impl System {
     }
 
     /// Removes the velocities the joints don't allow (mass-weighted): `J u = ḟ` (0 but for
-    /// drives).
-    pub(crate) fn project_velocities(&self, t: f64, y: &mut [f64]) -> Result<()> {
+    /// drives). Returns what it did at each rigid stop it met (`StopPush`), for the impacts, unless
+    /// every one is an end of a stop the value rests on (`resting`: per stop, lower and upper).
+    pub(crate) fn project_velocities(&self, t: f64, y: &mut [f64], resting: &[[bool; 2]]) -> Result<Vec<StopPush>> {
         let kin = self.kinematics(y);
         let mut rows = self.rows(&kin, t, y);
+        // The rows of the stops whose value is beyond its limit (past the band, as `rows` has
+        // them), which `rows` puts last, in the stops' order: (row, stop, bound).
+        let past: Vec<(usize, Bound)> = self
+            .stops
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &(i, lo, hi))| {
+                let phi = self.coord_row(&kin, y, i).phi;
+                let (eps_lo, eps_hi) = stop_band(lo, hi);
+                if phi > hi + eps_hi {
+                    Some((k, Bound::Max))
+                } else if phi < lo - eps_lo {
+                    Some((k, Bound::Min))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let first = rows.len().saturating_sub(past.len());
+        let mut stop_rows: Vec<(usize, usize, Bound)> = past.into_iter().enumerate().map(|(n, (k, bound))| (first + n, k, bound)).collect();
         // A value sitting at a stop and moving further out: the stop takes that rate out.
         // One-sided, so a value moving back in leaves the stop untouched; a value already
         // beyond its limit already has its row above.
-        for &(i, lo, hi) in &self.stops {
+        for (k, &(i, lo, hi)) in self.stops.iter().enumerate() {
             let r = self.coord_row(&kin, y, i);
             let (eps_lo, eps_hi) = stop_band(lo, hi);
             if r.phi > hi + eps_hi || r.phi < lo - eps_lo {
                 continue;
             }
             let rate = r.rate(&kin);
-            if (r.phi >= hi - eps_hi && rate > 0.0) || (r.phi <= lo + eps_lo && rate < 0.0) {
-                let mut r = r;
-                r.phi = 0.0;
-                r.rate_target = 0.0;
-                rows.push(r);
-            }
+            let bound = if r.phi >= hi - eps_hi && rate > 0.0 {
+                Bound::Max
+            } else if r.phi <= lo + eps_lo && rate < 0.0 {
+                Bound::Min
+            } else {
+                continue;
+            };
+            let mut r = r;
+            r.phi = 0.0;
+            r.rate_target = 0.0;
+            stop_rows.push((rows.len(), k, bound));
+            rows.push(r);
         }
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (s, w) = self.schur(&kin, &rows);
         let ju: Vec<f64> = rows.iter().map(|r| r.rate(&kin) - r.rate_target).collect();
+        let rests = |stop: usize, bound: Bound| resting.get(stop).and_then(|r| r.get(usize::from(bound == Bound::Max))) == Some(&true);
+        let pushes =
+            if stop_rows.iter().all(|&(_, stop, bound)| rests(stop, bound)) { Vec::new() } else { endstops::stop_pushes(&s, &ju, &stop_rows) };
         let (mu, _) = solve_psd(s, &ju, RANK_TOL).ok_or(DynamicsError::Singular { time: f64::NAN })?;
         for (wr, m) in w.iter().zip(&mu) {
             for (i, ml, ma) in wr {
@@ -793,7 +854,7 @@ impl System {
                 put3(y, at + 10, v3(y, at + 10) - *ma * *m);
             }
         }
-        Ok(())
+        Ok(pushes)
     }
 
     /// The bodies' states.
@@ -826,6 +887,7 @@ impl System {
             let stretch = self.coord_row(&kin, y, *i).phi - rest;
             e.spring += 0.5 * k * stretch * stretch;
         }
+        e.spring += self.stop_energy(&kin, y);
         let wb = self.work_base();
         e.input = y.get(wb).copied().unwrap_or(0.0);
         e.dissipated = y.get(wb + 1).copied().unwrap_or(0.0);
