@@ -1,6 +1,5 @@
-//! Original SolidCraft mark, shared by desktop, packaging and CLI: the borderless mark, five
-//! faces with transparent gaps between them, drawn from the macOS icon's
-//! `macos/source/SolidCraft.icon/Assets/03-solid-blue-cutout.svg`.
+//! Application mark: five faces with transparent gaps, shared by desktop, packaging and CLI.
+//! Geometry and colours are supplied here without reading application environment variables.
 type P = (f32, f32);
 
 /// One face in that SVG's units: its outline, and its linear gradient from one point and
@@ -47,7 +46,9 @@ const FACES: [Face; 5] = [
 /// The mark's extent in SVG units: left, top, width, height.
 const BOUNDS: (f32, f32, f32, f32) = (116.406, 53.364, 791.188, 904.436);
 
-/// This block is the icon image data
+/// Render the application mark as row-major, straight-alpha RGBA pixels.
+///
+/// Returns an error unless `size` is in `1..=2048`; the image is `size` pixels square.
 pub fn rgba(size: usize) -> Result<Vec<u8>, String> {
     if !(1..=2048).contains(&size) {
         return Err("icon size must be 1..=2048".into());

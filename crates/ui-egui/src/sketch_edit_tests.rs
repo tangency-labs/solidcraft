@@ -923,6 +923,41 @@ mod remembered_sketch_views {
         assert!(h.app.sketch_last_views.finished.is_empty());
     }
 
+    /// A design replaced while its new sketch is still open: the next design's first sketch has
+    /// the same feature and view ids, and it still turns the view to face it.
+    #[test]
+    fn a_design_replaced_mid_sketch_leaves_the_next_designs_sketch_turning() {
+        use serde_json::json;
+        let sketch_on_xy = |h: &mut Harness, what: &str| {
+            h.call("ui.view", json!({"view": "iso"}));
+            h.settle();
+            h.step(&json!({"start": "sketch.create"})).unwrap();
+            h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+            h.settle();
+            crate::scenario::check(h, &json!({"sketching": true, "camera": {"yaw_deg": 0, "pitch_deg": 90}}))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            h.app.session.active_sketch.unwrap()
+        };
+        let replacements: [(&str, fn(&mut Harness)); 2] = [
+            ("closed without saving", |h| {
+                let active = h.app.docs.active;
+                crate::documents::close(&mut h.app, active, true);
+            }),
+            ("file.new", |h| {
+                h.app.run("file.new", json!({})).unwrap();
+            }),
+        ];
+        for (what, replace) in replacements {
+            let mut h = Harness::new();
+            crate::documents::new_design(&mut h.app);
+            let first = sketch_on_xy(&mut h, "the first design");
+            replace(&mut h);
+            assert_eq!(h.app.session.active_sketch, None, "{what}");
+            crate::documents::new_design(&mut h.app);
+            assert_eq!(sketch_on_xy(&mut h, what), first, "{what}: the same sketch id again");
+        }
+    }
+
     #[test]
     fn undo_removes_camera_history_for_deleted_sketch_ids() {
         use serde_json::json;

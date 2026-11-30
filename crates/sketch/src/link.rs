@@ -779,6 +779,27 @@ fn same_nurbs(a: Option<&crate::Nurbs>, b: Option<&crate::Nurbs>) -> bool {
     }
 }
 
+impl CurveKind {
+    /// Whether two curves of one kind on the same points are the same curve: what the points do
+    /// not say (a circle's or ellipse's radius, a conic's rho, a spline's knots and weights)
+    /// agrees, as [`same_geometry`] reads it. Curves of two kinds are not.
+    pub fn same_values(&self, other: &CurveKind) -> bool {
+        let close = |x: f64, y: f64| (x - y).abs() <= SAME_TOL * (1.0 + x.abs().max(y.abs()));
+        match (self, other) {
+            (CurveKind::Line { .. }, CurveKind::Line { .. }) | (CurveKind::Arc { .. }, CurveKind::Arc { .. }) => true,
+            (CurveKind::Circle { r: a, .. }, CurveKind::Circle { r: b, .. }) | (CurveKind::Ellipse { r: a, .. }, CurveKind::Ellipse { r: b, .. }) => {
+                close(*a, *b)
+            }
+            (CurveKind::Conic { rho: a, .. }, CurveKind::Conic { rho: b, .. }) => close(*a, *b),
+            (
+                CurveKind::Spline { control: ca, degree: da, periodic: pa, nurbs: ka, .. },
+                CurveKind::Spline { control: cb, degree: db, periodic: pb, nurbs: kb, .. },
+            ) => ca == cb && da == db && pa == pb && same_nurbs(ka.as_ref(), kb.as_ref()),
+            _ => false,
+        }
+    }
+}
+
 /// [`same_geometry`], and for each curve of `a` the index of the curve of `b` it is.
 fn same_geometry_map(a: &[(LCurve, Vec<Vec2>)], b: &[(LCurve, Vec<Vec2>)]) -> Option<Vec<usize>> {
     let near = near_point;
@@ -1022,6 +1043,41 @@ impl Sketch {
                 nurbs: nurbs.clone(),
             },
         })
+    }
+
+    /// Curve `ci` as a link layout reads it: its kind with the numbers that are not points, and
+    /// its points where they are now, for comparing two readings of the same curve.
+    fn curve_reading(&self, ci: usize) -> Option<(LCurve, Vec<Vec2>)> {
+        let p = |i: &usize| self.point(*i);
+        Some(match &self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => (LCurve::Line(0, 0), vec![p(a)?, p(b)?]),
+            CurveKind::Circle { c, r } => (LCurve::Circle(0, *r), vec![p(c)?]),
+            CurveKind::Arc { c, a, b } => (LCurve::Arc(0, 0, 0), vec![p(c)?, p(a)?, p(b)?]),
+            CurveKind::Conic { a, b, apex, rho } => (LCurve::Conic(0, 0, 0, *rho), vec![p(a)?, p(b)?, p(apex)?]),
+            CurveKind::Ellipse { c, m, r } => (LCurve::Ellipse(0, 0, *r), vec![p(c)?, p(m)?]),
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
+                (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
+            }
+        })
+    }
+
+    /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
+    /// again (where the link's source is now, say): a curve `fresh` no longer has, or one whose
+    /// geometry differs by more than a link read again tolerates (the tolerance that keeps its
+    /// curves when it is updated). Other links and unlinked geometry are not looked at.
+    pub fn link_curves_differing(&self, fresh: &Sketch, id: &str) -> Vec<String> {
+        self.link_curves(id)
+            .into_iter()
+            .filter_map(|ci| {
+                let held = self.curve_reading(ci)?;
+                let curve = self.curves.get(ci)?;
+                let same = fresh
+                    .curve_index(&curve.id)
+                    .and_then(|fi| fresh.curve_reading(fi))
+                    .is_some_and(|now| same_geometry(std::slice::from_ref(&held), std::slice::from_ref(&now)));
+                (!same).then(|| curve.id.clone())
+            })
+            .collect()
     }
 
     /// Points owned by a link, in creation order.
