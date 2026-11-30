@@ -308,11 +308,13 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
-A hole that comes out of the part (**Extents** All or To Object) can also have a seat on the
-far side. **Far Side** is None, Counterbore or Countersink, with its own **Far Diameter** and
-**Far Depth** or **Far Angle**. The seat is cut back into the part from the face where the hole
-comes out for the last time: through two plates with a gap, it is on the second plate's far face.
-Each copy of a patterned hole has its seat on its own far face. Scripts use
+A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
+face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
+section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
+**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+back into the part from the face where the hole comes out of the bodies it cuts for the last time:
+through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
+has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
 `far: {type: "countersink", cs_diameter, cs_angle}`, `far: {type: "counterbore", cb_diameter, cb_depth}`
 or `far: "same"` (the hole's own counterbore or countersink) on `solid.hole`.
 

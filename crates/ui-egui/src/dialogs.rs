@@ -8671,8 +8671,8 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
-                // The seat where the hole comes out (#17908): only a hole that comes out has one.
-                if opts.all || to_object_on(&d.inputs) {
+                // The seat where the hole comes out (#17908), for a hole that comes out or already has one.
+                if crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
                     match opts.far {
                         1 => {
                             params["far"] = json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()})
@@ -12352,10 +12352,17 @@ mod refused_ok_tests {
         assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_cs_diameter").is_some());
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["far"], json!({"type": "countersink", "cs_diameter": "12 mm", "cs_angle": "90 deg"}));
-        // Distance: no far seat is sent.
+        // Distance: a seat already chosen is kept and sent (the engine refuses it on a hole that
+        // doesn't come out); with none chosen, the row goes and nothing is sent.
         if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
             opts.all = false;
         }
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_some());
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.far = 0;
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole without a seat has no Far Side row");
         assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_none());
 
         let mut h = Harness::new();
@@ -12367,6 +12374,19 @@ mod refused_ok_tests {
         h.frames(1);
         let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
         assert_eq!((opts.far, opts.far_diameter.as_str(), opts.far_depth.as_str()), (1, "11 mm", "3 mm"));
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
+
+        // A hole whose depth ends on the far face keeps its seat through an edit: the row shows,
+        // and the seat is sent again.
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10})).unwrap();
+        h.app
+            .run("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "far": far, "name": "D"}))
+            .unwrap();
+        let feature = h.app.session.doc.find_feature("D").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some(), "a fixed-depth hole with a far seat shows it");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
     }
 

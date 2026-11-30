@@ -1325,3 +1325,32 @@ fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
         assert!(run(&mut s, "solid.hole", p).is_err(), "far {far} is taken");
     }
 }
+
+/// #17908: a far seat comes out of the bodies the hole cuts. A hole aimed at the upper of two
+/// plates seats on the upper plate's underside; the lower plate, further along its axis but not
+/// cut, gives it no far face and stays whole.
+#[test]
+fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
+        .unwrap();
+    let lower = body_volume(&mut s, "Lower");
+    let p = json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 6, "targets": ["Upper"], "far": {"type": "countersink", "cs_diameter": 12}});
+    run(&mut s, "solid.hole", p).unwrap();
+    assert!(!solid_at(&s, Vec3::new(25.5, 20.0, 15.2)), "the upper plate's underside is countersunk");
+    assert!((body_volume(&mut s, "Lower") - lower).abs() < 1e-6, "the lower plate is left whole");
+}
+
+/// #17908: a patterned hole with a far seat whose copy misses the part is a miss, as it is
+/// without a seat: the pattern builds, and the copy that does reach the plate has its seat.
+#[test]
+fn a_pattern_copy_with_a_far_seat_that_misses_the_part_is_only_a_miss() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let p = json!({"position": [5, 10, 10], "direction": [0, 0, -1], "diameter": 3, "far": {"type": "counterbore", "cb_diameter": 6, "cb_depth": 2}, "name": "H"});
+    run(&mut s, "solid.hole", p).unwrap();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"})).unwrap();
+    assert!(!solid_at(&s, Vec3::new(17.5, 10.0, 1.0)), "the copy on the plate has its far counterbore");
+    assert!(solid_at(&s, Vec3::new(17.5, 10.0, 2.5)), "the far counterbore's floor");
+}

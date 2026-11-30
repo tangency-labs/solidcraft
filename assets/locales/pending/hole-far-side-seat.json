@@ -15,7 +15,7 @@
   },
   "de": {
     "ui.hole_far_cb_depth": "Tiefe der Senkung, Austrittsseite",
-    "ui.hole_far_cb_diameter": "Tiefenbohrung Ø, Austrittsseite",
+    "ui.hole_far_cb_diameter": "Zylindersenkung Ø, Austrittsseite",
     "ui.hole_far_cs_angle": "Winkel der Kegelsenkung, Austrittsseite",
     "ui.hole_far_cs_diameter": "Senkung Ø, Austrittsseite",
     "ui.hole_far_side": "Austrittsseite"

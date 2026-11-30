@@ -12970,12 +12970,15 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
     }
     let kept_inside = !hole_from_inside(doc, f);
     let mesh_scope = hole_mesh_scope(st, hole_drill_scope(f));
+    // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
+    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
     let mut tools = Vec::new();
     for spot in spots {
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
         let prefix = spot.point.map(hole_point_role);
         tools.extend(
-            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, far.as_ref(), kept_inside, mesh_scope)?
+            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope)?
                 .into_iter()
                 .map(|(tool, prism)| HoleTool { traced: tool.with_part_prefix(prefix.as_deref()), prism, point_role: prefix.clone() }),
         );
@@ -13149,12 +13152,12 @@ fn hole_tools_and_prisms(
     diameter: &str,
     depth: &Option<crate::Expr>,
     hole: &HoleKind,
-    far: Option<&crate::HoleSeat>,
+    far: Option<FarSeat<'_>>,
     kept_inside: bool,
     mesh_scope: &[String],
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     let reach = hole_reach(vals, st, position, dir, diameter, depth, hole, far, kept_inside, mesh_scope)?;
-    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, far, &reach)
+    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, far.map(|f| f.seat), &reach)
 }
 
 /// What a hole's tools at one spot take from the model there, not from the hole's numbers: the
@@ -13217,7 +13220,7 @@ fn hole_reach(
     diameter: &str,
     depth: &Option<crate::Expr>,
     hole: &HoleKind,
-    far: Option<&crate::HoleSeat>,
+    far: Option<FarSeat<'_>>,
     kept_inside: bool,
     mesh_scope: &[String],
 ) -> Result<HoleReach> {
@@ -13278,21 +13281,25 @@ fn hole_reach(
         },
         None => bottom,
     };
-    let far = match far {
+    let exit = match far {
         None => None,
-        Some(seat) => {
-            // A fixed depth must end on the face the hole comes out of; Through All seats on the
-            // last face it comes out of along its reach.
-            let exit = match depth {
-                Some(_) if exits => Some(-bottom),
-                Some(_) => None,
-                None => hole_last_exit(st, position, dir, -bottom, mesh_scope),
-            };
-            let Some(exit) = exit else {
+        // A depth that ends on the face the hole comes out of seats there; otherwise the seat goes
+        // on the last face the hole comes out of within its reach.
+        Some(_) if exits => Some(-bottom),
+        Some(far) => match hole_last_exit(st, position, dir, -bottom, far.cut) {
+            FarExit::At(t) => Some(t),
+            // A copy whose axis meets none of the material it cuts is a miss, counted as one; it
+            // has no far face to seat on.
+            FarExit::NoMaterial => None,
+            FarExit::Blind => {
                 return Err(DocError::Invalid(
                     "a far-side seat needs a hole that comes out of the part: Through All, or a depth or To Object that ends on the far face".into(),
                 ));
-            };
+            }
+        },
+    };
+    let far = match (far, exit) {
+        (Some(FarSeat { seat, .. }), Some(exit)) => {
             let wide = match seat {
                 crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. } => {
                     val(vals, w, Kind::Length).map_or(r, |d| (d / 2.0).max(r))
@@ -13306,38 +13313,63 @@ fn hole_reach(
             let (top, above) = hole_run_on(st, &exit_plane, wide, column);
             Some(FarReach { exit, top, above })
         }
+        _ => None,
     };
     Ok(HoleReach { size, top, above, full_run_on: top == column_top, exits, bore_end, far })
 }
 
-/// How far along `dir` from `position` a Through All hole leaves the material for the last time
-/// within `reach` (#17908): the farthest face the axis meets in the bodies the hole drills, where
-/// there is material just before it and none just past it. Exact: the ray meets the faces' own
-/// surfaces ([`solidcraft_kernel::Body::face_hits_by_ray`]) and the bodies classify the points.
-/// None where the axis comes out of nothing, or the kernel cannot tell.
-fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, mesh_scope: &[String]) -> Option<f64> {
+/// A hole's far-side seat (#17908) as [`hole_reach`] takes it: the seat, and the bodies the hole
+/// cuts ([`hole_targets`]), the only ones whose faces it can come out of.
+#[derive(Clone, Copy)]
+struct FarSeat<'a> {
+    seat: &'a crate::HoleSeat,
+    cut: &'a [String],
+}
+
+/// Where a hole comes out of the material it cuts, for a far-side seat ([`hole_last_exit`]).
+enum FarExit {
+    /// This far along the axis from the entry point.
+    At(f64),
+    /// Its axis meets none of that material: a miss.
+    NoMaterial,
+    /// It enters the material and does not come out within its reach.
+    Blind,
+}
+
+/// Where along `dir` from `position` a hole leaves the material it cuts (`cut`, every body when
+/// empty) for the last time within `reach` (#17908): of the faces the axis meets there, the
+/// farthest with material of those bodies just before it and none just past it. A face the axis
+/// only touches (tangent) has material on neither side and is passed over. Exact: the ray meets the
+/// faces' own surfaces ([`solidcraft_kernel::Body::face_hits_by_ray`]) and the bodies classify the
+/// points. A body the hole leaves alone, such as one of another component further along, is not
+/// where it comes out.
+fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: &[String]) -> FarExit {
     let size = hole_axis_size(st, position, dir);
     let eps = size * 1e-6;
+    let probe = eps.max(1e-6) * 10.0;
+    let cuts = |b: &&ModelBody| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name));
     let origin = [position.x, position.y, position.z];
     let along = [dir.x, dir.y, dir.z];
-    let mut last: Option<f64> = None;
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(mesh_scope, b)) {
+    let mut candidates: Vec<f64> = Vec::new();
+    for b in st.bodies.iter().filter(cuts) {
         if !b.body.ray_meets_exact_bounds(*position, dir) {
             continue;
         }
         let Ok(hits) = b.body.face_hits_by_ray(origin, along) else { continue };
-        for h in hits {
-            if h.distance > eps && h.distance <= reach && last.is_none_or(|t| h.distance > t) {
-                last = Some(h.distance);
-            }
-        }
+        candidates.extend(hits.into_iter().map(|h| h.distance).filter(|t| *t > eps && *t <= reach));
     }
-    let exit = last?;
-    let classes = |t: f64| hole_point_classes(st, *position + dir * t, mesh_scope).collect::<std::result::Result<Vec<_>, _>>();
-    let probe = eps.max(1e-6) * 10.0;
-    let before = classes(exit - probe).is_ok_and(|c| c.contains(&kernel::PointClass::Inside));
-    let past = classes(exit + probe).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
-    (before && past).then_some(exit)
+    let classes = |t: f64| {
+        let p = *position + dir * t;
+        st.bodies.iter().filter(cuts).filter(|b| may_hold(b, p)).map(|b| b.body.classify_point(p)).collect::<kernel::Result<Vec<_>>>()
+    };
+    let inside = |t: f64| classes(t).is_ok_and(|c| c.contains(&kernel::PointClass::Inside));
+    let outside = |t: f64| classes(t).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
+    candidates.sort_by(|a, b| b.total_cmp(a));
+    candidates.dedup();
+    if let Some(t) = candidates.iter().copied().find(|t| inside(t - probe) && outside(t + probe)) {
+        return FarExit::At(t);
+    }
+    if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
 }
 
 /// Whether the control-point hull of a B-spline surface (inflated by `tol`) contains `p`: a point
@@ -18775,6 +18807,9 @@ fn replay(
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
             let mesh_scope = hole_mesh_scope(st, if targets.is_empty() { hole_drill_scope(f) } else { targets });
+            // The bodies the copies cut: the only ones a far-side seat can come out of (#17908).
+            let cut: Vec<String> = if targets.is_empty() { hole_targets(st, src).iter().map(|b| b.name.clone()).collect() } else { targets.to_vec() };
+            let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
             // Copies start where the original does (#11538).
             let from_inside = hole_from_inside(doc, src);
             // A hole at sketch points drills into the material, judged at each copy's spots as
@@ -18855,7 +18890,7 @@ fn replay(
                     let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
                     let depth = hole_depth_to(st, &at, d, &to, depth)?;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), !from_inside, mesh_scope)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);
@@ -18865,7 +18900,7 @@ fn replay(
                                 .collect::<Result<Vec<_>>>()?
                         }
                         None => {
-                            let tools: Vec<Traced> = hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), &reach)?
+                            let tools: Vec<Traced> = hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
                                 .into_iter()
                                 .map(|(tool, _)| tool)
                                 .collect();

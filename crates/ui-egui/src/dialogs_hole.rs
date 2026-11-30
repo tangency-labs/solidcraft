@@ -192,6 +192,14 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
     enter
 }
 
+/// Whether the Hole window offers a far-side seat (#17908): for a hole that comes out of the part
+/// (Through All, To Object), and for one that already has a seat, such as a hole whose depth ends
+/// on its far face, so an edit keeps that seat. The engine refuses a seat on a hole that doesn't
+/// come out.
+pub(crate) fn far_side_offered(opts: &HoleOpts, to_object: bool) -> bool {
+    opts.all || to_object || opts.far != 0
+}
+
 /// The sizes a hole of type `kind` takes, top to bottom: a depth unless it goes through all or
 /// to an object, a diameter unless tapped or a clearance hole, and a tip angle for an angled
 /// bottom independently of the entry recess.
@@ -214,7 +222,7 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
         v.push(Dim::TipAngle);
     }
     // The far-side seat, where a hole that comes out of the part comes out (#17908).
-    if opts.all || to_object {
+    if far_side_offered(opts, to_object) {
         match opts.far {
             1 => v.extend([Dim::FarDepth, Dim::FarDiameter]),
             2 => v.extend([Dim::FarAngle, Dim::FarDiameter]),
@@ -335,7 +343,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
     };
     // A far seat is only sent for a hole that comes out of the part; drawn, the hole then runs
     // through the block to it.
-    let far = if opts.all || to_object { opts.far } else { 0 };
+    let far = if far_side_offered(opts, to_object) { opts.far } else { 0 };
     let far_ratio = match (bore, len(opts.far_diameter.as_str())) {
         (Some(d), Some(f)) => (d / f).clamp(0.3, 0.8) as f32,
         _ => 0.55,
