@@ -1857,7 +1857,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
-            measure_rows(app, ui, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis)
+            let drawn = labels.hovered_axis;
+            measure_rows(app, ui, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
+            // The view was painted before these rows: paint it again for the new hover.
+            if labels.hovered_axis != drawn {
+                ui.ctx().request_repaint();
+            }
         }
         Kind::Section { offset, flip, hatch, add, edit } => {
             enter |= expr_row(ui, "Distance", offset);
