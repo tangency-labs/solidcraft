@@ -1382,3 +1382,72 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     let (text, _, error) = h.app.status.clone().expect("Project says what it added");
     assert!(!error && text.contains("8 curves"), "{text}");
 }
+
+/// When the Sketch Palette is in Construction mode, Project starts with Construction ticked.
+/// Unticking it projects normal geometry without changing the palette's Construction mode.
+#[test]
+fn project_dialog_starts_with_construction_from_palette_and_override_produces_normal() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 1);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchProject { construction: true, .. }), "starts ticked in Construction mode");
+
+    // Unticking Construction overrides this projection only; the palette stays in Construction mode.
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { construction: false, .. }));
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette stays in Construction mode");
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| !c.construction), "explicitly unticked Construction makes normal curves");
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette still in Construction mode after OK");
+    crate::sketch_palette::set_mode(&mut h.app, 0);
+}
+
+/// Switching the Sketch Palette line mode while Project or Intersect is open updates the
+/// dialog's Construction checkbox to match.
+#[test]
+fn project_and_intersect_dialogs_follow_palette_line_mode_changes() {
+    for (cmd, body) in [("sketch.project", "Plate"), ("sketch.intersect", "Post")] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":body})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        h.app.session.selection = vec![Sel::Body { name: body.into() }];
+        h.app.start(cmd);
+        h.frames(4);
+
+        let is_construction = |app: &crate::SolveApp| match &app.dialog.as_ref().unwrap().kind {
+            Kind::SketchProject { construction, .. } | Kind::SketchIntersect { construction, .. } => *construction,
+            other => panic!("unexpected dialog {other:?}"),
+        };
+        assert!(is_construction(&h.app), "{cmd}: starts ticked when palette is Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        assert!(!is_construction(&h.app), "{cmd}: unticks when palette switches to Normal");
+
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        assert!(is_construction(&h.app), "{cmd}: ticks when palette switches back to Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+
+        let sketch = h.app.session.active_sketch.expect("sketch stays active");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert!(!sk.curves.is_empty(), "{cmd}: curves created");
+        assert!(sk.curves.iter().all(|c| !c.construction), "{cmd}: Normal mode produces normal curves");
+    }
+}
