@@ -6,8 +6,8 @@
 //! traces a closed face on its parameter domain continued past the seam, and gives back a rail
 //! that crosses the seam in that continued chart: insertion then finds no vertex sector for the
 //! piece one period off (status 1006), and a closed round's end row misses its start at the Join
-//! ("Corner Edge Computation Failure"). Where the seam of a face beside the chain does not meet
-//! the chain and the chain leaves the face a gap, the seam is turned into the middle of the
+//! ("Corner Edge Computation Failure"). Where no edge of a face beside the chain but the
+//! chain's meets the chain, the face has a seam and the chain leaves it a gap, the seam is turned into the middle of the
 //! widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it is as far from the chain's
 //! edges as a ruling can be, out of the band the blend covers (the face's other loops are not
 //! counted: the seam may cross them, as it may anywhere). [`seams_back`] puts it back after the
@@ -41,11 +41,17 @@
 //! find (a round's contact runs off the edge by its radius over the tangent of half the faces'
 //! angle, which varies along the chain), so no test before the session tells which seams it
 //! reaches. A blend beside a turned seam that built before builds the same solid, its seam put
-//! back on the input's ruling; the seam edge and the vertices it ends at are made again.
+//! back on the input's ruling; the seam edge and the vertices it ends at are made again. The
+//! turn edits only edges of the turned face, none of which meets the chain, so the edges and
+//! vertices beside the chain that a refusal names are the given body's.
+//!
+//! The gap's window reads a circle's arc from its vertices, and any other chain edge by its own
+//! interval on its curve: an edge across the start of a closed curve that is not periodic is
+//! read where it lies.
 //!
 //! Deviations: none (not a port). No recursion.
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -73,8 +79,8 @@ pub struct TurnedSeam {
 
 /// The faces beside the chain `chain` whose seam [`turn_seams`] turns, each with its surface
 /// before and after: each face of a chain edge, once, in the chain's order, that has a seam edge
-/// (both its sides on the face, [`edge::is_seam`]), whose seam edges share no vertex with an
-/// edge of the chain, and on which the chain's edges leave a gap ([`analytic_seam_in_gap`]),
+/// (both its sides on the face, [`edge::is_seam`]), none of whose edges but the chain's shares
+/// a vertex with the chain, and on which the chain's edges leave a gap ([`analytic_seam_in_gap`]),
 /// a cylinder's ([`crate::surface::cone::Cone::is_cylinder`]) only: see the module's note on
 /// cones and spheres. A face is turned only where every chain edge on it has a curve the gap's
 /// window reads exactly ([`window_tolerance`]); the window measures them with their own
@@ -105,18 +111,21 @@ pub fn seam_turns_off_chain(
     }
     let mut turns = Vec::new();
     for f in faces {
+        // a seam edge, and no other edge of the face than the chain's at a vertex of the chain:
+        // the turn edits only edges of the face away from the chain, so an entity a refusal
+        // names beside the chain is the given body's
         let mut seamed = false;
         let mut meets = false;
         for e in face4::edges(b, f, None, false, None)? {
-            if edge::faces(b, e, None)?.as_slice() != [f] || !edge::is_seam(k, b, e)? {
+            if chain.contains(&e) {
                 continue;
             }
-            seamed = true;
             let (s, z) = edge::start_end_vertices(b, e)?;
             meets |= [s, z]
                 .into_iter()
                 .flatten()
                 .any(|v| chain_vertices.contains(&v));
+            seamed |= edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)?;
         }
         if !seamed || meets {
             continue;
@@ -132,7 +141,7 @@ pub fn seam_turns_off_chain(
         }
         let turned = match was.kind() {
             SurfaceKind::Cone(c) if c.is_cylinder() => match window_tolerance(b, &on)? {
-                Some(tol) => analytic_seam_in_gap(k, b, f, &on, tol)?
+                Some(tol) => seam_in_gap(k, b, f, &on, tol, stored_arc)?
                     .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
                     .map(|(turned, _)| turned),
                 None => None,
@@ -166,6 +175,22 @@ fn window_tolerance(b: &Brep, on: &[EdgeId]) -> Result<Option<f64>> {
         }
     }
     Ok(Some(tol))
+}
+
+/// `arc`'s curve and its STEP interval on it for the pre-turn's window: a circle's (periodic)
+/// from its vertices ([`step_arc`]), any other curve's the edge's own interval on it, wherever
+/// its vertices are on the curve (read from them, an edge across a closed curve's start would
+/// have to restart the curve, which [`edge_interval`] refuses).
+fn stored_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
+    let nul = || SolidError::invalid_input(OP, "a chain edge without curve");
+    let curve = edge::curve(b, arc)?.ok_or_else(nul)?.clone();
+    if matches!(curve.kind(), CurveKind::Ellipse(_)) {
+        return step_arc(k, b, arc, tol);
+    }
+    let on = b.edge(arc)?.interval;
+    let lo = curve.convert_t_from_nurbs_to_step(k, on.min())?;
+    let hi = curve.convert_t_from_nurbs_to_step(k, on.max())?;
+    Ok((curve, Extent1d::from_min_max(lo, hi)))
 }
 
 /// The turns `turns` ([`seam_turns_off_chain`]) made on `b`: each face given its turned surface
@@ -238,12 +263,24 @@ pub fn analytic_seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
 ) -> Result<Option<(Surface, f64)>> {
+    seam_in_gap(k, b, f, arcs, tol, step_arc)
+}
+
+/// [`analytic_seam_in_gap`] with each arc read by `read`.
+fn seam_in_gap(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    arcs: &[EdgeId],
+    tol: f64,
+    read: fn(&Kernel, &Brep, EdgeId, f64) -> Result<(Curve, Extent1d)>,
+) -> Result<Option<(Surface, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
     let mut curves = Vec::new();
     for &arc in arcs {
-        curves.push(step_arc(k, b, arc, tol)?);
+        curves.push(read(k, b, arc, tol)?);
     }
     let loops: Vec<Vec<BoundaryEdge<'_>>> = curves
         .iter()
@@ -334,19 +371,10 @@ fn pcurve_u(k: &Kernel, pcurve: &Curve) -> Result<Option<(f64, f64)>> {
 }
 
 /// `arc`'s curve and its STEP interval on it, as [`BoundaryEdge`] takes them: an edge runs
-/// along its curve's parameter from its start vertex to its end vertex. A closed edge (one
-/// vertex, [`edge::is_closed`]) is its own interval on the curve, wherever on the curve its
-/// vertex is: read from the vertex, a closed curve that is not periodic would have to be
-/// restarted there ([`edge_interval`] refuses it).
+/// along its curve's parameter from its start vertex to its end vertex.
 fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
     let nul = || SolidError::invalid_input(OP, "a chain edge without curve or ends");
     let curve = edge::curve(b, arc)?.ok_or_else(nul)?.clone();
-    if edge::is_closed(b, arc)? {
-        let on = b.edge(arc)?.interval;
-        let lo = curve.convert_t_from_nurbs_to_step(k, on.min())?;
-        let hi = curve.convert_t_from_nurbs_to_step(k, on.max())?;
-        return Ok((curve, Extent1d::from_min_max(lo, hi)));
-    }
     let (Some(s), Some(z)) = edge::start_end_vertices(b, arc)? else {
         return Err(nul());
     };

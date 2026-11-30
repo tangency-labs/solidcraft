@@ -1108,14 +1108,14 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// Before the session, the seams of the cylinders beside the chain that do not meet it are
-/// turned into the widest gap the chain leaves ([`seam_turns_off_chain`], solidcore#3459); once
+/// Before the session, the seams of the cylinders beside the chain none of whose other edges
+/// meets it are turned into the widest gap the chain leaves ([`seam_turns_off_chain`], solidcore#3459); once
 /// the pass is stitched they are put back ([`seams_back`]). The turn and the pass run under
 /// [`Brep::with_rollback`]: a pass with a turn that is refused or fails leaves `b` as it was
 /// given (its topology, geometry and identities; its caches start again), and the session's
 /// refusals name entities by their places in that body: an entity only the turn made (a piece
-/// of an edge the turned seam split) is named by none, as any entity the body does not hold.
-/// `stopped` keeps what the turned pass noted: the chain's edges and vertices, which the turn
+/// of an edge the turned seam split, away from the chain) is named by none, as any entity the
+/// body does not hold. `stopped` keeps what the turned pass noted: the chain's edges and vertices, which the turn
 /// keeps. Only cylinders are turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
