@@ -332,14 +332,7 @@ fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
 /// Build a closed B-rep body whose portable record decodes cleanly (`is_closed() == true`) but
 /// fails `solidcraft_kernel::measure_mass`, mirroring an invalid imported solid.
 fn unmeasurable_closed_body() -> solidcraft_kernel::Body {
-    let base = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let bytes = solidcraft_kernel::encode_native_body(&base).unwrap();
-    let mut saved = solidcore_record::native::decode(&bytes).unwrap();
-    // Edge tolerances up to 1000 mm pass portable record validation, while SMLib caps edge
-    // tolerance at 1.0 mm, causing `measure_mass` to reject the body.
-    saved.solid.edges[0].tolerance = 2.0;
-    let edited = solidcore_record::native::encode(&saved).unwrap();
-    let body = solidcraft_kernel::decode_native_body(&edited).unwrap();
+    let body = crate::cmd::view_pick::tests::body_without_solidcore_form();
     assert!(!body.is_surface(), "body must still report as topologically closed");
     assert!(solidcraft_kernel::measure_mass(&body).is_err(), "measure_mass must reject this body");
     body
