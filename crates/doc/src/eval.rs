@@ -9527,8 +9527,20 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 /// a raised Cell Grid, which join with no operation to pick (#23673): a valid body in several
 /// pieces, but rarely what was meant
 /// when Join was left on by mistake. Says so when a feature's Join leaves the bodies it changed
-/// in more pieces than they had (#4434). Combine joins the bodies it is given, apart or not.
+/// in more pieces than they had (#4434). Combine also names the separate pieces it
+/// keeps under one body name, without changing the result (#18974).
 fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    if let FeatureKind::Combine { target, operation: Operation::Join | Operation::NewBody, .. } = &f.kind {
+        if let (Some(was), Some(now)) = (before.body(target), after.body(target))
+            && !now.body.same_shape(&was.body)
+            && now.body.shell_count() > 1
+            && let Ok(pieces) = now.body.lumps()
+            && pieces.len() > 1
+        {
+            append_warning(warning, format!("Combine Join keeps the {} separate pieces of `{}` in one body", pieces.len(), now.name));
+        }
+        return;
+    }
     let mirrored_join = matches!(&f.kind, FeatureKind::Mirror { features, bodies, .. }
     if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| {
         !source.suppressed && matches!(source.kind, FeatureKind::Extrude { operation: Operation::Join, .. })
@@ -23237,8 +23249,9 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::MeshImport { meshes, .. } => {
+            let mut names = BodyNames::new(st);
             for (k, (name, b)) in mesh_bodies(meshes, prepared_meshes)?.into_iter().enumerate() {
-                let name = copy_body_name(st, f, k, &name);
+                let name = names.import_copy(&f.body_names, k, &name);
                 st.bodies.push(ModelBody::new(name, b, f.id));
             }
             Ok(())
@@ -23560,6 +23573,12 @@ impl BodyNames {
     fn new(st: &ModelState) -> Self {
         BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
     }
+    /// A mesh import honours the stored names in the same order as copy_body_name.
+    fn import_copy(&mut self, stored: &[String], index: usize, source: &str) -> String {
+        let base = stored.get(index).filter(|name| !name.trim().is_empty()).map(String::as_str).unwrap_or(source);
+        self.unique(base)
+    }
+
     fn unique(&mut self, base: &str) -> String {
         let base = if base.trim().is_empty() { "Body" } else { base.trim() };
         if self.taken.insert(base.to_string()) {
@@ -25462,6 +25481,29 @@ mod body_name_tests {
         let last = (0..50_000).map(|_| names.unique("R_0603")).last().unwrap();
         assert_eq!(last, "R_0603 (50000)");
         assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn mesh_import_names_keep_saved_names_and_first_free_suffixes() {
+        let mut st = ModelState::default();
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        for name in ["Mesh", "Mesh (3)", "Saved", "Body"] {
+            st.bodies.push(ModelBody::new(name.into(), body.clone(), 1));
+        }
+        let mut names = BodyNames::new(&st);
+        let saved = vec!["".into(), " Saved ".into(), "  ".into(), "Mesh (2)".into()];
+        for (i, source) in ["Mesh", "Source", "Mesh", "Mesh", "", "Mesh"].into_iter().enumerate() {
+            let base = saved.get(i).filter(|n: &&String| !n.trim().is_empty()).map(String::as_str).unwrap_or(source);
+            let expected = unique_body_name(&st, base);
+            assert_eq!(names.import_copy(&saved, i, source), expected);
+            st.bodies.push(ModelBody::new(expected, body.clone(), 2));
+        }
+        let mut names = BodyNames::new(&ModelState::default());
+        for i in 0..50_000 {
+            let expected = if i == 0 { "Part".to_string() } else { format!("Part ({})", i + 1) };
+            assert_eq!(names.import_copy(&[], i, "Part"), expected);
+        }
+        assert_eq!(names.next.get("Part"), Some(&50_001));
     }
 
     /// Copies of a renamed pattern numbered after its highest stored name (#372) take the first

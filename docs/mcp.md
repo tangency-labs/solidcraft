@@ -133,6 +133,8 @@ for each world ray, the body, face index, world `point`, outward `normal` and `d
 first meets the design's shown bodies, decided on their exact faces (`null` where it meets
 nothing; `all: true` lists every body it meets, nearest first). With `--headless`, or when
 automatic discovery starts a headless session, the engine answers; connected, the app does.
+`bodies: [names]` picks among those bodies only, headless and connected alike (a name that is no
+body is refused; `[]` meets none).
 Picking screenshot `pixels` requires a connection to the running SolidCraft app; `frame:
 "model"` chooses the pixels of a rendered model image and does not enable headless pixel picks.
 See `ui.pick` in the [control protocol](control-protocol.md) for pixel and ray parameters.
