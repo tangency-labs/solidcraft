@@ -611,6 +611,21 @@ fn angle_stop_bounds_take_the_branch_of_the_value() {
 }
 
 #[test]
+fn a_wide_angle_stop_keeps_its_travel_range() {
+    // A stop two turns wide, with the value inside it, keeps its range: the drive follows past
+    // one whole turn. One turn wide, the drive stops at its far end and no sooner.
+    let mut model = pendulum(100.0, 0.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 0.0, upper: 2.0 * TAU });
+    model.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Linear { value: 0.0, rate: 1.0 } });
+    let traj = ok(simulate(&model, &Settings::rk4(8.0, 1e-3, 0.5)));
+    assert!(traj.samples.last().is_some_and(|s| (angle_of(s) - 8.0).abs() < 1e-6), "{:?}", traj.samples.last().map(angle_of));
+
+    model.stops[0] = Stop { at: Coord::new(0, 0), lower: 0.0, upper: TAU };
+    let traj = ok(simulate(&model, &Settings::rk4(8.0, 1e-3, 0.5)));
+    assert!(traj.samples.last().is_some_and(|s| (angle_of(s) - TAU).abs() < 1e-6), "{:?}", traj.samples.last().map(angle_of));
+}
+
+#[test]
 fn a_start_beyond_a_stop_is_projected_onto_it() {
     let mut model = pendulum(100.0, 2.0, 0.0, 40.0);
     model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 4.0, upper: PI / 4.0 });

@@ -335,14 +335,20 @@ impl System {
             .map(|(d, f, ratio, offset)| LinkConst { driver: d, follower: f, ratio, offset: offset.unwrap_or_else(|| value(f) - ratio * value(d)) })
             .collect();
         // An angle's stop bounds come on the document's branch; the solver tracks the value on
-        // its own. Shift each angle stop's bounds to the branch nearest the value it stops.
+        // its own. A value already inside its bounds needs no shift; outside, the bounds take
+        // the whole turn that brings them round the value, keeping their width.
         for (i, lo, hi) in &mut stops {
-            if sys.coords.get(*i).is_some_and(|c| c.kind == CoordKind::Angle) {
-                let mid = 0.5 * (*lo + *hi);
-                let shift = TAU * ((value(*i) - mid) / TAU).round();
-                *lo += shift;
-                *hi += shift;
+            if !sys.coords.get(*i).is_some_and(|c| c.kind == CoordKind::Angle) {
+                continue;
             }
+            let v = value(*i);
+            if (*lo..=*hi).contains(&v) {
+                continue;
+            }
+            let mid = 0.5 * (*lo + *hi);
+            let shift = TAU * ((v - mid) / TAU).round();
+            *lo += shift;
+            *hi += shift;
         }
         sys.links = links;
         sys.stops = stops;

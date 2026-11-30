@@ -326,10 +326,14 @@ fn a_geared_follower_rides_its_stop_and_the_link_gives_way() {
     assert!((joint_value(first, 1) + 17.0).abs() < 1e-6, "{}", first["joints"]);
     assert!(first["joints"][1]["at_stop"][0] == json!(true), "{}", first["joints"]);
     let mut gave_way = false;
+    let mut driver_at_contact = 0.0;
     for smp in samples {
         let (a, b) = (joint_value(smp, 0), joint_value(smp, 1));
         assert!((-17.0 - 1e-6..=17.0 + 1e-6).contains(&b), "t={}: {b}", smp["time"]);
         if b >= 17.0 - 1e-6 {
+            if !gave_way {
+                driver_at_contact = a;
+            }
             gave_way = true;
         } else if !gave_way {
             // The gear holds: b = −0.5·a + 28°, until the follower reaches its other limit.
@@ -337,9 +341,9 @@ fn a_geared_follower_rides_its_stop_and_the_link_gives_way() {
         }
     }
     assert!(gave_way, "the gear never asked past the other end");
-    // The left bar swings on alone; nothing locks.
+    // The left bar swings on past the contact; nothing locks.
     let last = samples.last().unwrap();
-    assert!((90.0 - joint_value(last, 0)).abs() > 1.0, "{}", last["joints"]);
+    assert!((joint_value(last, 0) - driver_at_contact).abs() > 1.0, "the driver froze at the contact: {}", last["joints"]);
 }
 #[test]
 fn unsupported_joints_are_named() {
