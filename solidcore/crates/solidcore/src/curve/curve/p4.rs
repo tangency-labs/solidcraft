@@ -1663,6 +1663,8 @@ impl<C: CurveEvaluate + ?Sized> EvalFunction for CurvePropertyEfo<'_, C> {
                         && scale.is_finite()
                         && cross > EFF_ZERO * scale
                     {
+                        out.f = 0.0;
+                        out.f_prime = 0.0;
                         out.found_answer = true;
                         return Ok(());
                     }
@@ -2356,7 +2358,7 @@ mod tests {
             efo.evaluate(near, &mut value, false).unwrap();
             // The radius of (t^2,t^3) is t (4 + 9 t^2)^(3/2) / 6.
             let h = 1e-4_f64;
-            let expected = h * (4.0 + 9.0 * h * h).powf(1.5) / 6.0;
+            let expected = h * crate::math::det::powf(4.0 + 9.0 * h * h, 1.5) / 6.0;
             assert!((value.f - expected).abs() < 1e-10);
             assert!(!value.found_answer);
         }
