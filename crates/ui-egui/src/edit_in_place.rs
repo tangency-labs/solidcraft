@@ -405,7 +405,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     let Some(assembly) = app.edit_in_place.active.as_ref().map(|c| c.assembly.clone()) else { return };
     let Some(session) = crate::documents::session_at(app, &assembly) else {
         let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-        app.set_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
+        app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
     let mut scratch = session.scratch();
@@ -427,7 +427,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     run();
     app.edit_in_place.refresh = Some(Refresh { assembly, base, stamps, done });
     let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-    app.set_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
+    app.set_localized_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
 }
 
 /// Take up a finished refresh: the assembly's tab adopts it when it is still the assembly the

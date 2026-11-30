@@ -7643,6 +7643,30 @@ mod command_start_tab_tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// The broken link's component name comes from its design file: shown as it is in German, a
+    /// name that reads like an engine sentence is not translated.
+    #[test]
+    fn german_break_link_status_keeps_a_stitch_diagnostic_component_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let (mut h, component, occurrence, folder) = with_a_linked_component("german");
+        h.app.preferences.language = "de".into();
+        for c in std::sync::Arc::make_mut(&mut h.app.session.doc).components.iter_mut().filter(|c| c.id == component) {
+            c.name = sentence.to_string();
+        }
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let status = h.app.status.clone().map(|s| s.0).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "ui.break_link_done", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// A body of the linked component picked in the view stands for its placement, as it does
     /// for Ground; so does the component picked in the Browser.
     #[test]

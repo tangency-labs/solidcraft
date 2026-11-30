@@ -2799,7 +2799,7 @@ impl SolveApp {
             }
             broken.push(name);
         }
-        self.set_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the

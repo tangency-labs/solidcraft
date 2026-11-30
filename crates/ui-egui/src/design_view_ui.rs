@@ -586,4 +586,25 @@ mod tests {
             assert!(!n.primary.is_empty() && !n.secondary.is_empty() && n.primary != n.secondary);
         }
     }
+
+    /// Moving a design to a new window names the design as it is in German: a name that reads
+    /// like an engine sentence is not translated.
+    #[test]
+    fn german_new_window_status_keeps_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = sentence.to_string();
+        open_new_window(&mut h.app, None);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        let name = crate::i18n::tr_name(&documents::tab_name(&h.app, &h.app.session));
+        assert!(name.contains(sentence), "{name}");
+        assert_eq!(said, tr!(language, "ui.new_window.save_first", name = &name));
+        assert!(!said.contains(&stitch), "{said}");
+    }
 }

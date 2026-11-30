@@ -2218,4 +2218,22 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2);
         assert_eq!(h.app.session.doc.units, "in");
     }
+
+    /// A recent design that is gone says so with its file name as it is in German: a name that
+    /// reads like an engine sentence is not translated.
+    #[test]
+    fn german_recent_design_gone_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "de".into();
+        let path = std::env::temp_dir().join(format!("{sentence}-gone-{}.sc", std::process::id())).to_string_lossy().into_owned();
+        super::open_recent(&mut app, &path);
+        let status = app.status.clone().map(|s| s.0).unwrap_or_default();
+        assert_eq!(status, format!("{} is no longer there", crate::display_user_path(&path)));
+        assert!(!status.contains(&stitch), "{status}");
+    }
 }

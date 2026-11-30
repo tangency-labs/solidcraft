@@ -224,4 +224,25 @@ mod tests {
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(said.contains("no application is set to open PDF files") && said.contains(".pdf"), "{said}");
     }
+
+    /// A PDF that can't be opened names its file as it is in German: a file named like an engine
+    /// sentence is not translated.
+    #[test]
+    fn german_print_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.services.open_path = Some(Box::new(|_| Err("no application is set to open PDF files".into())));
+        let path = format!("/out/{sentence}pdf");
+        written(&mut h.app, &path, &json!({}));
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        let reason = crate::i18n::tr_diagnostic("no application is set to open PDF files");
+        assert_eq!(said, tr!(language, "ui.drawing_print.not_opened", path = &path, reason = &reason));
+        assert!(!said.contains(&stitch), "{said}");
+    }
 }
