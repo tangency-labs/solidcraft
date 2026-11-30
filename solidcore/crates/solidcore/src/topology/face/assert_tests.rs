@@ -1,5 +1,6 @@
 //! The level-2 `SmFace::AssertValid` tests: coincident face vertices (test 32),
 //! coincident face edges (test 33) and face loops meeting in UV (test 38).
+//! Beside them, not upstream: [`loop_crosses_itself`], test 38's comparison within one loop.
 //!
 //! Upstream: `source/SMLib/src/SmFace.cpp`, `source/SMLib/inc/SmFace.h`.
 //!
@@ -642,6 +643,84 @@ fn assert_test_face38_counted(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<(bo
 
     // arrive here when no two Face Loops intersect
     Ok((true, counts))
+}
+
+/// Whether a loop of face `f` runs across itself in the face's UV space: two of its edge uses
+/// that are not neighbours in the loop meet (`GlobalCurveIntersect` at test 38's UV tolerance).
+/// Test 38 compares the trims of two different loops only, so a single loop shaped like a bow
+/// tie passes the check; this is the same comparison within one loop. Not upstream.
+///
+/// Pairs that may meet in a valid loop are not compared: neighbouring edge uses (they share a
+/// vertex), two uses of one edge (a seam) and two uses with a vertex in common (a loop through
+/// one vertex twice). Edge uses whose trim does not build, and pairs whose intersection fails,
+/// are skipped, as in test 38: `false` is no proof that the loop is simple.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of the loop, trim curve,
+/// tolerance and intersection computations ([`SolidError::Unported`] included).
+pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    let loops = crate::topology::face::p2::loops(b, f, false, None)?;
+    let surface = crate::topology::face::p2::surface(b, f)?
+        .ok_or_else(|| null("loop_crosses_itself: face without surface"))?
+        .clone();
+    let mut uv_tol = None;
+    for l in loops {
+        let mut trims = LoopTrims::new(b, l)?;
+        let n = trims.edgeuses.len();
+        if n < 4 {
+            continue; // every pair is a pair of neighbours
+        }
+        let mut ends = Vec::with_capacity(n);
+        for &eu in &trims.edgeuses {
+            let e = eu1::edge(b, eu)?;
+            let vs = match e {
+                Some(e) => [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?],
+                None => [None, None],
+            };
+            ends.push((e, vs));
+        }
+        let tol = if let Some(tol) = uv_tol {
+            tol
+        } else {
+            let zone_tol_3d = crate::surface::surface::p1::zone_tol_3d(k, &surface)?;
+            let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+            let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
+            *uv_tol.insert(tol)
+        };
+        let margin = (tol.is_finite() && tol >= 0.0).then_some(2.0 * tol);
+        // every trim built once, before the pairs borrow them
+        for i in 0..n {
+            trims.get(k, b, i)?;
+        }
+        for i in 0..n {
+            for j in i + 2..n {
+                if i == 0 && j == n - 1 {
+                    continue; // neighbours across the loop's start
+                }
+                let (Some((ei, vi)), Some((ej, vj))) = (ends.get(i), ends.get(j)) else {
+                    continue;
+                };
+                if ei.is_some() && ei == ej {
+                    continue; // one edge used twice: a seam
+                }
+                if vi.iter().flatten().any(|v| vj.contains(&Some(*v))) {
+                    continue; // a vertex in common: the loop passes it twice
+                }
+                let (Some(Some(t1)), Some(Some(t2))) = (trims.trims.get(i), trims.trims.get(j))
+                else {
+                    continue; // inconclusive - nothing to intersect
+                };
+                if !trims_near(t1, t2, margin) {
+                    continue;
+                }
+                if trims_intersect(k, t1, t2, tol)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
