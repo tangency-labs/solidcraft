@@ -580,7 +580,7 @@ macro_rules! read_with {
     )*};
 }
 
-read_with!(JointKey, OccurrenceKey, JointTypeParam, ConstraintTypeParam, JointValue, JointValues, JointLimits, JointOriginArg);
+read_with!(JointKey, OccurrenceKey, JointTypeParam, ConstraintTypeParam, JointValue, JointValues, JointLimits, JointOriginArg, CombineRefArg);
 
 /// The call's keys as an object. (`TypedContract::check` has refused anything else already.)
 fn keys<'de, D: Deserializer<'de>>(d: D) -> Result<Map<String, Value>, D::Error> {
@@ -772,6 +772,69 @@ impl JsonSchema for ConstraintTypeParam {
             "minLength": 1
         })
     }
+}
+
+/// A reference of a Combine's placement: a joint origin as joint.create takes a side, or the
+/// reference as the feature saves it (`{occurrence, inside?, snap}`), which a Redefine sends back.
+/// Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombineRefArg(pub Value);
+
+impl CombineRefArg {
+    fn read(v: &Value) -> Result<Self, String> {
+        // A between-faces pick names its `faces`, and its `snap` (an object, a joint origin's
+        // name or null) is the point it centres, so it is read as joint.create reads it.
+        if v.get("faces").is_some() {
+            return JointOriginArg::read(v).map(|o| CombineRefArg(o.0));
+        }
+        match v.get("snap") {
+            Some(snap) if v.is_object() && snap.is_object() => Ok(CombineRefArg(v.clone())),
+            Some(_) => Err("a saved reference's `snap` must be an object".into()),
+            None => JointOriginArg::read(v).map(|o| CombineRefArg(o.0)),
+        }
+    }
+}
+
+impl JsonSchema for CombineRefArg {
+    fn schema_name() -> Cow<'static, str> {
+        "CombineRefArg".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let pick = generator.subschema_for::<JointOriginArg>();
+        json_schema!({
+            "description": "A reference: a joint origin as joint.create takes a side, or one as the Combine feature saves it ({occurrence, inside?, snap}).",
+            "anyOf": [
+                pick,
+                {"type": "object", "properties": {"occurrence": {"type": "integer", "minimum": 0}, "inside": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "snap": {"type": "object"}}, "required": ["occurrence", "snap"]}
+            ]
+        })
+    }
+}
+
+/// One constraint of a Combine's `placement` (#23542): a rule between a reference on the target
+/// and one on the tool, as `assembly.constraint.create` takes its `a` and `b`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CombineConstraintParam {
+    /// The rule, as assembly.constraint.create takes it.
+    #[serde(rename = "type")]
+    pub kind: ConstraintTypeParam,
+    /// The reference on the target, which stays: a joint origin as joint.create takes a side.
+    pub target: CombineRefArg,
+    /// The reference on the tool, which moves.
+    pub tool: CombineRefArg,
+    /// The gap from the target's reference to the tool's, in mm or an expression (needed for
+    /// distance; a tangent's is on top of the radius). Default: 0.
+    #[serde(default)]
+    pub offset: Option<JointValue>,
+    /// An angle rule's angle, in degrees or an expression (needed for angle).
+    #[serde(default)]
+    pub angle: Option<JointValue>,
+    /// Turn the tool over: its reference along the target's instead of the way the rule puts it.
+    /// Default: a mate is against, a flush along, the others as the bodies face now.
+    #[serde(default)]
+    pub flip: Option<bool>,
 }
 
 /// Constrain two parts by a geometric rule between a reference on each: the rule is kept as a
@@ -1328,6 +1391,11 @@ pub struct LinkInfo {
     /// a cam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift: Option<Option<CamLift>>,
+    /// The link is a cam of a linked design, between the joints a flexible occurrence of it has
+    /// here. It follows the travel that design worked out, has a `lift` and no `coupling`, and
+    /// can't be changed here: change the cam in the linked design, then update the link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carried_cam: bool,
 }
 
 /// A joint origin's frame in the world.
@@ -1354,6 +1422,14 @@ pub struct ListedJoint {
     pub a: u64,
     /// Side b's occurrence, by id.
     pub b: u64,
+    /// The occurrences inside `a`, by id, down to the one side a is on: that copy of it. Left
+    /// out for a side on `a` itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a_inside: Vec<u64>,
+    /// The occurrences inside `b`, by id, down to the one side b is on. Left out for a side on
+    /// `b` itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub b_inside: Vec<u64>,
     /// Its values as the solver places them (after motion links), with their limits.
     pub values: Vec<NamedValue>,
     /// Whether b's z lies along a's.
@@ -2592,7 +2668,7 @@ fn face_name(v: &Value) -> bool {
 
 /// `x`, as `x_param` reads it: `null` is left out; a direction, a face's name or `{face}`.
 fn origin_x(m: &Map<String, Value>) -> Result<(), String> {
-    let direction = |v: &Value| params::vec3(v).filter(|d| d.is_finite() && d.len() > 1e-9).map(|_| ()).ok_or_else(|| ORIGIN_X.to_string());
+    let direction = |v: &Value| params::direction3(v).filter(|d| d.is_finite() && d.len() > 1e-9).map(|_| ()).ok_or_else(|| ORIGIN_X.to_string());
     match m.get("x") {
         None | Some(Value::Null) => Ok(()),
         Some(v) if face_name(v) => Ok(()),
@@ -2615,7 +2691,7 @@ fn origin_z(m: &Map<String, Value>) -> Result<bool, String> {
     match m.get("z") {
         None | Some(Value::Null) => Ok(false),
         Some(z) => {
-            params::vec3(z).filter(|z| z.is_finite() && z.len() > 1e-9).map(|_| true).ok_or_else(|| "`z` is a direction [x, y, z]".to_string())
+            params::direction3(z).filter(|z| z.is_finite() && z.len() > 1e-9).map(|_| true).ok_or_else(|| "`z` is a direction [x, y, z]".to_string())
         }
     }
 }
@@ -2755,7 +2831,7 @@ impl MakeJointOriginParams {
             }
             _ => {
                 let frame = m.get("frame");
-                frame.and_then(|f| f.get("z")).and_then(params::vec3).ok_or("`frame` needs a z axis")?;
+                frame.and_then(|f| f.get("z")).and_then(params::direction3).ok_or("`frame` needs a z axis")?;
                 origin_point(frame.and_then(|f| f.get("x")), "`frame`'s x must be a direction [x, y, z]")?;
                 origin_end(m, false)
             }
@@ -2856,6 +2932,13 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceKey")]
     pub occurrence: Option<OccurrenceKey>,
+    /// The copy of the occurrence to move: occurrence ids from the top of the assembly down,
+    /// ending at `occurrence`. For an occurrence inside a sub-assembly placed more than once:
+    /// each occurrence of a linked subassembly has its own copy of what is inside it. Default:
+    /// the occurrence's first placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<OccurrencePath>")]
+    pub path: Option<Value>,
     /// Where its point goes, in world coordinates (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WorldPoint")]
@@ -2904,17 +2987,23 @@ fn reach_required(schema: &mut Schema) {
 }
 
 impl<'de> Deserialize<'de> for ReachParams {
+    /// Reads `joint.reach`'s keys as its handler reads them. `path` only has to read as a list of
+    /// occurrence ids here: whether it is a placement of `occurrence` is the handler's to say.
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let m = keys(d)?;
         // In the handler's order.
         let occurrence = given(&m, "occurrence", OccurrenceKey::read)?;
+        let path = m.get("path").filter(|path| !path.is_null()).cloned();
+        if let Some(path) = &path {
+            OccurrencePath::deserialize(path).map_err(|_| D::Error::custom(whole("`path` must list 1..64 occurrence ids")))?;
+        }
         let point = reach_vector(&m, "point", false)?;
         let at = reach_vector(&m, "at", false)?;
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
     }
 }
 

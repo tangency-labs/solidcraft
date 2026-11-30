@@ -362,7 +362,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
                             position: index(position),
                         };
                         let pole = surface
-                            .pole_within(*start, reach)
+                            .pole_if_certified(*start, reach)
                             .map_err(|err| unevaluable(record, err))?;
                         for d in 0..2 {
                             let (Some(Some(p)), Some(false)) = (period.get(d), pole.get(d)) else {

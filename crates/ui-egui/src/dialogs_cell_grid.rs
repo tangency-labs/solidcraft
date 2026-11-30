@@ -206,69 +206,69 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, inputs: &[SelIn
     let walled = !crate::selection::items(inputs, WALL_INPUT).is_empty();
     if walled {
         c.mode = 0;
-        crate::ui_kit::text(ui, app.tr("ui.cell_grid.wall_web_note"), crate::ui_kit::Text::Note("cell_grid_wall_web"));
+        crate::ui_kit::text(ui, tr!(app, "ui.cell_grid.wall_web_note"), crate::ui_kit::Text::Note("cell_grid_wall_web"));
     } else {
-        choice_row(ui, app.tr("ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[app.tr("ui.cell_grid.cut"), app.tr("ui.cell_grid.raised")]);
+        choice_row(ui, tr!(app, "ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")]);
     }
     choice_row(
         ui,
-        app.tr("Shape"),
+        tr!(app, "Shape"),
         "cell_grid_shape",
         &mut c.shape,
         &[
-            app.tr("ui.cell_grid.hexagon"),
-            app.tr("ui.perforate_square"),
-            app.tr("ui.cell_grid.triangle"),
-            app.tr("ui.circle"),
-            app.tr("ui.polygon"),
-            app.tr("ui.cell_grid.sketch"),
+            tr!(app, "ui.cell_grid.hexagon"),
+            tr!(app, "ui.perforate_square"),
+            tr!(app, "ui.cell_grid.triangle"),
+            tr!(app, "ui.circle"),
+            tr!(app, "ui.polygon"),
+            tr!(app, "ui.cell_grid.sketch"),
         ],
     );
     let mut enter = false;
     if SHAPES.get(c.shape) == Some(&"polygon") {
-        enter |= expr_row(ui, app.tr("ui.cell_grid.sides"), &mut c.sides);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.sides"), &mut c.sides);
     }
     if c.on_dots() {
         choice_row(
             ui,
-            app.tr("ui.cell_grid.dot_grid"),
+            tr!(app, "ui.cell_grid.dot_grid"),
             "cell_grid_dot_grid",
             &mut c.dot_grid,
-            &[app.tr("ui.cell_grid.hexagonal"), app.tr("ui.perforate_square")],
+            &[tr!(app, "ui.cell_grid.hexagonal"), tr!(app, "ui.perforate_square")],
         );
     }
     if c.sketched() {
-        enter |= expr_row(ui, app.tr("ui.cell_grid.pitch_x"), &mut c.pitch_x);
-        enter |= expr_row(ui, app.tr("ui.cell_grid.pitch_y"), &mut c.pitch_y);
-        enter |= expr_row(ui, app.tr("ui.cell_grid.stagger"), &mut c.stagger);
-        enter |= expr_row(ui, app.tr("ui.cell_grid.cell_angle"), &mut c.cell_angle);
-        row(ui, app.tr("ui.cell_grid.flip"), |ui| check(ui, &mut c.flip));
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.stagger"), &mut c.stagger);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle);
+        row(ui, tr!(app, "ui.cell_grid.flip"), |ui| check(ui, &mut c.flip));
     } else {
-        enter |= expr_row(ui, app.tr("ui.cell_grid.size"), &mut c.size);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.size"), &mut c.size);
     }
-    enter |= expr_row(ui, app.tr("ui.cell_grid.web"), &mut c.web);
+    enter |= expr_row(ui, tr!(app, "ui.cell_grid.web"), &mut c.web);
     if c.raised() {
         c.through_all = false;
     } else {
-        row(ui, app.tr("ui.cell_grid.through_all"), |ui| check(ui, &mut c.through_all));
+        row(ui, tr!(app, "ui.cell_grid.through_all"), |ui| check(ui, &mut c.through_all));
     }
     if !c.through_all {
-        enter |= expr_row(ui, app.tr("ui.depth"), &mut c.depth);
+        enter |= expr_row(ui, tr!(app, "ui.depth"), &mut c.depth);
     }
     if !walled {
         choice_row(
             ui,
-            app.tr("ui.direction"),
+            tr!(app, "ui.direction"),
             "cell_grid_direction",
             &mut c.direction,
-            &[app.tr("ui.cell_grid.positive"), app.tr("ui.cell_grid.negative"), app.tr("ui.symmetric")],
+            &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
         );
     }
     if c.sketched() {
         // Snap is not offered: whole is 0 and free is 2 in [`CLIPS`], same, whole and free 0, 1
         // and 3 in [`KEEPOUT_CLIPS`].
         let mut clip = usize::from(c.clip == 2);
-        choice_row(ui, app.tr("ui.cell_grid.clip"), "cell_grid_clip", &mut clip, &[app.tr("ui.cell_grid.whole"), app.tr("ui.cell_grid.free")]);
+        choice_row(ui, tr!(app, "ui.cell_grid.clip"), "cell_grid_clip", &mut clip, &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")]);
         c.clip = if clip == 1 { 2 } else { 0 };
         let mut keepout = match c.keepout_clip {
             3 => 2,
@@ -276,35 +276,35 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, inputs: &[SelIn
         };
         choice_row(
             ui,
-            app.tr("ui.cell_grid.keepout_clip"),
+            tr!(app, "ui.cell_grid.keepout_clip"),
             "cell_grid_keepout_clip",
             &mut keepout,
-            &[app.tr("ui.cell_grid.same_as_clip"), app.tr("ui.cell_grid.whole"), app.tr("ui.cell_grid.free")],
+            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
         );
         c.keepout_clip = if keepout == 2 { 3 } else { keepout };
     } else {
         choice_row(
             ui,
-            app.tr("ui.cell_grid.clip"),
+            tr!(app, "ui.cell_grid.clip"),
             "cell_grid_clip",
             &mut c.clip,
-            &[app.tr("ui.cell_grid.whole"), app.tr("ui.snap"), app.tr("ui.cell_grid.free")],
+            &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
         );
         choice_row(
             ui,
-            app.tr("ui.cell_grid.keepout_clip"),
+            tr!(app, "ui.cell_grid.keepout_clip"),
             "cell_grid_keepout_clip",
             &mut c.keepout_clip,
-            &[app.tr("ui.cell_grid.same_as_clip"), app.tr("ui.cell_grid.whole"), app.tr("ui.snap"), app.tr("ui.cell_grid.free")],
+            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
         );
     }
     if c.takes_snap_inset() {
-        enter |= expr_row(ui, app.tr("ui.cell_grid.snap_inset"), &mut c.snap_inset);
+        enter |= expr_row(ui, tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset);
     }
     if c.takes_margin() {
-        enter |= expr_row(ui, app.tr("Margin"), &mut c.margin);
+        enter |= expr_row(ui, tr!(app, "Margin"), &mut c.margin);
     }
-    enter |= expr_row(ui, app.tr("ui.angle"), &mut c.angle);
+    enter |= expr_row(ui, tr!(app, "ui.angle"), &mut c.angle);
     enter
 }
 
@@ -323,18 +323,18 @@ pub fn commands(app: &SolveApp, c: &CellGrid, inputs: &[SelInput], extra: &Map<S
     if let Some(wall) = wall {
         // A wall and profiles are two fields: refused, not one dropped.
         if !picked.is_empty() {
-            return Err(app.tr("error.cell_grid_wall_sketch").into());
+            return Err(tr!(app, "error.cell_grid_wall_sketch").into());
         }
-        let Sel::Face { body, point, index } = wall else { return Err(app.tr("error.cell_grid_wall").into()) };
+        let Sel::Face { body, point, index } = wall else { return Err(tr!(app, "error.cell_grid_wall").into()) };
         if body.is_empty() || *index == usize::MAX || !point.is_finite() {
-            return Err(app.tr("error.cell_grid_wall").into());
+            return Err(tr!(app, "error.cell_grid_wall").into());
         }
         wall_body = Some((body.clone(), *point));
     } else {
-        let Some(sketch) = picked.first().map(|(sketch, _)| *sketch) else { return Err(app.tr("error.cell_grid_profiles").into()) };
+        let Some(sketch) = picked.first().map(|(sketch, _)| *sketch) else { return Err(tr!(app, "error.cell_grid_profiles").into()) };
         // The command fills one sketch: profiles of a second sketch are refused, not dropped.
         if picked.iter().any(|(s, _)| *s != sketch) {
-            return Err(app.tr("error.cell_grid_one_sketch").into());
+            return Err(tr!(app, "error.cell_grid_one_sketch").into());
         }
         let profiles: Vec<usize> = picked.iter().map(|(_, index)| *index).collect();
         p["sketch"] = json!(sketch);
@@ -345,7 +345,7 @@ pub fn commands(app: &SolveApp, c: &CellGrid, inputs: &[SelInput], extra: &Map<S
         if c.sketched() {
             // The cell is the one profile picked: its sketch holds it. Size is not used.
             let cell = crate::selection::items(inputs, CELL_INPUT).profiles();
-            let Some((cell_sketch, _)) = cell.first() else { return Err(app.tr("error.cell_grid_cell_sketch").into()) };
+            let Some((cell_sketch, _)) = cell.first() else { return Err(tr!(app, "error.cell_grid_cell_sketch").into()) };
             args.insert("cell_sketch".into(), json!(cell_sketch));
             args.insert("pitch_x".into(), json!(c.pitch_x));
             args.insert("pitch_y".into(), json!(c.pitch_y));
@@ -410,7 +410,7 @@ pub fn commands(app: &SolveApp, c: &CellGrid, inputs: &[SelInput], extra: &Map<S
                 args.insert("anchor".into(), kept.cloned().unwrap_or_default());
             }
             Some(pick) => {
-                let point = anchor_point(app, pick).ok_or_else(|| app.tr("error.cell_grid_anchor").to_string())?;
+                let point = anchor_point(app, pick).ok_or_else(|| tr!(app, "error.cell_grid_anchor").to_string())?;
                 args.insert("anchor".into(), crate::selection::point_value(point));
             }
             None => {}
