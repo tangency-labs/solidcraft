@@ -375,7 +375,8 @@ fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
             if jog < MIN_LENGTH {
                 continue;
             }
-            let stepped = line(SectionKind::Offset, &[(-0.1 * w, a), (0.5 * w, a), (0.5 * w, a + jog), (1.1 * w, a + jog)], ArrowSide::Right).unwrap();
+            let stepped =
+                line(SectionKind::Offset, &[(-0.1 * w, a), (0.5 * w, a), (0.5 * w, a + jog), (1.1 * w, a + jog)], ArrowSide::Right).unwrap();
             let cut = block.offset_section(&stepped, &parent);
             let kept = |y: f64| y.min(d);
             let (closed, cut_exactly) = (h * w * kept(a), h * 0.5 * w * (kept(a) + kept(a + jog)));

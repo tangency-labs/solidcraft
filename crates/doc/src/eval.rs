@@ -269,15 +269,7 @@ impl ModelBody {
                 // The kernel cannot hold a step this short, next to a part this large, as two ends
                 // apart: say that, in words, never with its own message. A cancelled cut says so.
                 let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-                let shortest = points
-                    .get(1..points.len().saturating_sub(1))
-                    .unwrap_or_default()
-                    .windows(2)
-                    .filter_map(|w| match *w {
-                        [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
-                        _ => None,
-                    })
-                    .min_by(f64::total_cmp);
+                let shortest = kernel::section::inner_segment_within(&points, f64::INFINITY);
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
