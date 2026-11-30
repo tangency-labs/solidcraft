@@ -356,6 +356,16 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     let k = 3.0_f64.to_radians().tan();
     let ribs: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") > 0.0).collect();
     assert_eq!(ribs.len(), 4, "{a}");
+    // One for each half-rib: +x, -x, +y and -y of the crossing.
+    let mut halves: Vec<(i32, i32)> = ribs
+        .iter()
+        .map(|p| {
+            let o = vec3(p, "thickness_origin");
+            (o[0].signum() as i32 * (o[0].abs() > 1.0) as i32, o[1].signum() as i32 * (o[1].abs() > 1.0) as i32)
+        })
+        .collect();
+    halves.sort_unstable();
+    assert_eq!(halves, vec![(-1, 0), (0, -1), (0, 1), (1, 0)], "{a}");
     for p in &ribs {
         assert!((num(p, "draft") - 6.0).abs() < 1e-9, "{p}");
         assert!((num(p, "thinnest") - (3.0 - 20.0 * k)).abs() < 1e-6 && (num(p, "thickest") - (3.0 + 20.0 * k)).abs() < 1e-6, "{p}");
@@ -364,7 +374,10 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
         // mid-plane, x = 0 or y = 0.
         let (o, g, t) = (vec3(p, "thickness_origin"), vec3(p, "thickness_gradient"), num(p, "thickness"));
         assert!(g[0].abs() < 1e-12 && g[1].abs() < 1e-12 && (g[2] + 2.0 * k).abs() < 1e-9, "{p}");
-        assert!(o[0].abs() < 1e-9 || o[1].abs() < 1e-9, "{p}");
+        // On its own half-rib: on one rib's mid-plane (x = 0 or y = 0), and along it within that
+        // half (2 to 50 out from the crossing, the centroid of the half's sheet near the middle).
+        let (on, along) = if o[0].abs() < 1e-9 { (o[0], o[1]) } else { (o[1], o[0]) };
+        assert!(on.abs() < 1e-9 && along.abs() > 20.0 && along.abs() < 30.0, "{p}");
         let at = |z: f64| t + g[2] * (z - o[2]);
         assert!((at(4.0) - (3.0 + 20.0 * k)).abs() < 1e-6 && (at(14.0) - 3.0).abs() < 1e-6 && (at(24.0) - (3.0 - 20.0 * k)).abs() < 1e-6, "{p}");
     }

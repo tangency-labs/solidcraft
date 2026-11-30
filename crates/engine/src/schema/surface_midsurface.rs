@@ -145,7 +145,7 @@ pub struct MidsurfacePair {
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
     pub draft: f64,
     /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
-    /// the sheet's centroid, where its mean holds; for a flat wall a point of its mid-plane, for
+    /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point of its mid-plane, for
     /// a round one a point of its axis. With `thickness_gradient` it gives the thickness anywhere
     /// on the sheet.
     pub thickness_origin: [f64; 3],
@@ -155,7 +155,9 @@ pub struct MidsurfacePair {
     /// in the sheet, square to the line where the two faces' planes meet, pointing away from it,
     /// and is `2 tan(draft / 2)` long: it is linear across the sheet, so this is exact, and an FE
     /// shell model reads its element or node thicknesses from it (the mean alone is wrong for a
-    /// taper).
+    /// taper). Both fields are the pair's own, over its sheet before the joints: where a joint
+    /// moves the sheet's edge into a neighbouring wall (a leg into its base plate), the field
+    /// there extrapolates this pair's two planes; it does not measure the neighbour.
     pub thickness_gradient: [f64; 3],
     /// The sheet's area before its joints are made, mm².
     pub area: f64,

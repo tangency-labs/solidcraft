@@ -324,7 +324,8 @@ impl Query {
     /// within the net's; `None` otherwise, as where the net cannot be read. On the net: inside
     /// its loops (read first: an inside point needs no look at the edges), or on one of its
     /// edges; `None` where its loops cannot be read (or refuse, `p` on one within rounding) and
-    /// `p` is on none of its edges.
+    /// `p` is on none of its edges. With no edge loops at all: on it for a closed surface (a
+    /// sphere, a torus), `None` for any other.
     fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
         let s = self.surfaces.get(f)?.as_ref()?;
         let face = self.record.faces.get(f)?;
@@ -347,6 +348,16 @@ impl Query {
                 .and_then(enclosing_box)
                 .is_some_and(|(lo, hi)| outside_box(p, lo, hi, accept));
             return (within && away).then_some(false);
+        }
+        // A face with no edge loops (a ball cavity read from a vertex loop, or none) is the whole
+        // of its surface when that closes on itself (a sphere, a torus): every point of it is
+        // on the face. Any other surface cannot say where such a face ends.
+        if !face.loops.iter().any(|l| matches!(l, Loop::Edges(_))) {
+            return matches!(
+                face.surface,
+                Some(Surface::Sphere { .. } | Surface::Torus { .. })
+            )
+            .then_some(true);
         }
         let uv = self.face_uv(f, p, accept)?;
         match self.inside(f, uv) {
@@ -1402,6 +1413,61 @@ mod tests {
         assert_eq!(
             q.ray_known(Vec3::new(2., 0., 0.), Vec3::Z, 1e-9, 2.0),
             (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_ball_face_bounded_by_a_vertex_loop_is_met_where_its_sphere_is() {
+        // One face, the whole sphere of radius 2 about the origin, bounded by a vertex loop (a
+        // ball cavity as a STEP file gives it): the ray along x from (-5, 0, 0) meets it at 3 and
+        // 7, both on the face. With no loops on a plane, nothing says where the face ends: the
+        // face is untested.
+        let frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let ball = Surface::Sphere { frame, radius: 2. };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(ball.clone()),
+                surface: Some(ball),
+                domain: [
+                    [0., std::f64::consts::TAU],
+                    [-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2],
+                ],
+                forward: Some(false),
+                loops: vec![super::Loop::Vertex(Some([0., 0., 2.]))],
+            }],
+        });
+        let (hits, untested) = q.ray_known(Vec3::new(-5., 0., 0.), Vec3::X, 1e-9, 10.0);
+        assert!(
+            untested.is_none() && hits.len() == 2,
+            "{hits:?} {untested:?}"
+        );
+        assert!(
+            (hits[0].0 - 3.0).abs() < 1e-9 && (hits[1].0 - 7.0).abs() < 1e-9,
+            "{hits:?}"
+        );
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let open = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(plane.clone()),
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            open.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), Some(0))
         );
     }
 

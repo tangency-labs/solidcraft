@@ -127,7 +127,9 @@ pub struct Pair {
     /// or round wall; for a drafted one it lies in the sheet, square to the line its faces meet
     /// in, pointing away from it, `2 tan(draft / 2)` long (the kernel's
     /// `drafted_thickness_gradient`). A shell model takes its thickness from this field, not from
-    /// the mean alone.
+    /// the mean alone. Both are the pair's own, over the sheet before its joints: where a joint
+    /// moves the sheet's edge into a neighbouring wall, the field there extrapolates this pair's
+    /// two planes, not the neighbour's material.
     pub thickness_gradient: [f64; 3],
     /// Area of the sheet the pair gives before its joints are made (mm²).
     pub overlap_area: f64,
@@ -358,8 +360,9 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
 /// none: never a loop left out, nor one kept with no area.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region2> {
     let face = q.record().faces.get(f)?;
-    let read_loop = |edges: &[solidcore_record::brep::OrientedEdge], sag: f64| -> Option<Vec<Vec2>> {
+    let read_loop = |l: &Bounds, sag: f64| -> Option<Vec<Vec2>> {
         let mut points: Vec<Vec2> = Vec::new();
+        let Bounds::Edges { edges } = l else { return Some(points) };
         for u in edges {
             let mut read = q.edge_points(u.edge as usize, sag)?;
             if !u.forward {
@@ -376,10 +379,12 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
     };
     let mut loops: Vec<Loop2> = Vec::new();
     for l in &face.loops {
-        let Bounds::Edges { edges } = l else { continue };
+        if !matches!(l, Bounds::Edges { .. }) {
+            continue;
+        }
         let points = std::iter::successors(Some(sag), |s| Some(s * 0.25))
             .take(12)
-            .map(|s| read_loop(edges, s))
+            .map(|s| read_loop(l, s))
             .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3 && Loop2::polygon(p).signed_area().abs() > sag * sag * 1e-6))??;
         loops.push(Loop2::polygon(&points));
     }
@@ -402,7 +407,7 @@ fn outline_points(q: &Query, f: usize, sag: f64) -> Option<Vec<[f64; 3]>> {
 
 /// Whether every edge of face `f` is a straight line, as the record names its curve.
 fn straight_edged(q: &Query, f: usize) -> bool {
-    face_edges(q, f).into_iter().all(|e| q.record().edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. })))
+    face_edges(q, f).into_iter().all(|e| q.edge_is_line(e))
 }
 
 /// The exact points of face `f`'s edges: each edge's ends and seven points between (an arc's
@@ -1029,8 +1034,14 @@ fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
 /// compared; the boolean's refusal, as its message, when it refuses. Curved edges are read within
 /// `sag`.
 fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> std::result::Result<Option<Vec<Region2>>, String> {
-    let Some(theirs) = in_frame(q, &p.frame, sag) else { return Ok(None) };
-    let Some(ours) = in_frame(p, &p.frame, sag) else { return Ok(None) };
+    // Read in a flat pair's frame where there is one: it is parallel to the face the two share,
+    // so the other's region, wherever it was read, lands where it lies on that face (to within
+    // a drafted region's own offset). A drafted pair's bisector is tilted to that face: a flat
+    // neighbour's region, read on its other face a whole thickness away, would stand off by
+    // that thickness times sin(draft / 2) there.
+    let frame = if p.draft == 0.0 || q.draft != 0.0 { &p.frame } else { &q.frame };
+    let Some(theirs) = in_frame(q, frame, sag) else { return Ok(None) };
+    let Some(ours) = in_frame(p, frame, sag) else { return Ok(None) };
     planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack).map(Some).map_err(|e| e.to_string())
 }
 
@@ -1080,11 +1091,16 @@ fn has_curves(p: &Pair) -> bool {
 /// them: a drafted pair's region is its faces seen along its bisector's normal, which stands off a
 /// neighbour's (seen along its own) by up to half its thickness times tan(draft / 2); counted
 /// generously as its thickest times the draft (radians) over 2. Curved edges read as chords within
-/// `sag` add twice that. Zero for two flat pairs with straight edges: they touch exactly.
+/// `sag` add twice that. Zero for two flat pairs with straight edges: they touch exactly. Two
+/// drafted pairs are read on one's bisector (there is no flat frame), where the other's region,
+/// tilted by both drafts, stands off by up to half its thickness times sin of half their sum:
+/// counted as the thicker's thickest at the mean of the two drafts.
 fn touching_slack(p: &Pair, q: &Pair, sag: f64) -> std::result::Result<f64, String> {
-    let drafted = |x: &Pair| drafted_contact_offset(x.thickest, x.draft).map_err(|e| e.to_string());
+    let drafted = |t: f64, d: f64| drafted_contact_offset(t, d).map_err(|e| e.to_string());
     let chords = if has_curves(p) || has_curves(q) { 2.0 * sag } else { 0.0 };
-    Ok(drafted(p)?.max(drafted(q)?) + chords)
+    let own = drafted(p.thickest, p.draft)?.max(drafted(q.thickest, q.draft)?);
+    let across = if p.draft > 0.0 && q.draft > 0.0 { drafted(p.thickest.max(q.thickest), 0.5 * (p.draft + q.draft))? } else { 0.0 };
+    Ok(own.max(across) + chords)
 }
 
 /// A region's outline alone, its holes filled.
@@ -1139,6 +1155,17 @@ fn edge_inside(
     })
 }
 
+/// Whether `p` lies in air (outside the body's material, or in a cavity), by the body's exact
+/// point classification: `Some(false)` in its material, `None` on its boundary or where the
+/// classification refuses.
+fn air_at(body: &Body, p: [f64; 3]) -> Option<bool> {
+    match body.classify_point(vec3(p)).ok()? {
+        solidcraft_kernel::PointClass::Outside => Some(true),
+        solidcraft_kernel::PointClass::Inside => Some(false),
+        solidcraft_kernel::PointClass::OnBoundary => None,
+    }
+}
+
 /// The kernel's exact ray from `o` along `d` to `reach` ([`Query::ray_known`]): the meetings
 /// with every face it meets exactly, nearest first, and the first face it could not test, if any.
 /// A face met is certain, whatever face was left untested (a torus whose box holds the start).
@@ -1187,13 +1214,24 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // over and listed for review rather than cut out whole.
     let mut through = Vec::new();
     for r in mouths {
+        // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a
+        // boss on each face): the body's exact point classification says which, at the mouth's
+        // middle on the mid-plane.
+        let middle = ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p));
         match between(r.interior_point()) {
-            Ok(None) => match edge_between(samples, a, &mid, gap, std::slice::from_ref(&r), tol * 100.0) {
-                None => through.push(r),
-                Some(at) => notes.push(format!(
-                    "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
-                    faces[0], faces[1], at[0], at[1], at[2]
+            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+                Some(false) => {}
+                None => notes.push(format!(
+                    "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
+                    faces[0], faces[1]
                 )),
+                Some(true) => match edge_between(samples, a, &mid, gap, std::slice::from_ref(&r), tol * 100.0) {
+                    None => through.push(r),
+                    Some(at) => notes.push(format!(
+                        "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
+                        faces[0], faces[1], at[0], at[1], at[2]
+                    )),
+                },
             },
             Ok(Some(_)) => {}
             Err(f) => notes.push(format!("unchecked: face {f} could not be tested exactly for whether an opening goes through; it is filled over")),
@@ -1400,9 +1438,24 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         return Ok(Drafted::NoWall);
     }
     // The two faces cross inside what they share: no wall there. Meeting at a sharp edge of the
-    // wall (a knife edge) is a wall down to nothing.
+    // wall (a knife edge) is a wall down to nothing. Judged where both have material (holes
+    // left out): where one face's outline ends inside an opening of the other (under a boss's
+    // foot), the planes may cross there, in the opening the sheet fills over, with a wall all
+    // round it; that is still the wall, down to nothing where they meet.
     if thinnest < -tol {
-        return Ok(Drafted::NoWall);
+        let both = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?;
+        let mut held = Vec::new();
+        for r in &both {
+            for l in r.loops() {
+                for p in l.polyline(tol).iter() {
+                    held.push(ms::from_frame(&frame, [p.x, p.y]).map_err(ops_err(&what))?);
+                }
+            }
+        }
+        let least_held = thick(&held)?.into_iter().fold(f64::INFINITY, f64::min);
+        if both.is_empty() || !(least_held >= -tol) {
+            return Ok(Drafted::NoWall);
+        }
     }
     let thinnest = thinnest.max(0.0);
     if thinnest < opts.min_thickness - tol {
@@ -1450,16 +1503,20 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // and nothing else: a void a little way in from a face still has its edges inside. The
     // tolerance's own scale, not the wall's, so its thin end is not blind either.
     let margin = tol * 2.0;
-    // Where the wall is no thicker than twice the margin (four times the tolerance), the wedge
-    // leaves no room: an edge inside it there cannot be told from the faces' own, and is not
-    // looked for. Said, so the pair is not taken as checked there.
-    if thinnest <= 2.0 * margin {
+    let (ia, ib) = (inset(&pa, margin).map_err(ops_err(&what))?, inset(&pb, margin).map_err(ops_err(&what))?);
+    // Where the inset faces meet or cross (the room between them, which the kernel measures at
+    // the sheet's corners along the bisector's normal, is gone: each inset takes the margin
+    // along its own face's normal, a little more than that across the wall), an edge inside the
+    // wall cannot be told from the faces' own, and is not looked for. Said, so the pair is not
+    // taken as checked there.
+    let room = drafted_thickness(&ia, &ib, &corners).map_err(ops_err(&what))?.into_iter().fold(f64::INFINITY, f64::min);
+    if room <= 0.0 {
         notes.push(format!(
-            "unchecked: the wall is {thinnest:.4} mm thick at its thinnest, under four times the tolerance ({:.4} mm), where an edge inside it cannot be told from its faces' own; that part is not checked for anything between them",
-            4.0 * tol
+            "unchecked: the wall is {thinnest:.4} mm thick at its thinnest, where the wedge kept clear of its faces' own edges ({:.4} mm in from each) leaves no room; an edge inside it there cannot be told from its faces' own, and that part is not checked for anything between them",
+            margin
         ));
     }
-    let inner = [Wall::Drafted { first: inset(&pa, margin).map_err(ops_err(&what))?, second: inset(&pb, margin).map_err(ops_err(&what))? }];
+    let inner = [Wall::Drafted { first: ia, second: ib }];
     // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
     // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
     // between the faces. Its edges are passed over: a bore square to one face is not square to
@@ -1471,20 +1528,31 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let near_b = borders(faces[1]);
     let straight_through = |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
     let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g) && straight_through(*g)).collect();
-    // An edge of a spanning face (a bore's seam, its mouths' rims, an end face's edges) by the
-    // body's topology, not by nearness: an edge of a void beside an end face is still looked at.
-    let on_spanning = |e: usize| q.edge_faces(e).iter().any(|g| spanning.contains(g));
+    // The edges of the spanning faces (a bore's seam, its mouths' rims, an end face's edges), by
+    // the body's topology, not by nearness: an edge of a void beside an end face is still looked
+    // at. Read once for the candidate.
+    let spanning_edges: std::collections::BTreeSet<usize> = spanning.iter().flat_map(|g| face_edges(q, *g)).collect();
+    let on_spanning = |e: usize| spanning_edges.contains(&e);
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
     for r in mouths {
+        // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector.
+        let middle = ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]);
         match between(r.interior_point())? {
-            Ok(None) => match edge_inside(samples, &plane, &inner, std::slice::from_ref(&r), margin, &on_spanning) {
-                None => through.push(r),
-                Some(at) => notes.push(format!(
-                    "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
-                    faces[0], faces[1], at[0], at[1], at[2]
+            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+                Some(false) => {}
+                None => notes.push(format!(
+                    "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
+                    faces[0], faces[1]
                 )),
+                Some(true) => match edge_inside(samples, &plane, &inner, std::slice::from_ref(&r), margin, &on_spanning) {
+                    None => through.push(r),
+                    Some(at) => notes.push(format!(
+                        "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
+                        faces[0], faces[1], at[0], at[1], at[2]
+                    )),
+                },
             },
             Ok(Some(_)) => {}
             Err(f) => notes.push(format!("unchecked: face {f} could not be tested exactly for whether an opening goes through; it is filled over")),
@@ -1519,9 +1587,14 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     if coverage < 0.5 {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
-    let biggest = shared.iter().max_by(|x, y| x.area().total_cmp(&y.area()));
+    // Probed where both faces have material (their openings left out), as the steep check is:
+    // over a blind pocket's filled footprint the ray would meet the pocket's floor. Where they
+    // share no material, in the sheet.
+    let material = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?;
+    let largest = |rs: &[Region2]| rs.iter().max_by(|x, y| x.area().total_cmp(&y.area())).cloned();
+    let biggest = largest(&material).filter(|r| r.area() > tol * tol).or_else(|| largest(&shared));
     let mut blocked = false;
-    if let Some(r) = biggest {
+    if let Some(r) = &biggest {
         match between(r.interior_point())? {
             Ok(Some((s, f))) => {
                 blocked = true;
@@ -1544,7 +1617,11 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let point_b = face_region(body, q, &b.plane, b.out, faces[1], tol)
         .and_then(|r| ms::from_frame(&frame_of(&b.plane), [r.interior_point().x, r.interior_point().y]).ok());
     let point_a = inside_point(body, q, faces[0], Some(a), None, tol);
-    let (Some(point_a), Some(point_b)) = (point_a, point_b) else { return Ok(Drafted::NoWall) };
+    // A face with no point the kernel can name inside it leaves the candidate unchecked (the
+    // scan records it against both faces), not passed over.
+    let (Some(point_a), Some(point_b)) = (point_a, point_b) else {
+        return Err(DocError::Invalid(format!("midsurface: {what}: no point inside one of the faces could be read")));
+    };
     Ok(Drafted::Pair(Box::new(Pair {
         faces,
         points: [point_a, point_b],
@@ -2021,9 +2098,11 @@ pub struct Cluster {
     pub suggested_limit: f64,
 }
 
-/// The distinct wall thicknesses among `analysis`'s confident pairs, thinnest first. Thicknesses
-/// within 1% of the cluster's first, or within twice the analysis's slack of its thickest, are
-/// one cluster: no limit could tell them apart.
+/// The distinct wall thicknesses among `analysis`'s confident pairs, thinnest first. A pair joins
+/// the cluster before it when its thinnest lies within 1% of the cluster's first, or within twice
+/// the analysis's slack of its thickest; the cluster then reaches the pair's thickest too, and
+/// its limit takes all of it. A drafted pair's whole range is so kept with its thinnest's
+/// cluster, even where a limit could part its thicker end from the rest.
 pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
     let slack = analysis.tolerance.max(0.0);
     // Each pair by its thinnest and thickest: one thickness for a flat or round wall, a range for a
@@ -2062,8 +2141,17 @@ pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
         // less than the next less the slack. Halfway between the two when they are more than
         // twice the slack apart (the middle, as for any two thicknesses); closer, halfway along
         // what is left, the middle less the slack.
-        let between = |n: f64| if n > c.up_to + 2.0 * slack { 0.5 * (c.up_to + n) } else { 0.5 * (c.up_to + n) - slack };
-        c.suggested_limit = next.map_or(own, |n| own.min(between(n)));
+        // Closer, the limit must lie in [thickest - slack, next - slack), and above nothing (no
+        // limit is zero or less): halfway along what is left of that, or, where nothing is left,
+        // no limit parts them and the cluster's own is suggested.
+        let between = |n: f64| -> Option<f64> {
+            if n > c.up_to + 2.0 * slack {
+                return Some(0.5 * (c.up_to + n));
+            }
+            let (lo, hi) = ((c.up_to - slack).max(0.0), n - slack);
+            (hi > lo).then_some(0.5 * (lo + hi))
+        };
+        c.suggested_limit = next.and_then(between).map_or(own, |l| own.min(l));
     }
     out
 }
@@ -2901,6 +2989,48 @@ mod tests {
     }
 
     #[test]
+    fn a_drafted_pair_and_a_thick_flat_neighbour_are_compared_on_the_face_they_share() {
+        // Stand-ins sharing the face z = 0. A drafted pair, 10 degrees, 1 thick at most, its
+        // region on its bisector (tilted 5 degrees about y) covering x = 0 to 10 of that face; a
+        // flat pair 20 thick, its region read on its other face (z = 20), covering x = 10 to 30.
+        // They only touch at x = 10. Read on the bisector, the flat region, 20 away, would stand
+        // off by 20 sin 5 = 1.74 and overlap the drafted one 1.8 wide; read in the flat pair's
+        // frame (parallel to the shared face) they touch. Neither needs a decision.
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let (c, s5) = (5.0_f64.to_radians().cos(), 5.0_f64.to_radians().sin());
+        let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let bisector = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s5), y: Vec3::new(0.0, 1.0, 0.0) };
+        let far = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+        let drafted = Pair {
+            faces: [7, 0],
+            frame: bisector,
+            shared: vec![at(0.0, 0.0, 10.0 / c, 10.0)],
+            draft: 10.0,
+            thickest: 1.0,
+            thinnest: 0.2,
+            ..plate.clone()
+        };
+        let flat = Pair {
+            faces: [8, 0],
+            frame: far,
+            shared: vec![at(10.0, 0.0, 30.0, 10.0)],
+            thickness: 20.0,
+            thinnest: 20.0,
+            thickest: 20.0,
+            ..plate.clone()
+        };
+        for pairs in [vec![drafted.clone(), flat.clone()], vec![flat.clone(), drafted.clone()]] {
+            let mut pairs = pairs;
+            rivalries(&mut pairs, 1e-6).unwrap();
+            assert!(pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{pairs:?}");
+        }
+    }
+
+    #[test]
     fn two_pairs_the_region_boolean_cannot_compare_are_left_for_a_decision() {
         // A stand-in pair whose region has 9000 corners, past the region boolean's 8192
         // segments: the comparison is refused, and both pairs need a decision; the analysis goes on.
@@ -3656,6 +3786,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_through_a_wall_is_filled_over_not_cut_out() {
+        // A pin of radius 2 through the 3 degree wedge (along y at x = 30, z = 20) and through a
+        // flat plate 2 thick (along z at x = 20, y = 15), standing out of both faces: each face
+        // has an opening at its foot, and nothing lies between the faces there, but it is solid,
+        // not a bore. The body's point classification says so: the sheet fills it over (it is
+        // counted in filled_over), and has no hole.
+        let pin_y =
+            extrude(&Plane::XZ, &[Region2 { outer: Loop2::circle(Vec2::new(30.0, -20.0), 2.0), holes: vec![] }], -10.0, 30.0).unwrap().pop().unwrap();
+        let wedge_pinned = union(&wedge(60.0, 3.0), &pin_y);
+        let pin_z =
+            extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(20.0, 15.0), 2.0), holes: vec![] }], -3.0, 5.0).unwrap().pop().unwrap();
+        let plate_pinned = union(&block(40.0, 30.0, 2.0), &pin_z);
+        for (body, draft) in [(wedge_pinned, 3.0), (plate_pinned, 0.0)] {
+            let a = analyze(&body, &opts(10.0)).unwrap();
+            let wall = a.pairs.iter().filter(|p| (p.draft - draft).abs() < 1e-9).max_by(|x, y| x.overlap_area.total_cmp(&y.overlap_area));
+            let wall = wall.unwrap_or_else(|| panic!("{draft}: {a:?}")).clone();
+            assert!(wall.filled_over > 10.0, "{draft}: {wall:?}");
+            let s = sheets(&body, std::slice::from_ref(&wall)).unwrap();
+            assert!(s.len() == 1 && s[0].holes.is_empty(), "{draft}: {s:?}");
+        }
+    }
+
+    #[test]
     fn a_lens_shaped_hole_of_two_shallow_arcs_is_not_dropped_from_a_drafted_wall() {
         // The 3 degree wedge plate drilled along y by a lens 10 long and 0.01 wide at x = 30,
         // z = 20: two arcs of radius 2500 bulging 0.005 each, under the outlines' sag (1e-4 of
@@ -3819,6 +3972,39 @@ mod tests {
     }
 
     #[test]
+    fn a_blind_pocket_under_a_drafted_walls_middle_does_not_block_it() {
+        // The 3 degree wedge 60 long with a pocket 0.5 deep in its bottom face under the middle
+        // of what the faces share (x 28 to 32, z 18 to 22): the sheet fills it over, and the
+        // probe goes where both faces have material, beside it, so the pocket's floor is not
+        // taken for a face between them. The pair still needs a decision, rightly: the pocket's
+        // own edges lie inside the wall, and its floor makes a thinner wall with the top face.
+        let body = solidcraft_kernel::boolean(&wedge(60.0, 3.0), &cuboid([28.0, 0.0, 18.0], [32.0, 0.5, 22.0]), BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        let wall = a.pairs.iter().find(|p| (p.draft - 3.0).abs() < 1e-9).unwrap_or_else(|| panic!("{a:?}"));
+        assert!(!wall.notes.iter().any(|n| n.starts_with("blocked: face")), "{wall:?}");
+        assert!(wall.notes.iter().any(|n| n.starts_with("blocked: an edge")), "{wall:?}");
+        assert!(wall.filled_over > 15.0, "{wall:?}");
+    }
+
+    #[test]
+    fn a_suggested_limit_stays_above_zero_and_parts_only_what_it_can() {
+        // A huge slack (2.75): a confident plate 2 thick and one that needs a decision 3 thick.
+        // A limit takes what lies within it plus the slack, so it must lie in [0, 0.25) and above
+        // zero: halfway along that, 0.125, never the -0.25 the middle less the slack would give.
+        // With the next 2.5 past less than the slack, nothing parts them: the cluster's own.
+        let mut a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        a.tolerance = 2.75;
+        let review = |t: f64| Pair { thickness: t, thinnest: t, thickest: t, confidence: Confidence::Review, ..plate.clone() };
+        a.pairs = vec![plate.clone(), review(3.0)];
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 0.125).abs() < 1e-12, "{c:?}");
+        a.pairs = vec![plate.clone(), review(2.5)];
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 3.0).abs() < 1e-12, "{c:?}");
+    }
+
+    #[test]
     fn a_void_beside_a_drafted_walls_end_face_is_not_taken_for_the_end_faces_own() {
         // The 3 degree wedge 60 long at a tolerance of 0.03, a box void at x = 0.12 to 0.22 (y 0.8
         // to 1.1, z 10 to 14), beside the end face x = 0, which spans the wall: every point of
@@ -3847,6 +4033,22 @@ mod tests {
             let wall = a.pairs.iter().find(|p| p.draft > 0.0).unwrap_or_else(|| panic!("{start}: {a:?}"));
             assert_eq!(wall.notes.iter().any(|n| n.starts_with("unchecked: the wall is")), unchecked, "{start}: {wall:?}");
         }
+    }
+
+    #[test]
+    fn the_unchecked_gate_counts_the_room_the_drafted_insets_leave() {
+        // At a tolerance of 0.03 the faces are inset 0.06 each, along their own normals: across a
+        // wall drafted 9.5 degrees that is 2 x 0.06 / cos 4.75 = 0.12041. A wedge whose sheet is
+        // 0.1201 thick at its thinnest (the wedge 0.1197 at x = 0; the faces share from a little
+        // in) is thicker than twice the margin (0.12), but the insets leave it no room there.
+        let loose = Options { tolerance: 0.03, ..opts(15.0) };
+        let t = 9.5_f64.to_radians().tan();
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 0.1197 + 60.0 * t), Vec2::new(0.0, 0.1197)];
+        let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        let a = analyze(&body, &loose).unwrap();
+        let wall = a.pairs.iter().find(|p| p.draft > 0.0).unwrap_or_else(|| panic!("{a:?}"));
+        assert!(wall.thinnest > 0.12 && wall.thinnest < 0.1204, "{wall:?}");
+        assert!(wall.notes.iter().any(|n| n.starts_with("unchecked: the wall is")), "{wall:?}");
     }
 
     #[test]

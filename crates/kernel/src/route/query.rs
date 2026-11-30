@@ -66,6 +66,13 @@ impl<'a> Query<'a> {
         kernel().query_edge_faces(&self.form, e)
     }
 
+    /// Whether edge `e` is a straight line, as the record names its curve (`false` for an edge
+    /// the record does not have).
+    #[must_use]
+    pub fn edge_is_line(&self, e: usize) -> bool {
+        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. }))
+    }
+
     /// Points of edge `e` from its start to its end, each with its parameter, as many as keep the
     /// curve within `sag` mm of the chords between them (a sample, not a bound).
     #[must_use]
