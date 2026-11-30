@@ -97,6 +97,7 @@ impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::MeshData {}
+impl Walk for crate::document::MeshConvertMethod {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
 impl Walk for crate::document::RailFit {}

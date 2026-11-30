@@ -709,14 +709,27 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
 /// The producer versions face ordering; bump this domain when the input encoding changes.
 pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, kind: ReconstructionKind) -> Traced {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"solidcraft-mesh-reconstruction-v6");
-    hash.update([match kind {
+    let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
-    }]);
-    hash.update(FACE_ORDER_VERSION.to_le_bytes());
+    };
+    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
+}
+
+/// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/mesh-fit/src/untessellator), its faces named
+/// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
+pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
+}
+
+/// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
+/// method (`prefix`, `order` and `kind`), the tolerance and the mesh.
+fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    hash.update([kind]);
+    hash.update(order.to_le_bytes());
     hash.update(tolerance.to_le_bytes());
     hash.update((positions.len() as u64).to_le_bytes());
     for p in positions {

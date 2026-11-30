@@ -371,6 +371,25 @@ impl Touching {
     }
 }
 
+/// How Convert Mesh finds a mesh's faces (`mesh.convert`'s `method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshConvertMethod {
+    /// Certified planes and cylinders where the kernel can prove them, else the mesh's facets.
+    #[default]
+    Standard,
+    /// The mesh painted into face groups, each fitted a plane, cylinder, cone, sphere or torus,
+    /// and the solid rebuilt on those surfaces (crates/mesh-fit/src/untessellator). Faces no primitive holds
+    /// stay planar facets.
+    Reconstruct,
+}
+
+impl MeshConvertMethod {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 /// What a cell grid does with its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3726,6 +3745,10 @@ pub enum FeatureKind {
         body: BodyName,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// How the faces are found; designs from before `format/pending/mesh-convert-method.rs`
+        /// have none, the standard conversion.
+        #[serde(default, skip_serializing_if = "MeshConvertMethod::is_default")]
+        method: MeshConvertMethod,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {

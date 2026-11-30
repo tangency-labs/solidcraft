@@ -357,6 +357,44 @@ fn exported_binary_stl_with_a_bore_reconstructs_analytic_faces() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Convert Mesh's Reconstruct method fits primitives the standard method has none of: a cone
+/// saved as STL comes back as a cone and two planes, with the cone's volume. The method is
+/// saved, reopens the same, and the standard method still writes no `method`.
+#[test]
+fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":5,"height":12,"operation":"new","body_name":"Cone"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-reconstruct-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let mut standard = Session::new(Document::from_json(&before).unwrap());
+    run(&mut standard, "mesh.convert", json!({"body":name,"tolerance":"0.01 mm"}));
+    let feature = standard.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
+    assert!(serde_json::to_value(feature).unwrap().to_string().find("\"method\"").is_none(), "the standard method is not written");
+    assert!(s.execute("mesh.convert", &json!({"body":name,"method":"nonsense"})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.01 mm","method":"reconstruct"}));
+    assert!(s.doc.to_json().contains("\"method\": \"reconstruct\"") || s.doc.to_json().contains("\"method\":\"reconstruct\""));
+    let exact = std::f64::consts::PI * 12. / 3. * (100. + 50. + 25.);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        let state = session.model.state();
+        let solid = &state.bodies[0].body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("cone"), Some(&1), "{:?}", measurement.merged.face_types);
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&2), "{:?}", measurement.merged.face_types);
+        assert!((measurement.volume - exact).abs() < 2e-3 * exact, "volume {}, the cone's {exact}", measurement.volume);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().bodies[0].body.is_mesh());
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]

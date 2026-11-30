@@ -157,6 +157,9 @@ const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
 /// `Kind::Split`'s `sheet` and the command's `tool_sheet` (#9305).
+/// Convert Mesh's methods: each label's message id and the command's `method`.
+pub(crate) const MESH_CONVERT_METHODS: [(&str, &str); 2] =
+    [("ui.mesh_convert.method.standard", "standard"), ("ui.mesh_convert.method.reconstruct", "reconstruct")];
 pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "ui.split_body.cut_with.faces", "ui.split_body.cut_with.body"];
 /// The `tool_sheet` of each of [`SPLIT_SHEETS`].
 const SPLIT_SHEET_PARAMS: [&str; 3] = ["extended", "faces", "body"];
@@ -369,6 +372,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
+                /// The index in [`MESH_CONVERT_METHODS`].
+                method: usize,
             },
             /// A separate reduced copy of a mesh.
             MeshReduce {
@@ -1386,7 +1391,7 @@ impl Dialog {
                 vec![SelInput::new("Objects", BODIES, true), SelInput::new("Path", CURVES | EDGES, true).chains()],
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05) },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0 },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
@@ -8397,13 +8402,14 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => ("construct.plane.offset", json!({"base": base, "through": null})),
             }
         }
-        Kind::MeshConvert { tolerance } => {
+        Kind::MeshConvert { tolerance, method } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to convert".into()),
             };
-            ("mesh.convert", json!({"body": body, "tolerance": tolerance}))
+            let method = MESH_CONVERT_METHODS.get(*method).map_or("standard", |(_, value)| value);
+            ("mesh.convert", json!({"body": body, "tolerance": tolerance, "method": method}))
         }
         Kind::MeshReduce { mode, count, percentage } => {
             need(0, "the mesh body")?;

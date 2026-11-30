@@ -36,6 +36,7 @@ pub mod curves;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod faces;
 pub mod foot_blend;
 pub mod frames;
 pub mod hatch;

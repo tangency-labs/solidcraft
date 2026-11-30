@@ -262,6 +262,17 @@ Closed meshes can be rebuilt as solids with the `mesh.convert` command (command 
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
 
+Its **Method** list chooses how the faces are found. **Standard**, the default, is the rule above.
+**Reconstruct** (`method: "reconstruct"`) paints the mesh into faces and fits each one a plane,
+cylinder, cone, sphere or torus, then rebuilds the solid on those surfaces, meeting along their
+intersections. A fitted face holds its vertices within the tolerance (kept between 1e-5 and 1e-2
+of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
+1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
+mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
+near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
+body; a mesh of several separate bodies is refused. The painting and fitting come from
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/mesh-fit/src/untessellator`).
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.

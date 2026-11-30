@@ -46,6 +46,7 @@ pub mod exact;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
+mod faces_solid;
 pub mod failure;
 mod fair;
 mod fill;
@@ -369,6 +370,7 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
 pub use fair::FairNet;

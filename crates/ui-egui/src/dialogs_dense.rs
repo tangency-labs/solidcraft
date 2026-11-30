@@ -1488,7 +1488,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::PathPlane { t, .. } => {
             enter |= expr_row(ui, "Position (0 to 1)", t);
         }
-        Kind::MeshConvert { tolerance } => {
+        Kind::MeshConvert { tolerance, method } => {
+            let options = MESH_CONVERT_METHODS.map(|(id, _)| solidcraft_ui_text::tr_by_id(id));
+            choice_row(ui, tr!("ui.mesh_convert.method"), "mesh_convert_method", method, &options)
+                .backing_on_hover_text(tr!("ui.mesh_convert.method_tip"));
             form_row(ui, "Tolerance", |ui| enter |= field(ui, tolerance));
         }
         Kind::MeshReduce { mode, count, percentage } => {

@@ -6350,6 +6350,7 @@ dependencies = [
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-mesh-fit",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
@@ -6737,6 +6738,7 @@ dependencies = [
 name = "solidcraft-mesh-fit"
 version = "0.54.0"
 dependencies = [
+ "rayon",
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",

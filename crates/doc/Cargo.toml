@@ -20,6 +20,8 @@ solidcraft-geom = { workspace = true }
 solidcraft-develop = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+# Convert Mesh's Reconstruct fitting (math only); the kernel builds the solid from its faces.
+solidcraft-mesh-fit = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }
 solidcraft-derive = { workspace = true }
