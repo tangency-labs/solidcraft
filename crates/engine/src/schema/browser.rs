@@ -98,6 +98,10 @@ pub struct RepairDone {
     /// in a line; face indices in the rest of the report are the healed part's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed: Option<String>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_repaired: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -1290,6 +1294,26 @@ pub enum Isolated {
     Bodies(Vec<String>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+}
+
+/// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
+/// cursor. The app fills it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ShowHiddenAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.show_hidden_at` returns: the hidden body it showed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShownHiddenBody {
+    /// The body shown again.
+    pub body: String,
+    /// Where the ray first meets it, in mm.
+    pub point: [f64; 3],
 }
 
 /// What `browser.visibility` returns.
