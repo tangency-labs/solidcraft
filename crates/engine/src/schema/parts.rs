@@ -9,7 +9,7 @@ use serde_json::Value;
 use solidcore_record::Vec3;
 
 use super::check::whole;
-use super::types::Point3;
+use super::types::{Direction3, Point3};
 use crate::params;
 
 /// List the standard part families, or one family's sizes with their dimensions (mm).
@@ -29,7 +29,8 @@ pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
     /// countersunk_socket_screw, hex_bolt, hex_nut, washer, set_screw, dowel_pin, bearing, hex_bolt_gost,
     /// socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost, hex_nut_thin_gost, washer_gost,
-    /// washer_large_gost, dowel_pin_gost, hex_cap_screw_inch, hex_nut_inch, washer_sae or washer_uss.
+    /// washer_large_gost, dowel_pin_gost, hex_cap_screw_inch, hex_nut_inch, washer_sae, washer_uss or
+    /// washer_narrow (ISO 7092 / DIN 433; also taken as iso_7092, din_433 or narrow_washer).
     #[serde(deserialize_with = "family")]
     pub family: String,
     /// The size, as `parts.library` lists it: `M6`, `608` for a bearing, `1/2-13 UNC` for an
@@ -46,7 +47,7 @@ pub struct PartsInsertParams {
     pub point: Option<Point3>,
     /// With `point`: the direction the part's +Z turns to (default +Z), a non-zero `[x, y, z]`.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The component's name (default: the part's, such as `Socket Head Cap Screw M6x20`).
     #[serde(default)]
     pub name: Option<String>,
@@ -58,12 +59,6 @@ pub struct PartsInsertParams {
     /// stainless `property_class`).
     #[serde(default)]
     pub material: Option<String>,
-    /// The strength class. Screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`,
-    /// `12.9` (ISO 898-1); nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless `A2-70`,
-    /// `A4-80` (ISO 3506). Other families refuse it. Kept as the component's `property_class`
-    /// property and added to its part number and description.
-    #[serde(default)]
-    pub property_class: Option<String>,
     /// The coating, such as "zinc", "black oxide" or "passivated": at most 200 characters, kept as
     /// the component's `finish` (the bill of materials' finish).
     #[serde(default)]
@@ -81,6 +76,46 @@ pub struct PartsInsertParams {
     /// the start chamfered; slower, and refused past 80 turns).
     #[serde(default)]
     pub thread: Option<String>,
+    /// For an ISO plain washer (`washer`, `washer_narrow`): its hardness class, `200 HV`, `300 HV`
+    /// or `380 HV`, saved as a part property. Left out: none is recorded.
+    #[serde(default)]
+    #[schemars(schema_with = "hardness_class_schema")]
+    pub hardness_class: Option<String>,
+    /// The strength class, saved as a part property and added to the part number and description.
+    /// Metric screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`, `12.9`
+    /// (ISO 898-1); metric nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless
+    /// `A2-70`, `A4-80` (ISO 3506). A washer of 200 HV under a screw of 10.9 or 12.9 makes the
+    /// insert warn.
+    #[serde(default)]
+    #[schemars(schema_with = "property_class_schema")]
+    pub property_class: Option<String>,
+    /// A screw's length from the stack of its hole (default false; `length` wins when given):
+    /// with `at`, the coaxial bores under each picked rim are measured (clamped plates with
+    /// clearance holes, then a tapped hole) and the shortest standard length that engages the
+    /// tapped layer by `min_engagement_d` diameters without passing a blind tapped hole's floor
+    /// less two thread pitches (bottoming clearance) is taken. The engagement is capped at the
+    /// tapped layer's depth, with a warning. With no tapped layer and `through_bolt`, it clears a
+    /// nut and two thread pitches.
+    /// When nothing fits, the default length stays and `warnings` says why. A boolean rather
+    /// than `length: "auto"`, which `length`'s number contract (shared with `parts.resize`)
+    /// would refuse.
+    #[serde(default)]
+    pub auto_length: Option<bool>,
+    /// With `auto_length`: the thread's engagement as a multiple of the nominal diameter
+    /// (above 0, at most 10; default 1.5).
+    #[serde(default)]
+    #[schemars(schema_with = "engagement_schema")]
+    pub min_engagement_d: Option<f64>,
+    /// With `auto_length`: the thickness in mm of washers under the head that are NOT placed in
+    /// the model (0 to 100, default 0). A pick on a placed washer already counts it, and this is
+    /// then ignored with a warning.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub washer_thickness_mm: Option<f64>,
+    /// With `auto_length`: with no tapped layer, size the screw for a nut (its height) and two
+    /// thread pitches of protrusion (default false).
+    #[serde(default)]
+    pub through_bolt: Option<bool>,
     #[serde(default, deserialize_with = "super::fastener_checks::min_edge_distance")]
     #[schemars(schema_with = "super::fastener_checks::min_edge_distance_schema")]
     pub min_edge_distance_mm: Option<f64>,
@@ -89,6 +124,22 @@ pub struct PartsInsertParams {
     /// the part is placed either way.
     #[serde(default)]
     pub check_tool_clearance: Option<bool>,
+}
+
+fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "For an ISO plain washer (washer, washer_narrow): its hardness class, saved as a part property (default: none recorded). The spelling is one of the listed values; the command also reads `300hv`.",
+        "type": ["string", "null"],
+        "enum": ["200 HV", "300 HV", "380 HV", null]
+    })
+}
+
+fn property_class_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The strength class. Metric screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`, `12.9` (ISO 898-1); metric nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless `A2-70`, `A4-80` (ISO 3506). Saved as a part property and added to the part number and description. A washer of 200 HV under a 10.9 or 12.9 screw makes the insert warn.",
+        "type": ["string", "null"],
+        "enum": ["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9", "5", "6", "8", "10", "12", "A2-70", "A4-80", null]
+    })
 }
 
 /// Resolve bore picks before placing custom hardware. Each pick names its world body.
@@ -204,6 +255,15 @@ fn length_schema(_: &mut SchemaGenerator) -> Schema {
         "type": ["number", "null"],
         "exclusiveMinimum": 0,
         "maximum": 2000
+    })
+}
+
+fn engagement_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "With auto_length: the thread's engagement as a multiple of the nominal diameter (above 0, at most 10; default 1.5).",
+        "type": ["number", "null"],
+        "exclusiveMinimum": 0,
+        "maximum": 10
     })
 }
 
@@ -326,9 +386,19 @@ pub struct InsertedPart {
     /// world coordinates and in pick order: the direction that was chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<[f64; 3]>,
-    /// Notes on the placement: what the automatic length did, and, with `min_edge_distance_mm`
-    /// or `check_tool_clearance`, a line for each hole nearer the outside than asked, each tool
-    /// that is blocked and each check that could not be made. The part is placed anyway.
+    /// The washer's hardness class (`200 HV`, `300 HV` or `380 HV`), when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardness_class: Option<String>,
+    /// The part's property class, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_class: Option<String>,
+    /// With `auto_length`: the length it chose, in mm (left out when none was).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    /// Non-blocking notes on what was placed: what `auto_length` did, a washer under 300 HV with a
+    /// screw of property class 10.9 or 12.9, and, with `min_edge_distance_mm` or
+    /// `check_tool_clearance`, a line for each hole nearer the outside than asked, each tool that
+    /// is blocked and each check that could not be made. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

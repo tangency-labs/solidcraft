@@ -381,6 +381,21 @@ pub struct StepInserted {
     /// With `split_to_files`: every `.sc` written, including `split_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_files: Option<Vec<String>>,
+    /// The bodies that came in as open surfaces of their faces because no closed solid could be made
+    /// of them (they have no volume, so clearance and interference checks cannot see them), each with
+    /// why. Only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_bodies: Vec<SurfaceBody>,
+}
+
+/// A body of a STEP file that came in as open surfaces instead of a closed solid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceBody {
+    /// The body's name, as the import names it (one of `bodies`, before the design numbers repeats).
+    pub name: String,
+    /// Why no solid could be made of it, as the import's warning says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

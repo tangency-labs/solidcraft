@@ -27,8 +27,8 @@ fn component(s: &Session, comp: u64) -> &solidcraft_doc::Component {
     c
 }
 
-fn class_of(s: &Session, comp: u64) -> Option<&str> {
-    component(s, comp).properties.get("property_class").map(String::as_str)
+fn class_of(s: &Session, comp: u64) -> Option<String> {
+    super::part_property(s, comp, "property_class")
 }
 
 fn id_of(out: &Value) -> u64 {
@@ -40,13 +40,16 @@ fn stainless_classes_are_kept_and_pick_stainless_steel() {
     let mut s = Session::default();
     let a2 = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 30, "property_class": "A2-70"}));
     assert_eq!(material_of(&s, id_of(&a2)), "Stainless Steel");
-    assert_eq!(class_of(&s, id_of(&a2)), Some("A2-70"));
+    assert_eq!(class_of(&s, id_of(&a2)).as_deref(), Some("A2-70"));
+    assert_eq!(a2["property_class"], "A2-70", "{a2}");
+    assert!(!component(&s, id_of(&a2)).properties.contains_key("property_class"), "only the part property is stored");
     assert!(a2.get("param_warnings").is_none(), "{a2}");
 
     // Any spelling of the class is kept in the standard's; nuts take it too.
     let a4 = run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M8", "property_class": " a4-80 "}));
     assert_eq!(material_of(&s, id_of(&a4)), "Stainless Steel");
-    assert_eq!(class_of(&s, id_of(&a4)), Some("A4-80"));
+    assert_eq!(class_of(&s, id_of(&a4)).as_deref(), Some("A4-80"));
+    assert_eq!(a4["property_class"], "A4-80", "{a4}");
 
     // A material given stays (and is said to contradict the class); a carbon steel class changes
     // nothing but the property.
@@ -55,9 +58,10 @@ fn stainless_classes_are_kept_and_pick_stainless_steel() {
     assert_eq!(material_of(&s, id_of(&brass)), "Brass");
     let steel = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 30, "property_class": "8.8"}));
     assert_eq!(material_of(&s, id_of(&steel)), "Steel");
-    assert_eq!(class_of(&s, id_of(&steel)), Some("8.8"));
+    assert_eq!(class_of(&s, id_of(&steel)).as_deref(), Some("8.8"));
     let nut = run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M8", "property_class": "8"}));
-    assert_eq!(class_of(&s, id_of(&nut)), Some("8"));
+    assert_eq!(class_of(&s, id_of(&nut)).as_deref(), Some("8"));
+    assert_eq!(nut["property_class"], "8", "{nut}");
 
     let odd = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 30, "property_class": "A2-70", "material": "Steel"}));
     assert_eq!(odd["param_warnings"].as_array().map(Vec::len), Some(1), "{odd}");
@@ -137,9 +141,10 @@ fn resizing_drops_the_catalog_number_it_outgrew() {
     assert_eq!(r["param_warnings"], json!(["catalog_part_number removed: it named the old size"]), "{r}");
     let c = component(&s, comp);
     assert!(!c.properties.contains_key("catalog_part_number"));
+    assert!(!c.properties.contains_key("property_class"));
     assert_eq!(c.properties.get("supplier").map(String::as_str), Some("Acme"));
-    assert_eq!(c.properties.get("property_class").map(String::as_str), Some("A2-70"));
     assert_eq!(c.metadata.finish(), Some("passivated"));
+    assert_eq!(class_of(&s, comp).as_deref(), Some("A2-70"));
 }
 
 #[test]
@@ -155,6 +160,7 @@ fn finish_supplier_and_catalog_number_are_kept_and_listed_in_the_bom() {
     assert_eq!(c.properties.get("supplier").map(String::as_str), Some("Acme Fasteners"));
     assert_eq!(c.properties.get("catalog_part_number").map(String::as_str), Some("AF-4762-M5x16"));
     assert!(!c.properties.contains_key("property_class"));
+    assert_eq!(class_of(&s, id_of(&out)), None);
 
     let bom = run(&mut s, "assembly.bom", json!({}));
     let Some(rows) = bom["rows"].as_array() else { panic!("rows missing") };

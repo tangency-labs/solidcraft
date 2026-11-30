@@ -4,7 +4,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 
 use crate::system::{System, testing};
 use crate::*;
@@ -37,7 +37,7 @@ fn pendulum(len: f64, theta: f64, omega: f64, inertia: f64) -> Model {
         a: Marker::ground(Vec3::ZERO, Vec3::Y, Vec3::X),
         b: Marker::new(Some(0), Vec3::new(0.0, 0.0, len), Vec3::Y, Vec3::X),
     };
-    Model { bodies: vec![body], joints: vec![joint], forces: vec![], drives: vec![], links: vec![], gravity: down() }
+    Model { bodies: vec![body], joints: vec![joint], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: down() }
 }
 
 /// Times where `f` crosses zero upwards, linearly interpolated between samples.
@@ -67,7 +67,7 @@ fn free_fall_follows_the_parabola() {
     let mut body = Body::at_rest(2.5, Vec3::new(10.0, 20.0, 30.0), Vec3::new(1.0, 2.0, 3.0));
     body.velocity = Vec3::new(10.0, -5.0, 50.0);
     body.angular_velocity = Vec3::new(0.0, 0.0, 1.0);
-    let model = Model { bodies: vec![body.clone()], joints: vec![], forces: vec![], drives: vec![], links: vec![], gravity: down() };
+    let model = Model { bodies: vec![body.clone()], joints: vec![], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: down() };
     let traj = ok(simulate(&model, &Settings::rk4(1.0, 0.01, 0.1)));
     assert_eq!(traj.samples.len(), 11);
     for s in &traj.samples {
@@ -296,7 +296,7 @@ fn torque_free_body_keeps_energy_and_momentum() {
     let mut body = Body::at_rest(1.0, Vec3::new(1000.0, 2000.0, 3000.0), Vec3::ZERO);
     body.orientation = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0), 0.7);
     body.angular_velocity = Vec3::new(1.0, 0.3, 5.0);
-    let model = Model { bodies: vec![body], joints: vec![], forces: vec![], drives: vec![], links: vec![], gravity: Vec3::ZERO };
+    let model = Model { bodies: vec![body], joints: vec![], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: Vec3::ZERO };
     let traj = ok(simulate(&model, &Settings::rk4(2.0, 1e-4, 1e-2)));
     let momentum = |s: &Sample| {
         let b = s.bodies.first().copied();
@@ -372,8 +372,15 @@ fn jacobians_match_finite_differences() {
                 a: Marker::new(a_body, Vec3::new(4.0, -3.0, 7.0), Vec3::new(0.2, 0.5, 1.0), Vec3::new(1.0, 0.0, 0.3)),
                 b: Marker::new(Some(1), Vec3::new(-6.0, 2.0, 1.0), Vec3::new(-0.4, 1.0, 0.1), Vec3::new(0.0, 0.3, 1.0)),
             };
-            let model =
-                Model { bodies: vec![a.clone(), b.clone()], joints: vec![joint], forces: vec![], drives: vec![], links: vec![], gravity: Vec3::ZERO };
+            let model = Model {
+                bodies: vec![a.clone(), b.clone()],
+                joints: vec![joint],
+                forces: vec![],
+                drives: vec![],
+                links: vec![],
+                stops: vec![],
+                gravity: Vec3::ZERO,
+            };
             let sys = ok(System::new(&model, None));
             let y = ok(sys.initial_state(&model));
             let h = 1e-4;
@@ -458,6 +465,210 @@ fn inconsistent_start_is_projected_onto_the_joints() {
     assert!(traj.stats.max_constraint_error < 1e-9, "{:?}", traj.stats);
     let y = traj.samples.first().and_then(|s| s.bodies.first()).map(|b| b.velocity.y).unwrap_or(f64::NAN);
     assert!(y.abs() < 1e-9, "velocity along the hinge is removed: {y}");
+}
+
+// ---- Joint value stops ----
+
+#[test]
+fn a_stop_holds_a_joint_at_its_limit() {
+    // A zero-width range at the horizontal: gravity pulls the pendulum past it and the stop
+    // keeps it there.
+    let mut model = pendulum(100.0, PI / 2.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 2.0, upper: -PI / 2.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(0.2, 1e-3, 0.01)));
+    assert!(traj.stats.max_constraint_error < 1e-9, "{:?}", traj.stats);
+    for s in &traj.samples {
+        assert!((angle_of(s) + PI / 2.0).abs() < 1e-6, "t={}: {}", s.time, angle_of(s));
+        let rate = s.joints.first().and_then(|j| j.rates.first()).copied().unwrap_or(f64::NAN);
+        assert!(rate.abs() < 1e-6, "t={}: rate {rate}", s.time);
+        assert!(s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&true)), "t={}", s.time);
+    }
+}
+
+#[test]
+fn a_pendulum_stops_at_its_limit() {
+    // Released fast enough to swing past ±45° without stops, it never passes them; each stop
+    // takes the swing's energy and the flag says when it sits at one.
+    let mut model = pendulum(100.0, 0.0, -10.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 4.0, upper: PI / 4.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(1.0, 1e-4, 0.01)));
+    let scale = G * 100.0;
+    let mut energy = traj.samples.first().map(|s| s.energy.total()).unwrap_or(0.0);
+    let mut at_stop = 0;
+    let mut moving = 0;
+    for s in &traj.samples {
+        let a = angle_of(s);
+        assert!((-PI / 4.0 - 1e-6..=PI / 4.0 + 1e-6).contains(&a), "t={}: {a}", s.time);
+        assert!(s.energy.total() <= energy + 1e-6 * scale, "t={}: energy grew", s.time);
+        energy = energy.min(s.energy.total());
+        let stopped = s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&true));
+        at_stop += usize::from(stopped);
+        moving += usize::from(!stopped);
+    }
+    assert!(at_stop > 0, "the pendulum never reached its stop");
+    assert!(moving > 0, "the pendulum never left its stop");
+    assert!(traj.stats.max_constraint_error < 1e-9, "{:?}", traj.stats);
+}
+
+#[test]
+fn a_drive_follows_a_stop_and_reports_the_holding_effort() {
+    // The drive asks for ±π with a ±π/2 range: it follows the harmonic inside the range and
+    // holds at the stop outside it, with the weight's torque about the hinge.
+    let mut model = pendulum(100.0, 0.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 2.0, upper: PI / 2.0 });
+    let frequency = 0.5;
+    model.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Harmonic { offset: 0.0, amplitude: PI, frequency, phase: 0.0 } });
+    let traj = ok(simulate(&model, &Settings::rk4(2.0, 1e-4, 0.005)));
+    let hold = G * 100.0; // m·g·L at the horizontal stop, mN·mm (m = 1 kg).
+    let mut held = 0;
+    for s in &traj.samples {
+        let v = angle_of(s);
+        assert!((-PI / 2.0 - 1e-6..=PI / 2.0 + 1e-6).contains(&v), "t={}: {v}", s.time);
+        let f = PI * (TAU * frequency * s.time).sin();
+        let clamped = f.clamp(-PI / 2.0, PI / 2.0);
+        assert!((v - clamped).abs() < 1e-6, "t={}: {v} vs {clamped}", s.time);
+        if f.abs() > PI / 2.0 {
+            held += 1;
+            let effort = s.drives.first().copied().unwrap_or(f64::NAN);
+            assert!((effort.abs() - hold).abs() < 1e-3 * hold, "t={}: effort {effort} vs {hold}", s.time);
+        }
+    }
+    assert!(held > 20, "the drive never asked past a stop ({held} samples)");
+}
+
+#[test]
+fn a_slider_stop_holds_it_under_its_spring() {
+    // The spring pulls the slider from 50 mm towards its 40 mm free length against a stop at
+    // 45: it crosses 45 at ω·t = π/3 (x = 40 + 10·cos ωt, ω = √(k/m) = 20) and the stop holds
+    // it there under the spring's pull.
+    let mut model = spring_mass(0.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 45.0, upper: 55.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(0.1, 1e-3, 0.01)));
+    for s in &traj.samples {
+        let v = value(s, 0, 0);
+        assert!(v >= 45.0 - 1e-6, "t={}: {v}", s.time);
+        if s.time >= 0.06 {
+            assert!((v - 45.0).abs() < 1e-6, "t={}: {v}", s.time);
+            let rate = s.joints.first().and_then(|j| j.rates.first()).copied().unwrap_or(f64::NAN);
+            assert!(rate.abs() < 1e-6, "t={}: rate {rate}", s.time);
+            assert!(s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&true)), "t={}", s.time);
+        }
+    }
+}
+
+#[test]
+fn a_link_gives_way_at_its_followers_stop() {
+    // Two sliders tied 1:1, the follower 5 mm ahead of the driver, both moving at 50 mm/s.
+    // The follower reaches its stop at 6 mm, stays there, and the driver carries on alone,
+    // the link giving way like a clutch.
+    let model = Model {
+        bodies: vec![
+            Body { velocity: Vec3::new(50.0, 0.0, 0.0), ..Body::at_rest(1.0, Vec3::new(10.0, 10.0, 10.0), Vec3::ZERO) },
+            Body { velocity: Vec3::new(50.0, 0.0, 0.0), ..Body::at_rest(1.0, Vec3::new(10.0, 10.0, 10.0), Vec3::new(5.0, 0.0, 0.0)) },
+        ],
+        joints: vec![
+            Joint { kind: JointKind::Slider, a: Marker::ground(Vec3::ZERO, Vec3::X, Vec3::Y), b: Marker::new(Some(0), Vec3::ZERO, Vec3::X, Vec3::Y) },
+            Joint { kind: JointKind::Slider, a: Marker::ground(Vec3::ZERO, Vec3::X, Vec3::Y), b: Marker::new(Some(1), Vec3::ZERO, Vec3::X, Vec3::Y) },
+        ],
+        links: vec![Link { driver: Coord::new(0, 0), follower: Coord::new(1, 0), ratio: 1.0, offset: None }],
+        stops: vec![Stop { at: Coord::new(1, 0), lower: 4.5, upper: 6.0 }],
+        gravity: Vec3::ZERO,
+        ..Model::default()
+    };
+    let traj = ok(simulate(&model, &Settings::rk4(0.05, 1e-4, 0.005)));
+    for s in &traj.samples {
+        let follower = value(s, 1, 0);
+        assert!(follower <= 6.0 + 1e-6, "t={}: {follower}", s.time);
+        if s.time >= 0.02 {
+            assert!((follower - 6.0).abs() < 1e-6, "t={}: {follower}", s.time);
+            assert!(s.joints[1].at_stop.first() == Some(&true), "t={}", s.time);
+        }
+    }
+    // The driver carries on at its 50 mm/s: 2.5 mm at the last sample.
+    assert!(traj.samples.last().is_some_and(|s| (value(s, 0, 0) - 2.5).abs() < 1e-6));
+}
+
+#[test]
+fn angle_stop_bounds_take_the_branch_of_the_value() {
+    // The pendulum sits at a reported −2.0 rad; its stop bounds [4.0, 4.5] name a window one
+    // whole turn up. The bounds take the value's branch, so the joint starts inside its range
+    // and swings free until it reaches the window's other end at 4.5 − 2π.
+    let mut model = pendulum(100.0, 2.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 4.0, upper: 4.5 });
+    let traj = ok(simulate(&model, &Settings::rk4(0.3, 1e-4, 0.01)));
+    let first = traj.samples.first();
+    assert!(first.is_some_and(|s| (angle_of(s) + 2.0).abs() < 1e-6), "{:?}", first.map(angle_of));
+    assert!(first.is_some_and(|s| s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&false))));
+    // Swinging up from −2.0 it reaches the window's upper end: never past it, at it at least
+    // once, and never below the window's lower end.
+    let mut at_stop = 0;
+    for s in &traj.samples {
+        let a = angle_of(s);
+        assert!((4.0 - TAU - 1e-6..=4.5 - TAU + 1e-6).contains(&a), "t={}: {a}", s.time);
+        at_stop += usize::from(s.joints.first().is_some_and(|j| j.at_stop.first() == Some(&true)));
+    }
+    assert!(at_stop > 0, "the pendulum never reached the window's upper end");
+}
+
+#[test]
+fn a_wide_angle_stop_keeps_its_travel_range() {
+    // A stop two turns wide, with the value inside it, keeps its range: the drive follows past
+    // one whole turn. One turn wide, the drive stops at its far end and no sooner.
+    let mut model = pendulum(100.0, 0.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 0.0, upper: 2.0 * TAU });
+    model.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Linear { value: 0.0, rate: 1.0 } });
+    let traj = ok(simulate(&model, &Settings::rk4(8.0, 1e-3, 0.5)));
+    assert!(traj.samples.last().is_some_and(|s| (angle_of(s) - 8.0).abs() < 1e-6), "{:?}", traj.samples.last().map(angle_of));
+
+    model.stops[0] = Stop { at: Coord::new(0, 0), lower: 0.0, upper: TAU };
+    let traj = ok(simulate(&model, &Settings::rk4(8.0, 1e-3, 0.5)));
+    assert!(traj.samples.last().is_some_and(|s| (angle_of(s) - TAU).abs() < 1e-6), "{:?}", traj.samples.last().map(angle_of));
+}
+
+#[test]
+fn a_start_beyond_a_stop_is_projected_onto_it() {
+    let mut model = pendulum(100.0, 2.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -PI / 4.0, upper: PI / 4.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(0.05, 1e-4, 0.01)));
+    // The reported angle is the placement angle turned round, so 2.0 starts beyond the lower
+    // stop at -π/4 and the start lands on it.
+    assert!(traj.samples.first().is_some_and(|s| (angle_of(s) + PI / 4.0).abs() < 1e-6));
+}
+
+#[test]
+fn stops_are_validated() {
+    let mut model = pendulum(100.0, 0.0, 0.0, 40.0);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: 1.0, upper: -1.0 });
+    assert!(model.validate().is_err(), "lower above upper");
+    model.stops.clear();
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: f64::NAN, upper: 1.0 });
+    assert!(model.validate().is_err(), "not finite");
+    model.stops.clear();
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -1.0, upper: 1.0 });
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -2.0, upper: 2.0 });
+    assert!(model.validate().is_err(), "the same value twice");
+    model.stops.clear();
+    model.stops.push(Stop { at: Coord::new(0, 1), lower: 0.0, upper: 1.0 });
+    assert!(model.validate().is_err(), "a value the joint has not");
+    model.stops.clear();
+    // A ball joint's values cannot be stopped.
+    let ball = Model {
+        bodies: vec![Body::at_rest(1.0, Vec3::new(10.0, 10.0, 10.0), Vec3::new(0.0, 0.0, -50.0))],
+        joints: vec![Joint {
+            kind: JointKind::Ball,
+            a: Marker::ground(Vec3::ZERO, Vec3::Z, Vec3::X),
+            b: Marker::new(Some(0), Vec3::new(0.0, 0.0, 50.0), Vec3::Z, Vec3::X),
+        }],
+        stops: vec![Stop { at: Coord::new(0, 0), lower: 0.0, upper: 1.0 }],
+        gravity: down(),
+        ..Model::default()
+    };
+    assert!(ball.validate().is_err(), "a ball joint");
+    // A range as wide as the caps allow never engages and runs.
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -1e11, upper: 1e11 });
+    assert!(model.validate().is_ok());
+    let traj = ok(simulate(&model, &Settings::rk4(0.01, 1e-3, 0.01)));
+    assert!(traj.samples.iter().all(|s| s.joints.first().is_some_and(|j| j.at_stop == vec![false])));
 }
 
 #[test]
@@ -560,6 +771,7 @@ fn models_round_trip_through_json() {
     model.forces.push(Force::Motor { at: Coord::new(0, 0), effort: Profile::Table { points: vec![(0.0, 1.0), (2.0, 3.0)] } });
     model.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Ramp { from: 0.0, to: 1.0, start: 0.5, duration: 2.0 } });
     model.links.push(Link { driver: Coord::new(0, 0), follower: Coord::new(1, 0), ratio: 2.0, offset: Some(0.5) });
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -1.0, upper: 2.0 });
     let text = match serde_json::to_string(&model) {
         Ok(t) => t,
         Err(e) => panic!("{e}"),
@@ -836,6 +1048,6 @@ fn local_points_and_reaction_sizes() {
     b.orientation = ok(Quat::from_mat3(&quarter).ok_or(DynamicsError::InvalidModel("rotation".into())));
     let p = b.local_point(Vec3::new(10.0, 5.0, 2.0));
     assert!((p.x - 5.0).abs() < 1e-12 && p.y.abs() < 1e-12 && (p.z - 2.0).abs() < 1e-12, "{p:?}");
-    let j = JointResult { values: vec![], rates: vec![], force: Vec3::new(3.0, 4.0, 0.0), torque: Vec3::new(0.0, 0.0, -2.0) };
+    let j = JointResult { values: vec![], rates: vec![], force: Vec3::new(3.0, 4.0, 0.0), torque: Vec3::new(0.0, 0.0, -2.0), at_stop: vec![] };
     assert!((j.force_size() - 5.0).abs() < 1e-12 && (j.torque_size() - 2.0).abs() < 1e-12);
 }

@@ -45,6 +45,7 @@ pub mod sphere;
 pub mod spline;
 pub mod surface;
 pub mod surface_plan;
+pub mod sweep_along;
 pub mod uv;
 pub mod vec;
 

@@ -38,7 +38,8 @@
 //! - `{"note": "…"}`: a comment; `{"pending": "why"}`: the scenario waits for a fix (its test
 //!   is ignored)
 //! - `{"expect": {…}}`: checks, see [`check`]; `{"until": {…}}` waits (frames) until they pass
-//!   (`"status"` takes a substring of the status line, or null for none)
+//!   (`"status"` takes a substring of the status line, or null for none; the status message
+//!   ages on the harness clock, so it lasts 360 frames however slowly they run)
 //!
 //! The same files drive the live app over the control channel for screenshots.
 
@@ -159,6 +160,9 @@ pub struct Harness {
     was_unfocused: bool,
     /// The camera as the last `camera` step left it.
     cam_mark: Option<solidcraft_viewport::Camera>,
+    /// The wall clock when the harness started, in ms: the status message's clock is this plus
+    /// the harness clock (see [`Harness::tick`]).
+    started_ms: f64,
 }
 
 impl Default for Harness {
@@ -200,6 +204,7 @@ impl Harness {
             window_unfocused: false,
             was_unfocused: false,
             cam_mark: None,
+            started_ms: crate::now_ms(),
         };
         // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
         // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
@@ -214,8 +219,9 @@ impl Harness {
     }
 
     /// File pickers answer like a person would: save into the scenario's folder, open the file
-    /// the scenario chose.
+    /// the scenario chose. The status message ages on the harness clock (see [`Harness::tick`]).
     fn install(&mut self) {
+        self.stamp_status_clock();
         let dir = self.dir.clone();
         self.app.services.pick_save =
             Some(Box::new(move |name, _| Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))));
@@ -230,8 +236,21 @@ impl Harness {
 
     /// The next frame's time, 1/60 s on. A frame run without a time (the control channel's) moves
     /// the context's clock by egui's f32 `predicted_dt`, so follow it: time never goes backwards.
+    /// The status message ages on this clock too, not the wall clock: under load a step's few
+    /// frames can take longer than the message's six seconds, and the message a step posted would
+    /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
         self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
+        self.stamp_status_clock();
+    }
+
+    /// Hands the status message's clock to the app, and to any app swapped in before its first
+    /// frame ([`crate::test_support::set_harness_status_clock`]).
+    fn stamp_status_clock(&mut self) {
+        let now = self.started_ms + self.time * 1000.0;
+        self.app.status_clock_ms = Some(now);
+        #[cfg(test)]
+        crate::test_support::set_harness_status_clock(now);
     }
 
     /// Lay out and draw one frame (feeding queued pointer and key events).
@@ -443,7 +462,8 @@ impl Harness {
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
-            None => h.widget(text),
+            // A window with Apply calls its OK button Done: a step that says OK finds it too.
+            None => h.widget(text).or_else(|| if text == "OK" { h.widget("Done") } else { None }),
         };
         for _ in 0..32 {
             let point = find(self).ok_or_else(|| format!("no widget `{text}` on screen"))?;

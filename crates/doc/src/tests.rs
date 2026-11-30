@@ -474,6 +474,7 @@ fn plate_doc() -> (Document, u64) {
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -594,6 +595,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -1723,7 +1725,7 @@ fn a_round_is_not_kept_without_the_note_of_a_body_added_by_its_pick() {
 fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
-    let step: std::sync::Arc<str> = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step").into();
+    let step: std::sync::Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
@@ -2299,6 +2301,7 @@ fn box_fillet_cut_timeline() {
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -3429,6 +3432,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 to_ref: None,
                 from_ref: None,
                 extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -3952,6 +3956,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to_ref: None,
             from_ref: None,
             extend_to_face: false,
+            to_snapped_face: false,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -5743,6 +5748,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to_ref: None,
                     from_ref: None,
                     extend_to_face: false,
+                    to_snapped_face: false,
                 },
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -6093,6 +6099,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to_ref: None,
                         from_ref: None,
                         extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
