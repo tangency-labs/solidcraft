@@ -50,6 +50,7 @@ mod text;
 mod thin;
 mod union_find;
 mod wire;
+mod wire_blend;
 mod wire_fillet;
 mod wire_solve;
 
@@ -274,6 +275,7 @@ pub use wire::arc_sweep;
 pub use wire::control_curve;
 pub use wire::control_polyline;
 pub use wire::fit_polyline;
+pub use wire_blend::WireEnd;
 pub use wire_fillet::DrawnFillet;
 pub use wire_solve::Axis;
 pub use wire_solve::MAX_WIRE_LENGTH;
