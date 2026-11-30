@@ -12,7 +12,9 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, expr_problem, opt_expr, req_expr, str_, string_list, string_list_or_default, UNKNOWN_COMMAND, vec2, vec3};
+use crate::params::{
+    UNKNOWN_COMMAND, bad, bool_, direction3, expr_problem, opt_expr, req_expr, str_, string_list, string_list_or_default, vec2, vec3,
+};
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
 use crate::schema::features::{
