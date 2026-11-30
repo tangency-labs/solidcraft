@@ -403,7 +403,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              on a textured quad, the image also its visual's albedo map (docs/sdf.md). MJCF (format mjcf, any path such as robot.xml) exports the whole \
              assembly as a MuJoCo model at its current joint values: a body per component placement with mass and inertia, a \
              joint per joint value (ball joints as one), loops and motion links as equality constraints, and STL meshes written next to it \
-             (docs/mjcf.md).",
+             (docs/mjcf.md). With expand_linked, pose or kinematics a robot export's reply also carries report: the joints expanded from \
+             linked designs, the joints left out with their reasons, and the components held as one welded block.",
             object(
                 json!({
                     "path": string("Output file"),
@@ -425,8 +426,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
-                    "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true); false gives it the bodies' mass"},
+                    "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
+                    "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
+                    "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
+                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics, an STL per link, instead of one link (default false; static then defaults to false)"},
                 }),
                 &["path"],
             ),
@@ -1404,6 +1408,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "name",
                     "static",
                     "model_uris",
+                    "expand_linked",
+                    "pose",
+                    "kinematics",
                 ],
             ),
         ),
@@ -1753,6 +1760,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "name",
                     "static",
                     "model_uris",
+                    "expand_linked",
+                    "pose",
+                    "kinematics",
                 ],
             ),
         ),

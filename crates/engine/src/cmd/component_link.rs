@@ -39,6 +39,9 @@ mod extract;
 #[path = "component_link_tree.rs"]
 mod tree;
 
+#[path = "robot_links.rs"]
+pub(super) mod robot_links;
+
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
