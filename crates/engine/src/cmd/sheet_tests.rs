@@ -11869,6 +11869,7 @@ fn hems_on_edges_that_meet_at_a_corner_build_mitred_at_the_corner() {
         ("four edges", vec![json!({"edges": [left, top, right, bottom], "length": 12})]),
         ("gaps 1.2 and 1.4", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 12, "gap": 1.4})]),
         ("gaps 1.2 and 1.6", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 12, "gap": 1.6})]),
+        ("lengths 12 and 20", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 20})]),
     ];
     for (name, hems) in cases {
         let mut s = Session::default();
@@ -11877,6 +11878,7 @@ fn hems_on_edges_that_meet_at_a_corner_build_mitred_at_the_corner() {
             run(&mut s, "sheet.hem", hem);
         }
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{name}: one valid shell");
         let overlaps = panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25);
         assert!(overlaps.is_empty(), "{name}: {} points, first {:?}", overlaps.len(), overlaps.first());
         let folded = volume(&mut s);

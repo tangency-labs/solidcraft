@@ -3620,8 +3620,10 @@ pub(crate) fn close_corners_on(
         // Bends anchored at their sharps meet at the corner their sharps make. Two hems meet
         // where their tangent lines on the panel cross, the panel's own corner: each is the
         // sheet carried on over its edge, and they close where those two meet.
+        // A hem and a bend of another kind don't close a corner here: a hem has no sharp, so its
+        // reach would be unbounded, and a flange made after a hem skips it too.
         let hems = hem(&nb) && hem(&ob);
-        if k >= j || (ob.datum != Datum::Sharp && !hems) {
+        if k >= j || (ob.datum != Datum::Sharp && !hems) || hem(&nb) != hem(&ob) {
             continue;
         }
         // The other bend's anchor on the panel and on its flange, and the side of each its
