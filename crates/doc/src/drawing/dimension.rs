@@ -209,7 +209,7 @@ pub const MAX_MODEL_NAME_BYTES: usize = 256;
 pub const MAX_SET_TARGETS: usize = 64;
 /// What a diameter's number follows: Ø (U+00D8), as tolerance texts write it. The diameter sign
 /// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
-const DIAMETER_SIGN: &str = "Ø";
+pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -825,7 +825,7 @@ impl Document {
         require(gap > tol, || {
             format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
         })?;
-        let extent = body_extent(b, &frame, axis)?;
+        let extent = body_extent_in_view(b, &frame, basis, vertical)?;
         require((extent - gap).abs() <= tol * 10.0, || {
             format!(
                 "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
@@ -1625,6 +1625,29 @@ impl<'a> Lookup<'a> {
 fn body_extent(b: &ModelBody, frame: &Mat, axis: [f64; 3]) -> Result<f64> {
     let bounds = b.body.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
     solidcraft_kernel::affine::extent_along(bounds.min.into(), bounds.max.into(), frame, axis).map_err(axis_refusal)
+}
+
+/// How far body `b`, placed by `frame`, reaches along the view through `basis`: along its height
+/// when `vertical`, else its width. Exact: from the body's exact box when the axis runs along one
+/// of the body's own axes (the box is tight there), else from the exact box of the body turned so
+/// that the view's width runs along X and its height along Y: a plate turned in the model and
+/// drawn square to it has a box that is loose along the view's axes.
+fn body_extent_in_view(b: &ModelBody, frame: &Mat, basis: &Plane, vertical: bool) -> Result<f64> {
+    let axis: [f64; 3] = (if vertical { basis.y } else { basis.x }).into();
+    if solidcraft_kernel::affine::along_own_axes(frame, axis).map_err(axis_refusal)? {
+        return body_extent(b, frame, axis);
+    }
+    // Rows: the view's width, height and normal, so the turn takes the design's frame to the view's.
+    let rows = [basis.x, basis.y, basis.normal()];
+    let column = |c: usize| {
+        let at = |v: Vec3| [v.x, v.y, v.z][c];
+        [at(rows[0]), at(rows[1]), at(rows[2]), 0.0]
+    };
+    let turn: Mat = [column(0), column(1), column(2), [0.0, 0.0, 0.0, 1.0]];
+    let turned = solidcraft_kernel::transform_matrix(&b.body, crate::mat_mul(&turn, frame)).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let bounds = turned.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let extent = if vertical { bounds.max.y - bounds.min.y } else { bounds.max.x - bounds.min.x };
+    if extent.is_finite() { Ok(extent) } else { Err(axis_refusal(solidcraft_kernel::affine::AxisRefusal::NotFinite)) }
 }
 
 /// The refusal of one of solidcore's axis ops, in the words of a dimension on a view.

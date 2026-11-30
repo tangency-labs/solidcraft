@@ -6,7 +6,9 @@
 //! by the router; the refusals are mirrored here.
 
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
@@ -241,6 +243,42 @@ pub enum ContourRefusal {
     ArcTooShort,
 }
 
+/// Why a perforation field's holes have no masses ([`Develop::hole_masses`],
+/// [`Develop::flat_hole_masses`]): an application words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleRefusal {
+    /// The thickness is not a positive number.
+    Thickness,
+    /// A hole's centre or radius is not a number, or its radius is not positive.
+    Hole,
+    /// A hole's centre lies in no panel's material, or on a panel whose place is not known.
+    NoPanel,
+    /// A hole lies on a panel that is not on a plane (a roll), or on a panel the sheet does not
+    /// have: not supported yet.
+    OnRoll,
+    /// A bend's end runs through a hole: not supported yet.
+    AcrossBendEnd,
+    /// Two bends reach one hole: not supported yet.
+    TwoBends,
+    /// A bend's map cannot place a point of a hole in it.
+    Unreadable,
+    /// A hole in a bend has no volume.
+    NoVolume,
+}
+
+/// A bend's zone that perforation holes may reach ([`Develop::hole_masses`]): the zone in the
+/// flat, its bend in space (`B`, the kernel's own form), and the tabs the cuts left of the zone,
+/// each with the panel it lies flat with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleBend<B> {
+    /// The zone in the flat.
+    pub zone: Zone,
+    /// Its bend in space.
+    pub bent: B,
+    /// The tabs, each with its panel.
+    pub tabs: Vec<(Region2, usize)>,
+}
+
 /// A developed sheet folded ([`Develop::fold`]): where each panel's frame and each bend lie in
 /// space, the rings that do not close, and the kernel's own fold for the queries.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +292,27 @@ pub struct Folded<F, B> {
     pub loops: Vec<Mismatch>,
     /// The kernel's own fold.
     pub form: F,
+}
+
+/// One original contour segment consumed by an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CornerTailParent {
+    /// Index in the original input contour's outer loop.
+    pub segment: usize,
+    /// Whether this output certifies that the complete original parent remains.
+    pub whole: bool,
+}
+
+/// The edited record contour and complete ephemeral construction parents.
+/// At most three originals are consumed by one corner-step restoration; a
+/// split adds no parents. New bridges or an unrepresentable set are None.
+/// A missing output entry also means unknown, including geometry-only backends.
+#[derive(Clone, Debug)]
+pub struct CornerTailWithHistory {
+    /// The same edited geometry returned by the geometry-only entrypoint.
+    pub region: Region2,
+    /// Complete original-input parents per output segment; missing or None is unknown.
+    pub outer: Vec<Option<[Option<CornerTailParent>; 3]>>,
 }
 
 /// The sheet development of one kernel ([`crate::OpKind::Develop`]).
@@ -297,17 +356,71 @@ pub trait Develop: Backend {
         old_cut: f64,
         new_cut: f64,
     ) -> Result<Region2, CornerTailRefusal>;
+    /// The same edit with original-input boundary construction parents.
+    fn retarget_corner_tail_with_history(
+        &self,
+        region: &Region2,
+        edge: [Vec2; 2],
+        anchor_origin: Vec2,
+        anchor_direction: Vec2,
+        bend_length: f64,
+        old_cut: f64,
+        new_cut: f64,
+    ) -> Result<CornerTailWithHistory, CornerTailRefusal> {
+        self.retarget_corner_tail(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
+            .map(|region| CornerTailWithHistory { region, outer: Vec::new() })
+    }
     /// Sets a straight side back by `by` along `into`, preserving holes. The side starts
     /// at `from`, runs along `direction` for `rise`, and the setback starts at `height`.
     /// Returns `None` if the side or its straight successor cannot be found, or the
     /// setback would reverse the successor.
     fn set_back_past(&self, region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2>;
+    /// The same edit with original-input boundary construction parents.
+    fn set_back_past_with_history(
+        &self,
+        region: &Region2,
+        from: Vec2,
+        direction: Vec2,
+        rise: f64,
+        height: f64,
+        into: Vec2,
+        by: f64,
+    ) -> Option<CornerTailWithHistory> {
+        self.set_back_past(region, from, direction, rise, height, into, by).map(|region| CornerTailWithHistory { region, outer: Vec::new() })
+    }
     /// Where the flat is cut at one end of a bend's zone that a tear relief parts: along the zone's
     /// end from `from` toward `to`, from `depth` back inside the panel that runs on out to the
     /// farthest corner of the ending panel's `outline` on the line square to its anchor `ends` at
     /// `at`, that panel laid in the flat by `place`. `None` when the zone's end has no way or no
     /// corner reaches past `from`.
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]>;
+    /// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
+    /// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
+    fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal>;
+    /// What each perforation hole of a folded sheet, `t` thick, takes out of the body: the holes
+    /// are circles (centre and radius) in the developed flat; `panels` are the sheet's panels by
+    /// index, `material` each panel's material in the flat, and `bends` the bends' zones.
+    fn hole_masses(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<Self::Bent>],
+        holes: &[(Vec2, f64)],
+        t: f64,
+    ) -> Result<Vec<HoleMass>, HoleRefusal>;
+    /// The middle of a bend's zone in the flat: the mean of its edges' ends.
+    fn zone_middle(&self, zone: &Zone) -> Vec2;
+    /// Whether the lines of two bends in the flat cross: both have a length and they are not
+    /// parallel.
+    fn zones_cross(&self, a: &Zone, b: &Zone) -> bool;
+    /// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
+    /// where they overlap (`common`, their common part): across the bend, away from it on `a`'s
+    /// side, how far `a`'s far end lies past where `common` begins, and how far `common` reaches.
+    /// `None` for a zone of no length.
+    fn overlap_across(&self, a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)>;
+    /// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
+    /// is `zone`, and across it. `None` for a zone of no length.
+    fn shared_edge_ways(&self, a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)>;
     /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
     /// through each.
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2>;
