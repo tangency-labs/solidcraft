@@ -10671,3 +10671,27 @@ fn a_hole_at_a_sphere_pole_is_not_refused() {
         assert!(super::hole_face_normal(&ball, face, pole, 1e-6).is_ok(), "face {face} at the pole");
     }
 }
+
+/// A hole at a cone's apex, where the cone has no normal: alone it keeps its direction, but a
+/// block whose face passes through the apex never decides the direction for the cone. Made-up
+/// shapes: a cone of radius 5 and height 10 turned about the y axis, apex at (0, 10, 0); a block
+/// "Under" from (-1, 9, -10), size 2 x 2 x 10, whose top face z = 0 holds the apex. The direction
+/// +Z leaves that top face (its normal is +Z), which would read as mirrored to -Z and drill the
+/// block (2 x 2 x 10 = 40 cut at most) instead of the cone.
+#[test]
+fn a_hole_at_an_apex_is_never_decided_by_another_bodys_face() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)];
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    let cone = kernel::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0);
+    let apex = Vec3::new(0.0, 10.0, 0.0);
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Cone".into(), cone, 0));
+    let dir = Vec3::Z;
+    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    assert!((got - dir).len2() < 1e-18, "a cone apex alone keeps the direction: {got:?}");
+    let block = kernel::box_solid(Vec3::new(-1.0, 9.0, -10.0), Vec3::new(1.0, 11.0, 0.0)).unwrap();
+    state.bodies.push(ModelBody::new("Under".into(), block, 1));
+    let refused = super::hole_dir_into_face(&state, apex, dir, &[]);
+    assert!(refused.is_err(), "the block's top face must not decide for the apex: {refused:?}");
+}

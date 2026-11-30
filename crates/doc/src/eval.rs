@@ -11242,13 +11242,31 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
 fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Result<Option<Vec<Vec3>>> {
     let mut on_face = false;
     let mut normals = Vec::new();
+    // A face with no normal at the spot (an apex) leaves its side of the point unknown, so no
+    // other face there may decide the direction: that mix is refused.
+    let unknown = std::cell::Cell::new(false);
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let found = hole_body_normals(b.body.exact_bounds(), || b.body.faces_within(p, tol), |face| hole_face_normal(&b.body, face, p, tol), p, tol)
+        let found = hole_body_normals(
+            b.body.exact_bounds(),
+            || b.body.faces_within(p, tol),
+            |face| {
+                let n = hole_face_normal(&b.body, face, p, tol)?;
+                if n.is_none() {
+                    unknown.set(true);
+                }
+                Ok(n)
+            },
+            p,
+            tol,
+        )
             .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
         if let Some(found) = found {
             on_face = true;
             normals.extend(found);
         }
+    }
+    if unknown.get() && !normals.is_empty() {
+        return Err(DocError::Invalid("the hole can't tell which way the faces at its point face: a face there has no normal and another face would decide for it".into()));
     }
     Ok(on_face.then_some(normals))
 }
