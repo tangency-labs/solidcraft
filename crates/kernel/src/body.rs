@@ -3690,11 +3690,12 @@ impl EdgeCurveKind {
         match &e.curve {
             Curve::Line { .. } => EdgeCurveKind::Line,
             Curve::Polyline { .. } => EdgeCurveKind::Polyline,
-            Curve::Circle { frame, radius } => {
-                // The edge runs counter-clockwise about the frame's z from its start to its end,
-                // over the angles of its interval on the circle itself (a NURBS form is
-                // parameterised otherwise).
-                let Some(axis) = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).unit() else { return EdgeCurveKind::Other };
+            Curve::Circle { .. } => {
+                // The edge runs counter-clockwise about the circle's normal (its frame's z) from
+                // its start to its end, over the angles of its interval on the circle itself (a
+                // NURBS form is parameterised otherwise). The kernel reads the circle.
+                let Ok(circle) = solidcore_ops::datum::curve_circle(&e.curve) else { return EdgeCurveKind::Other };
+                let Some(axis) = solidcraft_geom::UnitVec3::from_unit(Vec3::from(circle.axis)) else { return EdgeCurveKind::Other };
                 let span = if e.vertices[0] == e.vertices[1] {
                     std::f64::consts::TAU
                 } else {
@@ -3703,7 +3704,7 @@ impl EdgeCurveKind {
                         None => return EdgeCurveKind::Other,
                     }
                 };
-                EdgeCurveKind::Circle { center: Vec3::from(frame.origin), axis, radius: *radius, span }.checked()
+                EdgeCurveKind::Circle { center: Vec3::from(circle.centre), axis, radius: circle.radius, span }.checked()
             }
             Curve::Ellipse { .. } => EdgeCurveKind::Ellipse,
             Curve::Spline { .. } | Curve::RationalSpline { .. } => EdgeCurveKind::Spline,
