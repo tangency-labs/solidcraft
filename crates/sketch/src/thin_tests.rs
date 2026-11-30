@@ -673,6 +673,72 @@ fn a_honeycomb_is_one_region_with_a_hole_per_cell() {
     assert_eq!(regions[0].holes.len(), 16);
 }
 
+/// A rectangle of `w` by `h` with corners rounded at radius `r`, where every arc leaves and
+/// meets its lines turned by `kink` (radians) instead of tangent: the arcs are shorter by the
+/// kink at either end, and the lines join their ends.
+fn kinked_rounded_rectangle(w: f64, h: f64, r: f64, kink: f64) -> Vec<Vec<Seg2>> {
+    let corners = [([w - r, r], -PI / 2.0), ([w - r, h - r], 0.0), ([r, h - r], PI / 2.0), ([r, r], PI)];
+    let arcs: Vec<Seg2> =
+        corners.iter().map(|(c, from)| Seg2::Arc { center: v(*c), radius: r, start: from + kink, sweep: PI / 2.0 - 2.0 * kink }).collect();
+    (0..4).flat_map(|k| [vec![Seg2::Line { a: arcs[(k + 3) % 4].end(), b: arcs[k].start() }], vec![arcs[k]]]).collect()
+}
+
+/// The widest gap between the end of one segment of a loop and the start of the next.
+fn widest_gap(regions: &[solidcore_record::Region2]) -> f64 {
+    let gaps = regions
+        .iter()
+        .flat_map(|r| r.loops())
+        .flat_map(|lp| (0..lp.segs.len()).map(move |i| lp.segs[i].end().dist(lp.segs[(i + 1) % lp.segs.len()].start())));
+    gaps.fold(0.0, f64::max)
+}
+
+#[test]
+fn joints_too_slight_for_a_corner_leave_no_gap_in_the_outline() {
+    // A joint kinked by less than 1e-6 mm over the wall's thickness gets no corner piece; the
+    // two offsets' ends, up to 1e-6 mm apart, are one point all the same (the solid's profile
+    // check allows loops open by 1e-6 mm and no more).
+    let exact = 1e-12;
+    for kink in [1e-9, 1e-7, 5e-7, 9e-7] {
+        // A line into an arc.
+        let arc = Seg2::Arc { center: Vec2::from_angle(PI / 2.0 + kink) * 10.0, radius: 10.0, start: -PI / 2.0 + kink, sweep: 1.0 };
+        // An arc into a line, a line into a line, and an arc into an arc of another radius.
+        let back = Seg2::Arc { center: v([0.0, 10.0]), radius: 10.0, start: -PI / 2.0 - 1.0, sweep: 1.0 };
+        let on = Vec2::from_angle(kink);
+        let second = Seg2::Arc { center: on.perp() * 4.0, radius: 4.0, start: -PI / 2.0 + kink, sweep: 1.0 };
+        let open: [Vec<Vec<Seg2>>; 4] = [
+            vec![line([-10.0, 0.0], [0.0, 0.0]), vec![arc]],
+            vec![vec![back], vec![Seg2::Line { a: Vec2::ZERO, b: on * 10.0 }]],
+            vec![line([-10.0, 0.0], [0.0, 0.0]), vec![Seg2::Line { a: Vec2::ZERO, b: on * 10.0 }]],
+            vec![vec![back], vec![second]],
+        ];
+        for (k, curves) in open.iter().enumerate() {
+            for (inside, outside) in [(0.0, 1.0), (1.0, 0.0), (0.5, 0.5), (0.2, 0.9)] {
+                let what = format!("open chain {k}, {kink} rad, {inside} + {outside}");
+                let regions = thin_wall_regions(curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+                // Two sides of two pieces each, and two square ends.
+                assert_eq!((regions.len(), regions[0].outer.segs.len()), (1, 6), "{what}");
+                let gap = widest_gap(&regions);
+                assert!(gap <= exact, "{what}: the outline is open by {gap} mm");
+                let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
+                let bends: f64 =
+                    curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+                let expected = length * (inside + outside) + (outside * outside - inside * inside) * bends / 2.0;
+                assert!((regions[0].area() - expected).abs() < 1e-5, "{what}: {} mm², not {expected}", regions[0].area());
+            }
+        }
+        // A rounded rectangle: eight such joints round a closed chain.
+        let curves = kinked_rounded_rectangle(20.0, 10.0, 2.0, kink);
+        for (inside, outside) in [(0.0, 1.0), (1.0, 0.0), (0.5, 0.5)] {
+            let what = format!("rounded rectangle, {kink} rad, {inside} + {outside}");
+            let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "{what}");
+            assert_eq!((regions[0].outer.segs.len(), regions[0].holes[0].segs.len()), (8, 8), "{what}");
+            let gap = widest_gap(&regions);
+            assert!(gap <= exact, "{what}: the outline is open by {gap} mm");
+        }
+    }
+}
+
 #[test]
 fn walls_come_in_the_order_the_union_alone_gives_them() {
     // One sketch with walls that meet (a circle with a bar across it: the union builds those)

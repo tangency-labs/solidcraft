@@ -676,6 +676,8 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
     let mut tails: Vec<(f64, Option<Vec2>, Option<Seg2>)> = vec![(1.0, None, None); n];
     // Whether the run and the next one have to be cut where they cross.
     let mut cut_after = vec![false; n];
+    // Whether the run starts with an arc that is turned to start at its head's point.
+    let mut turned = vec![false; n];
     for i in 0..joint_count {
         let j = (i + 1) % n;
         let (Some(a), Some(b)) = (runs.get(i)?.last(), runs.get(j)?.first()) else {
@@ -684,15 +686,25 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
         };
         let (pa, pb) = (a.end(), b.start());
         if pa.dist(pb) <= MERGE_TOL {
-            // Tangent: nothing to add. Fitted ends are moved onto each other.
+            // Tangent: nothing to add. The two ends are moved onto each other, so the side has
+            // no gap there: a fitted end onto an exact one, any end onto an arc's (of two arcs
+            // the second is turned about its far end to start where the first ends), and two
+            // of a kind half-way.
+            if i == j {
+                continue;
+            }
             let at = match (a, b) {
-                (Seg2::Cubic { .. }, Seg2::Cubic { .. }) => pa.lerp(pb, 0.5),
-                (Seg2::Cubic { .. }, _) => pb,
-                (_, Seg2::Cubic { .. }) => pa,
-                _ => continue,
+                (Seg2::Cubic { .. }, Seg2::Cubic { .. }) | (Seg2::Line { .. }, Seg2::Line { .. }) => pa.lerp(pb, 0.5),
+                (Seg2::Cubic { .. }, _) | (_, Seg2::Arc { .. }) => pb,
+                _ => pa,
             };
             tails.get_mut(i)?.1 = Some(at);
             heads.get_mut(j)?.1 = Some(at);
+            if let (Seg2::Arc { .. }, Seg2::Arc { .. }) = (a, b) {
+                // `at` is the second arc's own start: it is turned to start at the first's end.
+                heads.get_mut(j)?.1 = Some(pa);
+                *turned.get_mut(j)? = pa != pb;
+            }
             continue;
         }
         let (ta, tb) = (a.end_tangent(), b.start_tangent());
@@ -735,7 +747,7 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
     }
     // Each run with those joints made: its pieces, and which of them are offsets.
     let mut made: Vec<(Vec<Seg2>, Vec<bool>)> = Vec::with_capacity(n);
-    for ((run, head), tail) in runs.iter().zip(&heads).zip(&tails) {
+    for (((run, head), tail), turned) in runs.iter().zip(&heads).zip(&tails).zip(&turned) {
         let mut pieces = Vec::with_capacity(run.len() + 2);
         pieces.extend(head.2);
         let last = run.len().saturating_sub(1);
@@ -743,7 +755,7 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
             let (t0, t1) = (if k == 0 { head.0 } else { 0.0 }, if k == last { tail.0 } else { 1.0 });
             let mut piece = if t0 == 0.0 && t1 == 1.0 { *piece } else { extended(piece, t0, t1)? };
             if let (0, Some(p)) = (k, head.1) {
-                piece = with_start(&piece, p);
+                piece = if *turned { arc_from(&piece, p)? } else { with_start(&piece, p) };
             }
             if let (true, Some(p)) = (k == last, tail.1) {
                 piece = with_end(&piece, p);
@@ -1025,6 +1037,26 @@ fn with_start(s: &Seg2, p: Vec2) -> Seg2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p, p1: p1 + (p - p0), p2, p3 },
         _ => *s,
     }
+}
+
+/// The arc `s` turned about its end to start at `p`, a point within [`MERGE_TOL`] of its start:
+/// the arc of the same radius from `p` to where `s` ends.
+fn arc_from(s: &Seg2, p: Vec2) -> Option<Seg2> {
+    let Seg2::Arc { center, radius, sweep, .. } = *s else { return None };
+    let end = s.end();
+    let chord = end - p;
+    let half = 0.5 * chord.len();
+    // The centre lies on the chord's bisector, on the old centre's side of the chord.
+    let across = chord.perp().normalized()?;
+    let mid = p.lerp(end, 0.5);
+    let height = (radius * radius - half * half).max(0.0).sqrt();
+    let centre = mid + across * height * if (center - mid).dot(across) < 0.0 { -1.0 } else { 1.0 };
+    let (from, to) = ((p - centre).angle(), (end - centre).angle());
+    // The same way round, by the turn nearest the old one.
+    let turns = ((sweep - (to - from)) / TAU).round();
+    let sweep = to - from + turns * TAU;
+    let moved = Seg2::Arc { center: centre, radius, start: from, sweep };
+    (moved.start().dist(p) <= 1e-9 && moved.end().dist(end) <= 1e-9 && centre.dist(center) <= 1e-3).then_some(moved)
 }
 
 /// `s` ending at `p` instead (see [`with_start`]).
