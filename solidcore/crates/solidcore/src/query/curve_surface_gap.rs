@@ -2190,15 +2190,14 @@ pub fn point_face_gap_bound(
     if !base.is_finite() {
         return Ok(None);
     }
-    let off = match surface.kind() {
-        crate::surface::surface::SurfaceKind::Cone(c) if net.offset.is_none() => {
-            let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
-            let Some(o) = cone_residual::cone_net_residual_within(k, c, &net.net, box_opt)? else {
-                return Ok(None);
-            };
-            o
-        }
-        _ => 0.0,
+    let off = if net.offset.is_none() {
+        let box_opt = Some([[uv.x, uv.x], [uv.y, uv.y]]);
+        let Some(o) = net_to_surface_bound_within(k, &surface, &net.net, box_opt)? else {
+            return Ok(None);
+        };
+        o
+    } else {
+        0.0
     };
     Ok(plus_net_offset(base, off))
 }
@@ -11926,6 +11925,45 @@ mod tests {
         assert!(
             b_bs >= lift && (b_bs - lift).abs() < 1e-9,
             "bspline {b_bs:e} vs {lift:e}"
+        );
+
+        // Plane face whose stored net is lifted 1e-8 along z (within the 20x20x10 corner probe,
+        // so the net is kept and the residual adds 1e-8)
+        let mut lifted_brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0)
+                .unwrap();
+        let lifted_top = crate::query::api_queries::get_faces(&lifted_brep)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = lifted_brep.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = mid(&rec.uv_domain);
+                (s.evaluate_point(&k, uv).unwrap().z - 10.0).abs() < 1e-9
+            })
+            .unwrap();
+        let dz = 1e-8;
+        let uv_lifted = mid(&lifted_brep.face(lifted_top).unwrap().uv_domain);
+        let orig_surf = lifted_brep
+            .face(lifted_top)
+            .unwrap()
+            .surface
+            .clone()
+            .unwrap();
+        let s_lifted = orig_surf.evaluate_point(&k, uv_lifted).unwrap();
+        lifted_brep.face_mut(lifted_top).unwrap().surface = Some(lifted_plane(&orig_surf, dz));
+        let b_lifted = point_face_gap_bound(
+            &k,
+            &lifted_brep,
+            lifted_top,
+            Point3::new(s_lifted.x, s_lifted.y, s_lifted.z + dz),
+            uv_lifted,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            b_lifted >= dz && b_lifted <= dz * 1.05,
+            "lifted plane {b_lifted:e} vs {dz:e}"
         );
     }
 }
