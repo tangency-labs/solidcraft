@@ -2,6 +2,11 @@ use super::*;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
+/// "Revolved", a whole turn of a profile with a B-spline side, and "Extruded", an outline with a
+/// B-spline side extruded 10 mm: a surface of revolution and one of extrusion, with planes. Each
+/// is a compound of the solid and the same solid moved 100 along y, whose faces are placed again
+/// (`fixtures/make_swept_fcstd.py`, FreeCAD 26.3).
+const SWEPT_FCSTD: &[u8] = include_bytes!("fixtures/swept.FCStd");
 /// One object holding a compound of the same box and, again, the box's own 12 edges, as a
 /// compound made from a vendor STEP can (`fixtures/make_edged_block_fcstd.py`, FreeCAD 26.3).
 const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
@@ -85,6 +90,27 @@ fn freecad_box_imports_as_a_solid() {
     let bytes = BLOCK_FCSTD;
     assert!(bytes.starts_with(b"PK"), "an FCStd file is a ZIP archive");
     imports_the_block(bytes, "block.FCStd");
+}
+
+/// The STEP route writes a surface of revolution and of extrusion exactly, not sampled, and keeps
+/// their faces, the moved copies' too: each solid comes in closed, with FreeCAD's volume. The records route does not read a moved
+/// copy of a swept surface yet.
+#[test]
+fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
+    let (step, warnings) = native_cad_to_step(SWEPT_FCSTD, "swept.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!warnings.iter().any(|w| w.contains("unknown or STEP-unsupported surface") || w.contains("sampled")), "{warnings:?}");
+    for entity in ["SURFACE_OF_REVOLUTION", "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_REPLICA"] {
+        assert!(step.contains(entity), "no {entity}");
+    }
+    let sf = read(SWEPT_FCSTD, "dir/swept.FCStd", crate::StepReader::SolidCraft);
+    assert!(sf.warnings.iter().all(|w| !w.contains("left out") && !w.contains("open")), "{:?}", sf.warnings);
+    assert_eq!(sf.import.bodies.len(), 4, "{:?}", sf.warnings);
+    let mut volumes: Vec<f64> =
+        sf.import.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or_else(|e| panic!("{e}"))).collect();
+    volumes.sort_by(f64::total_cmp);
+    for (v, want) in volumes.iter().zip([3945.430093, 3945.430093, 10461.076454, 10461.076454]) {
+        assert!((v - want).abs() < 1e-3, "volumes {volumes:?}");
+    }
 }
 
 /// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
