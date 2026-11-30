@@ -3,6 +3,7 @@
 //!
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
+use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::curve::Curve;
@@ -75,10 +76,13 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
                     if groups.get(u).copied().flatten().is_some() {
                         continue;
                     }
-                    let coplanar = triangle(mesh, u)?.iter().all(|&v| {
-                        point(mesh, v).is_ok_and(|p| (n.dot(p) - distance).abs() <= COPLANAR)
-                    });
-                    if coplanar {
+                    let [p, q, r] = triangle(mesh, u)?;
+                    let (p, q, r) = (point(mesh, p)?, point(mesh, q)?, point(mesh, r)?);
+                    let coplanar = [p, q, r]
+                        .iter()
+                        .all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
+                    // A coplanar neighbour facing the other way is the far side of a fold.
+                    if coplanar && (q - p).cross(r - p).dot(n) > 0. {
                         *groups
                             .get_mut(u)
                             .ok_or_else(|| invalid("missing facet group"))? = Some(group);
@@ -222,7 +226,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
         || original <= 0.
         || !rebuilt.is_finite()
         || rebuilt <= 0.
-        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * mesh.size().powi(2)
+        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * det::powi(mesh.size(), 2)
     {
         return Err(invalid("faceted volume differs from the source mesh"));
     }
@@ -333,20 +337,12 @@ fn shells(
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
 fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
-    let mut angle = 0.;
+    let mut corners = Vec::new();
     for &i in triangles {
         let [a, b, c] = triangle(mesh, i)?;
-        let (a, b, c) = (
-            point(mesh, a)? - q,
-            point(mesh, b)? - q,
-            point(mesh, c)? - q,
-        );
-        let (la, lb, lc) = (a.length(), b.length(), c.length());
-        angle += 2.
-            * a.dot(b.cross(c))
-                .atan2(la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb);
+        corners.push([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?]);
     }
-    Ok(angle / (4. * std::f64::consts::PI))
+    Ok(crate::mesh_reduce::volume::winding_number(corners, q))
 }
 
 /// Follow the strand reached by rotating through this group's incident source triangles.

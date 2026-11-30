@@ -101,7 +101,7 @@ pub fn drawing(app: &SolveApp) -> bool {
 fn drawn_points(app: &SolveApp) -> Vec<(String, usize, Vec3)> {
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
-    ss.sketch.wires.iter().flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
+    ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()).flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
 }
 
 /// The control polygons of the control point splines drawn in 3D: each one's control points in
@@ -200,7 +200,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
             crate::sketch_dims::reset(tool);
             taken
         };
-        c.push(p);
+        if !repeats(&c, p) {
+            c.push(p);
+        }
         set_chain(Some(tool.cmd), c);
         return true;
     }
@@ -210,6 +212,11 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     let Some((p, _)) = point_at(app, proj, pos) else { return true };
     if CHAIN.with(|c| c.borrow().0) != Some(tool.cmd) {
         set_chain(Some(tool.cmd), Vec::new());
+    }
+    // A second click on the point just taken (a double-click, say) adds nothing to a curve: the
+    // commands refuse two neighbouring points that are the same (#22910). The point tools take it.
+    if !matches!(tool.cmd, "sketch.point" | "sketch.point3d") && repeats(&chain(), p) {
+        return true;
     }
     match tool.cmd {
         "sketch.point" => {
@@ -262,6 +269,11 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     true
 }
 
+/// Is `p` the point the chain already ends at? The same click gives the very same point.
+fn repeats(chain: &[Vec3], p: Vec3) -> bool {
+    chain.last() == Some(&p)
+}
+
 fn report(app: &mut SolveApp, r: Result<Value, String>) {
     if let Err(e) = r {
         app.set_status(e, true);
@@ -295,6 +307,10 @@ pub fn finish(app: &mut SolveApp) -> bool {
         // The planar tool's curve left the plane: it is the 3D control point spline.
         let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
         let r = app.run("sketch.spline3d.control_point", json!({ "points": q }));
+        // A 3D control point spline is a cubic: the Degree row applies on the plane (#12323).
+        if r.is_ok() && app.tool.as_ref().is_some_and(|t| t.spline_degree != 3) {
+            app.set_status(tr!(app, "ui.spline_degree_3d_cubic"), false);
+        }
         report(app, r);
     }
     // The dedicated 3D tools keep every point as a world point: no on-plane downgrade.
@@ -518,7 +534,7 @@ pub fn drag_end() {
 
 /// Draw the drawn 3D points (the selected one in the accent colour).
 pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if app.session.active_sketch.is_none() {
+    if app.session.active_sketch.is_none() || crate::brush_3d::active(app) {
         return;
     }
     // Drawn straight onto the view: its side's colours (#4146).
