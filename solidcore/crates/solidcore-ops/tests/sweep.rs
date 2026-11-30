@@ -1581,9 +1581,9 @@ fn slanted_sweep_cut_back(split: bool) -> Body {
 ///
 /// Split or not, the path is the same line and arc, so both are the same solid, and that solid
 /// is known in closed form. The profile (area A = 27 x 12.3 - 50 = 282.1, its centroid at
-/// y_c = (332.1 (-103.5) - 50 (-280 / 3)) / A) lies wholly at y < -89.281, so the mitre
+/// yc = (332.1 (-103.5) - 50 (-280 / 3)) / A) lies wholly at y < -89.281, so the mitre
 /// x + y = -323 cuts every point of it on the straight part, taking a length of -89.281 - y
-/// there. By Pappus: V = A (29.719 + (pi / 2)(-87 - y_c) - (-89.281 - y_c)). The faces are the
+/// there. By Pappus: V = A (29.719 + (pi / 2)(-87 - yc) - (-89.281 - yc)). The faces are the
 /// profile's six sides along the line and along the arc, the mitre and the end cap (14); the
 /// edges are the mitre's, the joint section's and the end cap's six each and the six sides'
 /// two lengthwise edges each (30); the vertices are the three sections' six each (18).
@@ -1591,8 +1591,8 @@ fn slanted_sweep_cut_back(split: bool) -> Body {
 fn a_run_of_collinear_path_lines_sweeps_as_one_line() {
     rig_fixes();
     let area = 27.0 * 12.3 - 50.0;
-    let y_c = (332.1 * -103.5 - 50.0 * (-280.0 / 3.0)) / area;
-    let volume = area * (29.719 + FRAC_PI_2 * (-87.0 - y_c) - (-89.281 - y_c));
+    let yc = (332.1 * -103.5 - 50.0 * (-280.0 / 3.0)) / area;
+    let volume = area * (29.719 + FRAC_PI_2 * (-87.0 - yc) - (-89.281 - yc));
     for split in [true, false] {
         let body = slanted_sweep_cut_back(split);
         let report = body.check(CheckLevel::All).unwrap();
