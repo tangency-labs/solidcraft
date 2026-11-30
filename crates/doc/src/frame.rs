@@ -45,7 +45,7 @@ pub fn within_profile_size(v: f64) -> bool {
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
 /// How far from vertical (radians) a member's line may lean and still count as vertical for its
 /// orientation ([`member_axes`]).
-pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::services::frame_member::VERTICAL_TOLERANCE;
+pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::FRAME_VERTICAL_TOLERANCE;
 
 /// A built-in profile and its dimensions (mm). `Option` dimensions take a default worked out from
 /// the profile's size ([`Profile::filled`] says which).
@@ -433,6 +433,20 @@ pub enum TrimTarget {
     },
     /// A plane: an origin or construction plane, or a planar face of a body.
     Plane { plane: crate::PlaneRef },
+    /// A point (a vertex, a sketch point, a construction point, the origin): the end is cut
+    /// square to the member's line, through the point, found again on each evaluation.
+    Point { point: crate::ObjectRef },
+    /// A straight line (a model edge, a sketch line, an axis): the end is cut in the plane
+    /// through the line that comes nearest square to the member's line, found again on each
+    /// evaluation. A line square to the member gives a square end; a slanted line, a slanted end
+    /// through it. A line along the member gives no end.
+    Line { line: crate::ObjectRef },
+    /// A face of a body, flat or curved: the end is run on past it and cut by the face's
+    /// surface, extended; the piece holding the member's middle is kept.
+    Surface { surface: crate::ObjectRef },
+    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
+    Body { body: crate::BodyName },
 }
 
 /// Which end of a member a trim moves.
@@ -1053,7 +1067,7 @@ pub fn mirrored(region: &Region2) -> Region2 {
 /// looking back from its end. `None` for a direction of no length. The kernel's member axes take
 /// world +Z as up; another up axis turns the world so that it is +Z and `across` is +X, and back.
 pub fn member_axes(d: Vec3, angle: f64, up: UpAxis) -> Option<(Vec3, Vec3)> {
-    let axes = |d| solidcraft_kernel::services::frame_member::member_axes(d, angle).ok().flatten();
+    let axes = |d| solidcraft_kernel::member_axes(d, angle).ok().flatten();
     if up.is_z() {
         return axes(d);
     }

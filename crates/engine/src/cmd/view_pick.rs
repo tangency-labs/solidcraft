@@ -72,7 +72,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     let occ = occurrence_map(s);
     let comps = component_names(s);
     let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
-    let shown: Vec<_> = st.bodies.iter().filter(|b| s.body_visible(&b.name)).collect();
+    let shown: Vec<_> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
     let clouds: Vec<_> = if clouds_on && cloud_radius > 0.0 { crate::view::shown_point_clouds(s).collect() } else { Vec::new() };
     let cloud_indexes: Vec<Option<solidcraft_geom::PointCloudIndex>> =
         clouds.iter().map(|c| (inputs.len() > 1 && c.len() > 512).then(|| solidcraft_geom::PointCloudIndex::new(c.points.values()))).collect();
@@ -403,6 +403,7 @@ mod tests {
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
+            up: Default::default(),
             transform: rot_z90,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -553,6 +554,7 @@ mod tests {
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
+            up: Default::default(),
             transform: solidcraft_doc::IDENTITY,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -585,7 +587,7 @@ mod tests {
     }
 
     /// Build a body at `[0..10, 0..10, 15..25]` whose portable B-rep record is structurally valid
-    /// but refused by `solidcore-ops`, so `Body::fire_ray` fails with "no solidcore form".
+    /// but refused by `solidcore-ops`, so `Body::fire_ray` surfaces that conversion refusal.
     fn body_without_solidcore_form() -> solidcraft_kernel::Body {
         use solidcore_record::Vec3;
 
@@ -598,7 +600,7 @@ mod tests {
         let edited = solidcore_record::native::encode(&saved).unwrap();
         let body = solidcraft_kernel::decode_native_body(&edited).unwrap();
         let err = body.fire_ray(Vec3::new(5.0, 5.0, 45.0), Vec3::new(0.0, 0.0, -1.0)).unwrap_err().to_string();
-        assert!(err.contains("no solidcore form"), "expected no solidcore form error, got: {err}");
+        assert!(err.contains("edge tolerance over the kernel's limit"), "expected solidcore conversion refusal, got: {err}");
         body
     }
 
@@ -631,7 +633,7 @@ mod tests {
         let parsed: ViewPickResult = serde_json::from_value(r.clone()).expect("result matches schema");
         assert_eq!(parsed.warnings.len(), 1, "{r}");
         assert!(parsed.warnings[0].contains("BrokenBox"), "{r}");
-        assert!(parsed.warnings[0].contains("no solidcore form"), "{r}");
+        assert!(parsed.warnings[0].contains("edge tolerance over the kernel's limit"), "{r}");
 
         // Multiple rays passing through BrokenBox do not duplicate its warning, and a ray
         // missing every body returns `null`.

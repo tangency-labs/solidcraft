@@ -443,7 +443,7 @@ fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
     use solidcore_record::Vec3;
     let file = ContributionPart::new();
     let mut h = crate::scenario::Harness::new();
-    h.app = contribution_saved_part(&file);
+    *h.app = contribution_saved_part(&file);
     assert!(super::copy(&mut h.app));
     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
     h.app.run("solid.box", json!({"length":80,"width":50,"height":8,"body_name":"Destination"})).unwrap();
@@ -546,7 +546,7 @@ fn contribution_feature_copy_replaces_the_linked_design_clipboard() {
 fn contribution_native_copy_paste_events_insert_the_saved_design_in_another_tab() {
     let file = ContributionPart::new();
     let mut h = Harness::new();
-    h.app = contribution_saved_part(&file);
+    *h.app = contribution_saved_part(&file);
     h.frames(3);
     clipboard_event(&mut h, egui::Event::Copy, None);
     assert!(h.app.linked_design_clipboard.is_some());
@@ -862,6 +862,19 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert!(matches!(app.session.selection.as_slice(), [Sel::Occurrence { .. }]));
     crate::documents::switch(&mut app, 0);
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
+}
+
+/// The status of a copied component names its paste keys the way the platform names them:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn copied_component_status_names_paste_keys_as_the_platform_names_them() {
+    let mut app = plain_app();
+    let at = app.run("component.create", json!({"name": "Part", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [at]}));
+    assert!(super::copy(&mut app));
+    let said = app.status.as_ref().expect("copy reports what happened").0.clone();
+    let (paste, paste_new) = (crate::ui_kit::chord_label("Ctrl+V"), crate::ui_kit::chord_label("Ctrl+Shift+V"));
+    assert_eq!(said, format!("Copied Part:1 ({paste} pastes an instance, {paste_new} a new copy)"));
 }
 
 /// Whatever was copied last is what pastes: a component copied after a body replaces it, and a

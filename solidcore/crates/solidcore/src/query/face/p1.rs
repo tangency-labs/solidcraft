@@ -53,7 +53,7 @@ use crate::geom::certified::{above, gamma};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{coincidence_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{ClassGeometry, PointClassType, PointClassification};
@@ -193,8 +193,19 @@ const PLANE_GAP_HALVINGS: usize = 1024;
 const PLANE_GAP_DEPTH: usize = 40;
 
 /// Not upstream: whether the planar faces `face` (on `face_plane`) and `other_face` (on
-/// `other_plane`) part by more than the band of their two zone tolerances: a point of either
-/// face is proved to lie farther than the band from the other's plane. The gap to a plane is
+/// `other_plane`) part by more than their coincidence tolerance (the coincidence rule,
+/// [`coincidence_tol_3d`]: the larger of their two zone tolerances and the contact tolerance):
+/// a point of either face is proved to lie farther than that band from the other's plane.
+/// The band was the sum of the two zone tolerances, the intersection tolerance: an insert's
+/// side 5.6e-6 rad off a chamfered block's facet, 1.1e-5 outside it at the insert's corner
+/// (#21687), stood within that sum, so the sector took the two walls for one while the
+/// intersector, whose plane check reads the tolerance, had made no curve where the side
+/// leaves the chamfer: the intersect lost both chamfer wedges. Two planes whose gap cannot
+/// change by the coincidence tolerance over the two faces (the sine of their angle times the
+/// diagonal of the faces' box) stand at an offset, not an angle, and keep the sum: the edge
+/// the sector turns about was placed on both faces at the intersection tolerance
+/// (`edge_solutions`), and read apart within it, two boxes whose bottoms lie 1.98e-5 apart
+/// lost their intersection (goldens `boolean.api_brep` `more0080`). The gap to a plane is
 /// affine, so over a planar face it is largest on the face's boundary, the exact edges. An
 /// exact edge lies on the face's plane, within the edge's tolerance `τ_e` of its curve (the
 /// tube, validity invariant 6), not on the curve: the curve may stand `τ_e + τ_f` off the
@@ -216,8 +227,23 @@ fn planes_part(
     other_face: FaceId,
     face_plane: &crate::surface::plane::Plane,
 ) -> Result<bool> {
-    let band = zone_tol3d(k, fp2::tolerance(brep, face)?)
-        + zone_tol3d(k, fp2::tolerance(other, other_face)?);
+    let zone = zone_tol3d(k, fp2::tolerance(brep, face)?);
+    let other_zone = zone_tol3d(k, fp2::tolerance(other, other_face)?);
+    let coincidence = coincidence_tol_3d(k, zone, other_zone);
+    // planes whose gap cannot change by the coincidence tolerance over the two faces stand at
+    // an offset, not at an angle: their common edge was placed on both at the intersection
+    // tolerance (`edge_solutions`), so they part only past it
+    let region = calculate_bounding_box(k, brep, face, false)?
+        .union(&calculate_bounding_box(k, other, other_face, false)?);
+    let size = region.size();
+    let diagonal = (size.x * size.x + size.y * size.y + size.z * size.z).sqrt();
+    let offset = PlaneLevel::new(face_plane, other_plane)
+        .is_some_and(|level| level.sin_phi * diagonal <= coincidence);
+    let band = if offset {
+        xsect_tol_3d_from_zones(k, zone, other_zone)
+    } else {
+        coincidence
+    };
     Ok(plane_gap(k, brep, face, face_plane, other_plane, band)?
         || plane_gap(k, other, other_face, other_plane, face_plane, band)?)
 }
@@ -642,6 +668,20 @@ pub fn calculate_bounding_box_in(
     Ok(face_box)
 }
 
+/// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
+/// pair out): `Some` on success, `None` on any failure but a cancellation, which gives up the
+/// proof rather than the operation ([`proved_bounding_box`], `boolean::apart`).
+///
+/// # Errors
+/// A cancellation.
+pub(crate) fn probe<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Not upstream: a box that provably holds every point of the face within its zone
 /// tolerance, or `None` when none is known; for ruling out pairs of faces that cannot meet
 /// (the boolean's face pairs). [`calculate_bounding_box`]'s box of a curved face is its
@@ -674,13 +714,6 @@ pub fn proved_bounding_box(
     scratch: &mut Option<Brep>,
 ) -> Result<Option<Extent3d>> {
     // a box is only ever a saving: every failure but a cancellation gives none
-    fn probe<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.is_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        }
-    }
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
@@ -765,6 +798,69 @@ pub fn proved_bounding_box(
     // made on the copy by up to their own raise of that tolerance, are covered too
     bx.expand_absolute(zone_tol3d(k, 2.0 * tol));
     Ok(Some(bx))
+}
+
+/// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
+/// when none is proved; for bounds over the face read from its surface's parameters
+/// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
+/// curves ([`crate::topology::face::p1::certified_uv_trim_domain`]; those missing made on
+/// `scratch` as for [`proved_bounding_box`]), grown by a margin far below any face's size and
+/// cut to the surface's natural domain N, when D lies in N (to the margin) and every strip of N
+/// outside it classifies outside the face at its centre: every loop lies in D, so no loop
+/// crosses such a strip and its centre decides it. Neither the face's stored UV domain nor
+/// `CalculateUVDomainFromUVTrimCurves` is read: neither is certified. `None` for a face without
+/// a surface or a loop, a trim without a certified box, a trim that leaves N (a periodic trim
+/// past the seam), a strip that classifies any other way, or a step that fails. Nothing is
+/// written on `b`, but the surface's NURB is made where it is missing.
+///
+/// # Errors
+///
+/// Cancellation only.
+pub(crate) fn proved_uv_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<crate::geom::extent2d::Extent2d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    // the face's trims as they are, or those missing made on `scratch` (as above)
+    let complete = probe(crate::topology::trimming_tools::face_uv_curves_present(
+        b, f,
+    ))? == Some(true);
+    let trims_on: &Brep = if complete {
+        b
+    } else {
+        if scratch.is_none() {
+            *scratch = probe(b.clone_for_trial())?;
+        }
+        match scratch.as_mut() {
+            Some(copy) => {
+                make_missing_uv_trims(k, copy, f)?;
+                copy
+            }
+            None => return Ok(None),
+        }
+    };
+    let (Some(Some(trims)), Some(natural)) = (
+        probe(crate::topology::face::p1::certified_uv_trim_domain(
+            k, trims_on, f,
+        ))?,
+        probe(surface.natural_uv_domain_with_nurb(k))?,
+    ) else {
+        return Ok(None);
+    };
+    let margin = 1e-9 * natural.max_dimension().max(1.0);
+    if !trims.is_contained_by(&natural, margin) {
+        return Ok(None);
+    }
+    let mut grown = trims;
+    grown.expand_absolute(margin);
+    let Ok(inner) = grown.intersect(&natural) else {
+        return Ok(None);
+    };
+    Ok(trim_strips_outside(k, trims_on, f, &natural, &inner)?.then_some(inner))
 }
 
 /// The UV trim curve of every edge use of face `f` of `b` that has none (nor its mate), made
@@ -1524,6 +1620,7 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -1636,7 +1733,7 @@ mod tests {
         Plane::new(
             origin,
             chord,
-            side * theta.cos() + Vec3::Z * theta.sin(),
+            side * det::cos(theta) + Vec3::Z * det::sin(theta),
             Vec2::new(1.0, 1.0),
             &domain,
         )
@@ -1689,7 +1786,7 @@ mod tests {
         let c = bump(h);
         let ivl = Extent1d::from_min_max(0.0, 1.0);
         for (ratio, parts) in [(1.005, true), (0.99, false)] {
-            let theta = (ratio * band / h).asin();
+            let theta = det::asin(ratio * band / h);
             let plane = tilted_plane(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y, theta);
             let mid = c.evaluate_point(&k, 0.5).unwrap();
             let mid_gap = (mid - plane.position().origin())
@@ -1734,7 +1831,7 @@ mod tests {
         let side = Vec3::new(-w, -w, 0.0);
         let chord = Vec3::new(-w, w, 0.0);
         for (ratio, parts) in [(1.005, true), (0.99, false)] {
-            let theta = (ratio * band / across).asin();
+            let theta = det::asin(ratio * band / across);
             let plane = tilted_plane(Point3::new(r, 0.0, 0.0), chord, side, theta);
             let level = PlaneLevel::new(&flat(), &plane).unwrap();
             assert_eq!(
@@ -1747,10 +1844,10 @@ mod tests {
         let quarter = Extent1d::from_min_max(0.0, 0.25);
         let end = c.evaluate_point(&k, 0.25).unwrap();
         let end_across = (end - Point3::new(r, 0.0, 0.0)).dot(side).abs();
-        let theta = (1.005 * band / across).asin();
+        let theta = det::asin(1.005 * band / across);
         let plane = tilted_plane(Point3::new(r, 0.0, 0.0), chord, side, theta);
         let level = PlaneLevel::new(&flat(), &plane).unwrap();
-        assert!(end_across * theta.sin() < band);
+        assert!(end_across * det::sin(theta) < band);
         assert!(!edge_parts(&c, &quarter, &level, band).unwrap());
     }
 }

@@ -191,12 +191,18 @@ impl Mod {
         }
     }
 
-    /// The value on the canvas.
-    pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
+    /// The value on the canvas. A move shows its `move_field` (see
+    /// [`crate::dialogs_move::value_field`]).
+    pub fn primary(&mut self, move_field: usize) -> Option<(&'static str, ValueKind, &mut String)> {
         match self {
             Mod::Scale { factor } => Some(("Factor", ValueKind::Unitless, factor)),
             Mod::Offset { distance, .. } => Some(("Distance", ValueKind::Length, distance)),
-            Mod::Move { x, .. } => Some(("X Distance", ValueKind::Length, x)),
+            Mod::Move { x, y, z, angle, .. } => Some(match move_field {
+                1 => ("Y Distance", ValueKind::Length, y),
+                2 => ("Z Distance", ValueKind::Length, z),
+                5 => ("Angle", ValueKind::Angle, angle),
+                _ => ("X Distance", ValueKind::Length, x),
+            }),
             // The handles in the viewport are its manipulator; the window has the numbers.
             Mod::Transform { .. } => None,
             Mod::Mirror => None,
@@ -342,6 +348,21 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// Merge Lines (#20317): the selected lines become one. It has no picks of its own: with fewer
+/// than two lines selected, the status bar says what to select.
+pub fn merge_selected_lines(app: &mut SolveApp) {
+    let curves: Vec<String> =
+        app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect();
+    if curves.len() < 2 {
+        let hint = tr!(app, "ui.merge_lines_pick").to_owned();
+        app.set_status(hint, false);
+        return;
+    }
+    if let Err(e) = app.run("sketch.merge_lines", json!({ "curves": curves })) {
+        app.set_status(e, true);
+    }
+}
+
 /// The equation curve the selection is, when it is one curve that has formulas.
 pub(crate) fn selected_equation(app: &SolveApp) -> Option<String> {
     let [Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
@@ -396,10 +417,15 @@ pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) ->
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Corner { .. })) => {
             let state = crate::open_meshing::session_world(session);
             let sk = &state.sketch(active)?.sketch;
-            if sk.is_spatial_corner_curve(id) {
-                return None;
+            // Fillet rounds the corner of two drawn 3D lines (#21319); it takes no other 3D
+            // curve, and Chamfer takes none.
+            let line_3d = matches!(d.kind, Kind::SketchModify(Mod::Corner { chamfer: false, .. })) && sk.is_drawn_line(id);
+            if !line_3d {
+                if sk.is_spatial_corner_curve(id) {
+                    return None;
+                }
+                sk.curve_index(id)?;
             }
-            sk.curve_index(id)?;
             d.active_input()?.accepts(hit, Some(active), |_, _| false)
         }
         // Once the picked curves close a shape, Offset takes no curve that meets it at a corner:
@@ -728,11 +754,11 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
         }
         Mod::Divide { count } => {
             enter |= quantity(ui, doc, "Segments", count, 2, DIVIDE_MAX);
-            ui_kit::text(ui, solidcraft_ui_text::tr("sketch.divide_hint"), ui_kit::Text::Note("divide"));
+            ui_kit::text(ui, tr!("sketch.divide_hint"), ui_kit::Text::Note("divide"));
         }
         Mod::Equation { form, x, y, start, end, tolerance, range_unit, radians_trig } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
-            ui_kit::text(ui, solidcraft_ui_text::tr(note), ui_kit::Text::Note("equation"));
+            ui_kit::text(ui, solidcraft_ui_text::tr_by_id(note), ui_kit::Text::Note("equation"));
             ui_kit::choice_row(ui, "Form", "equation_form", form, &EQUATION_FORMS);
             if *form == 0 {
                 enter |= number(ui, "x(t)", x);
@@ -743,9 +769,9 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             enter |= number(ui, "Start", start);
             enter |= number(ui, "End", end);
             enter |= number(ui, "Tolerance", tolerance);
-            ui_kit::checkbox_grid(ui, &mut [(solidcraft_ui_text::tr("ui.equation_variable_unit"), range_unit)], 1);
+            ui_kit::checkbox_grid(ui, &mut [(tr!("ui.equation_variable_unit"), range_unit)], 1);
             if *range_unit {
-                ui_kit::text(ui, solidcraft_ui_text::tr("ui.equation_note_range"), ui_kit::Text::Note("equation_range"));
+                ui_kit::text(ui, tr!("ui.equation_note_range"), ui_kit::Text::Note("equation_range"));
             }
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {

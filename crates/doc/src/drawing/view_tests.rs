@@ -1101,7 +1101,7 @@ fn a_section_views_rules_are_kept_on_reading() {
 }
 
 fn pictorial(parent: u64, diagonal: Diagonal) -> ViewKind {
-    ViewKind::Pictorial { parent, diagonal }
+    ViewKind::Pictorial { parent, diagonal, axonometry: Axonometry::Isometric }
 }
 
 /// The three views and a pictorial view above right of the front view, placed apart.
@@ -1134,7 +1134,7 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!((resolved.scale.value.to_string(), resolved.scale.set_by), ("1:2".to_string(), SetBy::Parent(front)));
     d.projection = Projection::First;
     let first = d.resolve_view(iso).unwrap().basis;
-    assert_eq!(first, pictorial_basis(&NamedView::Front.basis(), (1.0, 1.0), Projection::First).unwrap());
+    assert_eq!(first, pictorial_basis(&NamedView::Front.basis(), (1.0, 1.0), Projection::First, Axonometry::Isometric).unwrap());
     assert_ne!(first, NamedView::IsoFrontRight.basis());
     d.projection = Projection::Third;
 
@@ -1144,6 +1144,53 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
     view_mut(&mut d, front).place = ViewPlace::At([100.0, 100.0]);
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
+}
+
+/// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
+/// view is isometric): `"dimetric"` and `{"scales": [x, y, depth]}` read back as saved, the same
+/// bytes, and resolve to `pictorial_basis` in that axonometry. An unknown axonometry, scales that
+/// aren't three, or scales no view shows are refused, the last with the size that fits. So are
+/// scales whose corner has no horizontal (1 : 1e-300 : 1), on reading and in memory, before such a
+/// view is ever drawn.
+#[test]
+fn a_pictorial_views_axonometry_is_saved_when_not_isometric() {
+    let (mut d, _, [front, _, _, iso]) = four();
+    let [front_id, iso_id] = [front, iso].map(ids::encode);
+    let saved = |d: &Drawing| file(d)["views"].as_array().unwrap().iter().find(|v| v["id"] == json!(iso_id)).cloned().unwrap()["kind"].clone();
+    assert_eq!(saved(&d), json!({"pictorial": {"parent": front_id, "diagonal": "above_right"}}));
+    for (axonometry, written) in
+        [(Axonometry::Dimetric, json!("dimetric")), (Axonometry::Scales([1.0, 0.9, 0.6]), json!({"scales": [1.0, 0.9, 0.6]}))]
+    {
+        view_mut(&mut d, iso).kind = ViewKind::Pictorial { parent: front, diagonal: Diagonal::AboveRight, axonometry };
+        d.validate().unwrap();
+        assert_eq!(saved(&d), json!({"pictorial": {"parent": front_id, "diagonal": "above_right", "axonometry": written}}));
+        let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+        assert_eq!(reopened, d);
+        assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+        let want = pictorial_basis(&NamedView::Front.basis(), (1.0, 1.0), Projection::Third, axonometry).unwrap();
+        assert_eq!(d.resolve_view(iso).unwrap().basis, want, "{axonometry:?}");
+    }
+    let at = d.views.iter().position(|v| v.id == iso).unwrap();
+    for bad in [
+        json!("trimetric"),
+        json!("Dimetric"),
+        json!({"scales": [1.0, 1.0]}),
+        json!({"scales": [1.0, 1.0, 1.0, 1.0]}),
+        json!({"corner": [1.0, 1.0, 1.0]}),
+    ] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["pictorial"]["axonometry"] = bad.clone()), "read", "{bad}");
+    }
+    let impossible = refused(&d, |v| v["views"][at]["kind"]["pictorial"]["axonometry"] = json!({"scales": [1.0, 1.0, 1.5]}));
+    assert!(
+        impossible.contains(&format!("view {iso_id}: no axonometry of scales 1 : 1 : 1.5")) && impossible.contains("at most 1.414"),
+        "{impossible}"
+    );
+    assert_eq!(refused(&d, |v| v["views"][at]["kind"]["pictorial"]["axonometry"] = json!("isometric")), "read");
+    let flat = refused(&d, |v| v["views"][at]["kind"]["pictorial"]["axonometry"] = json!({"scales": [1.0, 1e-300, 1.0]}));
+    assert!(flat.contains(&format!("view {iso_id}: no view from the corner")) && flat.contains("no horizontal"), "{flat}");
+    let axonometry = Axonometry::Scales([1.0, 1e-300, 1.0]);
+    view_mut(&mut d, iso).kind = ViewKind::Pictorial { parent: front, diagonal: Diagonal::AboveRight, axonometry };
+    assert!(d.validate().unwrap_err().to_string().contains("no horizontal"));
 }
 
 /// The record's rules for a pictorial view: it is placed at a point, its parent is one of the
@@ -1432,5 +1479,52 @@ fn a_quarter_turn_is_saved_as_its_degrees() {
     }
     for bad in [json!(45), json!(-90), json!(360), json!("90"), json!(90.5), json!(null)] {
         assert!(serde_json::from_value::<QuarterTurn>(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// A view's hidden bodies (#22107) save in its settings as `{path, body}`, a left-out `path` reading
+/// as `[]`, follow down its chain until a view sets its own (`[]` hides none), and read back as the
+/// same bytes. A drawing saved before them reads unchanged and saves no `hide_bodies`. Their limits
+/// are kept on reading, at each side of each.
+#[test]
+fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
+    let (mut d, _, [front, right, top]) = three();
+    let older = d.to_json().unwrap();
+    assert!(!older.contains("hide_bodies"));
+    assert_eq!(Drawing::from_json(&older).unwrap().to_json().unwrap(), older);
+    let none = d.resolve_view(top).unwrap();
+    assert_eq!((none.hide_bodies.value, none.hide_bodies.set_by), (None, SetBy::Default));
+    let bodies: HiddenBodies = vec![HiddenBody { path: vec![], body: "Door".into() }, HiddenBody { path: vec![7, 8], body: "Shelf".into() }].into();
+    view_mut(&mut d, front).settings.hide_bodies = Some(bodies.clone());
+    d.validate().unwrap();
+    let followed = d.resolve_view(top).unwrap();
+    assert_eq!((followed.hide_bodies.value, followed.hide_bodies.set_by), (Some(bodies.clone()), SetBy::Parent(front)));
+    view_mut(&mut d, right).settings.hide_bodies = Some(Vec::new().into());
+    let own = d.resolve_view(top).unwrap();
+    assert_eq!((own.hide_bodies.value.as_deref().map(<[HiddenBody]>::len), own.hide_bodies.set_by), (Some(0), SetBy::Parent(right)));
+    let v = file(&d);
+    let at = v["views"].as_array().unwrap().iter().position(|view| view["id"] == json!(ids::encode(front))).unwrap();
+    assert_eq!(v["views"][at]["settings"]["hide_bodies"], json!([{"path": [], "body": "Door"}, {"path": [7, 8], "body": "Shelf"}]));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+
+    let with = |bodies: Value| refused(&d, |v| v["views"][at]["settings"]["hide_bodies"] = bodies);
+    let many = |n: usize, ids: usize| json!(vec![json!({"path": vec![1u64; ids], "body": "B"}); n]);
+    let cases = [
+        (json!([{"body": "Door"}]), "read"),
+        (many(1000, 4), "read"),
+        (many(1001, 0), "at most 1000 bodies in hide_bodies"),
+        (many(64, 64), "read"),
+        (json!([vec![json!({"path": vec![1u64; 64], "body": "B"}); 64], vec![json!({"path": [1], "body": "B"})]].concat()), "and 4096 ids in all"),
+        (json!([{"path": vec![1u64; MAX_PLACEMENT_DEPTH + 1], "body": "B"}]), "a hide_bodies path is 0..64 ids"),
+        (json!([{"body": ""}]), "named in 1 to 128 characters"),
+        (json!([{"body": "B".repeat(MAX_BODY_NAME)}]), "read"),
+        (json!([{"body": "B".repeat(MAX_BODY_NAME + 1)}]), "named in 1 to 128 characters"),
+        (json!([{"body": "B", "side": 1}]), "unknown field `side`"),
+    ];
+    for (bodies, why) in cases {
+        let got = with(bodies.clone());
+        assert!(got.contains(why), "{bodies}: {got}");
     }
 }

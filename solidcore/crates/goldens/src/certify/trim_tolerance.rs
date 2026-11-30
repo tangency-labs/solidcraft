@@ -60,6 +60,14 @@ use crate::CaseContext;
 
 /// The moved values of each case whose moved values are all tolerances (positive; lowered,
 /// or raised to cover a trim's proved bound) and whose output changed nowhere else.
+/// `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1` keeps its row
+/// with the entities of today's topology: reading an ellipse point's angle at its nearest point
+/// (`curve::ellipse::p2::foot_angle`, tangency-labs/solidcraft#24194) gives it the topology
+/// main's own run already has on macOS, whose vertex numbering differs from main's on Linux:
+/// edge 51's ends, vertices 44 and 46 (values 79 and 83) in main's Linux run, are 43 and 45
+/// (values 75 and 79), matched here by hand. Value 83 is then another vertex's,
+/// 4.0000000000555115e-5 in main's macOS run and in this one alike, so not a moved tolerance.
+/// Edge 51 is raised past the old tolerance, a [`DROP_MARGIN`] raise.
 const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 
 /// The moved edges (and vertices) this certificate does not certify yet, one per line: unit,
@@ -92,10 +100,11 @@ const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 ///   bound of a trim at the raise, where that bound is loose (its reparametrisation off the
 ///   correspondence over a short stretch, #19784's trim 3), so this test's enclosure of the
 ///   trims as kept shows none past the old tolerance; every enclosed trim is within the new
-///   one, and a line trim on a B-spline surface stays open as in `line-trim` (the same edge
-///   of `Solids/nurb_fillet.smb`, raised to 1.7e-3: `topology.brep_local_operation`'s four
-///   `fc` cases, edge 93, its trim on face 39 enclosed at 1.7e-6; `topology.brep_mirror`'s
-///   `mat0019`, `mat0049` and `mat0094`, edge 46);
+///   one, and a line trim on a B-spline surface stays open as in `line-trim` (left:
+///   `gen0014`'s edge 2). The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
+///   (`topology.brep_local_operation`'s four `fc` cases, edge 93; `topology.brep_mirror`'s
+///   `mat0019`, `mat0049` and `mat0094`, edge 46), is lowered to about 1e-5 by the drop's
+///   curve-knot rule (tangency-labs/solidcraft#22201) and certified;
 /// - `face-bound-loose`: an edge whose B-rep keeps no UV trim, whose face-gap enclosure
 ///   exceeds the new tolerance.
 /// - `blend-surface`: an edge with a trim on a procedural blend surface, which has no exact
@@ -125,7 +134,11 @@ const OPEN: &str = include_str!("trim_tolerance_open.tsv");
 /// it, that bound (`trim_raise_distance`, #18162), so `n = 2 r <= 2 d`. The raise is not
 /// needed for the trim (its `B` is within the old tolerance): the margin is upstream's, wider
 /// than the B-rep check needs (a gap within the tolerance), and moves every dropped trim
-/// kernel-wide (#20912). Each is certified as a raise whose every trim's `B` is within the new
+/// kernel-wide (#20912). `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1`
+/// edge 51 is one too: the stitch's lazy trim on the fillet corner (`get_or_create_uv_trim_curve`)
+/// raises it from 4e-5 to twice its trim's proved bound (`trim_raise_distance`: `B` = 3.53e-5,
+/// below the sampled 3.65e-5), past the old 6.94e-5, which covered `B` already. Each is
+/// certified as a raise whose every trim's `B` is within the new
 /// tolerance (none need be past the old), and derived: the drop, made again on a copy of the
 /// body with the edge put back to its old tolerance, gives the new one bit for bit
 /// ([`drop_margin_raise`]). The edge's vertices follow it
@@ -136,6 +149,12 @@ const DROP_MARGIN: &[(&str, &str, usize, usize)] = &[
     ("topology.brep_p10", "gen0026", 0, 27),
     ("topology.brep_p10", "gen0026", 0, 31),
     ("topology.brep_p10", "gen0026", 0, 33),
+    (
+        "blend.fillet_executive_p3",
+        "corner3x2-union-overhang-corner-edges6-13-r1",
+        0,
+        51,
+    ),
 ];
 
 /// The smallest coordinate magnitude at which a `rounding-bound` entry is accepted: the class
@@ -224,7 +243,11 @@ fn open_tolerance(unit: &str, key: &(String, usize, String)) -> Option<f64> {
 ///   (`stubs4-delete-edge-bottle-e8-r0.1`'s centroid x, `Izz` and products zx and xy also
 ///   carry, by at most 1e-15, the move of the integration's origin, the middle of the body's
 ///   exact box, 1.53e-5 in x once the round's exact box divides at its net's knots and no
-///   longer counts a point outside the face: checked the same way);
+///   longer counts a point outside the face: checked the same way;
+///   `issue_2176_tabbed_plate_tab_side_r0_5`'s centroid x and products 10 and 11 carry the
+///   same kind of move, by at most 4.1e-11, the origin 2.15e-6 in x once the tight box of its
+///   B-spline face 7 searches within the face's trims and ends at x = -25 instead of
+///   -25.0000043, #21660: checked the same way);
 /// - `padding`: a box coordinate padded by an edge's tolerance (`query.brep`'s tight box
 ///   expanded by its entities' tolerances): it moved inward by exactly a moved edge's
 ///   `o - n` (to four units in the last place), that edge certified as every other;
@@ -395,6 +418,71 @@ fn rows(unit: &str) -> Vec<Row> {
         });
     }
     out
+}
+
+/// When `row` does not match the run, every value and tolerance that differs (the table's and
+/// the run's, with their bits) and the row as the run gives it, ready to paste into [`ROWS`]:
+/// `values` is the case's output and `tolerance` the run's tolerance of a row entity (`body`,
+/// edge?, index), `None` where the run has no such entity (it keeps the table's value in the
+/// row, and is named). `None` when the row matches.
+fn mismatch_report(
+    unit: &str,
+    row: &Row,
+    values: &std::collections::BTreeMap<String, Vec<f64>>,
+    tolerance: impl Fn(usize, bool, usize) -> Option<f64>,
+) -> Option<String> {
+    let bits = |x: f64| format!("{x:e} ({:#018x})", x.to_bits());
+    let mut lines = Vec::new();
+    let mut moved = Vec::new();
+    for (key, index, old, new) in &row.moved {
+        let now = values.get(key).and_then(|v| v.get(*index)).copied();
+        match now {
+            Some(n) if n.to_bits() == new.to_bits() => {}
+            Some(n) => lines.push(format!(
+                "  {key}[{index}]: table {}, run {}",
+                bits(*new),
+                bits(n)
+            )),
+            None => lines.push(format!(
+                "  {key}[{index}]: table {}, run: not in the output",
+                bits(*new)
+            )),
+        }
+        moved.push(serde_json::json!([key, index, old, now.unwrap_or(*new)]));
+    }
+    let mut entities = Vec::new();
+    for &(body, is_edge, index, old, new) in &row.entities {
+        let kind = if is_edge { "edge" } else { "vertex" };
+        let now = tolerance(body, is_edge, index);
+        match now {
+            Some(n) if n.to_bits() == new.to_bits() => {}
+            Some(n) => lines.push(format!(
+                "  body {body} {kind} {index}: table {}, run {}",
+                bits(new),
+                bits(n)
+            )),
+            None => lines.push(format!(
+                "  body {body} {kind} {index}: table {}, run: no {kind}",
+                bits(new)
+            )),
+        }
+        let tag = if is_edge { "e" } else { "v" };
+        entities.push(serde_json::json!([
+            body,
+            tag,
+            index,
+            old,
+            now.unwrap_or(new)
+        ]));
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "{unit} {}: the row does not match this run:\n{}\nthe row as this run gives it: {}",
+            row.case,
+            lines.join("\n"),
+            serde_json::json!([unit, row.case, moved, entities])
+        )
+    })
 }
 
 /// `B` of each UV trim of `e`, on the face of the edge use that holds it, as the kernel
@@ -1148,6 +1236,24 @@ fn certify(unit: &str) -> Tally {
             let bodies = super::take_written();
             let mut mass_bands = std::collections::BTreeMap::new();
             let out = out.unwrap_or_else(|e| panic!("{unit} {}: {e:?}", row.case));
+            // a row that does not match fails with all of its mismatches and the run's row
+            let run_tolerance = |body: usize, is_edge: bool, index: usize| {
+                let b = bodies.get(body)?;
+                if is_edge {
+                    b.edges()
+                        .iter()
+                        .find(|(e, _)| usize::try_from(e.index()) == Ok(index))
+                        .map(|(_, rec)| rec.tolerance)
+                } else {
+                    b.vertices()
+                        .iter()
+                        .find(|(v, _)| usize::try_from(v.index()) == Ok(index))
+                        .map(|(_, rec)| rec.tolerance)
+                }
+            };
+            if let Some(report) = mismatch_report(unit, row, &out.values, run_tolerance) {
+                panic!("{report}");
+            }
             tally.cases += 1;
             // each moved output value is the new tolerance of a moved entity, old to new
             for (key, index, old, new) in &row.moved {
@@ -1956,4 +2062,47 @@ fn stitched_corner_fix_keeps_its_edges_covering_their_trims() {
     }
     assert!(trims > 0, "no trims");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A row that does not match its run fails naming every mismatched value and tolerance, with
+/// the row as the run gives it (an entity the run no longer has keeps the table's tolerance),
+/// which parses back as a row; a row that matches gives no report.
+#[test]
+fn a_mismatched_row_reports_all_of_its_values_and_the_runs_row() {
+    let row = Row {
+        case: "c".into(),
+        moved: vec![
+            ("result_geometry".into(), 1, 8e-5, 7e-5),
+            ("result_geometry".into(), 2, 8e-5, 7e-5),
+        ],
+        entities: vec![(0, true, 3, 8e-5, 7e-5), (0, false, 4, 8e-5, 7e-5)],
+    };
+    let values =
+        std::collections::BTreeMap::from([("result_geometry".to_string(), vec![0.0, 6e-5, 7e-5])]);
+    let matching = |_: usize, _: bool, _: usize| Some(7e-5);
+    let mut all = values.clone();
+    all.insert("result_geometry".into(), vec![0.0, 7e-5, 7e-5]);
+    assert!(mismatch_report("u", &row, &all, matching).is_none());
+    let run = |_: usize, is_edge: bool, _: usize| is_edge.then_some(6e-5);
+    let report = mismatch_report("u", &row, &values, run).expect("a report");
+    assert!(
+        report.contains("result_geometry[1]: table 7e-5"),
+        "{report}"
+    );
+    assert!(!report.contains("result_geometry[2]"), "{report}");
+    assert!(report.contains("body 0 edge 3: table 7e-5"), "{report}");
+    assert!(
+        report.contains("body 0 vertex 4: table 7e-5 (0x3f12599ed7c6fbd2), run: no vertex"),
+        "{report}"
+    );
+    let pasted = report
+        .rsplit("the row as this run gives it: ")
+        .next()
+        .expect("the row");
+    let v: serde_json::Value = serde_json::from_str(pasted).expect("a row that parses");
+    assert_eq!(v[2][0][3].as_f64(), Some(6e-5));
+    assert_eq!(v[2][1][3].as_f64(), Some(7e-5));
+    assert_eq!(v[3][0][4].as_f64(), Some(6e-5));
+    assert_eq!(v[3][1][1].as_str(), Some("v"));
+    assert_eq!(v[3][1][4].as_f64(), Some(7e-5));
 }
