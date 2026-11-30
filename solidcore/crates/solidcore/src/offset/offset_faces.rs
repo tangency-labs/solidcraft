@@ -970,10 +970,11 @@ fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
 }
 
 /// The first distance, of the sign of `distance` and short of it by more than the
-/// tolerances, at which moving the faces `moved` closes a face beside one of them to
-/// nothing ([`closes_at`]); `None` when no face closes on the way, or when a moved face is
-/// not a plane (a plane moved by `e` and then by `d - e` is the plane moved by `d`).
-fn first_closing(b: &Brep, moved: &[FaceId], distance: f64) -> Result<Option<f64>> {
+/// tolerances (the body's `tol` and the face's vertices'), at which moving the faces
+/// `moved` closes a face beside one of them to nothing ([`closes_at`]); `None` when no face
+/// closes on the way, or when a moved face is not a plane (a plane moved by `e` and then by
+/// `d - e` is the plane moved by `d`).
+fn first_closing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<Option<f64>> {
     let mut planes = Vec::new();
     for &f in moved {
         let Some(p) = consumed::plane(b, f)? else {
@@ -992,7 +993,7 @@ fn first_closing(b: &Brep, moved: &[FaceId], distance: f64) -> Result<Option<f64
                     continue;
                 };
                 if height * distance > 0.0
-                    && height.abs() + tolerance < distance.abs()
+                    && height.abs() + tol.max(tolerance) < distance.abs()
                     && first.is_none_or(|x| height.abs() < x.abs())
                 {
                     first = Some(height);
@@ -1003,14 +1004,30 @@ fn first_closing(b: &Brep, moved: &[FaceId], distance: f64) -> Result<Option<f64
     Ok(first)
 }
 
+/// Vertex `v`'s height above the plane `p` along its normal, and how far the vertex may be
+/// from a plane at that height: its tolerance and a bound on the height's rounding (each
+/// difference of coordinates rounded once, then three products and their sum, so at most
+/// gamma(5) of the sum of the products' magnitudes: the size of the difference, not of the
+/// coordinates).
+fn height(b: &Brep, p: consumed::Plane, v: VertexId) -> Result<(f64, f64)> {
+    let x = vertex::point(b, v)?;
+    let (n, d) = (p.normal, x - p.origin);
+    let h = n.dot(d);
+    let magnitude = n.x.abs() * d.x.abs() + n.y.abs() * d.y.abs() + n.z.abs() * d.z.abs();
+    Ok((h, vertex::tolerance(b, v)? + gamma(5) * magnitude))
+}
+
 /// The height along `p`'s normal at which face `c`, beside a moved face on the plane `p`,
 /// closes to nothing as that plane moves along its normal, and the largest of its
 /// vertices' tolerances. `c` is a plane bounded by lines, each of its vertices on `p` or on
 /// the parallel plane at that height (each to its own tolerance and the rounding of its
-/// height), with at least one vertex on each, and every edge of it on `p` an edge of a
-/// moved face. Such a face lies between the two planes, and the moved plane at that height
-/// holds its far edges: the edges on `p` move onto them and the face closes. `None` for
-/// any other face.
+/// height, [`height`]), with at least one vertex on each. Every edge of it on `p` is an edge
+/// of a moved face, and no other edge of it is. Then the face lies between the two planes,
+/// its far edges stay where they are, and the moved plane at that height holds them: the
+/// edges on `p` move onto them and the face closes to an edge where the moved plane meets
+/// the face across. `None` for any other face, and where a face across a far edge is a
+/// plane lying in the moved plane at that height (a pocket's top beside its wall, the floor
+/// raised to the top): there the move meets a face that stays, and the faces would merge.
 fn closes_at(
     b: &Brep,
     c: FaceId,
@@ -1020,18 +1037,8 @@ fn closes_at(
     if consumed::plane(b, c)?.is_none() {
         return Ok(None);
     }
-    // Each vertex's height above `p`, and how far it may be from a plane at that height:
-    // its tolerance and a bound on the height's rounding: each difference of coordinates
-    // rounded once, then three products and their sum, so at most gamma(5) of the sum of
-    // the products' magnitudes (the size of the difference, not of the coordinates).
-    let height = |v: VertexId| -> Result<(f64, f64)> {
-        let x = vertex::point(b, v)?;
-        let (n, d) = (p.normal, x - p.origin);
-        let h = n.dot(d);
-        let magnitude = n.x.abs() * d.x.abs() + n.y.abs() * d.y.abs() + n.z.abs() * d.z.abs();
-        Ok((h, vertex::tolerance(b, v)? + gamma(5) * magnitude))
-    };
     let mut far = Vec::new();
+    let mut far_edges = Vec::new();
     let mut tolerance = 0.0_f64;
     let mut on_p = false;
     for e in face_edges(b, c)? {
@@ -1042,28 +1049,50 @@ fn closes_at(
         if !is_line {
             return Ok(None);
         }
-        let mut on = true;
+        let mut ends_far = 0;
         for v in [s, t] {
-            let (h, slack) = height(v)?;
+            let (h, slack) = height(b, p, v)?;
             tolerance = tolerance.max(vertex::tolerance(b, v)?);
             if h.abs() > slack {
-                on = false;
+                ends_far += 1;
                 far.push((h, slack));
             } else {
                 on_p = true;
             }
         }
-        if on && !edge::faces(b, e, None)?.iter().any(|g| moved.contains(g)) {
+        let beside_moved = edge::faces(b, e, None)?.iter().any(|g| moved.contains(g));
+        if beside_moved != (ends_far == 0) {
             return Ok(None);
+        }
+        if ends_far == 2 {
+            far_edges.push(e);
         }
     }
     let Some(&(top, top_slack)) = far.iter().max_by(|x, y| x.0.abs().total_cmp(&y.0.abs())) else {
         return Ok(None);
     };
-    let level = far
-        .iter()
-        .all(|&(h, slack)| (h - top).abs() <= slack + top_slack);
-    Ok((on_p && level).then_some((top, tolerance)))
+    let at_top = |(h, slack): (f64, f64)| (h - top).abs() <= slack + top_slack;
+    if !on_p || !far.iter().all(|&x| at_top(x)) {
+        return Ok(None);
+    }
+    for e in far_edges {
+        for g in edge::faces(b, e, None)? {
+            if g == c || consumed::plane(b, g)?.is_none() {
+                continue;
+            }
+            let mut in_moved_plane = true;
+            for x in face_edges(b, g)? {
+                let (s, t) = edge::start_end_vertices(b, x)?;
+                for v in [s, t].into_iter().flatten() {
+                    in_moved_plane &= at_top(height(b, p, v)?);
+                }
+            }
+            if in_moved_plane {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((top, tolerance)))
 }
 
 impl OffsetFacesExecutive {
@@ -1079,8 +1108,9 @@ impl OffsetFacesExecutive {
     /// the rest of the way on the body without it, one such event at a time, as a moving
     /// front of offset planes passes its events (the straight skeleton's wavefront). Moved
     /// in one step, the face beside would be carried past its own far edges and turned
-    /// inside out. Every pass but the last removes the face that closes, so there are at
-    /// most as many as the body has faces.
+    /// inside out. The next event is found again before each pass. Every pass but the
+    /// last removes the face that closes, so there are at most as many as the body has
+    /// faces; the passes check for cancellation.
     ///
     /// # Errors
     ///
@@ -1098,7 +1128,8 @@ impl OffsetFacesExecutive {
         let passes = crate::topology::brep::p1::faces(b, None)?.len();
         let mut left = distance;
         for _ in 0..passes {
-            let Some(step) = first_closing(b, &marked_moved(b)?, left)? else {
+            k.check_cancelled(OP)?;
+            let Some(step) = first_closing(b, &marked_moved(b)?, left, tol)? else {
                 break;
             };
             self.move_by(k, b, step, tol)?;

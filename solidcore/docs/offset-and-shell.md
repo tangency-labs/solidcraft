@@ -436,12 +436,16 @@ named faces are taken off, the faces moved by a local operation onto their offse
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
 face" is decided by dropping nine points of each face onto the new surfaces, a sampled test.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
-vertex on the moved plane or on one parallel plane short of the move (a chamfer between a pocket's
-floor and its wall, the floor raised past the chamfer's height), that face closes to nothing on the
-way. Moved in one step it would be carried past its far edges and turned inside out, so the faces
-move to where it closes first, the closed face is squeezed out there (§5.2, the loop gaps), and the
-faces move the rest of the way on the body without it: one event at a time, as a straight
-skeleton's wavefront passes its events [14] (`first_closing`, `offset_faces.rs`).
+vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
+edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
+floor raised past the chamfer's height), that face closes to nothing on the way. Moved in one step it
+would be carried past its far edges and turned inside out, so the faces move to where it closes
+first, the closed face is squeezed out there (§5.2, the loop gaps), and the faces move the rest of
+the way on the body without it: one event at a time, as a straight skeleton's wavefront passes its
+events [14]. Before each pass the next event is found again (`first_closing`, `offset_faces.rs`).
+A face across one of its far edges that lies in the moved plane at that height (a pocket's top,
+the floor raised to it) is not such an event: there the moved face meets a face that stays, and
+the move keeps one step.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
