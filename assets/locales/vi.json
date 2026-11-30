@@ -8199,8 +8199,6 @@
   "ui.fillet_error_too_large_fit": "Bán kính quá lớn so với các mặt bên cạnh những cạnh này. Kích thước lớn nhất vừa là {size}.",
   "ui.fillet_fit": "Giới hạn mặt",
   "ui.fillet_fit_exact": "Bán kính chính xác",
-  "ui.fillet_fit_keep_edge": "Giữ cạnh trên",
-  "ui.fillet_fit_keep_edge_tip": "Giữ cạnh trên: một cạnh lõm có tường thấp hơn bán kính được bo bằng mặt bo chỉ tiếp xúc với sàn và kết thúc ở cạnh trên của tường, nên mặt trên và cạnh của nó giữ nguyên. Các cạnh khác được bo như thường.",
   "ui.fillet_fit_needs_constant": "Khớp bán kính cần Bán kính không đổi.",
   "ui.fillet_fit_reduce": "Bán kính lớn nhất",
   "ui.fillet_fit_taper": "Bán kính thu hẹp",

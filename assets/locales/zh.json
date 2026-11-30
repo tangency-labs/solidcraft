@@ -8199,8 +8199,6 @@
   "ui.fillet_error_too_large_fit": "半径对这些边旁边的面来说太大。可容纳的最大尺寸为 {size}。",
   "ui.fillet_fit": "面边界",
   "ui.fillet_fit_exact": "精确半径",
-  "ui.fillet_fit_keep_edge": "保留顶边",
-  "ui.fillet_fit_keep_edge_tip": "保留顶边：壁比半径低的凹边，用只与底面相切的圆角处理，并在壁的顶边处结束，因此顶面及其边保持不变。其他边按常规倒圆。",
   "ui.fillet_fit_needs_constant": "半径拟合需要恒定半径。",
   "ui.fillet_fit_reduce": "最大半径",
   "ui.fillet_fit_taper": "收窄半径",

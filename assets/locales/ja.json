@@ -8199,8 +8199,6 @@
   "ui.fillet_error_too_large_fit": "これらのエッジの隣の面に対して半径が大きすぎます。収まる最大サイズは {size} です。",
   "ui.fillet_fit": "面の境界",
   "ui.fillet_fit_exact": "正確な半径",
-  "ui.fillet_fit_keep_edge": "上端を残す",
-  "ui.fillet_fit_keep_edge_tip": "上端を残す: 壁が半径より低い凹んだエッジを、床にだけ接する丸めで丸め、壁の上端で終わらせます。上面とその縁はそのまま残ります。ほかのエッジは通常どおり丸めます。",
   "ui.fillet_fit_needs_constant": "半径フィットには一定の半径が必要です。",
   "ui.fillet_fit_reduce": "最大半径",
   "ui.fillet_fit_taper": "狭めた半径",

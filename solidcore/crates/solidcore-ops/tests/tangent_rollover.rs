@@ -2647,13 +2647,16 @@ fn on_second_lobe(deg: f64) -> (f64, f64) {
 /// rollover): the ø60 lobe seamed at 200 deg, away from the round, and its wall cut flat along
 /// the chord from 35.13 deg (where its seam was) to 95 deg about its axis. The round's face on
 /// that wall is again the sliver from the edge to 35.13 deg, now ending in a sharp edge on the
-/// flat (the chord turns 30 deg from the wall). Past the radius at which the ball's contact on
-/// the wall reaches that edge, the wall continued no longer carries the ball and nothing rolls
-/// over: the round is refused as its rail leaving its face, as before. Below it, it builds with
-/// the lobes' closed-form volume less the cut segment.
+/// flat (the chord turns 30 deg from the wall). Below the radius at which the ball's contact on
+/// the wall reaches that edge, the round builds with the lobes' closed-form volume less the cut
+/// segment. Past it the ball rolls on the sharp edge itself (#24403's edge contact) and the round
+/// ends on the caps, where that edge ends (#24374; it was refused there, naming the radius less
+/// 1e-5): it builds, checks valid at every level, and has the lobes' volume less the segment plus
+/// the round's area against the edge ([`lobe_edge_round_area`]), times the height; the sliver is
+/// gone, its middle inside the part.
 #[test]
 #[ignore = "a concave round rolled onto the sharp edge is refused at its open ends (#24374)"]
-fn a_lone_round_between_two_cylinders_does_not_roll_over_a_sharp_edge() {
+fn a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_caps() {
     fixes();
     let (a1, a2) = (LOBE_SEAM.to_degrees(), 95.0_f64);
     let (p1, p2) = (on_second_lobe(a1), on_second_lobe(a2));
@@ -2719,24 +2722,93 @@ fn a_lone_round_between_two_cylinders_does_not_roll_over_a_sharp_edge() {
             "r {r}: volume {v}, expected {expected}"
         );
     }
-    for r in [6.1, 8.0, 10.0] {
+    // the sliver's middle, on the ø60 wall between the crossing and the sharp edge, at half
+    // height: on the sliver before the round
+    let ([bx, by], _) = LOBES[1];
+    let from = det::atan2(py - by, px - bx).to_degrees();
+    let mid = on_second_lobe(0.5 * (from + a1));
+    let mid = (mid.0, mid.1, LOBE_HEIGHT / 2.0);
+    assert!(on_a_face(&input, mid), "the sliver's middle {mid:?}");
+    for (r, closed) in [
+        (6.1, 117420.80757632275),
+        (8.0, 117491.86538406747),
+        (10.0, 117544.58102066883),
+    ] {
         assert!(r > reach);
         let b = input.copy().unwrap();
         let e = edge_at(&b, [px, py, LOBE_HEIGHT / 2.0]);
-        // the size named is the radius at which the contact reaches the sharp edge, open: at
-        // most the closed form's reach and within the fit margin of it
-        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
-            Err(Error::TooLarge {
-                size,
-                why: Some(RoomReason::RailLeavesFace),
-                ..
-            }) => assert!(
-                size <= reach && size > reach - 0.02,
-                "r {r}: named {size}, the contact reaches the edge at {reach}"
-            ),
-            other => panic!("r {r}: {other:?}"),
-        }
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let expected = LOBE_HEIGHT * (lobes_area() - segment + lobe_edge_round_area(r, p1));
+        assert!(
+            (expected - closed).abs() < 1e-6,
+            "r {r}: closed form {expected}"
+        );
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - expected).abs() < 1e-6,
+            "r {r}: volume {v}, expected {expected}"
+        );
+        assert!(!on_a_face(&b, mid), "r {r}: the sliver is left");
     }
+}
+
+/// The area the round `r` adds to the lobes' section of
+/// [`a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_caps`], its
+/// ball rolling on the sharp edge at `p1` on the second lobe's circle: the ball's centre is
+/// `41 + r` from the first lobe's centre and `r` from `p1`, outside the second lobe, and the
+/// region is bounded by the first lobe's circle from the crossing to the ball's contact T1, the
+/// ball from T1 to `p1`, and the second lobe's circle from `p1` back to the crossing, by Green's
+/// theorem over its three arcs (each the shorter way round), as [`lobe_round_area`]. At r 8 the
+/// centre is (9.61598, 38.44232) and T1 (14.57664, 32.16602).
+fn lobe_edge_round_area(r: f64, p1: (f64, f64)) -> f64 {
+    let x = lobe_crossing();
+    let [([ax, ay], ra), ([bx, by], rb)] = LOBES;
+    // of the two balls through p1 touching the first lobe, the one outside the second
+    let c = [
+        circles_cross(([ax, ay], ra + r), ([p1.0, p1.1], r)),
+        circles_cross(([p1.0, p1.1], r), ([ax, ay], ra + r)),
+    ]
+    .into_iter()
+    .find(|c| det::hypot(c.0 - bx, c.1 - by) > rb)
+    .unwrap();
+    let angle = |cx: f64, cy: f64, q: (f64, f64)| det::atan2(q.1 - cy, q.0 - cx);
+    let short = |from: f64, to: f64| {
+        let mut d = to - from;
+        while d > PI {
+            d -= 2.0 * PI;
+        }
+        while d < -PI {
+            d += 2.0 * PI;
+        }
+        from + d
+    };
+    let arc = |cx: f64, cy: f64, rad: f64, from: f64, to: f64| {
+        0.5 * (rad * rad * (to - from) + cx * rad * (det::sin(to) - det::sin(from))
+            - cy * rad * (det::cos(to) - det::cos(from)))
+    };
+    let l = det::hypot(c.0 - ax, c.1 - ay);
+    let t1 = (ax + ra * (c.0 - ax) / l, ay + ra * (c.1 - ay) / l);
+    let (q0, q1) = (angle(ax, ay, x), angle(ax, ay, t1));
+    let (s1, s2) = (angle(c.0, c.1, t1), angle(c.0, c.1, p1));
+    let (u1, u2) = (angle(bx, by, p1), angle(bx, by, x));
+    let total = arc(ax, ay, ra, q0, short(q0, q1))
+        + arc(c.0, c.1, r, s1, short(s1, s2))
+        + arc(bx, by, rb, u1, short(u1, u2));
+    total.abs()
+}
+
+/// Whether the point `q` lies on a face of `b` (within 1e-7).
+fn on_a_face(b: &Body, q: (f64, f64, f64)) -> bool {
+    let (k, mut brep) = common::kernel_copy(b);
+    let p = solidcore::Vec3::new(q.0, q.1, q.2);
+    brep.face_list().to_vec().into_iter().any(|f| {
+        solidcore::query::face::p1::point_on_face(&k, &mut brep, f, p, 1e-7)
+            .unwrap()
+            .is_some()
+    })
 }
 
 /// #17345's lobes as a pocket: the box [-60, 90] x [-50, 55] x [0, 15] less both cylinders

@@ -13,6 +13,7 @@
 //! | `radius_reaching_side_edge_end`, `max_ball_over_side_edge` (private) | `SmBlendCorner::RadiusReachingSideEdgeEnd`; interior peak when the side edge's far end lies back on G (#21938; not the fork's) |
 //! | `refuse_end_past_side_edge` (private) | `SmBlendCorner::RefuseEndPastSideEdge` |
 //! | `cap_end_whose_rail_misses_side_edge`, `MissedEnd`, `SweptEdgeContext`, `rail_edge_at` (private) | none (a rail that never reaches its side edge, which turns back short of it, ends the round run on past the vertex square to its centre line where the side edge is nearest the rail, with the smooth End's cap; at the vertex where the edge does not dip) |
+//! | `end_rail_on_rolled_edge_end` (private) | none (#24374: a rail rolled onto a sharp edge ends where that edge ends on the end face) |
 //! | `blend_runs_out_past_vertex` (private) | none (a round run on past a smooth vertex keeps going past its side edge's end) |
 //! | [`describe_end_past_side_edge`]   | `SmBlendCorner::DescribeEndPastSideEdge`  |
 //! | `refuse_end_overflowing_side_edge` (private), [`describe_end_overflowing_side_edge`] | `SmBlendCorner::RefuseEndOverflowingSideEdge` (54a4ee7, 63c7962) |
@@ -3563,6 +3564,19 @@ pub fn calc_end_edge_geom(
         // (the TangentRollover corner vertex, recomputed there)
         return Ok(EndEdges::Built);
     } else if !runs_on && !both_miss {
+        // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
+        // edge contact) ends where R ends on the end face, at the side edge's far end P
+        // (`end_rail_on_rolled_edge_end`): the End is on its end face as usual. Only an End with
+        // its one end rib, as the cap there was (not an end on more than one end face)
+        if !(misses[0] && misses[1])
+            && end_rib.is_some()
+            && !on_end_faces
+            && end_rail_on_rolled_edge_end(
+                k, target, pseudo, corner, solvers, fil_eu, miss_fv, side_eu,
+            )?
+        {
+            return Ok(EndEdges::Built);
+        }
         // The rail runs past its side edge's far end P onto the faces beyond (or misses a
         // side edge whose far end lies back on G). Refused, naming the largest radius whose
         // rail still reaches its side edge; when both rails missed their side edges, take
@@ -3660,6 +3674,132 @@ fn other_rail_end(
     } else {
         (!misses[0]).then_some(start_fv)
     }
+}
+
+/// Not the fork's (#24374): an End on its end face E whose rail on F rolled off F onto a sharp
+/// convex edge R of F (#24403's edge contact, [`FilletSolver::rolled_edges`]: the ball rolls on
+/// R itself) and was found nowhere on F's side edge (`miss_fv`, `side_eu`). The round's
+/// contact line on that side is R, so the round passes through R; where R ends at the side
+/// edge's far end P, which lies on E as the side edge does, the round meets E at P and the
+/// rail ends there. Its end is placed at P (on the side edge, at P's parameter), as an end the
+/// side edge touches is (`MissedEnd::Snapped`), and the End is on E as usual: its rib S ∩ E
+/// runs from the other rail's end to P.
+///
+/// The rail's end is looked for as the ball's contact on the side edge, which a contact held
+/// on R meets only at the side edge's end, where R's support ends; and the tests that follow
+/// judge the rail from that support, whose point is R's at every angle of its fan, so a ball
+/// dropped at P takes whichever normal of the fan the drop gives: the rail was taken as
+/// running past P (the fan's normal F's) or as grazing the side edge (the round through P, a
+/// cap of no depth), and refused both ways.
+///
+/// Placed only where the traced rail comes to P within the bound the roll-over proves a rail
+/// on the edge it rolled onto by (the solver's tolerance and twice R's zone, as its
+/// `rail_on_edge` does): a rail ending short of P is left to the tests that follow. Returns
+/// whether it was placed; not where no rail of the solver rolled onto an edge or this one did
+/// not, the rail's end was not looked for on its side edge, F is not bounded by both R and the
+/// side edge, R does not end at the side edge's end away from the corner's vertex, or the rail
+/// does not come to it.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the solver, its edge use, the rail's edge or curve or the side
+/// edge's curve; those of the topology lookups and the drops.
+#[allow(clippy::too_many_arguments)]
+fn end_rail_on_rolled_edge_end(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    miss_fv: VertexId,
+    side_eu: EdgeuseId,
+) -> Result<bool> {
+    use crate::blend::fillet_geom::p4::set_vertex_point;
+
+    let fs = solvers.solver_of_edgeuse(fil_eu)?;
+    if fs.rolled_edges.iter().all(Option::is_none)
+        || pseudo.fillet_vertex(miss_fv)?.fillet_vertex_type() != FilletVertexType::RailXEdgeuse
+    {
+        return Ok(false);
+    }
+    let rail_index = match pseudo.rail_index_of_vertex(fs.first_fillet_geom()?, Some(miss_fv)) {
+        Ok(index) => index,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let Some(rolled) = fs.rolled_edges.get(rail_index).copied().flatten() else {
+        return Ok(false);
+    };
+    // F, the face the rail rolled off: bounded by R and by the side edge
+    let rail_face = face_of(target, solver_edgeuse(fs, rail_index)?)?;
+    let side_edge = edge_of(target, side_eu)?;
+    if rolled.edge == side_edge
+        || !edge::faces(target, side_edge, None)?.contains(&rail_face)
+        || !edge::faces(target, rolled.edge, None)?.contains(&rail_face)
+    {
+        return Ok(false);
+    }
+    // P: the side edge's end away from the corner's vertex, an end of R
+    let rolled_ends = [
+        edge::start_vertex(target, rolled.edge)?,
+        edge::end_vertex(target, rolled.edge)?,
+    ];
+    // without the corner's vertex, the far end can't be told from the near one
+    if corner.vertex.is_none() {
+        return Ok(false);
+    }
+    let Some(far) = [
+        edge::start_vertex(target, side_edge)?,
+        edge::end_vertex(target, side_edge)?,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&v| Some(v) != corner.vertex && rolled_ends.contains(&Some(v))) else {
+        return Ok(false);
+    };
+    let p = vertex::point(target, far)?;
+    // the traced rail comes to P
+    let rail = rail_edge_at(pseudo, miss_fv)?;
+    let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?;
+    let on_rail = rail_curve.drop_point(
+        k,
+        &rail_curve.natural_interval(),
+        p,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    let tolerance = target.tolerance();
+    let zone = tolerance.max(edge::tolerance(target, rolled.edge)?);
+    // rounded up: the sum and the product, gamma_2
+    let reach =
+        (fs.approx_tol_3d.max(tolerance) + 2.0 * zone) * (1.0 + crate::nurbs::math::gamma(2));
+    if !on_rail.success
+        || !reach.is_finite()
+        || on_rail.distance.is_nan()
+        || on_rail.distance > reach
+    {
+        return Ok(false);
+    }
+    // P's parameter on the side edge
+    let on_side = curve_of(target, side_edge)?.drop_point(
+        k,
+        &edge::interval(target, side_edge)?,
+        p,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if !on_side.success {
+        return Ok(false);
+    }
+    set_vertex_point(pseudo.brep_mut(), miss_fv, p)?;
+    let record = pseudo.fillet_vertex_mut(miss_fv)?;
+    record.set_original_t_param(on_side.parameter);
+    record.set_status(FilStatus::Processed);
+    Ok(true)
 }
 
 /// A defect where the topology, solver or geometry the capped End reads is missing, though

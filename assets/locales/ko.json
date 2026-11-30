@@ -8163,8 +8163,6 @@
   "ui.fillet_error_too_large": "이 모서리 옆의 면에 비해 반지름이 너무 큽니다. 더 작은 반지름을 시도하거나 '면 경계'를 '최대 반지름'으로 설정하세요.",
   "ui.fillet_fit": "면 경계",
   "ui.fillet_fit_exact": "정확한 반지름",
-  "ui.fillet_fit_keep_edge": "위쪽 모서리 유지",
-  "ui.fillet_fit_keep_edge_tip": "위쪽 모서리 유지: 벽이 반지름보다 낮은 오목한 모서리를 바닥에만 접하는 둥글기로 처리하고 벽의 위쪽 모서리에서 끝냅니다. 윗면과 그 모서리는 그대로 유지됩니다. 다른 모서리는 평소처럼 둥글게 처리합니다.",
   "ui.fillet_fit_needs_constant": "반지름 맞춤에는 일정한 반지름이 필요합니다.",
   "ui.fillet_fit_reduce": "최대 반지름",
   "ui.fillet_fit_taper": "좁힌 반지름",

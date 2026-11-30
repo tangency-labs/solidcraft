@@ -8199,8 +8199,6 @@
   "ui.fillet_error_too_large_fit": "The radius is too large for the faces beside these edges. The largest that fits is {size}.",
   "ui.fillet_fit": "Face limits",
   "ui.fillet_fit_exact": "Exact radius",
-  "ui.fillet_fit_keep_edge": "Keep top edge",
-  "ui.fillet_fit_keep_edge_tip": "Keep top edge: a concave edge whose wall is lower than the radius is rounded by a round tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are. Other edges are rounded as usual.",
   "ui.fillet_fit_needs_constant": "Radius fit needs Constant radius.",
   "ui.fillet_fit_reduce": "Largest radius",
   "ui.fillet_fit_taper": "Narrowed radius",
