@@ -1,8 +1,7 @@
 //! Facets as polygons at the precision written in the IFC representation context.
 
-use solidcore_record::facets::Component;
 pub(super) use solidcraft_kernel::services::faceted_exchange::faces::Faces;
-use solidcraft_kernel::services::faceted_exchange::{self, faces};
+use solidcraft_kernel::services::faceted_exchange::{self, Component, faces};
 
 pub(crate) const PRECISION: f64 = 1e-3;
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use solidcore_record::step::p21;
+use solidcraft_kernel::services::p21;
 
 use crate::watch::{Unwatched, Watch, stopped};
 

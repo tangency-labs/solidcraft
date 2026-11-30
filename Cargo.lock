@@ -6456,7 +6456,6 @@ version = "0.52.0"
 dependencies = [
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-kernel",
 ]
 

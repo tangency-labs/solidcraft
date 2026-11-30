@@ -9,8 +9,8 @@
 
 mod faces;
 
-use solidcore_record::facets::{Closure, components};
 use solidcraft_kernel::services::faceted_exchange::geometry::relative;
+use solidcraft_kernel::services::faceted_exchange::{Closure, components};
 
 use crate::{Element, ElementClass, Georeference, GlobalId, IfcModel, Look, PValue};
 

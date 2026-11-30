@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 
 [dev-dependencies]
