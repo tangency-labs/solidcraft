@@ -68,7 +68,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
             let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
             picture.texture = Some(ctx.load_texture("background-picture", image, options));
         }
-        Some(Err(error)) => app.set_status(format!("{}: {error}", solidcraft_ui_text::tr("prefs.background_unreadable")), true),
+        Some(Err(error)) => app.set_status(format!("{}: {error}", tr!("prefs.background_unreadable")), true),
         None => {}
     }
     if let Some(texture) = &picture.texture {
@@ -158,6 +158,15 @@ pub fn supported_msaa_samples(
 }
 
 pub use solidcraft_viewport_egui::{WindowDevice, watch_window, window_device};
+
+/// From the moment the host has the window's device: a GPU error no error scope catches is logged
+/// and noted ([`report_gpu_error`]), never wgpu's default handler, which panics and would close
+/// the app. The 3D view's setup installs the same handler again later
+/// (`solidcraft_viewport_egui::build`); before this, only egui's own startup pipelines ran.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
+    solidcraft_viewport_egui::log_uncaptured_errors(&rs.device, report_gpu_error);
+}
 pub use solidcraft_viewport_gpu::DeviceLost;
 
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of

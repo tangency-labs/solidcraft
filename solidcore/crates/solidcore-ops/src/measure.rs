@@ -28,6 +28,7 @@ use solidcore::query::api_queries::{
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects, Ray};
 use solidcore::query::face::p1 as face_p1;
+use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
@@ -43,12 +44,12 @@ use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, Ver
 use solidcore::{Kernel, Point3, Vec3};
 
 use crate::blend::middle;
-use crate::body::Body;
+use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body, Answer,
-    Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -522,6 +523,25 @@ pub struct RayHit {
     pub distance: f64,
 }
 
+/// The record entity the kernel's `entity` a ray met stands for in `order`
+/// ([`Body::fire_ray`], [`Body::fire_rays`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an entity `order` does not hold, or one that is no face, edge or
+/// vertex.
+fn ray_entity(order: &Order, entity: EntityRef) -> Result<RayEntity> {
+    /// Where kernel entity `id` stands in the record's `list`.
+    fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
+        list.iter().position(|x| x == id).ok_or(Error::Argument)
+    }
+    match entity {
+        EntityRef::Face(f) => Ok(RayEntity::Face(at(&order.faces, &f)?)),
+        EntityRef::Edge(e) => Ok(RayEntity::Edge(at(&order.edges, &e)?)),
+        EntityRef::Vertex(v) => Ok(RayEntity::Vertex(at(&order.vertices, &v)?)),
+        _ => Err(Error::Argument),
+    }
+}
+
 /// A face's area and the centroid of that area ([`Body::face_centroid`]), from one
 /// integration. **Estimated, not proved** ([`MassPropertiesEstimate`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -550,6 +570,42 @@ pub struct Normal {
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance> {
     let (a, b) = (point(a)?, point(b)?);
     q::point_distance(a, b).map(Distance::from).map_err(status)
+}
+
+/// The centre of the tight 3D box around the finite input points.
+pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+    Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
+}
+
+/// The finite point where the line meets a plane.
+pub fn line_plane_point(
+    plane: &solidcore_record::Plane,
+    origin: solidcore_record::Vec3,
+    direction: solidcore_record::Vec3,
+) -> Option<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    solidcore::geom::geom_utility::line_plane_point(
+        vec3(origin),
+        vec3(direction),
+        vec3(plane.origin),
+        vec3(plane.x),
+        vec3(plane.y),
+    )
+    .map(record_vec3)
+}
+
+/// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
+pub fn simplify_polyline(
+    points: &[solidcore_record::Vec3],
+    tolerance: f64,
+    min_step: f64,
+) -> Vec<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    let points: Vec<_> = points.iter().copied().map(vec3).collect();
+    solidcore::geom::polyline::simplify(&points, tolerance, min_step)
+        .into_iter()
+        .map(record_vec3)
+        .collect()
 }
 
 /// A 2D point set's centroid and mean distance from that centroid.
@@ -624,6 +680,20 @@ pub fn segment_2d_intersection(
             .map_err(status)?
             .map(solidcore::Point2::to_array),
     )
+}
+
+/// A point of the trace inside the axis's linearly varying radius, including its round caps.
+pub fn segment_band_contact(
+    trace: [[f64; 2]; 2],
+    axis: [[f64; 2]; 2],
+    radii: [f64; 2],
+) -> Option<[f64; 2]> {
+    solidcore::geom::segment_band::contact(
+        trace.map(solidcore::Vec2::from_array),
+        axis.map(solidcore::Vec2::from_array),
+        radii,
+    )
+    .map(solidcore::Vec2::to_array)
 }
 
 /// All segment-segment intersections between two 2D polylines within tolerance `tol`.
@@ -1470,6 +1540,14 @@ impl Body {
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
     /// as [`Ray::new`] makes it.
     ///
+    /// The search structure the solve walks (the B-rep cache) is made by the first ray fired at
+    /// the body and kept with it for the next (#24499): a pick of one ray a call
+    /// no longer makes it again each call. It is used again only while the body is as it was
+    /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
+    /// again, and any other change of the body drops it. Each call is otherwise as before: the
+    /// body's snapshot is taken first and put back when the ray fails, and a failure is
+    /// reported as any call's is.
+    ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
@@ -1481,16 +1559,12 @@ impl Body {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<Option<RayHit>> {
-        /// Where kernel entity `id` stands in the record's `list`.
-        fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
-            list.iter().position(|x| x == id).ok_or(Error::Argument)
-        }
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("fire_ray", self, |k, b| {
+        let hit = with_body_rays("fire_ray", self, |k, b, kept| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(b);
             let identity = query.effective_identity();
-            let cache = query.cache(k, b)?;
+            let cache = RayCache::kept(kept, k, b, identity.keys)?;
             let fired = solidcore::topology::brep::p2::ray_fire(
                 k,
                 b,
@@ -1512,13 +1586,33 @@ impl Body {
         let Some((entity, distance)) = hit else {
             return Ok(None);
         };
-        let entity = match entity {
-            EntityRef::Face(f) => RayEntity::Face(at(&order.faces, &f)?),
-            EntityRef::Edge(e) => RayEntity::Edge(at(&order.edges, &e)?),
-            EntityRef::Vertex(v) => RayEntity::Vertex(at(&order.vertices, &v)?),
-            _ => return Err(Error::Argument),
-        };
-        Ok(Some(RayHit { entity, distance }))
+        Ok(Some(RayHit {
+            entity: ray_entity(order, entity)?,
+            distance,
+        }))
+    }
+
+    /// [`Body::fire_ray`] for each of `rays` (`(origin, direction)`), in order: each ray is fired
+    /// as [`Body::fire_ray`] fires it alone, one call a ray, so each answer, each rollback of a
+    /// ray that fails and each report of its failure are that call's. The search structure the
+    /// rays' solves walk is the one the body keeps: made by the first ray fired at the body, and
+    /// again only after a ray's solve changed what it reads, not once a ray (#24499).
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] once a ray's call is cancelled: the rays after it are not fired.
+    pub fn fire_rays(
+        &self,
+        order: &Order,
+        rays: &[([f64; 3], [f64; 3])],
+    ) -> Result<Vec<Result<Option<RayHit>>>> {
+        let mut fired = Vec::new();
+        for &(origin, direction) in rays {
+            match self.fire_ray(order, origin, direction) {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                one => fired.push(one),
+            }
+        }
+        Ok(fired)
     }
 
     /// The distance from each of `points` to record face `face` as it is trimmed
@@ -2211,6 +2305,37 @@ impl Body {
         read_body("face_straying", self, |k, b| {
             Ok(solidcore::prism::measure::face_straying(k, b, f, d))
         })
+    }
+
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
+    /// and record face `face`'s outward normal at every point of the face
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval`]: plane, cylinder, cone,
+    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets and
+    /// extrusions of B-spline generators over the face's proved UV box). An upper end below a
+    /// quarter turn makes the face's projection along `direction` a local diffeomorphism, not
+    /// a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
+    /// kind, a fitted net, a pole, a cone a quarter turn or wider, ...), or for a `direction`
+    /// of no length.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a `direction` that is not finite, or a
+    /// face without two uses; [`Error::Unsupported`] for a face with material on both sides;
+    /// the errors of the session.
+    pub fn face_normal_angle_interval(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
     }
 
     /// What record face `face` gives towards the direction a set of faces runs straight along

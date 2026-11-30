@@ -351,6 +351,9 @@ pub struct FilletCorner {
     /// until the patches take them, its two faces): set at its creation on a blend corner
     /// that is one.
     pub support_ball: Option<crate::blend::blend_corner::support_ball::SupportBall>,
+    /// Not the fork's (#17346 / solidcore#2546): a tight-corner Join's shared bridge geometry
+    /// and side (`0` or `1`), set at corner classification once geometric room is proved.
+    pub tight_corner: Option<crate::blend::blend_corner::tight_corner::TightCornerJoin>,
     /// The fork's `m_pEndCap` (smlib 41a39ec, WR-697): an End at a smooth vertex's plane
     /// square to its edge there (`GetEndCapSurface`), set by its topology.
     pub end_cap: Option<Surface>,
@@ -739,6 +742,7 @@ impl FilletCorner {
             setback: None,
             mixed: None,
             support_ball: None,
+            tight_corner: None,
             end_cap: None,
             turned_back_arcs: [None, None],
             roll_over: false,
@@ -1520,10 +1524,11 @@ impl FilletCorner {
         {
             return Ok(());
         }
-        // the fork's (41a39ec): an End at a smooth vertex's patch is its cap
+        // the fork's (41a39ec): an End at a smooth vertex's patch is its cap; so is a capped
+        // End's whose rail never reaches its side edge
         if self
             .blend
-            .is_some_and(|blend| blend.is_end() && blend.end == BlendEnd::AtSmooth)
+            .is_some_and(crate::blend::blend_corner::BlendCorner::has_end_cap)
         {
             let built = env.with_patch_env(|env| {
                 crate::blend::blend_corner::end::create_end_cap_patch(self, env)

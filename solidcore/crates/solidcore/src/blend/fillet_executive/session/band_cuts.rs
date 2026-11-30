@@ -1872,6 +1872,121 @@ pub(crate) fn band_cuts_the_part_cached(
     solver: &mut SolverObject,
     cache_slot: &mut Option<BandCutCache>,
 ) -> Result<Option<BandCut>> {
+    let Some(mut sections) = band_sections(k, target, solver, cache_slot)? else {
+        return Ok(None);
+    };
+    band_cut_of(k, target, solver, cache_slot, &mut sections, [false; 2])
+}
+
+/// The sections [`band_cuts_the_part`] judges along a convex blend's edge: at the middles of
+/// its 32 equal steps, each section's parameter, the body's edges crossing its plane, the
+/// section found near it, and whether it keeps material behind it (`0`), takes all of the part
+/// between the rails (`1`) or is not judged (`2`). In the edge's curve's direction: the first
+/// section lies nearest the curve's start.
+pub(crate) struct BandSections {
+    curve: Curve,
+    /// The edge's curve's start and end.
+    ends: [Point3; 2],
+    own: f64,
+    chord: bool,
+    ts: Vec<f64>,
+    crossings: Vec<PlaneCrossings>,
+    nears: Vec<Option<TsectPnt>>,
+    states: Vec<u8>,
+}
+
+impl BandSections {
+    /// Whether a run of sections that take all of the part reaches the edge's curve's start
+    /// (`[0]`) or end (`[1]`) with no section between it and that end keeping material.
+    pub(crate) fn open_ends(&self) -> [bool; 2] {
+        let first_cut = self.states.iter().position(|&s| s == 1);
+        let last_cut = self.states.iter().rposition(|&s| s == 1);
+        let before = first_cut.is_some_and(|f| !self.states.iter().take(f).any(|&s| s == 0));
+        let after = last_cut.is_some_and(|l| !self.states.iter().skip(l + 1).any(|&s| s == 0));
+        [before, after]
+    }
+
+    /// Whether any of the sections keeps material behind it.
+    pub(crate) fn keeps_somewhere(&self) -> bool {
+        self.states.contains(&0)
+    }
+
+    /// Which end of the edge's curve lies at `point` (`0` its start, `1` its end): the nearer.
+    pub(crate) fn end_at(&self, point: Point3) -> usize {
+        let [start, end] = self.ends;
+        usize::from((end - point).length() < (start - point).length())
+    }
+}
+
+/// The least cosine between edge `from`'s direction into a vertex and edge `to`'s direction
+/// out of it for [`runs_on_smoothly`]: within about half a degree.
+const RUNS_ON: f64 = 0.99996;
+
+/// The unit tangent of `e` at its end at `point`, pointing away from it (the nearer end of
+/// its curve), or `None` where the curve's derivative vanishes there.
+fn leaving(
+    k: &Kernel,
+    target: &Brep,
+    e: crate::topology::EdgeId,
+    point: Point3,
+) -> Result<Option<Vec3>> {
+    let curve = filleted_edge_curve(target, e)?;
+    let ivl = edge::interval(target, e)?;
+    let mut nearest: Option<(f64, Vec3)> = None;
+    for (t, sign) in [(ivl.min(), 1.0), (ivl.max(), -1.0)] {
+        let pv = curve.evaluate(k, t, 1, true, false)?;
+        let (Some(&p), Some(&d)) = (pv.first(), pv.get(1)) else {
+            return Ok(None);
+        };
+        let off = (p - point).length();
+        if nearest.is_none_or(|(o, _)| off < o) {
+            nearest = Some((off, d * sign));
+        }
+    }
+    let Some((_, d)) = nearest else {
+        return Ok(None);
+    };
+    let len = d.length();
+    if !(len > EFF_ZERO && len.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(d * (1.0 / len)))
+}
+
+/// Whether edge `to` goes on smoothly from edge `from` at vertex `at` (#21937): `from`'s
+/// direction into `at` and `to`'s out of it agree within about half a degree.
+///
+/// # Errors
+/// Those of the vertex's point and the curves' evaluations.
+pub(crate) fn runs_on_smoothly(
+    k: &Kernel,
+    target: &Brep,
+    from: crate::topology::EdgeId,
+    to: crate::topology::EdgeId,
+    at: VertexId,
+) -> Result<bool> {
+    let point = vertex::point(target, at)?;
+    let (Some(a), Some(b)) = (
+        leaving(k, target, from, point)?,
+        leaving(k, target, to, point)?,
+    ) else {
+        return Ok(false);
+    };
+    // `from` leaves the vertex against the way it comes in
+    Ok(-a.dot(b) >= RUNS_ON)
+}
+
+/// The sections of `solver`'s blend along its edge ([`BandSections`]), `None` where the
+/// blend has not both its surfaces, an edge use or a constant ball.
+///
+/// # Errors
+/// As [`band_cuts_the_part`].
+pub(crate) fn band_sections(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    cache_slot: &mut Option<BandCutCache>,
+) -> Result<Option<BandSections>> {
     let base = solver.base();
     if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
         return Ok(None);
@@ -1942,10 +2057,57 @@ pub(crate) fn band_cuts_the_part_cached(
             2
         });
     }
+    let mut ends = [Point3::default(); 2];
+    for (end, t) in ends.iter_mut().zip([ivl.min(), ivl.max()]) {
+        *end = curve
+            .evaluate(k, t, 0, true, false)?
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                null_defect(
+                    "the filleted edge's curve evaluated at an end of its interval gives no \
+                     point: the evaluation returns the point asked",
+                )
+            })?;
+    }
+    Ok(Some(BandSections {
+        curve,
+        ends,
+        own,
+        chord,
+        ts,
+        crossings: all_crossings,
+        nears,
+        states,
+    }))
+}
 
+/// [`band_cuts_the_part`] from the blend's sections `s` ([`band_sections`]): the largest
+/// size that keeps the part whole where a run of sections takes all of the part between the
+/// rails with material kept either side of it. Kept beyond the edge's curve's start (`beyond[0]`)
+/// or end (`beyond[1]`) counts as kept on that side: the band runs on there, along a blended
+/// edge the edge goes on into smoothly, onto sections that keep material (#21937).
+///
+/// # Errors
+/// As [`band_cuts_the_part`].
+pub(crate) fn band_cut_of(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    cache_slot: &mut Option<BandCutCache>,
+    s: &mut BandSections,
+    beyond: [bool; 2],
+) -> Result<Option<BandCut>> {
+    let cache = match cache_slot {
+        Some(c) => c,
+        None => cache_slot.insert(BandCutCache::new(k, target)?),
+    };
+    let (curve, own, chord) = (&s.curve, s.own, s.chord);
+    let (ts, all_crossings, nears, states) = (&s.ts, &mut s.crossings, &s.nears, &s.states);
     // a run of sections that take all of the part cuts it in two only where sections either side
     // of the run along the edge keep material: a run that reaches an end of the edge (a tip, where
-    // the part runs out thinner than the band) blends that end away and leaves the part whole
+    // the part runs out thinner than the band) blends that end away and leaves the part whole,
+    // unless the band runs on past that end onto sections that keep material (`beyond`)
     let state = |i: usize| states.get(i).copied().unwrap_or(2);
     let mut cut: Option<BandCut> = None;
     let mut j = 0;
@@ -1960,8 +2122,8 @@ pub(crate) fn band_cuts_the_part_cached(
             last += 1;
         }
         j = last + 1;
-        let kept_before = (0..first).any(|i| state(i) == 0);
-        let kept_after = (last + 1..STEPS).any(|i| state(i) == 0);
+        let kept_before = beyond[0] || (0..first).any(|i| state(i) == 0);
+        let kept_after = beyond[1] || (last + 1..STEPS).any(|i| state(i) == 0);
         if !kept_before || !kept_after {
             continue;
         }
@@ -1984,7 +2146,7 @@ pub(crate) fn band_cuts_the_part_cached(
                     target,
                     cache,
                     solver,
-                    &curve,
+                    curve,
                     chord,
                     own,
                     t,
@@ -2008,7 +2170,7 @@ pub(crate) fn band_cuts_the_part_cached(
                     target,
                     cache,
                     solver,
-                    &curve,
+                    curve,
                     chord,
                     own,
                     t,

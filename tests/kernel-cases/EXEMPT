@@ -24,6 +24,7 @@ assembly.bom.item.set             the bill of materials: its tests in crates/eng
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
+assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
@@ -35,8 +36,10 @@ browser.find                      the browser tree: search by name; crates/engin
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
+browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs tests
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
@@ -57,6 +60,7 @@ component.delete                  removes a component: no geometry built
 component.edit_in_place           component links
 component.finish_edit             component links
 component.hide_history            the History bar: which features it lists
+component.link_mode               component links
 component.links                   component links
 component.list                    a listing
 component.metadata                component metadata
@@ -90,6 +94,7 @@ doc.recover                       opening and recovering documents
 doc.recovery_discard              opening and recovering documents
 doc.recovery_list                 opening and recovering documents
 document.activate                 shows an open design: no geometry, tested in the UI's documents tests
+document.close                    closes the active clean design: no geometry, tested in the engine's documents tests and the UI's documents, control, and agent_chat tests
 document.list                     lists the open designs: no geometry, tested in the engine's documents tests and the UI's documents tests
 document.metadata                 document metadata and revisions
 document.metadata.remove          document metadata and revisions
@@ -208,6 +213,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/src/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
@@ -219,6 +225,42 @@ file.slicers                      a listing of slicers
 file.stl_to_step                  converts an STL file to STEP without touching the open design: tested in crates/engine/src/cmd/file.rs tests
 file.trash                       file guards and isolated trash: tested in crates/engine/src/cmd/file_library.rs tests
 file.verify                       signature checks: tested in crates/io/src/design/provenance.rs and the engine/UI signature tests
+form.blend.export                  Forms interchange: blender_surface_export_evaluates_refinement_matching_profiles_and_staged_forms_without_finishing in crates/engine/src/cmd/forms_prototype.rs
+form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
+form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
+form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.insert_edge       Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.project           Forms shaping: projection_targets_the_surface_and_undoes_atomically in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.quality           Forms display density in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.redo              Forms history: history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.set_surface_vertices  Forms pulling: surface_pulling_uses_authored_work_budget_independently_of_cached_preview_density in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.set_vertices      Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.symmetry          Forms symmetry: mirrored_local_refinement_pulls_deletion_and_base_creases_preserve_symmetry in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.tool.apply        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.tool.begin        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.tool.cancel       Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.tool.preview      Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.topology          Forms topology: logical_topology_keeps_the_evaluator_and_is_one_atomic_history_step in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.transform         Forms placement: prepared_form_transforms_match_the_commands_and_preserve_live_document_state in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.undo              Forms history: history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.unweld            Forms topology: unweld_and_draft_weld_stage_objects_and_restore_complete_editor_history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.validate          Forms validation: form_checking_resolves_matched_support_and_rebuilt_surface_without_installing_them in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.weld              Forms topology: unweld_and_draft_weld_stage_objects_and_restore_complete_editor_history in crates/engine/src/cmd/forms_prototype.rs
+form.refined_weld                 Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
+form.refined_weld.remove          Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
+form.repair                       Forms repair: retained_support_repair_is_explicit_cancelable_and_recoverable_without_document_mutation in crates/engine/src/cmd/forms_prototype.rs
+form.surface                      Forms construction: form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing in crates/engine/src/cmd/forms_prototype.rs
 frame.cope                        a retained round-tube cope: geometry in closed form in crates/engine/src/cmd/frame_tests.rs
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
 frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/src/cmd/frame_tests.rs
@@ -237,10 +279,12 @@ inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
+inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/src/cmd/hole_stacks_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/src/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
+inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
@@ -276,6 +320,7 @@ note.delete                       notes anchored to the model; crates/engine/src
 note.list                         notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 note.update                       notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 occurrence.bom_type               the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+occurrence.enable                 turns a placement off and on, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::disabling_a_placement_keeps_it_in_the_assembly_and_undoes
 panel.action                      controller actions; no geometry (crates/engine/src/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.activate                    application panel layout; no geometry (engine/UI/MCP tests)
 panel.close                       application panel layout; no geometry (engine/UI/MCP tests)
@@ -320,6 +365,7 @@ plugin.grants                     plugins: lists the stored approvals, no geomet
 plugin.inspect                    plugins: a package's manifest and entries, no geometry; crates/engine/src/plugin/tests.rs
 plugin.install                    plugins: unpacks a plugin .zip into the plugins folder, no geometry; crates/engine/src/plugin/tests.rs
 plugin.list                       plugins: the installed plugins and their declared inputs; crates/engine/src/plugin/tests.rs
+plugin.precompile                 plugins: compiles an installed plugin into the compile cache, no geometry; crates/craft-plugin-wasm/src/native/tests.rs
 plugin.preview                    plugins: whether the plugin run under way is a dialog's live preview, no geometry; crates/engine/src/plugin/tests.rs
 plugin.remove                     plugins: removes an installed plugin and its grants, no geometry; crates/engine/src/plugin/tests.rs
 plugin.revoke                     plugins: removes a stored approval, no geometry; apps/solidcraft-cli/tests/run_results.rs
@@ -431,6 +477,7 @@ sketch.auto_constrain             2D sketch only (the sketch solver and engine t
 sketch.auto_constrain_from_datum  2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.break                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.break_link                 2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.brush_3d                   freehand 3D sketch strokes: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.cancel                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.centerline                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.chain                      2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -453,6 +500,7 @@ sketch.constraint.midpoint        2D sketch only (the sketch solver and engine t
 sketch.constraint.on_plane        3D sketch solve only (the 3D solver and engine tests, sketch_3d_frame_tests.rs); no kernel operation
 sketch.constraint.parallel        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.perpendicular   2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.constraint.pierce          2D sketch constraint on another sketch's curve (crates/engine/src/cmd/sketch_pierce_tests.rs); the plane crossings come from the existing kernel query curves::piece_plane_crossings
 sketch.constraint.polygon         2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.symmetry        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.constraint.vertical        2D sketch only (the sketch solver and engine tests, sketch_constraints_tests.rs); no kernel operation
@@ -478,9 +526,11 @@ sketch.drag                       2D sketch only (the sketch solver and engine t
 sketch.drag_end                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.draw.dimensioned           2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.drawing_bounds             2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.edit_ink                   stroke color and width: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.edit_text                  2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.equation_curve             2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.equation_curve.edit        2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.erase_ink                  stroke deletion and undo: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs
 sketch.export_dxf                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.export_svg                 writes a 2D sketch as SVG (the export_svg tests in crates/engine); no kernel operation
 sketch.extend                     2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -501,10 +551,12 @@ sketch.merge_lines                2D sketch only; crates/engine/src/cmd/sketch_m
 sketch.mirror                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.move                       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.move3d                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.move_ink                   stroke translation and rotation: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.move_points                2D sketch only; crates/engine/src/cmd/sketch_ux_tests.rs: move_points_moves_each_point_to_its_own_target and move_points_refuses_a_near_that_two_points_answer
 sketch.offset                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.offset.break               2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.paste                      2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.paste_ink                   pasted stroke position and style: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.pattern.rectangular        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.point.divide               2D sketch only; crates/engine/src/cmd/sketch_divide_tests.rs: a_line_divided_in_four_keeps_its_quarters_when_it_grows and a_spline_is_divided_into_equal_lengths_along_it
 sketch.point3d                    2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -518,6 +570,7 @@ sketch.repair_link                projection links: engine tests in crates/engin
 sketch.replace                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.resume_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.scale                      2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.scale_ink                  stroke scaling about the selected placement: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs
 sketch.slot.arc_center            2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -542,15 +595,19 @@ sketch.update_references          projection links: engine tests in crates/engin
 solid.cell_grid                   crates/engine/src/cmd/cell_grid_tests.rs (volumes against hand-derived values) and the planner tests in solidcore/crates/solidcore/src/cell_grid/tests.rs
 solid.dogbone                     inside-corner reliefs; tested in crates/engine/src/cmd/dogbone_tests.rs (and solidcore's and solidcore-ops' dogbone unit tests)
 solid.finger_joint                finger-joint geometry and command behavior: crates/engine/src/cmd/finger_joint_tests.rs
+solid.tab_slot                    kernel cases in solidcore's corpus (booleans/17422-tab-slot-*), engine tests in crates/engine/src/cmd/tab_slot_tests.rs
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
 storage.delete_blob               plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.get                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.list                      plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.patch                     plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.set                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
+surface.chamfer                   tested in the engine: crates/engine/src/cmd/surface.rs (surface_chamfer_* tests); the trim, sewing and chamfer are existing kernel operations with their own cases
+surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.midsurface                tested in the engine: crates/engine/src/schema/surface_midsurface_tests.rs and crates/engine/src/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/src/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
 surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore/src/deform/brep.rs)
+surface.offset_curve              a linked 3D sketch curve: crates/engine/src/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel/src/offset_curve_tests.rs
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.remove                  manages an application view layout; no geometry, tested in the engine and UI
