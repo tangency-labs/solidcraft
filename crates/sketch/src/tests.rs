@@ -276,6 +276,35 @@ fn zero_length_keeps_the_line_constrained() {
 }
 
 #[test]
+fn equal_circles_tangent_to_parallel_lines_keep_their_freedom() {
+    for length in [4.0, 40.0, 400.0, 4000.0] {
+        let mut sk = Sketch::new();
+        let start = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let a = sk.add_line(v(0.0, 0.0), v(length, 0.0), Some(start), None, None).unwrap();
+        let b = sk.add_line(v(0.0, 10.0), v(length, 10.5), None, None, None).unwrap();
+        let c = sk.add_circle(v(length * 0.25, 5.0), 4.8, None, None).unwrap();
+        let d = sk.add_circle(v(length * 0.75, 5.3), 4.5, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Parallel { a, b }, None).unwrap();
+        for circle in [c, d] {
+            for line in [a, b] {
+                sk.add_constraint(ConstraintKind::Tangent { a: circle, b: line }, None).unwrap();
+            }
+        }
+        let before = solve(&mut sk);
+        assert!(before.ok(), "{length} mm: {before:?}");
+        assert_eq!(before.dof, 7, "{length} mm before Equal");
+
+        let equal = sk.add_constraint(ConstraintKind::Equal { a: c, b: d }, None).unwrap();
+        let after = solve(&mut sk);
+        assert!(after.ok(), "{length} mm: {after:?}");
+        assert_eq!(after.dof, before.dof, "{length} mm after Equal");
+        assert_eq!(after.redundant, vec![equal], "{length} mm");
+        assert_eq!(determined_by(&sk, 6), vec![1, 2, 3, 4, 5], "{length} mm");
+    }
+}
+
+#[test]
 fn under_constrained_reports_dof() {
     let mut sk = Sketch::new();
     let l = sk.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
@@ -412,6 +441,51 @@ fn circles_tangent_equal_concentric() {
     sk.add_constraint(Concentric { a: c3, b: c2 }, None).unwrap();
     assert!(solve(&mut sk).ok());
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
+}
+
+/// The major and minor half-axes of ellipse `e`.
+fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
+    let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
+    (sk.points[c].pos.dist(sk.points[m].pos), r)
+}
+
+/// #24228: Equal on two ellipses gives them one size, both half-axes, and takes two degrees of
+/// freedom. Before, it was accepted and did nothing: it read both minor radii as 0.
+#[test]
+fn equal_ellipses_take_one_size() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let (c1, m1) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(30.0, 0.0), None).unwrap());
+    let e1 = sk.add_curve(CurveKind::Ellipse { c: c1, m: m1, r: 15.0 }, None).unwrap();
+    let (c2, m2) = (sk.add_point(v(60.0, 0.0), None).unwrap(), sk.add_point(v(80.0, 5.0), None).unwrap());
+    let e2 = sk.add_curve(CurveKind::Ellipse { c: c2, m: m2, r: 8.0 }, None).unwrap();
+    sk.add_constraint(Radius { c: e1, value: 12.0 }, None).unwrap();
+    let free = solve(&mut sk).dof;
+    sk.add_constraint(Equal { a: e1, b: e2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof + 2, free, "the major and the minor half-axis");
+    let ((major1, minor1), (major2, minor2)) = (ellipse_axes(&sk, e1), ellipse_axes(&sk, e2));
+    assert!((minor1 - 12.0).abs() < 1e-7 && (minor2 - 12.0).abs() < 1e-7, "minor {minor1} {minor2}");
+    assert!((major1 - major2).abs() < 1e-7, "major {major1} {major2}");
+}
+
+/// #24228: an Equal between two splines, as designs saved before could hold it, still solves and
+/// changes nothing. The Equal command refuses such a pair now; the sketch keeps what was saved.
+#[test]
+fn a_saved_equal_between_two_splines_still_solves_and_changes_nothing() {
+    let mut sk = Sketch::new();
+    let mut spline = |y: f64| {
+        let pts = [v(0.0, y), v(10.0, y + 5.0), v(20.0, y)].map(|p| sk.add_point(p, None).unwrap()).to_vec();
+        sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+    };
+    let (s1, s2) = (spline(0.0), spline(30.0));
+    let before: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    sk.add_constraint(ConstraintKind::Equal { a: s1, b: s2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let after: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    assert!(before.iter().zip(&after).all(|(a, b)| a.dist(*b) < 1e-9), "nothing moves");
 }
 
 /// The least and greatest of `gap` over many points along a free-form curve, read from its own
@@ -2596,7 +2670,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let (point, curve) = (sk.points[a].clone(), sk.curves[line].clone());
     sk.points.extend((0..n).map(|i| SPoint { id: format!("q{i}"), ..point.clone() }));
     sk.curves.extend((0..n).map(|i| Curve { id: format!("c{i}"), ..curve.clone() }));
-    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, text: None };
+    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, text: None };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
@@ -2753,6 +2827,7 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         kind: ConstraintKind::Fix { p: a },
         param: None,
         driven: false,
+        driven_param: None,
         text: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
@@ -3543,4 +3618,222 @@ fn curves_stop_at_the_cap_and_circle_radii_are_checked() {
     assert_eq!(sk.add_circle(v(0.0, 0.0), 1.0, Some(a), None), Err(SketchError::TooLarge));
     assert_eq!(sk.add_curve(CurveKind::Line { a, b }, None), Err(SketchError::TooLarge));
     assert_eq!(sk.points.len(), points, "a refused curve adds no points");
+}
+
+/// Merging regions that include or border a narrow sliver (width between `MERGE_TOL` and
+/// `ENDPOINT_JOIN_TOL`) must never cancel the sliver's opposite sides against each other, nor
+/// jump across its short step edges when chaining the merged boundary.
+#[test]
+fn merge_regions_preserves_narrow_slivers_and_steps() {
+    for d in [1.3169768e-5, 5e-5, 9.9e-5] {
+        // (1) A narrow sliver profile alone stays a 4-segment rectangle.
+        let mut sk = Sketch::new();
+        rect(&mut sk, [v(0.0, 0.0), v(d, 0.0), v(d, 2.0), v(0.0, 2.0)]);
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1);
+        let m = merge_regions(&[ps[0].region.clone()]);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].outer.segs.len(), 4, "d={d:e}: {m:?}");
+        assert!(m[0].holes.is_empty(), "d={d:e}: {m:?}");
+        assert!((m[0].area() - 2.0 * d).abs() < 1e-11, "d={d:e}: area={}", m[0].area());
+
+        // (2) Outer wall ring enclosing an inner pocket + shelf shifted left by `d`:
+        let mut sk = Sketch::new();
+        rect(&mut sk, [v(-16.5, -47.5), v(16.5, -47.5), v(16.5, 47.5), v(-16.5, 47.5)]);
+        rect(&mut sk, [v(-14.625, -45.375), v(14.625, -45.375), v(14.625, 45.375), v(-14.625, 45.375)]);
+        rect(&mut sk, [v(-14.625 - d, -1.0), v(14.625 - d, -1.0), v(14.625 - d, 1.0), v(-14.625 - d, 1.0)]);
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 4);
+
+        // (2a) Selecting all profiles except the sliver produces the outer box with one clean
+        // 4-segment sliver hole (never two 1-segment line holes).
+        let without_sliver: Vec<_> = ps.iter().filter(|p| p.area > 1e-2).map(|p| p.region.clone()).collect();
+        let merged1 = merge_regions(&without_sliver);
+        assert_eq!(merged1.len(), 1, "d={d:e}: {merged1:?}");
+        assert_eq!(merged1[0].outer.segs.len(), 4, "d={d:e}: {merged1:?}");
+        assert_eq!(merged1[0].holes.len(), 1, "d={d:e}: {merged1:?}");
+        assert_eq!(merged1[0].holes[0].segs.len(), 4, "d={d:e}: {:?}", merged1[0].holes);
+        assert!((merged1[0].area() - (33.0 * 95.0 - 2.0 * d)).abs() < 1e-8);
+
+        // (2b) Selecting the wall ring alone merges its 3 adjacent inner holes into 1 clean
+        // 8-segment stepped hole loop (never a diagonal + 1-segment line hole).
+        let merged9 = merge_regions(&[ps[0].region.clone()]);
+        assert_eq!(merged9.len(), 1, "d={d:e}: {merged9:?}");
+        assert_eq!(merged9[0].outer.segs.len(), 4, "d={d:e}: {merged9:?}");
+        assert_eq!(merged9[0].holes.len(), 1, "d={d:e}: {merged9:?}");
+        assert_eq!(merged9[0].holes[0].segs.len(), 8, "d={d:e}: {:?}", merged9[0].holes[0]);
+        let hole = &merged9[0].holes[0].segs;
+        for i in 0..hole.len() {
+            assert!(hole[i].end().dist(hole[(i + 1) % hole.len()].start()) <= 1e-12, "d={d:e}: hole corner {i} open: {hole:?}");
+        }
+        assert!((merged9[0].area() - (33.0 * 95.0 - 29.25 * 90.75 - 2.0 * d)).abs() < 1e-8);
+    }
+
+    // (3) A full circle cut at one point with radius in (MERGE_TOL, tol / TAU] stays a closed
+    // profile (matching `has_width`, which keeps circles wider than `MERGE_TOL`).
+    let mut sk = Sketch::new();
+    let r = 1.2e-6;
+    sk.add_circle(v(0.0, 0.0), r, None, None).unwrap();
+    sk.add_line(v(r, -1.0), v(r, 1.0), None, None, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "tiny circle touched at one point should stay a profile: {ps:?}");
+    let expected_area = std::f64::consts::PI * r * r;
+    assert!((ps[0].area - expected_area).abs() < 1e-16, "area={} expected={expected_area}", ps[0].area);
+}
+
+/// An outline that folds back on itself for a few micrometres (an imported SVG's coast, #22630):
+/// two cubics cross a hair from the end they share, leaving a lobe 3.6 µm round and 6e-6 mm wide
+/// on average. Neither the outline's region nor any region of its own keeps it: a face bounded
+/// by it would have two coincident edges, which the kernel refuses, and extruded alone it is no
+/// closed solid.
+#[test]
+fn an_outline_folding_back_for_micrometres_has_no_spur_and_no_lobe_region() {
+    let mut sk = Sketch::new();
+    let cubic = |sk: &mut Sketch, a: usize, ctrl: [Vec2; 3]| -> usize {
+        let mut ids = vec![a];
+        ids.extend(ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()));
+        let end = ids[3];
+        sk.add_curve(CurveKind::Spline { pts: ids, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        end
+    };
+    // The curves s193, s194 and s195 of the reporter's sketch, closed by two lines clear of them.
+    let start = sk.add_point(v(-4.40374, -7.86433), None).unwrap();
+    let a = cubic(&mut sk, start, [v(-4.52194, -7.73448), v(-3.75452, -7.79009), v(-3.69260, -7.70315)]);
+    let b = cubic(&mut sk, a, [v(-3.72686, -7.75118), v(-3.68916, -7.45021), v(-3.67333, -7.49464)]);
+    let c = cubic(&mut sk, b, [v(-3.78961, -7.16718), v(-4.31691, -7.50127), v(-4.44598, -7.18056)]);
+    let far = sk.add_point(v(-5.5, -7.5), None).unwrap();
+    sk.add_line_pts(c, far, None).unwrap();
+    sk.add_line_pts(far, start, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "{:?}", ps.iter().map(|p| (p.area, p.centroid)).collect::<Vec<_>>());
+    // The outline passes each of its corners once: no stretch out to the fold and back.
+    let starts: Vec<Vec2> = ps[0].region.outer.segs.iter().map(Seg2::start).collect();
+    for (i, p) in starts.iter().enumerate() {
+        for q in starts.iter().skip(i + 1) {
+            assert!(p.dist(*q) > 1e-6, "the outline comes back to {p:?}: {:?}", ps[0].region.outer.segs);
+        }
+    }
+    assert!(ps[0].area > 0.5, "{}", ps[0].area);
+}
+
+/// A thin region drawn on its own that touches another outline at one point stays a region, from
+/// outside the outline or from inside it (#22630): it touches at its own corner, the end of its
+/// curves, where a fold of one outline back across itself (above) touches where two curves cross.
+#[test]
+fn a_thin_region_touching_an_outline_at_one_corner_stays_a_region() {
+    let w = 1.5e-5;
+    // Outside the square, at the square's corner.
+    let mut sk = Sketch::new();
+    rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    rect(&mut sk, [v(0.0, 0.0), v(0.0, -w), v(-1.0, -w), v(-1.0, 0.0)]);
+    let ps = find_profiles(&sk);
+    let mut areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - w).abs() < 1e-10, "{areas:?}");
+    assert!((areas[1] - 100.0).abs() < 1e-9, "{areas:?}");
+    // Inside the square, its corner on the middle of the square's bottom side: a hole in the
+    // square's region that touches its outline, and a region of its own.
+    let d = w / 2.0_f64.sqrt();
+    let mut sk = Sketch::new();
+    rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    rect(&mut sk, [v(5.0, 0.0), v(6.0, 1.0), v(6.0 - d, 1.0 + d), v(5.0 - d, d)]);
+    let ps = find_profiles(&sk);
+    let mut areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    let thin = 2.0_f64.sqrt() * w;
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - thin).abs() < 1e-10, "{areas:?}");
+    assert!((areas[1] - (100.0 - thin)).abs() < 1e-9, "{areas:?}");
+}
+
+/// #21119: the radius of an arc that lies on the chord of its ends is at a turning point: it
+/// does not change, to first order, when the centre moves off the chord. A radius dimension on
+/// such an arc drives the sketch all the same: it takes the centre's last freedom, and the
+/// sketch is fully constrained.
+#[test]
+fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!("the line") };
+    let arc = sk.add_arc(v(10.0, 0.0), v(20.0, 0.0), v(0.0, 0.0), [None, None, None], None).unwrap();
+    let CurveKind::Arc { c, a: start, b: end } = sk.curves[arc].kind else { panic!("the arc") };
+    sk.add_constraint(Coincident { p: b, q: start }, None).unwrap();
+    sk.add_constraint(Coincident { p: a, q: end }, None).unwrap();
+    sk.add_constraint(Horizontal { l }, None).unwrap();
+    sk.add_constraint(Length { l, value: 20.0 }, None).unwrap();
+    // The half circle: the line's place and the centre's height are free.
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 3, "{rep:?}");
+    // A radius dimension on it drives: the centre cannot keep another radius on its chord.
+    sk.add_constraint(Radius { c: arc, value: 10.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+    // The half circle did not move.
+    assert_eq!(sk.points[c].pos, v(10.0, 0.0), "the centre left the chord");
+    // Another radius moves the centre off the chord: the solver has a direction to move it in.
+    if let Some(k) = sk.constraints.last_mut() {
+        k.kind.set_value(12.0);
+    }
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 2, "{rep:?}");
+    let radius = sk.radius(arc).unwrap();
+    assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
+    assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
+}
+
+// Every editor spline representation must keep the loader's handle invariant, including
+// deleting the third of six tangent lines from the reported layout (#24089).
+#[test]
+fn spline_variants_round_trip_after_deleting_guides_and_points() {
+    for (control, periodic, with_handles) in [(false, false, false), (false, false, true), (false, true, true), (true, false, false)] {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0), v(20.0, 18.0), v(3.0, 15.0)]
+            .into_iter()
+            .map(|p| sk.add_point(p, None).unwrap())
+            .collect();
+        if periodic {
+            pts.push(pts[0]);
+        }
+        let spline = sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
+        if with_handles {
+            sk.add_spline_handles(spline).unwrap();
+        } else if control {
+            sk.add_spline_control_polygon(spline).unwrap();
+        }
+        let round_trip = |sk: &Sketch| {
+            sk.validate_spline_handles().unwrap();
+            let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+            back.validate_spline_handles().unwrap();
+            assert_eq!(back.curves.len(), sk.curves.len());
+        };
+        round_trip(&sk);
+        if with_handles || control {
+            let guides: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| c.spline_guide_owner() == Some("s1")).map(|(i, _)| i).collect();
+            let mut deleted = sk.clone();
+            deleted.remove_curves(&[guides[2]]);
+            round_trip(&deleted);
+            let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
+            assert!(matches!(&parent.kind, CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
+        }
+        for handle in [false, true] {
+            let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
+            let point = if handle {
+                let Some(point) = handles.get(2) else { continue };
+                *point
+            } else {
+                pts[2]
+            };
+            let mut deleted = sk.clone();
+            deleted.remove_points(&[point]);
+            round_trip(&deleted);
+            assert!(deleted.curve_index("s1").is_none());
+        }
+    }
 }

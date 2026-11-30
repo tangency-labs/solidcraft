@@ -6,10 +6,11 @@
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Ops as _};
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, Develop, Folded, JointRefusal, PanelRefusal, ProfileFrame, Refusal, RuleRefusal,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
+    JointRefusal, PanelRefusal, ProfileFrame, Refusal, RuleRefusal,
 };
 
 use super::Solidcore;
@@ -48,6 +49,9 @@ fn joint_refusal(r: ops::JointRefusal) -> JointRefusal {
         ops::JointRefusal::RipPoints => JointRefusal::RipPoints,
         ops::JointRefusal::RipNotFinite => JointRefusal::RipNotFinite,
         ops::JointRefusal::RipLap => JointRefusal::RipLap,
+        ops::JointRefusal::OverlapRange => JointRefusal::OverlapRange,
+        ops::JointRefusal::OverlapTurn => JointRefusal::OverlapTurn,
+        ops::JointRefusal::OverlapArcRadius => JointRefusal::OverlapArcRadius,
         ops::JointRefusal::RipOffSurface => JointRefusal::RipOffSurface,
         ops::JointRefusal::RipOffOutline => JointRefusal::RipOffOutline,
         ops::JointRefusal::RipAgainstOutline => JointRefusal::RipAgainstOutline,
@@ -95,6 +99,19 @@ fn bead_against(r: ops::BeadAgainst) -> BeadAgainst {
 }
 
 /// The kernel's refusal of a contour, as the interface's.
+fn hole_refusal(r: ops::HoleRefusal) -> HoleRefusal {
+    match r {
+        ops::HoleRefusal::Thickness => HoleRefusal::Thickness,
+        ops::HoleRefusal::Hole => HoleRefusal::Hole,
+        ops::HoleRefusal::NoPanel => HoleRefusal::NoPanel,
+        ops::HoleRefusal::OnRoll => HoleRefusal::OnRoll,
+        ops::HoleRefusal::AcrossBendEnd => HoleRefusal::AcrossBendEnd,
+        ops::HoleRefusal::TwoBends => HoleRefusal::TwoBends,
+        ops::HoleRefusal::Unreadable => HoleRefusal::Unreadable,
+        ops::HoleRefusal::NoVolume => HoleRefusal::NoVolume,
+    }
+}
+
 fn contour_refusal(r: ops::ContourRefusal) -> ContourRefusal {
     match r {
         ops::ContourRefusal::ZeroLength => ContourRefusal::ZeroLength,
@@ -103,6 +120,22 @@ fn contour_refusal(r: ops::ContourRefusal) -> ContourRefusal {
         ops::ContourRefusal::LineTooShort => ContourRefusal::LineTooShort,
         ops::ContourRefusal::RadiusTooSmall => ContourRefusal::RadiusTooSmall,
         ops::ContourRefusal::ArcTooShort => ContourRefusal::ArcTooShort,
+    }
+}
+
+fn corner_tail_refusal(r: ops::CornerTailRefusal) -> CornerTailRefusal {
+    match r {
+        ops::CornerTailRefusal::NoLength => CornerTailRefusal::NoLength,
+        ops::CornerTailRefusal::AlongBend => CornerTailRefusal::AlongBend,
+        ops::CornerTailRefusal::AmbiguousTrim => CornerTailRefusal::AmbiguousTrim,
+        ops::CornerTailRefusal::MissingContour => CornerTailRefusal::MissingContour,
+        ops::CornerTailRefusal::ModifiedTrim => CornerTailRefusal::ModifiedTrim,
+        ops::CornerTailRefusal::CurvedEdgePastTrim => CornerTailRefusal::CurvedEdgePastTrim,
+        ops::CornerTailRefusal::ParallelEdgePastTrim => CornerTailRefusal::ParallelEdgePastTrim,
+        ops::CornerTailRefusal::ShortTrim => CornerTailRefusal::ShortTrim,
+        ops::CornerTailRefusal::ModifiedSide => CornerTailRefusal::ModifiedSide,
+        ops::CornerTailRefusal::AmbiguousSide => CornerTailRefusal::AmbiguousSide,
+        ops::CornerTailRefusal::CannotSetBack => CornerTailRefusal::CannotSetBack,
     }
 }
 
@@ -132,6 +165,65 @@ impl Develop for Solidcore {
         ops::offset_contour(segs, depth, thickness, flip, smooth).map_err(contour_refusal)
     }
 
+    fn retarget_corner_tail(
+        &self,
+        region: &Region2,
+        edge: [Vec2; 2],
+        anchor_origin: Vec2,
+        anchor_direction: Vec2,
+        bend_length: f64,
+        old_cut: f64,
+        new_cut: f64,
+    ) -> Result<Region2, CornerTailRefusal> {
+        ops::retarget_corner_tail(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut).map_err(corner_tail_refusal)
+    }
+
+    fn retarget_corner_tail_with_history(
+        &self,
+        region: &Region2,
+        edge: [Vec2; 2],
+        anchor_origin: Vec2,
+        anchor_direction: Vec2,
+        bend_length: f64,
+        old_cut: f64,
+        new_cut: f64,
+    ) -> Result<CornerTailWithHistory, CornerTailRefusal> {
+        ops::retarget_corner_tail_with_history(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
+            .map_err(corner_tail_refusal)
+            .map(|out| CornerTailWithHistory {
+                region: out.region,
+                outer: out
+                    .outer
+                    .into_iter()
+                    .map(|p| p.map(|ps| ps.map(|p| p.map(|p| CornerTailParent { segment: p.segment, whole: p.whole }))))
+                    .collect(),
+            })
+    }
+
+    fn set_back_past(&self, region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2> {
+        ops::set_back_past(region, from, direction, rise, height, into, by)
+    }
+
+    fn set_back_past_with_history(
+        &self,
+        region: &Region2,
+        from: Vec2,
+        direction: Vec2,
+        rise: f64,
+        height: f64,
+        into: Vec2,
+        by: f64,
+    ) -> Option<CornerTailWithHistory> {
+        ops::set_back_past_with_history(region, from, direction, rise, height, into, by).map(|out| CornerTailWithHistory {
+            region: out.region,
+            outer: out
+                .outer
+                .into_iter()
+                .map(|p| p.map(|ps| ps.map(|p| p.map(|p| CornerTailParent { segment: p.segment, whole: p.whole }))))
+                .collect(),
+        })
+    }
+
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
         ops::tear_slit(from, to, depth, ends, at, outline, place)
     }
@@ -155,6 +247,22 @@ impl Develop for Solidcore {
 
     fn shift_along(&self, from: &Anchor, to: &Anchor) -> f64 {
         ops::shift_along(from, to)
+    }
+
+    fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
+        ops::flat_hole_masses(flat, holes, t).map_err(hole_refusal)
+    }
+
+    fn hole_masses(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<ops::Bent>],
+        holes: &[(Vec2, f64)],
+        t: f64,
+    ) -> Result<Vec<HoleMass>, HoleRefusal> {
+        let bends: Vec<ops::HoleBend> = bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect();
+        ops::hole_masses(panels, material, &bends, holes, t).map_err(hole_refusal)
     }
 
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2> {

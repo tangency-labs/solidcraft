@@ -7,7 +7,7 @@ use solidcore_ops::Error;
 use solidcore_ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
+use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 
 use super::Solidcore;
 use crate::KernelError;
@@ -115,6 +115,10 @@ impl Frames for Solidcore {
         stock::section_plane(&piece(first)?, at, turn).map_err(path_failure)
     }
 
+    fn stock_terminal_planes(&self, path: &[PieceData], at: Vec2, turn: f64) -> Result<[Plane; 2], PathFailure> {
+        stock::terminal_planes(&pieces(path)?, at, turn).map_err(path_failure)
+    }
+
     fn check_bend_clearance(&self, path: &[PieceData], region: &Region2, at: Vec2, turn: f64) -> Result<(), PathFailure> {
         stock::check_bend_clearance(&pieces(path)?, region, at, turn).map_err(path_failure)
     }
@@ -146,7 +150,7 @@ impl Frames for Solidcore {
         for (k, t) in targets.iter().enumerate() {
             members.push(match t {
                 TrimTarget::Member { member: data, .. } => Some(member(data).map_err(refused(Some(k)))?),
-                TrimTarget::Plane(_) => None,
+                TrimTarget::Plane(_) | TrimTarget::Point(_) | TrimTarget::Line { .. } => None,
             });
         }
         let mut kernel_targets = Vec::with_capacity(targets.len());
@@ -154,6 +158,8 @@ impl Frames for Solidcore {
             kernel_targets.push(match (t, m) {
                 (TrimTarget::Member { ends, side, .. }, Some(member)) => trim::Target::Member { member, ends, side: *side },
                 (TrimTarget::Plane(plane), _) => trim::Target::Plane(plane),
+                (TrimTarget::Point(at), _) => trim::Target::Point(*at),
+                (TrimTarget::Line { at, along }, _) => trim::Target::Line { at: *at, along: *along },
                 // Every member target was rebuilt above, in order.
                 (TrimTarget::Member { .. }, None) => return Err(refused(Some(k))(MemberRefusal::Degenerate)),
             });
@@ -163,6 +169,15 @@ impl Frames for Solidcore {
             trim::TrimRefusal::SameEnd { first, second, end } => TrimRefusal::SameEnd { first, second, end },
             trim::TrimRefusal::MeetsNone => TrimRefusal::MeetsNone,
         })
+    }
+
+    fn member_run_on(&self, m: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
+        let r = trim::run_on(&member(m)?, ends, end, lo, hi, inside).map_err(member_refusal)?;
+        Ok(RunOn { which: r.which, cut: r.cut, keep: r.keep, past: r.past })
+    }
+
+    fn cope_gap_moves(&self, normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+        trim::gap_moves(normals, gap)
     }
 
     fn gusset_support_plane(&self, first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<KernelError>> {

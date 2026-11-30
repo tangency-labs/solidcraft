@@ -125,7 +125,15 @@ impl SurfaceSheet {
         // panel's chart, which neither the flange's height nor its stretch of the edge moves
         // (but along the edge).
         let mut probe = self.clone();
-        let (made, _) = probe.flanges_on(edge, &[(WHOLE_EDGE.0, WHOLE_EDGE.1, band + 1.0, angle, flip)], radius, position, from)?;
+        let (made, _) = probe.flanges_on(
+            edge,
+            &[(WHOLE_EDGE.0, WHOLE_EDGE.1, band + 1.0, angle, flip)],
+            radius,
+            position,
+            0.0,
+            crate::sheet_surface_features::FlangeEnds::default(),
+            from,
+        )?;
         let Some(Joint { a: pa, b: pb, kind: JointKind::Bend(pbend) }) = made.first().and_then(|&j| probe.sheet.joints.get(j)).cloned() else {
             return err("the flange has no bend");
         };
@@ -273,7 +281,15 @@ impl SurfaceSheet {
         let stretch = (if u1 >= len - tol { WHOLE_EDGE.0 } else { at_u1 }, if u0 <= tol { WHOLE_EDGE.1 } else { at_u0 });
         // The flange is as high as the profile from the outer sharp, as a plain flange's height
         // is measured; its outline is the profile's.
-        let (made, _) = self.flanges_on(edge, &[(stretch.0, stretch.1, height, angle, flip)], radius, position, from)?;
+        let (made, _) = self.flanges_on(
+            edge,
+            &[(stretch.0, stretch.1, height, angle, flip)],
+            radius,
+            position,
+            0.0,
+            crate::sheet_surface_features::FlangeEnds::default(),
+            from,
+        )?;
         let Some((j, Some(Joint { a: ra, b: rb, kind: JointKind::Bend(rbend) }))) = made.first().map(|&j| (j, self.sheet.joints.get(j).cloned()))
         else {
             return err("the flange has no bend");

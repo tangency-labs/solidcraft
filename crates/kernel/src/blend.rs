@@ -10,6 +10,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+mod keep_edge;
+pub use keep_edge::fillet_keep_edge;
+
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
@@ -785,8 +788,9 @@ fn radius_step(radius: f64) -> f64 {
 /// these edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet
 /// of the edges, so the radius returned is one that was built; the search runs up to 22 of
 /// them, with up to 6 led by the sizes the refusals name (a refusal of a fillet feature's exact
-/// fit runs it to name the largest that fits, and so does `fit: reduce`). No further candidate
-/// starts after 30 seconds. A refusal as too large or a failed operation permits another size;
+/// fit runs it to name the largest that fits, and so does `fit: reduce`). The budget is that
+/// count of candidates, never time, so the radius found is the same on every computer and
+/// however busy it is. A refusal as too large or a failed operation permits another size;
 /// bad input and kernel faults stop the search. The rounds turn at side edges as `turn` says.
 pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(f64, Body)>> {
     fillet_max_why(body, edges, radius, turn, None).map(|search| search.found)
@@ -829,12 +833,61 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     })
 }
 
+/// The largest fitting size reported by a blend refusal: a length in mm (radius, chord width, or
+/// chamfer distance) or a scale factor on a two-sided chamfer's distances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BlendFit {
+    /// A constant or curvature fillet radius (mm).
+    Radius(f64),
+    /// A chord-length fillet width (mm).
+    Chord(f64),
+    /// An equal or fixed-angle chamfer distance (mm).
+    Distance(f64),
+    /// A scale factor on a two-sided chamfer's distances.
+    Scale(f64),
+}
+
+impl BlendFit {
+    /// The fitting length in mm for a radius, chord width, or chamfer distance (`None` for a
+    /// two-sided scale factor).
+    pub fn length_mm(self) -> Option<f64> {
+        match self {
+            BlendFit::Radius(v) | BlendFit::Chord(v) | BlendFit::Distance(v) => Some(v),
+            BlendFit::Scale(_) => None,
+        }
+    }
+}
+
 /// The largest size in mm a refusal names ([`largest_fit_note`]): 3 for "...; the largest radius
 /// that fits is 3 mm". `None` where it names none, or names a scale ("2 times the distances").
 pub fn named_fit(why: &str) -> Option<f64> {
     let (_, rest) = why.split_once("that fits is ")?;
     let (number, _) = rest.split_once(" mm")?;
     number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The typed largest fitting size a refusal names ([`largest_fit_note`] or [`scale_fit_note`]).
+/// `None` where the refusal names no usable positive size.
+pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
+    let (_, rest) = why.split_once("the largest ")?;
+    let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if let Some(after) = rest.strip_prefix("radius that fits is ") {
+        let (number, _) = after.split_once(" mm")?;
+        return positive(number).map(BlendFit::Radius);
+    }
+    if let Some(after) = rest.strip_prefix("chord width that fits is ") {
+        let (number, _) = after.split_once(" mm")?;
+        return positive(number).map(BlendFit::Chord);
+    }
+    if let Some(after) = rest.strip_prefix("distance that fits is ") {
+        let (number, _) = after.split_once(" mm")?;
+        return positive(number).map(BlendFit::Distance);
+    }
+    if let Some(after) = rest.strip_prefix("that fits is ") {
+        let (number, _) = after.split_once(" times the distances given")?;
+        return positive(number).map(BlendFit::Scale);
+    }
+    None
 }
 
 /// What [`largest_that_fits`] found: the largest size it built, with its result, or (none built)
@@ -874,18 +927,21 @@ pub struct FitSearch {
 ///
 /// Building is not monotone in the size: a narrow band of sizes can build between sizes that fail,
 /// so a search that found nothing has not shown that nothing smaller builds.
+///
+/// The search's budget is [`FIT_CANDIDATES`] candidates and nothing else. It reads no clock: a
+/// time limit would make the size depend on how fast the computer is and how busy it is, and
+/// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
+/// error, before its next candidate or as the candidate it stopped returns.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    let started = web_time::Instant::now();
-    largest_that_fits_while(size, hint, blend, || started.elapsed() < std::time::Duration::from_secs(30))
+    largest_that_fits_within(size, hint, blend, FIT_CANDIDATES)
 }
 
-/// The same search with a work budget, independent of wall-clock timing in tests.
-fn largest_that_fits_while(
-    size: f64,
-    hint: Option<f64>,
-    blend: impl Fn(f64) -> Result<Body>,
-    keep_searching: impl Fn() -> bool,
-) -> Result<FitSearch> {
+/// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
+/// sizes (14), with room for the estimates and the exploration below a failed first midpoint.
+const FIT_CANDIDATES: usize = 22;
+
+/// The same search with a budget of `budget` candidates (blends built or refused).
+fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
     if !(size.is_finite() && size > 1e-6) {
         return Ok(FitSearch { found: None, smallest_refused: None, tried: 0 });
     }
@@ -906,12 +962,13 @@ fn largest_that_fits_while(
     let mut next_hint = hint.and_then(|e| lead(e, size));
     // Steps up from `lo` while climbing from a built estimate.
     let mut climb: Option<u64> = None;
-    // Share the existing 22-call cap between exploration and refinement. Reserve enough
-    // calls to bisect the remaining grid even when an estimate fails without narrowing it.
+    // Share the budget between exploration and refinement. Reserve enough calls to bisect the
+    // remaining grid even when an estimate fails without narrowing it.
     let (mut led, mut tried) = (0, 0);
     let mut failed_hint = false;
-    while hi - lo > 1 && tried < 22 && keep_searching() {
-        let cap = 2u64.saturating_pow(21u32.saturating_sub(tried as u32));
+    let last = u32::try_from(budget.saturating_sub(1)).unwrap_or(u32::MAX);
+    while hi - lo > 1 && tried < budget {
+        let cap = 2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
         let guided = if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
             match next_hint.take().filter(|h| lo < *h && *h < hi && !attempted.contains(h)) {
                 Some(h) => Some((h, true)),
@@ -945,10 +1002,20 @@ fn largest_that_fits_while(
             climb = None;
             continue;
         }
+        // Stopped by its watch (the user or an agent cancelled the evaluation): no further
+        // candidate, and no smaller size than the full search finds.
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+        }
         tried += 1;
         // A candidate fits only as a body SMLib's check accepts: each is checked as it is built,
         // whatever the evaluation's validation mode (`crate::validation`).
-        match crate::validation::validating(crate::Validation::EachStep, || blend(n as f64 * q)).0 {
+        let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(n as f64 * q)).0;
+        // Cancelled while the candidate ran: its failure says nothing of its size.
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+        }
+        match outcome {
             Ok(b) => {
                 let step = n - lo;
                 lo = n;
@@ -1012,9 +1079,9 @@ pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
         let r = match fillet_turning(body, &pts, radius, turn) {
             Ok(_) => continue,
-            Err(KernelError::TooLarge(_)) if searches < MAX_SEARCHES => {
+            Err(KernelError::TooLarge(why)) if searches < MAX_SEARCHES => {
                 searches += 1;
-                match fillet_max(body, &pts, radius, turn)? {
+                match fillet_max_why(body, &pts, radius, turn, named_fit(&why))?.found {
                     Some((r, _)) => r,
                     None => return one(),
                 }
@@ -1284,6 +1351,24 @@ pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// For a caller that shows the chain: it needs no point looked up on a tessellated edge.
 pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(_, chain, _)| chain)
+}
+
+/// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
+/// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
+/// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
+pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
+    let (rec, chain, _) = picked_chain(body, &[pick])?;
+    let mut ends: Vec<(u32, usize)> = Vec::new();
+    for e in &chain {
+        let edge = rec.rec.edges.get(*e).ok_or_else(|| KernelError::Failed("an edge of the chain".into()))?;
+        for v in edge.vertices {
+            match ends.iter_mut().find(|(w, _)| *w == v) {
+                Some((_, n)) => *n += 1,
+                None => ends.push((v, 1)),
+            }
+        }
+    }
+    Ok(!ends.is_empty() && ends.iter().all(|&(_, n)| n == 2))
 }
 
 /// Points along each edge that `picks`' tangent chains run on into beyond the picked edges
@@ -1772,7 +1857,7 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
     fn boss_on_rounded_plate() -> Body {
@@ -2806,14 +2891,14 @@ mod tests {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         for builds in [false, true] {
             let calls = std::cell::Cell::new(0);
-            let search = largest_that_fits_while(
+            let search = largest_that_fits_within(
                 0.3,
                 None,
                 |r| {
                     calls.set(calls.get() + 1);
                     if builds { Ok(body.clone()) } else { Err(KernelError::TooLarge(format!("refused at {r}"))) }
                 },
-                || calls.get() < 1,
+                1,
             )
             .unwrap();
             assert_eq!(calls.get(), 1);
@@ -2826,9 +2911,82 @@ mod tests {
                 assert_eq!(search.smallest_refused.unwrap().0, 1500.0 * 0.0001);
             }
         }
-        let search = largest_that_fits_while(0.3, None, |_| panic!("no time remains for a candidate"), || false).unwrap();
+        let search = largest_that_fits_within(0.3, None, |_| panic!("no budget remains for a candidate"), 0).unwrap();
         assert_eq!(search.tried, 0);
         assert!(search.found.is_none() && search.smallest_refused.is_none());
+    }
+
+    /// The search's only budget is its count of candidates, so the size it finds does not
+    /// depend on how long each candidate takes (a busy or slow computer). A search of 0.3 mm
+    /// where sizes up to 0.0123 build needs more than a handful of candidates: it finds that
+    /// largest grid size, within the budget, by the same candidates as a search with the budget
+    /// passed explicitly.
+    #[test]
+    fn a_fit_search_finds_the_same_size_on_any_computer() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let run = |search: &dyn Fn(&dyn Fn(f64) -> Result<Body>) -> FitSearch| {
+            let tried = std::cell::RefCell::new(Vec::new());
+            let found = search(&|r| {
+                tried.borrow_mut().push(r);
+                if r < 0.01235 { Ok(body.clone()) } else { Err(KernelError::TooLarge(format!("refused at {r}"))) }
+            });
+            (found.found.map(|f| f.0), found.tried, tried.into_inner())
+        };
+        let production = run(&|blend| largest_that_fits(0.3, None, blend).unwrap());
+        assert_eq!(production.0, Some(123.0 * radius_step(0.3)), "the largest grid size that fits");
+        assert!(production.1 > 5 && production.1 <= FIT_CANDIDATES, "{} candidates", production.1);
+        let budgeted = run(&|blend| largest_that_fits_within(0.3, None, blend, FIT_CANDIDATES).unwrap());
+        assert_eq!(production, budgeted);
+    }
+
+    /// A cancelled evaluation stops the search before its next candidate, with an error that
+    /// says so, instead of returning a smaller size than the full search finds.
+    #[test]
+    fn a_cancelled_fit_search_starts_no_candidate() {
+        struct Stopped;
+        impl crate::watch::Watch for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let e = crate::watch::watching(std::sync::Arc::new(Stopped), || {
+            largest_that_fits(0.3, None, |_| panic!("a cancelled search builds no candidate"))
+        })
+        .err()
+        .expect("a cancelled search is an error");
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        // Cancelled while its last candidate runs (a budget of two): that candidate's failure is
+        // the cancel, not a refusal of its size, so the first candidate's size is not returned as
+        // the answer.
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl crate::watch::Watch for Flag {
+            fn cancelled(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+        let calls = std::cell::Cell::new(0);
+        let found = crate::watch::watching(flag.clone(), || {
+            largest_that_fits_within(
+                0.3,
+                None,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        return Ok(body.clone());
+                    }
+                    flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(crate::watch::cancelled_error("boolean"))
+                },
+                2,
+            )
+        });
+        assert_eq!(calls.get(), 2);
+        let e = found.err().expect("cancelled during a candidate is an error, not the first size");
+        assert!(e.to_string().contains("the search for the largest size that fits cancelled"), "{e}");
     }
 
     /// Replay seed 242's selected edges, including tangent propagation as the command does.
@@ -2858,9 +3016,7 @@ mod tests {
         let why = fillet_removing(&body, &picks, 2.5, FilletTurn::Mitre).unwrap_err();
         assert!(matches!(why, KernelError::TooLarge(_)), "{why}");
         let hint = named_fit(&why.to_string());
-        // Test the candidate schedule without depending on the shared machine's load. The
-        // deterministic budget test above checks that a spent budget stops further calls.
-        let search = largest_that_fits_while(2.5, hint, |r| fillet_turning(&body, &picks, r, FilletTurn::Mitre), || true).unwrap();
+        let search = largest_that_fits(2.5, hint, |r| fillet_turning(&body, &picks, r, FilletTurn::Mitre)).unwrap();
         let (radius, rounded) = search.found.expect("a working radius between the failures");
         assert!(radius > 0.0 && radius < 2.5, "{radius}");
         assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
@@ -2981,6 +3137,22 @@ mod tests {
         );
         assert_eq!(without_fit_note("too large: the largest distance that fits is 1.6 mm"), "too large");
         assert_eq!(without_fit_note("the trim leaks"), "the trim leaks");
+    }
+
+    /// Typed blend fit parsing distinguishes radius, chord width, chamfer distance and two-sided
+    /// scale, and ignores zero or missing fit sizes.
+    #[test]
+    fn a_refusal_parses_typed_blend_fit() {
+        assert_eq!(named_blend_fit("too large, at the edge at (1, 2, 3); the largest radius that fits is 3 mm"), Some(BlendFit::Radius(3.0)));
+        assert_eq!(named_blend_fit(&format!("too large; {}", largest_fit_note("chord width", 1.25))), Some(BlendFit::Chord(1.25)));
+        assert_eq!(named_blend_fit(&format!("too large; {}", largest_fit_note("distance", 2.5))), Some(BlendFit::Distance(2.5)));
+        assert_eq!(named_blend_fit(&format!("too large; {}", scale_fit_note(0.6))), Some(BlendFit::Scale(0.6)));
+        assert_eq!(named_blend_fit("too large; the largest radius that fits is 0 mm"), None);
+        assert_eq!(named_blend_fit("the fillet is larger than the faces beside its edges allow"), None);
+        assert_eq!(BlendFit::Radius(3.0).length_mm(), Some(3.0));
+        assert_eq!(BlendFit::Chord(1.25).length_mm(), Some(1.25));
+        assert_eq!(BlendFit::Distance(2.5).length_mm(), Some(2.5));
+        assert_eq!(BlendFit::Scale(0.6).length_mm(), None);
     }
 
     /// A round (`round`) or an equal-distance chamfer of the edges nearest `pts`.
@@ -3699,6 +3871,226 @@ mod tests {
         assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
         assert_eq!(out.face_count(), 3);
         assert!(out.validity().is_empty(), "{:?}", out.validity());
+    }
+
+    /// #22188: `solid.chamfer` 1.5 x 45 deg on a vertical edge meeting a widened recess floor
+    /// whose side edge stops short of 1.5 mm while the wall continues past it.
+    #[test]
+    fn chamfer_1_5_by_45_on_an_edge_meeting_a_widened_recess_floor_builds() {
+        for side_edge_len in [1.0, 0.2] {
+            let slab = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0)).unwrap();
+            let wall = crate::build::box_solid(Vec3::new(10.0, 10.0, 5.0), Vec3::new(20.0, 20.0, 15.0)).unwrap();
+            let step = crate::boolean(&slab, &wall, crate::BoolOp::Union).unwrap().unwrap();
+            let deeper = crate::build::box_solid(Vec3::new(0.0, 10.0 + side_edge_len, 2.0), Vec3::new(10.0, 20.0, 5.0)).unwrap();
+            let body = crate::boolean(&step, &deeper, crate::BoolOp::Cut).unwrap().unwrap();
+            let before = crate::measure(&body).unwrap().volume;
+            let pick = Vec3::new(10.0, 10.0, 10.0);
+            let out = chamfer_sides_carrying_face(&body, &[pick], 1.5, ChamferSide::Angle(std::f64::consts::FRAC_PI_4), false).unwrap();
+            assert!(out.validity().is_empty(), "len={side_edge_len}: {:?}", out.validity());
+            let after = crate::measure(&out).unwrap().volume;
+            let removed = 10.0 * 0.5 * 1.5 * 1.5;
+            assert!(((before - after) - removed).abs() < 1e-5, "len={side_edge_len}: {} vs {removed}", before - after);
+        }
+    }
+
+    /// Stepped 3 mm plate (`z` in `63.5..66.5`) with a closed profile of 8 lines and 6 R3 arcs:
+    /// main body `x` in `x_step..1027`, `y` in `-48..48` (right corners R3), neck `x` in
+    /// `955..x_step`, `|y| <= 32` (sharp 90° corners at `x = 955, y = ±32`), each step
+    /// transitioning between `|y| = 32` and `|y| = 48` via concave and convex R3 arcs, plus two
+    /// countersunk M4 clearance holes at `(964.5, ±20)`.
+    ///
+    /// When `kink_rad > 0`, the `+y` step's concave arc passes through the exact same endpoints
+    /// `(x_top, 35)` and `(x_top - 3, 32)` with a slightly larger radius so both joints form a
+    /// concave kink of `kink_rad` radians (forcing a mitred `Turn` corner when above the
+    /// intersection-tolerance join bound).
+    fn stepped_plate_with_csk_holes(x_top: f64, x_bot: f64, kink_rad: f64) -> (Body, Vec<Vec3>, f64) {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+        let r = 3.0;
+        let p = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+
+        // Top step concave arc between (x_top, 35) and (x_top - 3, 32).
+        let (top_concave_arc, top_concave_len, top_concave_mid) = if kink_rad > 0.0 {
+            let half_chord = 1.5 * std::f64::consts::SQRT_2;
+            let alpha = FRAC_PI_4 - kink_rad;
+            let rk = half_chord / alpha.sin();
+            let dist = (rk * rk - half_chord * half_chord).sqrt();
+            let mid_chord = p(x_top - 1.5, 33.5);
+            let n = p(-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+            let center = p(mid_chord.x + dist * n.x, mid_chord.y + dist * n.y);
+            let start = -kink_rad;
+            let sweep = -2.0 * alpha;
+            let mid_ang = start + 0.5 * sweep;
+            let mid = p(center.x + rk * mid_ang.cos(), center.y + rk * mid_ang.sin());
+            (Seg2::Arc { center, radius: rk, start, sweep }, rk * 2.0 * alpha, mid)
+        } else {
+            let center = p(x_top - r, 35.0);
+            let mid_ang = -FRAC_PI_4;
+            let mid = p(center.x + r * mid_ang.cos(), center.y + r * mid_ang.sin());
+            (Seg2::Arc { center, radius: r, start: 0.0, sweep: -FRAC_PI_2 }, r * FRAC_PI_2, mid)
+        };
+
+        let segs = vec![
+            line(p(955.0, 32.0), p(955.0, -32.0)),
+            line(p(955.0, -32.0), p(x_bot - r, -32.0)),
+            Seg2::Arc { center: p(x_bot - r, -35.0), radius: r, start: FRAC_PI_2, sweep: -FRAC_PI_2 },
+            line(p(x_bot, -35.0), p(x_bot, -45.0)),
+            Seg2::Arc { center: p(x_bot + r, -45.0), radius: r, start: PI, sweep: FRAC_PI_2 },
+            line(p(x_bot + r, -48.0), p(1024.0, -48.0)),
+            Seg2::Arc { center: p(1024.0, -45.0), radius: r, start: -FRAC_PI_2, sweep: FRAC_PI_2 },
+            line(p(1027.0, -45.0), p(1027.0, 45.0)),
+            Seg2::Arc { center: p(1024.0, 45.0), radius: r, start: 0.0, sweep: FRAC_PI_2 },
+            line(p(1024.0, 48.0), p(x_top + r, 48.0)),
+            Seg2::Arc { center: p(x_top + r, 45.0), radius: r, start: FRAC_PI_2, sweep: FRAC_PI_2 },
+            line(p(x_top, 45.0), p(x_top, 35.0)),
+            top_concave_arc,
+            line(p(x_top - r, 32.0), p(955.0, 32.0)),
+        ];
+
+        let r_bore = 2.25;
+        let csk = 1.95;
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![Loop2::circle(p(964.5, 20.0), r_bore), Loop2::circle(p(964.5, -20.0), r_bore)] };
+        let plate = crate::build::extrude(&Plane::XY, &[region], 63.5, 66.5).unwrap().remove(0);
+        // 90° countersinks on the top face (`z = 66.5`) at `(964.5, ±20)`.
+        let hole_rims = [Vec3::new(964.5 + r_bore, 20.0, 66.5), Vec3::new(964.5 + r_bore, -20.0, 66.5)];
+        let body = chamfer(&plate, &hole_rims, csk).unwrap();
+
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let outline_xy = vec![
+            p(955.0, 0.0),
+            p(0.5 * (955.0 + x_bot - r), -32.0),
+            p(x_bot - r + r * s45, -35.0 + r * s45),
+            p(x_bot, -40.0),
+            p(x_bot + r - r * s45, -45.0 - r * s45),
+            p(0.5 * (x_bot + r + 1024.0), -48.0),
+            p(1024.0 + r * s45, -45.0 - r * s45),
+            p(1027.0, 0.0),
+            p(1024.0 + r * s45, 45.0 + r * s45),
+            p(0.5 * (1024.0 + x_top + r), 48.0),
+            p(x_top + r - r * s45, 45.0 + r * s45),
+            p(x_top, 40.0),
+            top_concave_mid,
+            p(0.5 * (x_top - r + 955.0), 32.0),
+        ];
+        let mut all_picks = Vec::with_capacity(28);
+        for z in [66.5, 63.5] {
+            for &q in &outline_xy {
+                all_picks.push(Vec3::new(q.x, q.y, z));
+            }
+        }
+        let perim = 64.0
+            + (x_bot - 958.0)
+            + 10.0
+            + (1021.0 - x_bot)
+            + 90.0
+            + (1021.0 - x_top)
+            + 10.0
+            + (x_top - 958.0)
+            + 5.0 * (r * FRAC_PI_2)
+            + top_concave_len;
+        (body, all_picks, perim)
+    }
+
+    #[test]
+    fn stepped_plate_outline_chamfers_after_step_moves_and_near_tangent_turns() {
+        use std::f64::consts::PI;
+
+        let d = 0.5;
+        // Exact tangent stepped plate across original, +13 both, +y alone +13, -y alone +13,
+        // and -1 both — tested with both default tangent propagation from `(996, 48, 66.5)`
+        // (plus bottom `(996, 48, 63.5)`) and explicit 14-edge selection (`tangent_chain: false`).
+        for (x_top, x_bot) in [(965.0, 965.0), (978.0, 978.0), (978.0, 965.0), (965.0, 978.0), (964.0, 964.0)] {
+            let (body, all_picks, perim) = stepped_plate_with_csk_holes(x_top, x_bot, 0.0);
+            let before = crate::measure(&body).unwrap().volume;
+
+            // Tangent chain from one pick on top +y `(996, 48, 66.5)` and bottom `(996, 48, 63.5)`:
+            // propagates through all 13 tangent edges per face (stopping at the sharp 90° neck
+            // corners `x = 955, y = ±32`).
+            let chain_picks = tangent_chain(&body, &[Vec3::new(996.0, 48.0, 66.5), Vec3::new(996.0, 48.0, 63.5)]).unwrap();
+            assert_eq!(chain_picks.len(), 26, "({x_top}, {x_bot})");
+            let chained = chamfer(&body, &chain_picks, d).unwrap_or_else(|e| panic!("chained ({x_top}, {x_bot}): {e}"));
+            assert!(chained.validity().is_empty(), "chained ({x_top}, {x_bot}): {:?}", chained.validity());
+            let removed_chain = 2.0 * (0.5 * d * d * (perim - 64.0) - (PI / 6.0) * d * d * d);
+            let actual_chain = before - crate::measure(&chained).unwrap().volume;
+            assert!((actual_chain - removed_chain).abs() < 1e-3, "chained ({x_top}, {x_bot}): {actual_chain} vs {removed_chain}");
+
+            // Explicit all 14 outline edges on top and bottom (`tangent_chain: false`).
+            let explicit = chamfer(&body, &all_picks, d).unwrap_or_else(|e| panic!("explicit ({x_top}, {x_bot}): {e}"));
+            assert!(explicit.validity().is_empty(), "explicit ({x_top}, {x_bot}): {:?}", explicit.validity());
+            let removed_all = 2.0 * (0.5 * d * d * perim - (PI / 6.0 + 2.0 / 3.0) * d * d * d);
+            let actual_all = before - crate::measure(&explicit).unwrap().volume;
+            assert!((actual_all - removed_all).abs() < 1e-3, "explicit ({x_top}, {x_bot}): {actual_all} vs {removed_all}");
+        }
+
+        // Shallow concave kink (`1e-4 rad` > `behind_deg = 4e-5 rad`, well inside `TANGENT_CHAIN`)
+        // on the moved `+y` step (`x_top = 978`): forces mitred `Turn` (`FilletXFillet`) between
+        // planar and curved chamfers where the crossing endpoint lies just behind `u_min`.
+        let (kinked, all_picks, perim) = stepped_plate_with_csk_holes(978.0, 978.0, 1.0e-4);
+        let before = crate::measure(&kinked).unwrap().volume;
+        let chain_picks = tangent_chain(&kinked, &[Vec3::new(996.0, 48.0, 66.5), Vec3::new(996.0, 48.0, 63.5)]).unwrap();
+        assert_eq!(chain_picks.len(), 26);
+        let chained = chamfer(&kinked, &chain_picks, d).unwrap_or_else(|e| panic!("kinked chained: {e}"));
+        assert!(chained.validity().is_empty(), "kinked chained: {:?}", chained.validity());
+        let removed_chain = 2.0 * (0.5 * d * d * (perim - 64.0) - (PI / 6.0) * d * d * d);
+        let actual_chain = before - crate::measure(&chained).unwrap().volume;
+        assert!((actual_chain - removed_chain).abs() < 2e-3, "kinked chained: {actual_chain} vs {removed_chain}");
+
+        let explicit = chamfer(&kinked, &all_picks, d).unwrap_or_else(|e| panic!("kinked explicit: {e}"));
+        assert!(explicit.validity().is_empty(), "kinked explicit: {:?}", explicit.validity());
+        let removed_all = 2.0 * (0.5 * d * d * perim - (PI / 6.0 + 2.0 / 3.0) * d * d * d);
+        let actual_all = before - crate::measure(&explicit).unwrap().volume;
+        assert!((actual_all - removed_all).abs() < 2e-3, "kinked explicit: {actual_all} vs {removed_all}");
+    }
+
+    /// Chamfering both rims of a through-hole cut in a 3 mm bent plate far from the origin must
+    /// not depend on the hole's `(x, y)` coordinates or fail `SmFace::Test #36` ("Face Near
+    /// missing Seam") when straight seam edges are canonical unbounded lines over finite edge
+    /// intervals.
+    #[test]
+    fn off_origin_through_hole_rim_chamfers_succeed_across_positions() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+        // 3 mm bent L-bracket extruded along X from a (Y, Z) profile far from the origin:
+        // horizontal flange in z in [160, 163], vertical leg rising to z = 180.
+        let profile = [
+            Vec2::new(-220.0, 160.0),
+            Vec2::new(-180.0, 160.0),
+            Vec2::new(-180.0, 180.0),
+            Vec2::new(-183.0, 180.0),
+            Vec2::new(-183.0, 163.0),
+            Vec2::new(-220.0, 163.0),
+        ];
+        let plate = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&profile), holes: vec![] }], -90.0, -30.0).unwrap().remove(0);
+
+        // Sketch plane flush with the horizontal flange's bottom face (z = 160, normal -Z).
+        let bottom_plane = Plane { origin: Vec3::new(0.0, 0.0, 160.0), x: Vec3::X, y: Vec3::new(0.0, -1.0, 0.0) };
+        let r = 2.25;
+        let d = 0.5;
+        let both_chamfers_removed = 2.0 * std::f64::consts::PI * d * d * (r + d / 3.0);
+
+        for (cx, cy) in [(-74.0, -200.0), (-64.0, -202.0), (-61.5, -201.3), (-58.2, -199.7), (-52.7, -204.1)] {
+            let hole = crate::extrude(&bottom_plane, &[Region2 { outer: Loop2::circle(Vec2::new(cx, -cy), r), holes: vec![] }], -4.0, 0.0)
+                .unwrap()
+                .remove(0);
+            let with_hole = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+            let vol_before = crate::measure(&with_hole).unwrap().volume;
+
+            let bot_done =
+                chamfer(&with_hole, &[Vec3::new(cx + r, cy, 160.0)], d).unwrap_or_else(|e| panic!("bottom chamfer at ({cx}, {cy}) failed: {e}"));
+            assert!(bot_done.validity().is_empty(), "bottom at ({cx}, {cy}): {:?}", bot_done.validity());
+            let vb = crate::validity(&bot_done);
+            assert!(matches!(vb.smlib, Some(crate::SmlibCheck::Valid)), "bottom at ({cx}, {cy}): {:?}", vb.smlib);
+
+            let both_done =
+                chamfer(&bot_done, &[Vec3::new(cx + r, cy, 163.0)], d).unwrap_or_else(|e| panic!("top chamfer at ({cx}, {cy}) failed: {e}"));
+            assert!(both_done.validity().is_empty(), "both at ({cx}, {cy}): {:?}", both_done.validity());
+            let vt = crate::validity(&both_done);
+            assert!(matches!(vt.smlib, Some(crate::SmlibCheck::Valid)), "both at ({cx}, {cy}): {:?}", vt.smlib);
+
+            let removed = vol_before - crate::measure(&both_done).unwrap().volume;
+            assert!((removed - both_chamfers_removed).abs() < 1e-4, "at ({cx}, {cy}): {removed} vs {both_chamfers_removed}");
+        }
     }
 }
 

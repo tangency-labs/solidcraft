@@ -22,7 +22,7 @@
 
 use super::plane::Planar;
 use super::Anchor;
-use crate::math::{Vec2, Vec3};
+use crate::math::{det, Vec2, Vec3};
 use crate::prism::profile::Loop2;
 
 /// How far out along a flange its bend's anchor lies from the bend's outer virtual sharp: none
@@ -34,7 +34,7 @@ pub fn anchor_past_outer_sharp(toward_material: bool, angle: f64, thickness: f64
     if toward_material {
         0.0
     } else {
-        thickness * (angle / 2.0).tan()
+        thickness * det::tan(angle / 2.0)
     }
 }
 
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(profile_tilt(z, z), 0.0);
         assert_eq!(profile_tilt(Vec3::new(0.0, 0.0, -1.0), z), 0.0);
         assert_eq!(profile_tilt(Vec3::new(1.0, 0.0, 0.0), z), 1.0);
-        let (s, c) = (PI / 6.0).sin_cos();
+        let (s, c) = det::sin_cos(PI / 6.0);
         assert!(close(profile_tilt(Vec3::new(s, 0.0, c), z), 0.5));
     }
 

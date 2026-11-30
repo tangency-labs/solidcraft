@@ -3,7 +3,7 @@
 
 use solidcore_ops::{conic_projection as conic, outline, spline_projection as spline};
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlaneRelation, Projection};
+use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{ProjectionRefused, Projections};
 
@@ -124,5 +124,9 @@ impl Projections for Solidcore {
 
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
         outline::drop_coincident(geom, tol)
+    }
+
+    fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
+        spline::split_spline_at(spline, at, tol).map_err(refused)
     }
 }
