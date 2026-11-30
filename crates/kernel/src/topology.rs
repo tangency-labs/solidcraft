@@ -733,7 +733,6 @@ mod tests {
                 }
                 let distance = |b: &crate::Body| crate::curvature_comb::edge_distance(b, e, probe).unwrap();
                 assert_eq!(distance(&held), distance(&body), "{what}: edge {e}");
-                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
                 let middle = |b: &crate::Body| crate::curvature_comb::edge_middle(b, e).unwrap();
                 assert_eq!(middle(&held), middle(&body), "{what}: edge {e}");
             }
@@ -743,6 +742,11 @@ mod tests {
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
+            // The circle an edge lies on is the same too (a straight edge's test for one reads
+            // the body's size, which the record gives when its kernel gives no box).
+            for e in 0..=body.edge_count() {
+                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
+            }
         }
     }
 
