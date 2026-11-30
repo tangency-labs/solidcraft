@@ -1348,7 +1348,9 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `history_in_browser` (default false): list each component’s features in the Browser and hide the separate History panel.
 - `history_sketches` (`in_order` (default), `under_feature`: vertical History lists a sketch under the first feature built from it, #6489. The bottom strip keeps creation order.)
 - `hole_group` (default false: the holes one Hole command makes, two or more, go into a feature folder in History, closed at first)
+- `hole_last` (default null: the settings of the last new Hole applied with `hole_remember` on, in a Hole preset's form, without geometry references; set by the app, kept when defaults are restored; a row this version can't read is dropped)
 - `hole_moves` (default false: a placed Single hole has a drag handle (`hole:<n>`), and a pick on a face that has a hole moves it there)
+- `hole_remember` (default false; a mode of the Hole tool, set in the Options of a new Hole's dialog, not on a Preferences page: a new Hole opens with `hole_last`, the type, sizes, extent and thread or clearance of the last new hole applied, never its picks; kept across restarts; settings that don't evaluate in the open design are left out)
 - `hole_several` (default false: a face takes several Single holes; a pick elsewhere on a face that has a hole adds another, and a pick on a hole takes it out)
 - `hole_snaps` (default false: a Single hole snaps to its face's middle and round edges' centres)
 - `home_fit_size` (0.1…1, default 1: how much of the view the model fills when Home, Fit, an opened design or a navigator view change frames it, with `navigator_fit` on or off; 1 fills the room between the panels, the compass and the navigation bar, as before; #10091)

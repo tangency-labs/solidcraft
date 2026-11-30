@@ -393,12 +393,14 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
     "component.links",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "inspect.where_used",
     "motion.export",
     "motion.export_animation",
     "parameters.export",
@@ -453,6 +455,7 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
