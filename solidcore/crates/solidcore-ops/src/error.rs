@@ -904,10 +904,13 @@ impl std::fmt::Display for OffsetRefusal {
                 clear,
             } => write!(
                 f,
-                "{} beside it never meets its new surface within {clear} of {}, where their \
+                // `clear` is a proved bound, so it is printed rounded down: the shorter claim
+                // still holds, and the text is the same on every platform.
+                "{} beside it never meets its new surface within {:.4} of {}, where their \
                  edge ends: no extension of that face reaches it there, and the offset does \
                  not cut the face back",
                 named("face", *side, "a face"),
+                (clear * 1e4).floor() / 1e4,
                 named("vertex", *vertex, "a vertex")
             ),
             OffsetRefusal::TangentGapUncertified => write!(
