@@ -274,7 +274,7 @@ fn stop_warnings(map: &Mapping, samples: &[dyn_::Sample]) -> Vec<String> {
         let Some(at) = map.joints.iter().position(|(id, _)| *id == follower.0) else { continue };
         let stopped = samples.iter().any(|s| s.joints.get(at).is_some_and(|j| j.at_stop.get(follower.1) == Some(&true)));
         if stopped {
-            out.push(format!("motion link {i}: its follower sits at a stop, so the link and the stop pull against each other"));
+            out.push(format!("motion link {i}: its follower sits at a stop, so the link and the stop hold the mechanism still"));
         }
     }
     out

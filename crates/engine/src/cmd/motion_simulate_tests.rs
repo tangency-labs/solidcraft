@@ -305,23 +305,25 @@ fn geared_bars_keep_their_ratio() {
 }
 
 #[test]
-fn a_geared_follower_pressing_its_stop_warns() {
-    // The gear asks the right bar past a narrow limit: the run survives the link and the stop
-    // pulling against each other, and says so.
+fn a_geared_follower_at_its_stop_holds_the_mechanism_still() {
+    // The gear asks the right bar past a narrow limit, and the design clamps it there. In the
+    // run the stop pins the follower while the link pins the driver to it, so the bars stay
+    // where they are, and the reply says so.
     let mut s = Session::default();
     frame(&mut s);
     bar(&mut s, "Left", 0.0);
     bar(&mut s, "Right", 60.0);
     run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
     run(&mut s, "joint.limits", json!({"joint": "Right hinge", "min": -17, "max": 17}));
-    run(&mut s, "joint.drive", json!({"joint": "Left hinge", "value": 2}));
-    let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.01}));
+    run(&mut s, "joint.drive", json!({"joint": "Left hinge", "value": 90}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.05}));
     assert_eq!(r["links"], json!([0]));
     let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
-    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("pull against each other"))), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("hold the mechanism still"))), "{warnings:?}");
     for smp in r["samples"].as_array().unwrap() {
         let (a, b) = (joint_value(smp, 0), joint_value(smp, 1));
-        assert!(a.is_finite() && b.is_finite(), "{smp}");
+        assert!((a - 90.0).abs() < 1e-6 && (b + 17.0).abs() < 1e-6, "{smp}");
+        assert!(smp["joints"][1]["at_stop"][0] == json!(true), "{smp}");
     }
 }
 
