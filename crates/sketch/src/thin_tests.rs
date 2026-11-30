@@ -935,6 +935,52 @@ fn arcs_whose_ends_are_a_hair_apart_keep_their_wall_whole_and_exact() {
 }
 
 #[test]
+fn a_chain_far_from_the_origin_gets_the_wall_it_gets_near_it() {
+    // The first review's random case 01047: three arcs end to end, the first two tangent (their
+    // ends 2e-11 mm apart), the last two kinked by 4e-4 rad. Where the inner side is cut at the
+    // kink, what the cut takes away is a sliver of 1e-14 mm²; 1e5 mm from the origin, summed
+    // about the origin, its area came out as 2e-6 mm² of rounding, and the side was refused.
+    let arcs = |at: Vec2| {
+        vec![vec![
+            Seg2::Arc { center: at + v([0.0, 6.86770749382]), radius: 6.867707493810349, start: -PI / 2.0, sweep: 1.8276404161779332 },
+            Seg2::Arc {
+                center: at + v([5.35313224417, 8.27368154783]),
+                radius: 1.333017993567737,
+                start: 0.25684408938303654,
+                sweep: 0.499158527618886,
+            },
+            Seg2::Arc {
+                center: at + v([5.44087547035, 8.35573364276]),
+                radius: 1.2128882629998334,
+                start: 0.7564096432108918,
+                sweep: 1.1442290389303746,
+            },
+        ]]
+    };
+    let (inside, outside) = (0.05122559924362529, 0.08709485627801528);
+    let near = thin_wall_regions(&arcs(Vec2::ZERO), inside, outside).unwrap();
+    for at in [Vec2::ZERO, v([1e5, 1e5]), v([-7e4, 3e4])] {
+        let what = format!("at {at:?}");
+        let curves = arcs(at);
+        let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
+        // Three arcs a side and two square ends.
+        assert_eq!((regions.len(), regions[0].outer.segs.len()), (1, 8), "{what}");
+        // The same outline: moved back to the origin (where its area can be summed exactly),
+        // it covers what the wall near the origin covers.
+        let back = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => Seg2::Line { a: a - at, b: b - at },
+            Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: center - at, radius, start, sweep },
+            _ => panic!("{what}: a {s:?}"),
+        };
+        let moved = solidcore_record::Region2 {
+            outer: solidcore_record::Loop2 { segs: regions[0].outer.segs.iter().map(back).collect() },
+            holes: Vec::new(),
+        };
+        assert!((moved.area() - near[0].area()).abs() < 1e-9, "{what}: {} mm², not {}", moved.area(), near[0].area());
+    }
+}
+
+#[test]
 fn walls_come_in_the_order_the_union_alone_gives_them() {
     // One sketch with walls that meet (a circle with a bar across it: the union builds those)
     // and walls that stand alone (built from their own sides). The bodies of one extrude are

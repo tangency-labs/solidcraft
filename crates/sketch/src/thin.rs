@@ -849,7 +849,9 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64) -> Option<Side> {
         let ring: Vec<Vec2> = std::iter::once(x).chain(gone.iter().flat_map(|s| s.polyline(FIT_TOL))).collect();
         let (mut area, mut around) = (0.0, 0.0);
         for (p, q) in ring.iter().zip(ring.iter().skip(1).chain(ring.first())) {
-            area += 0.5 * p.cross(*q);
+            // Summed about `x`, not the origin: far from it, the products' rounding would be
+            // larger than the area.
+            area += 0.5 * (*p - x).cross(*q - x);
             around += p.dist(*q);
         }
         if !(area * d.signum() <= 2.0 * FIT_TOL * around + 1e-12) {
