@@ -5265,6 +5265,10 @@ impl SolveApp {
         pen.sanitize();
         pencil::filter(self, ctx, raw, &pen);
         self.input_hook(raw, pen);
+        // The pen tip gets more room to wobble in a tap than a mouse, for the whole press: a pen
+        // in contact sends samples every frame, so it stays the last input until it lifts.
+        let click = if self.last_input == pen::InputKind::Pen { pen::PEN_CLICK_DIST } else { egui::InputOptions::default().max_click_dist };
+        ctx.options_mut(|o| o.input_options.max_click_dist = click);
     }
 
     /// What the app was last used with: a mouse, a pen or a finger.

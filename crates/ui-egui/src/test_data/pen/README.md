@@ -10,6 +10,7 @@ each the samples they must map to.
 | `spec-hover-tap-barrel-eraser.jsonl` | web (`apps/solidcraft-web/src/pen.rs`) | Written by hand from the button and pressure values the W3C Pointer Events specification gives for a pen. It is not a recording of a device. |
 | `chrome155-linux-elan2513.jsonl` | web | HP Envy x360 15-fe1xxx, its ELAN2513 pen (two barrel buttons, no eraser end), Plasma 6.8 on Wayland, Chrome 155. Recorded 2026-11-29: hover, taps, drags, both buttons. |
 | `firefox158-linux-elan2513.jsonl` | web | The same laptop and pen in Firefox 158, the same day. |
+| `chrome155-linux-elan2513-taps.jsonl` | the app's click rule (`crates/ui-egui/src/pen.rs`) | The HP Envy x360's pen in Chrome 155 on Linux, from a beta session, 2026-11-30: its 29 taps of under 150 ms, each as its moves and lift relative to the press (points, milliseconds). Not a pointer event recording, so it has no expected file. |
 | `chrome55-android7-directstylus.jsonl` | web | NVIDIA Shield Tablet, its passive DirectStylus, Android 7.0, Chrome 55. Recorded 2026-11-29. The first three of nine strokes. |
 
 The three device recordings were made with a test page that logged every pointer event, before
