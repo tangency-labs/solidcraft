@@ -1169,6 +1169,9 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let points = if p.get("points").is_some() { Some(vec2_list(cmd, p, "points", MAX_BREAK_POINTS)?) } else { None };
     let model_edit = !s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        if let Some(id) = str_(p, "curve").filter(|id| sk.wire_index(id).is_some()) {
+            return Err(bad(cmd, format!("Break supports curves in the sketch plane; `{id}` is a 3D curve")));
+        }
         let ci = curve_arg(sk, p, cmd)?;
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
@@ -2695,16 +2698,19 @@ fn twin_sides(sk: &Sketch, corner: usize, twin: usize, la: usize, lb: usize, axi
 /// worked on its own still works.
 fn symmetric_corners(sk: &Sketch, corners: &[Value], cmd: &str) -> Vec<Value> {
     let mut out = corners.to_vec();
-    let mut named: Vec<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect();
-    for q in corners {
-        let Some(c) = corner_point(sk, q) else { continue };
-        let Ok((la, lb, _, _, _)) = corner(sk, q, cmd) else { continue };
+    let mut named: std::collections::BTreeSet<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect();
+    // Newly found corners may themselves have mirrored copies.
+    let mut next = 0;
+    while let Some(q) = out.get(next).cloned() {
+        next += 1;
+        let Some(c) = corner_point(sk, &q) else { continue };
+        let Ok((la, lb, _, _, _)) = corner(sk, &q, cmd) else { continue };
         for (twin, axis) in symmetric_twins(sk, c) {
             if named.contains(&twin) {
                 continue;
             }
             let Some((a, b)) = twin_sides(sk, c, twin, la, lb, axis) else { continue };
-            named.push(twin);
+            named.insert(twin);
             out.push(json!({ "a": a, "b": b }));
         }
     }

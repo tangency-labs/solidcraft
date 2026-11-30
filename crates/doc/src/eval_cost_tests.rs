@@ -4616,7 +4616,11 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
 #[test]
 fn a_join_of_bodies_that_are_all_apart_runs_no_union() {
     let (model, combine, work) = boxes_joined(12, 5.0);
-    assert!(model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.result(combine));
+    assert!(
+        model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.as_deref().is_some_and(|w| w.contains("keeps the 12 separate pieces"))),
+        "{:?}",
+        model.result(combine)
+    );
     assert_eq!(work.joined_apart, 1, "{work:?}");
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
@@ -4626,7 +4630,7 @@ fn a_join_of_bodies_that_are_all_apart_runs_no_union() {
 
     // Each box overlaps the next by half: the kernel's union makes them one piece.
     let (model, combine, work) = boxes_joined(4, 1.0);
-    assert!(model.result(combine).is_some_and(|r| r.error.is_none()), "{:?}", model.result(combine));
+    assert!(model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.result(combine));
     assert_eq!(work.joined_apart, 0, "{work:?}");
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
@@ -9040,6 +9044,21 @@ fn body_transfer_cache_invalidates_when_destination_component_is_added() {
     assert_eq!(cached.result(transfer).and_then(|r| r.error.as_deref()), None, "transfer must succeed once destination component exists");
     assert_eq!(cached.state().body("Plate").unwrap().component, dest);
     assert!(cached.last_recomputed >= 1);
+}
+
+#[test]
+fn feature_error_codes_do_not_describe_recovered_kernel_failures() {
+    kernel::failure::clear();
+    let body = kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 2.0, 10.0)).unwrap();
+    let failure = kernel::fillet(&body, &[Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 2.0, 10.0)], 1.5).unwrap_err();
+    let code = kernel::failure::last().expect("the refused round records its kernel code");
+    assert_eq!(super::feature_failure_code(&DocError::Kernel(failure)), Some(code));
+    // The feature recovered from that call and later refused unrelated input.
+    let invalid = DocError::Kernel(kernel::KernelError::Invalid("non-finite profile".into()));
+    assert!(kernel::failure::last().is_some(), "the recovered call is still recorded");
+    assert_eq!(super::feature_failure_code(&invalid), None);
+    assert_eq!(super::feature_failure_code(&DocError::Invalid("no profile".into())), None);
+    kernel::failure::clear();
 }
 
 /// Compare `reused` against a cold `no_cache` evaluation of `doc` bit-for-bit on world bodies,
