@@ -1856,7 +1856,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, ui, k),
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, .. } => measure_rows(app, ui, result.as_ref(), show, dual_units, spacing),
+        Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            measure_rows(app, ui, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis)
+        }
         Kind::Section { offset, flip, hatch, add, edit } => {
             enter |= expr_row(ui, "Distance", offset);
             ui_kit::options(ui, "feature_options", &mut [("Flip", flip), ("Hatch", hatch)]);
@@ -2010,7 +2012,16 @@ fn measure_spacing_rows(app: &SolveApp, ui: &mut egui::Ui, sp: &Value, dual: boo
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
-fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut Option<Shown>, dual: &mut bool, spacing: &mut bool) {
+fn measure_rows(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    r: Option<&Value>,
+    show: &mut Option<Shown>,
+    dual: &mut bool,
+    spacing: &mut bool,
+    hovered_axis: &mut Option<usize>,
+) {
+    *hovered_axis = None;
     let toggle = ui_kit::checkbox(ui, tr!("measure.dual_units"), dual);
     crate::scenario::publish_handle("measure:dual_units", toggle.rect.center());
     let toggle = ui_kit::checkbox(ui, tr!("measure.spacing_option"), spacing);
@@ -2086,6 +2097,7 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
     // and every coordinate visible even at high precision in a narrow tool panel.
     if *dual {
         for (key, name, value, choice, copy) in &rows {
+            let top = ui.cursor().top();
             if let Some(choice) = choice {
                 if ui_kit::list_picker(ui, key, name, Some(*choice) == current).clicked() {
                     *show = Some(*choice);
@@ -2110,6 +2122,10 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 let legacy = format!("measure_value_{name}");
                 let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(&legacy, false));
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
+            }
+            let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+            if let Some(axis) = offset_axis(key).filter(|_| ui.rect_contains_pointer(row)) {
+                *hovered_axis = Some(axis);
             }
         }
         return;
@@ -2139,6 +2155,9 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
                 });
             });
             crate::scenario::publish_target(&format!("dialog:row:{name}"), response.rect);
+            if let Some(axis) = offset_axis(key).filter(|_| ui.rect_contains_pointer(response.rect)) {
+                *hovered_axis = Some(axis);
+            }
             if let Some(choice) = choice {
                 crate::scenario::publish_target(&format!("dialog:list:{key}"), response.rect);
                 if clicked || response.clicked() {
@@ -2147,6 +2166,11 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
             }
         }
     });
+}
+
+/// The axis (0, 1, 2) whose offset a Measure row with this key shows.
+fn offset_axis(key: &str) -> Option<usize> {
+    ["ΔX", "ΔY", "ΔZ"].iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -2185,7 +2209,7 @@ mod tests {
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false),
+                        |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None),
                     );
                     if frame != 2 {
                         continue;
@@ -2239,7 +2263,7 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(result), shown, &mut dual, &mut false));
+                        ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(result), shown, &mut dual, &mut false, &mut None));
                     },
                 )
             };
