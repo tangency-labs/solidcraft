@@ -530,7 +530,7 @@ mod edit_tests {
         crate::i18n::install();
         for (relief, keys) in [
             (json!({"relief": "tbone", "bit_diameter": "2 mm", "relief_side": "shorter", "relief_tab_roots": false}), (2, "2 mm", 1, false)),
-            (json!({"relief": "dogbone", "bit_diameter": "6 mm"}), (1, "6 mm", 0, true)),
+            (json!({"relief": "dogbone", "bit_diameter": "3 mm"}), (1, "3 mm", 0, true)),
             (json!({}), (0, "", 0, true)),
         ] {
             let mut s = Session::default();

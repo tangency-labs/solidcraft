@@ -668,6 +668,32 @@ fn reliefs_whose_chords_meet_on_a_wall_skip_the_slot_as_reliefs_meet() {
 }
 
 #[test]
+fn a_12_mm_tab_slot_along_y_takes_a_t_bone_but_not_a_6_mm_dogbone() {
+    // The ui refill fixture's slot: a 12 mm tab of a 6 mm Wall, clearance 0.1, so 12.2 × 6.2,
+    // along a turned strip. T-bone shorter bites the 6.2 walls 2r per corner (d 2: 4, d 3: 6,
+    // both < 6.2); a 6 mm dogbone's chords are 3 √2 = 4.24 per corner, 8.49 > 6.2.
+    let slot = |style, radius| {
+        relieved_slot_outline_along(
+            0.0,
+            12.0,
+            (0.0, 6.0),
+            0.1,
+            0.1,
+            &relief(style, radius),
+            crate::math::Vec2::new(0.0, 1.0),
+        )
+        .unwrap()
+    };
+    assert!(slot(TBONE_SHORTER, 1.0).is_ok());
+    assert!(slot(TBONE_SHORTER, 1.5).is_ok());
+    assert!(slot(dogbone::Style::Normal, 1.5).is_ok());
+    assert_eq!(
+        slot(dogbone::Style::Normal, 3.0),
+        Err(SlotSkip::ReliefsMeet)
+    );
+}
+
+#[test]
 fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
     // Relief design 8: an arc's centre turns and its start angle gains atan2(d); radius, sweep
     // and the area are kept.
