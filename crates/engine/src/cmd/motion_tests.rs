@@ -1289,13 +1289,13 @@ fn hostile_animation_params_are_refused() {
         json!({"study": null, "view": [1]}),
         json!({"study": null, "view": "Apart", "back": "yes"}),
         json!({"study": null, "view": "Apart", "joint": "Rail", "from": 0, "to": 1}),
-        // 4096 × 4096 frames: a GIF holds four of them.
-        json!({"width": 4096, "height": 4096, "samples": 5}),
+        // 4096 × 4096 frames: a GIF holds 64 of them.
+        json!({"width": 4096, "height": 4096, "samples": 65}),
     ] {
         assert!(refused(change.clone()).is_some(), "{change} was accepted");
     }
-    let e = refused(json!({"width": 4096, "height": 4096, "samples": 5})).unwrap();
-    assert!(e.contains("2…4 for 4096 × 4096"), "{e}");
+    let e = refused(json!({"width": 4096, "height": 4096, "samples": 65})).unwrap();
+    assert!(e.contains("2…64 for 4096 × 4096"), "{e}");
     assert!(super::animation::export_with(&s, &base, None).unwrap_err().to_string().contains("no renderer"));
     assert!(!std::path::Path::new(&gif).exists(), "nothing refused was written");
     // An agent's export lands only inside its folders.
@@ -1557,6 +1557,85 @@ fn png_dir_sequence_only_section_preserves_existing_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("gif_stream");
+    let gif = dir.join("stream.gif");
+
+    #[derive(Default)]
+    struct Log {
+        begins: usize,
+        frames: Vec<Vec<crate::capture::SlotMotion>>,
+    }
+    struct MockSeq {
+        log: Arc<Mutex<Log>>,
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for MockSeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            let mut g = self.log.lock().unwrap();
+            let shade = (180 + (g.frames.len() * 7) % 60) as u8;
+            g.frames.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![shade; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let log = Arc::clone(&log);
+        move |_scene, w, h| {
+            log.lock().unwrap().begins += 1;
+            Ok(Some(Box::new(MockSeq { log: Arc::clone(&log), w, h })))
+        }
+    });
+
+    // 5 frames of 16x16 = 1280 pixels > 768 budget: Pass 1 samples 3 frames (0, 2, 4), Pass 2 writes all 5.
+    let reply = super::animation::export_with_budget(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 5, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+        16 * 16 * 3,
+    )
+    .unwrap();
+    assert_eq!(reply["frames"], 5, "{reply}");
+    assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (16, 16, 5));
+    let g = log.lock().unwrap();
+    assert_eq!(g.begins, 1, "one GPU sequence reused across both passes");
+    assert_eq!(g.frames.len(), 3 + 5, "3 sampled frames in Pass 1 + 5 encoded frames in Pass 2");
+    assert!(g.frames[0].is_empty() && g.frames[3].is_empty());
+    drop(g);
+
+    // Even when the budget holds fewer than 2 full frames, strided sampling preserves later hues (frame 1 blue).
+    let red_to_blue = |_scene: &solidcraft_viewport::Scene, _cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+        static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let idx = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Calls: Pass 1 frame 0 (red), Pass 1 frame 1 (blue), Pass 2 frame 0 (red), Pass 2 frame 1 (blue).
+        let px = if idx.is_multiple_of(2) { [230u8, 20, 20, 255] } else { [20u8, 20, 230, 255] };
+        Ok(crate::capture::Picture { rgba: px.repeat(w as usize * h as usize), renderer: "cpu" })
+    };
+    let tight_gif = dir.join("tight.gif");
+    let tight_reply = super::animation::export_with_budget(
+        &s,
+        &json!({"study": "Push", "path": tight_gif.to_string_lossy(), "samples": 2, "width": 16, "height": 16}),
+        Some(&red_to_blue),
+        None,
+        16 * 16,
+    )
+    .unwrap();
+    assert_eq!(tight_reply["frames"], 2);
+    let bytes = std::fs::read(&tight_gif).unwrap();
+    assert_eq!(gif_frames(&bytes), (16, 16, 2));
+    assert_ne!(bytes[10] & 0x80, 0, "expected global color table");
+    let gct_len = 3 << ((bytes[10] & 7) + 1);
+    let has_blue = bytes[13..13 + gct_len].as_chunks::<3>().0.iter().any(|c| c[2] > 180 && c[0] < 60);
+    assert!(has_blue, "expected blue in global palette under tight budget");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 /// A grounded Base plate, an Arm turning on it about Z (joint `Pivot`) and a Head fixed to the
 /// arm. The Arm's slot sketch projects the arm's own edge and its axis, the Head's bore sketch
 /// an edge of the arm (they move together). With `in_context`, the slot sketch also projects an

@@ -133,9 +133,9 @@ fn strict_keeps_todays_errors() {
         push(json!({"samples": 1001})),
         push(json!({"samples": "10"})),
         push(json!({"samples": null})),
-        // 800 × 500 frames: a GIF holds 167 of them; 4096 × 4096: 4, and a folder of PNG 64.
-        push(json!({"samples": 168})),
-        push(json!({"width": 4096, "height": 4096, "samples": 5})),
+        // 4096 × 4096 holds 64 frames in 1 << 30 pixels; 2000 × 2000 × 300 also exceeds 1 << 30.
+        push(json!({"width": 4096, "height": 4096, "samples": 65})),
+        push(json!({"width": 2000, "height": 2000, "samples": 300})),
         json!({"study": "Push", "path": frames, "width": 4095.6, "height": 4096, "samples": 65}),
     ] {
         let error = |level: ParamCheck| {
