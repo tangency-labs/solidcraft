@@ -301,6 +301,7 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
         request.chat_turn = app.agent_chat.active_turn();
+        request.app_only = app.docs.app_only_caller;
         if let Err(e) = crate::file_load::begin_request(app, request) {
             app.edit_in_place.pending = None;
             return Err(e);

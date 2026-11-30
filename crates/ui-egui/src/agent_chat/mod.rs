@@ -3124,6 +3124,9 @@ fn pump_tools_for(
             continue;
         };
         req.chat_turn = Some(Arc::clone(&turn.active));
+        // An agent program has the machine already; an endpoint's model, or an agent not known,
+        // reaches files only through the app (`ControlRequest::app_only`).
+        req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
         // Requests without folders of their own stay inside the chat's working folder; folders
         // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
