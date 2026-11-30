@@ -8003,7 +8003,7 @@ fn a_cope_that_cannot_be_made_is_refused() {
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": "Nope"}})).unwrap_err().to_string();
     assert!(err.contains("no body"), "{err}");
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": m[0]}})).unwrap_err().to_string();
-    assert!(err.contains("is a member"), "{err}");
+    assert!(err.contains("can't be trimmed to itself"), "{err}");
     assert_eq!(s.doc.features.len(), before + 1);
 }
 
