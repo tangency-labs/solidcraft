@@ -78,16 +78,17 @@ fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-/// A body's record as the blends' checks read it: the record and each face's side in its shell.
+/// A body's record as the blends' checks read it: the record (the body's own, shared with it, not
+/// a copy) and each face's side in its shell.
 pub(crate) struct Faces {
-    pub(crate) rec: Brep,
+    pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
 }
 
 impl Faces {
     pub(crate) fn of(body: &Body) -> Result<Faces> {
-        let rec = crate::native::brep_record(body)?;
+        let rec = crate::native::shared_brep_record(body)?;
         let mut forward = vec![None; rec.faces.len()];
         for sh in &rec.shells {
             if let Shell::Faces { faces, .. } = sh {

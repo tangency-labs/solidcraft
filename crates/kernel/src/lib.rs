@@ -146,6 +146,7 @@ mod prism_curve;
 mod prism_measure;
 pub mod profile;
 pub mod provenance;
+mod ray_pick;
 mod record;
 #[cfg(test)]
 mod record_eval_tests;
@@ -473,6 +474,8 @@ pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;
 pub use prism_measure::certified_prism_equivalent;
 pub use prism_measure::certified_prism_section;
+pub use ray_pick::BodyRayHit;
+pub use ray_pick::fire_rays_at;
 pub use repair::Hole;
 pub use repair::RebuiltFace;
 pub use repair::RefusedFace;
