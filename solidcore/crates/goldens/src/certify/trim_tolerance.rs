@@ -60,11 +60,14 @@ use crate::CaseContext;
 
 /// The moved values of each case whose moved values are all tolerances (positive; lowered,
 /// or raised to cover a trim's proved bound) and whose output changed nowhere else.
-/// `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1` is no longer
-/// one: reading an ellipse point's angle at its nearest point (`curve::ellipse::p2::foot_angle`,
-/// tangency-labs/solidcraft#24194) moves its geometry and topology (its vertex 44 is gone, the
-/// topology hash changes), and its edge 51's new tolerance, 7.0669e-5, is a raise past the old
-/// 6.9434e-5 with no trim bound past the old, so its row is dropped.
+/// `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1` keeps its row
+/// with the entities of today's topology: reading an ellipse point's angle at its nearest point
+/// (`curve::ellipse::p2::foot_angle`, tangency-labs/solidcraft#24194) gives it the topology
+/// main's own run already has on macOS, whose vertex numbering differs from main's on Linux:
+/// edge 51's ends, vertices 44 and 46 (values 79 and 83) in main's Linux run, are 43 and 45
+/// (values 75 and 79), matched here by hand. Value 83 is then another vertex's,
+/// 4.0000000000555115e-5 in main's macOS run and in this one alike, so not a moved tolerance.
+/// Edge 51 is raised past the old tolerance, a [`DROP_MARGIN`] raise.
 const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 
 /// The moved edges (and vertices) this certificate does not certify yet, one per line: unit,
@@ -131,7 +134,11 @@ const OPEN: &str = include_str!("trim_tolerance_open.tsv");
 /// it, that bound (`trim_raise_distance`, #18162), so `n = 2 r <= 2 d`. The raise is not
 /// needed for the trim (its `B` is within the old tolerance): the margin is upstream's, wider
 /// than the B-rep check needs (a gap within the tolerance), and moves every dropped trim
-/// kernel-wide (#20912). Each is certified as a raise whose every trim's `B` is within the new
+/// kernel-wide (#20912). `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1`
+/// edge 51 is one too: the stitch's lazy trim on the fillet corner (`get_or_create_uv_trim_curve`)
+/// raises it from 4e-5 to twice its trim's proved bound (`trim_raise_distance`: `B` = 3.53e-5,
+/// below the sampled 3.65e-5), past the old 6.94e-5, which covered `B` already. Each is
+/// certified as a raise whose every trim's `B` is within the new
 /// tolerance (none need be past the old), and derived: the drop, made again on a copy of the
 /// body with the edge put back to its old tolerance, gives the new one bit for bit
 /// ([`drop_margin_raise`]). The edge's vertices follow it
@@ -142,6 +149,12 @@ const DROP_MARGIN: &[(&str, &str, usize, usize)] = &[
     ("topology.brep_p10", "gen0026", 0, 27),
     ("topology.brep_p10", "gen0026", 0, 31),
     ("topology.brep_p10", "gen0026", 0, 33),
+    (
+        "blend.fillet_executive_p3",
+        "corner3x2-union-overhang-corner-edges6-13-r1",
+        0,
+        51,
+    ),
 ];
 
 /// The smallest coordinate magnitude at which a `rounding-bound` entry is accepted: the class
