@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+pub use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;

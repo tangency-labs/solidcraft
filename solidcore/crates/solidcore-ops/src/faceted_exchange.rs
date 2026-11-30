@@ -3,7 +3,7 @@
 pub use solidcore::faceted_exchange::*;
 
 use solidcore::faceted_exchange::faces::{flat_faces, FaceRefusal, Faces};
-use solidcore_record::facets::{Closure, Component};
+pub use solidcore_record::facets::{components, Closure, Component};
 
 /// The shells an edge-connected part of a mesh is written as, its points from `positions`: one
 /// shell of the flat faces its facets tile at `precision`, or, for a non-manifold part, a shell
@@ -35,7 +35,6 @@ pub fn component_shells(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::facets::components;
 
     const PRECISION: f64 = 1e-3;
 

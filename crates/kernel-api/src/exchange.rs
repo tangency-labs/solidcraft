@@ -6,7 +6,9 @@
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::document::Model;
 use cadmpeg_ir::ids::{BodyId, EdgeId, FaceId, RegionId};
-use solidcore_record::brep::{Brep, Surface};
+use solidcore_record::brep::Brep;
+
+pub use solidcore_record::brep::Surface;
 
 use crate::Backend;
 
