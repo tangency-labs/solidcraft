@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatchResult>)
         .params("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge); name?, body_name?"),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
-        .at("SURFACE", "MODIFY")
+        .at("SURFACE", "EDIT")
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
@@ -71,13 +71,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect; targets?"),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
-        .at("SURFACE", "MODIFY")
+        .at("SURFACE", "EDIT")
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2) | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural only) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2) | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
-        .at("SURFACE", "MODIFY")
+        .at("SURFACE", "EDIT")
         .icon("surface_trim")
         .contract(&SURFACE_TRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
@@ -137,7 +137,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params("from, to: {body, edges: [[x,y,z]]} (points on the edges of one chain of each body: two picks on the same edge is that one edge, more chain up); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g1: how much of the surface at the picked edges the blend repeats — the tangent plane, the curvature, or how that curvature changes); bulge?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); align?: [[x,y,z], [x,y,z]] (a point each end leaves towards, when the faces at the picks do not say); seam?: [[x,y,z], [x,y,z]] (a point on each chain its stations start from: two closed chains otherwise pair the way that keeps the blend from twisting; an open chain starts at the end nearer its point; a closed chain blends only to a closed chain); stitch?: bool (sew the blend onto its two bodies where the boundaries meet, replacing them); name?, body_name?"),
     CommandSpec::new("surface.untrim", "Untrim", crate::checked!("surface.untrim", untrim)).begins_edit()
-        .at("SURFACE", "MODIFY")
+        .at("SURFACE", "EDIT")
         .icon("surface_untrim")
         .contract(&UNTRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
@@ -1169,8 +1169,8 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(v) => Some(ExtendTo::Plane(plane_param(s, Some(v), cmd)?)),
     };
-    if matches!(up_to, Some(ExtendTo::Body(_))) && mode != ExtendMode::Natural {
-        return Err(bad(cmd, "only a natural extension goes up to a whole body (give a `point` on a face of it)"));
+    if matches!(up_to, Some(ExtendTo::Body(_))) && !matches!(mode, ExtendMode::Natural | ExtendMode::Law) {
+        return Err(bad(cmd, "only a natural or law extension goes up to a whole body (give a `point` on a face of it)"));
     }
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
@@ -3828,6 +3828,32 @@ mod tests {
         assert!((bbox(&s, "Sheet").max.z - 2.0).abs() < 1e-9);
     }
 
+    /// Law extension up to a whole body (#24343, the issue's script): a sheet 20 × 10 on the plane
+    /// y = 0 (a sketch line along x extruded 10 up z), its edge x = 0 pushed out at 0° up to a wall
+    /// whose near face is x = −25: the strip stops there, 20 × 10 + 25 × 10 = 450, the sheet
+    /// reaching x = −25. At 30° the strip rises toward the sheet's normal side and meets the same
+    /// face 25 / cos 30° out: 200 + 10 × 25 / cos 30°.
+    #[test]
+    fn extend_by_law_up_to_a_whole_body() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["a"], "distance": 10, "body_name": "S"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 40, "corner": [-30, -20, -5], "body_name": "Wall"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 5]], "mode": "law", "angle": "0 deg", "up_to": {"body": "Wall"}}));
+        assert!((area(&s, "S") - 450.0).abs() < 1e-9, "{}", area(&s, "S"));
+        assert!((bbox(&s, "S").min.x + 25.0).abs() < 1e-9, "{:?}", bbox(&s, "S"));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 5]], "mode": "law", "angle": "30 deg", "up_to": {"body": "Wall"}}));
+        let want = 200.0 + 10.0 * 25.0 / 30f64.to_radians().cos();
+        assert!((area(&s, "S") - want).abs() < 1e-6, "{} vs {want}", area(&s, "S"));
+        // The mode and target are saved and read back.
+        let saved = s.doc.to_json();
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!((area(&cold, "S") - want).abs() < 1e-6);
+    }
+
     /// Law extension of the quarter cylinder's top arc (radius 10, heights 0…20, 100π), 5 long:
     /// at 0° the cylinder continued, 125π = 392.699; at 30° a quarter of the cone frustum from
     /// radius 10 to 12.5 with slant 5, 100π + π/4 · 22.5 · 5 = 402.517, up to z = 20 + 5 cos 30°.
@@ -3892,11 +3918,17 @@ mod tests {
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "1".repeat(5000)}),
             json!({"body": "Strip", "edges": [top], "distance": 15, "mode": "law", "angle": "-60 deg"}),
             json!({"body": "Strip", "edges": [top], "mode": "law", "up_to": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}),
+            // A whole body the strip never meets (the block lies off to the side).
             json!({"body": "Strip", "edges": [top], "mode": "law", "up_to": {"body": "Block"}}),
+            json!({"body": "Strip", "edges": [top], "mode": "tangent", "up_to": {"body": "Block"}}),
             json!({"body": "Strip", "edges": [top], "mode": "law", "up_to": "bounds"}),
         ] {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
         }
+        // The block lies beside the strip, which never meets it: refused for that, not the mode.
+        let p = json!({"body": "Strip", "edges": [top], "mode": "law", "up_to": {"body": "Block"}});
+        let e = s.execute("surface.extend", &p).unwrap_err().to_string();
+        assert!(e.contains("never meets the body"), "{e}");
         assert_eq!(s.doc.features.len(), before);
     }
 

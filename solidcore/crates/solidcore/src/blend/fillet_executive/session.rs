@@ -5348,7 +5348,12 @@ fn band_rails(
     objects: &SessionObjects<'_>,
     k: &Kernel,
     solvers: &[FilletObject],
-) -> Result<(Vec<SolverRails>, Vec<(EdgeId, [Option<VertexId>; 2])>, f64)> {
+) -> Result<(
+    Vec<SolverRails>,
+    Vec<(EdgeId, [Option<VertexId>; 2])>,
+    Vec<Vec<FaceId>>,
+    f64,
+)> {
     use crate::blend::fillet_geom::p1::FilletGeomType;
     use crate::geom::global_solver::SolverOperation;
     use crate::topology::edgeuse::p1 as eu;
@@ -5364,6 +5369,7 @@ fn band_rails(
         )>,
     > = Vec::new();
     let mut edges = Vec::new();
+    let mut rolled_off: Vec<Vec<FaceId>> = Vec::new();
     let mut tol = 0.0;
     for &solver in solvers {
         let FilletObject::Solver(id) = solver else {
@@ -5509,6 +5515,20 @@ fn band_rails(
             }
         }
         rails.push(own);
+        // the faces a round rolled off: the face of its edge use on each side it rolled onto
+        let mut off = Vec::new();
+        for (rolled_on, edgeuse) in base.rolled_faces.iter().zip(base.edgeuses.iter()) {
+            if rolled_on.is_none() {
+                continue;
+            }
+            let Some(eu_id) = *edgeuse else {
+                return Err(invalid("rolled round without edgeuse"));
+            };
+            if let Some(face) = eu::face(this.target, eu_id)? {
+                off.push(face);
+            }
+        }
+        rolled_off.push(off);
         let fil_eu = base
             .edgeuse(0)?
             .ok_or_else(|| invalid("solver without first edgeuse"))?;
@@ -5520,7 +5540,7 @@ fn band_rails(
         ];
         edges.push((edge, ends));
     }
-    Ok((rails, edges, tol))
+    Ok((rails, edges, rolled_off, tol))
 }
 
 impl FaceShrinkAccess<FilletObject> for SessionObjects<'_> {
@@ -6940,7 +6960,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     ) -> Result<bool> {
         use crate::geom::global_solver::SolverOperation;
         self.bands_crossing_past_ends.clear();
-        let (rails, edges, tol) = band_rails(self, k, solvers)?;
+        let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
         // Not the fork's (#22798): the pairs whose bands cross only past a free end of the
         // band's own edge (below), two by two; refused only once every other test passed,
@@ -7051,6 +7071,34 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 let (Some(rails_a), Some(rails_b)) = (rails.get(a), rails.get(b)) else {
                     continue;
                 };
+                // a face a round rolled off is taken whole beside its edge: another round's rail
+                // on it beside the edge's interior is inside its band
+                for &face in rolled_off.get(b).map_or(&[][..], Vec::as_slice) {
+                    for (face_a, curve_a, kept_a) in rails_a.iter().filter(|(fa, _, _)| *fa == face)
+                    {
+                        let Some((curve_b, ivl_b, [q0, q1])) = edge_curves.get(b) else {
+                            continue;
+                        };
+                        for s in 1..16_u32 {
+                            let p =
+                                curve_a.evaluate_point(k, kept_a.evaluate(f64::from(s) / 16.0))?;
+                            let on = drop_onto_edge(k, curve_b, ivl_b, p)?;
+                            if !on.success
+                                || on.parameter <= ivl_b.min()
+                                || on.parameter >= ivl_b.max()
+                            {
+                                continue;
+                            }
+                            let e = curve_b.evaluate_point(k, on.parameter)?;
+                            if (e - *q0).length() <= tol || (e - *q1).length() <= tol {
+                                continue;
+                            }
+                            if !sample_off_face(k, self.target, *face_a, p)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
                 // only rails on a face the two blends share can refuse
                 if !rails_a
                     .iter()
