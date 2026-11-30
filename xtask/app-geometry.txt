@@ -824,7 +824,6 @@ crates/io/src/gltf_in.rs:split_rigid cross,dot,normalized
 crates/io/src/kicad_in.rs:Plate::add_mesh triangles
 crates/io/src/kicad_in.rs:Plate::into_meshes triangles
 crates/io/src/kicad_in.rs:Plate::is_empty triangles
-crates/io/src/kicad_in.rs:arc_points atan2
 crates/io/src/kicad_in.rs:clean_contour hypot
 crates/io/src/kicad_in.rs:clean_loop hypot
 crates/io/src/kicad_in.rs:extrude_regions triangles
@@ -896,7 +895,7 @@ crates/kernel/src/blend_variable.rs:extension_fits cross,dot,normalized
 crates/kernel/src/body.rs:Body::classify_point closest_on_triangle,triangles
 crates/kernel/src/body.rs:Body::crossed_faces dot
 crates/kernel/src/body.rs:Body::faces cross,dot,normalized,triangles
-crates/kernel/src/body.rs:Body::fire_ray dot,normalized
+crates/kernel/src/body.rs:Body::fire_rays dot,normalized
 crates/kernel/src/body.rs:Body::projected_on_cylinder cross,dot
 crates/kernel/src/body.rs:Body::retained_bytes triangles
 crates/kernel/src/body.rs:Body::transformed_sources cross,dot

@@ -34,6 +34,10 @@ pub struct HeldMesh {
     pub edge_faces: Vec<Vec<u32>>,
     /// Per edge: a seam between two pieces of one smooth surface, not drawn. Empty: none is.
     pub seams: Vec<bool>,
+    /// Per edge: a tangent join between two faces, drawn as a smooth edge. Empty: none is.
+    pub smooth: Vec<bool>,
+    /// Per edge: a crease kept sharp however the faces beside it turn. Empty: none is.
+    pub sharp: Vec<bool>,
 }
 
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body

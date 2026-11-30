@@ -301,6 +301,7 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
         request.chat_turn = app.agent_chat.active_turn();
+        request.app_only = app.docs.app_only_caller;
         if let Err(e) = crate::file_load::begin_request(app, request) {
             app.edit_in_place.pending = None;
             return Err(e);
@@ -387,6 +388,14 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
     Some(app.session.doc.name.clone())
 }
 
+/// A refresh of the assembly at `assembly` that never finishes, for tests of what waits for it.
+#[cfg(test)]
+pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
+    let (tx, done) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), stamps: Vec::new(), done });
+}
+
 /// Update Links pressed while a part is edited in place: the assembly's tab reads its links again
 /// (off the window thread), and the picture around the part follows.
 pub(crate) fn refresh(app: &mut SolveApp) {
@@ -401,7 +410,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     let Some(assembly) = app.edit_in_place.active.as_ref().map(|c| c.assembly.clone()) else { return };
     let Some(session) = crate::documents::session_at(app, &assembly) else {
         let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-        app.set_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
+        app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
     let mut scratch = session.scratch();
@@ -423,7 +432,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     run();
     app.edit_in_place.refresh = Some(Refresh { assembly, base, stamps, done });
     let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-    app.set_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
+    app.set_localized_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
 }
 
 /// Take up a finished refresh: the assembly's tab adopts it when it is still the assembly the

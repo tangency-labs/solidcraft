@@ -1018,6 +1018,17 @@ flange slope.
 - **Elsewhere:** standard section, section size, section designation.
 - **For translators:** a steel section's size by name, not a dimension and not a standard part.
 
+### star point
+
+A point of a Form where more or fewer than four patches meet, or more than three on its open
+boundary.
+
+- **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`).
+- **Don't use:** pole, singular point.
+- **Elsewhere:** extraordinary vertex, irregular vertex.
+- **For translators:** not a star shape or a rating star.
+
 ### stroke
 
 A freehand curve in a sketch with its own color and diameter.

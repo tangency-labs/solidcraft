@@ -29,6 +29,10 @@ pub(crate) const MAX_SKETCH_PLACEMENTS: usize = 1_000;
 
 #[path = "project_order.rs"]
 mod order;
+// Pierce constraints read their curve again with the links.
+#[path = "project_pierce.rs"]
+mod pierce;
+pub use pierce::pierced_curve;
 
 /// Sketch definitions read by one link, including the two sides of an intersection.
 pub(crate) fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
@@ -1942,7 +1946,16 @@ pub fn resolve_face_indices(
             let mut flat = Vec::new();
             for (k, (e, exact)) in edges.iter().zip(exact_edges(body, plane, &edges)?).enumerate() {
                 let fitted = || mesh.edges.get(*e).map(|pts| fit_world(plane, pts)).unwrap_or_default();
-                for g in exact.unwrap_or_else(fitted) {
+                // With the ends on the edge's vertices as the link's own pieces have them
+                // ([`projected_edges_owned`]), so a piece is the link's geometry to the digit.
+                let edge_geom = match exact {
+                    Some(mut g) => {
+                        at_vertices(body, plane, *e, &mut g);
+                        g
+                    }
+                    None => fitted(),
+                };
+                for g in edge_geom {
                     owner.push(k);
                     flat.push(g);
                 }
@@ -2738,6 +2751,10 @@ pub(crate) fn refresh_sketch_links_with(
         return Err(DocError::LostProjections { feature: String::new(), links: lost_by_name });
     }
     warn.extend(refresh_wire_targets(doc, vals, st, plane, sk, frame));
+    // Pierce constraints follow their curve, read from the model in each sketch's own frame
+    // (`placed.raw`) and placed in this one.
+    let author = frame.map_or((placed.component, crate::IDENTITY), |(c, m)| (*c, *m));
+    warn.extend(pierce::refresh_pierces(doc, placed.raw, (author.0, &author.1), sketch_plane, sk));
     Ok(warn)
 }
 

@@ -62,7 +62,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::seam_pieces::chain_off_short_seam_pieces;
+use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -70,9 +70,7 @@ use solidcore::query::api_queries::point_distance;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
-use solidcore::topology::brep::p5::{
-    remove_topological_edges_and_vertices, stitch_and_orient, StitchAndOrientOptions,
-};
+use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
@@ -2664,6 +2662,22 @@ fn blend_on_body(
         }
         None => (picked, each.to_vec()),
     };
+    // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
+    // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
+    // pieces joined (#19691, #23648, #19689)
+    let (picked, sizes, asked) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+        Some(off) => {
+            *b = off.body;
+            let sizes = off
+                .kept
+                .iter()
+                .filter_map(|&(i, _)| sizes.get(i).copied())
+                .collect();
+            let picks = off.kept.iter().map(|&(_, e)| e).collect();
+            (picks, sizes, off.asked)
+        }
+        None => (picked, sizes, asked),
+    };
     let each = sizes.as_slice();
     let may_go_first = OVERFLOW_GOES_FIRST
         && !merged
@@ -2905,6 +2919,68 @@ fn blend_on_body(
     }))
 }
 
+/// What [`off_short_seam_pieces`] gives: the copy with its seams turned, each pick as it is on
+/// the copy now with its place in the picks asked, and the asked edges as the copy's.
+struct OffSeamPieces {
+    body: Brep,
+    kept: Vec<(usize, EdgeId)>,
+    asked: Vec<EdgeId>,
+}
+
+/// A copy of `b` with the chain `picked` (blended at `sizes`, one an edge) taken off the seams
+/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size
+/// ([`chain_off_short_seam_pieces`]; a size is how far a round reaches from its edge at a right
+/// wedge), with each pick as it is on the copy and its place in `picked`, and `asked` as the
+/// copy's edges.
+/// `None`, nothing copied, where no seam cuts off such a piece; `None` too where the turn
+/// fails: a seam is only the surface's parameterisation, and the body is blended as it is.
+///
+/// # Errors
+/// The kernel's, finding the pieces and copying the body; a cancellation of the turn.
+fn off_short_seam_pieces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    asked: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Option<OffSeamPieces>> {
+    if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
+        return Ok(None);
+    }
+    if short_seam_piece_faces(k, b, picked, sizes)?.is_empty() {
+        return Ok(None);
+    }
+    // a copy's ids are its own: the picks are mapped through the copy
+    let (mut c, map) = brep_copy_mapped(k, b)?;
+    let edge_of = |e: EntityRef| match e {
+        EntityRef::Edge(x) => Some(x),
+        _ => None,
+    };
+    let Some(picks) = crate::split::copies_of(&map, picked, EntityRef::Edge, edge_of) else {
+        return Ok(None);
+    };
+    // the asked edges are read only where no pick was merged into another, so all are on `b`;
+    // one that is not keeps its id
+    let asked = asked
+        .iter()
+        .map(|&a| {
+            crate::split::copies_of(&map, &[a], EntityRef::Edge, edge_of)
+                .and_then(|c| c.first().copied())
+                .unwrap_or(a)
+        })
+        .collect();
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes) {
+        Ok(Some(kept)) => Ok(Some(OffSeamPieces {
+            body: c,
+            kept,
+            asked,
+        })),
+        Err(e) if e.is_cancelled() => Err(e),
+        // none moved, or a turn that failed: the body is blended as it is
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
 /// How far apart, in radians, two edges' wedges may be and still be one wedge
 /// ([`edges_share_wedge`]).
 const WEDGE_TOLERANCE: f64 = 1e-6;
@@ -2958,11 +3034,14 @@ fn wedges_differ(a: f64, b: f64) -> bool {
 /// of each in the picks asked.
 pub type WithoutSplits = (Brep, Vec<EdgeId>, Vec<usize>);
 
-/// A copy of `b` without the splits of its faces where two picked edges meet, the picks as its
-/// edges (in their order) and the place of each in `picked`: at every vertex two picks share
-/// where every other edge lies between two faces on one surface (a seam, or a split a boolean
-/// left on a tube's cylinder), those edges are taken out as a boolean's post-process takes such
-/// edges out, and the vertex with them where that leaves it redundant. Only the kernel decides
+/// A copy of `b` without the splits of its faces where picked edges meet, the picks as its
+/// edges (in their order) and the place of each in `picked`: at every vertex two or more picks
+/// share where every other edge lies between two faces on one surface (a seam, or a split a
+/// boolean left on a tube's cylinder or on a cove two blocks share), those edges are taken out
+/// as a boolean's post-process takes such edges out, and the vertex with them where that leaves
+/// it redundant. A vertex three picks share stays a corner of the blend, without the split that
+/// would otherwise run between its rails (tangency-labs/solidcraft#23831: a round of a fold and
+/// the two cove edges at its end, where the cove is split at the fold's height). Only the kernel decides
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
@@ -2981,7 +3060,7 @@ pub fn without_splits_at_picks(
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> solidcore::Result<Option<WithoutSplits>> {
-    // the vertices two picks share, and the other edges there
+    // the vertices two or more picks share, and the other edges there
     let mut uses: HashMap<VertexId, usize> = HashMap::new();
     for &e in picked {
         let (a, z) = edge::start_end_vertices(b, e)?;
@@ -2991,7 +3070,7 @@ pub fn without_splits_at_picks(
     }
     let mut shared = false;
     for (&v, &n) in &uses {
-        if n == 2
+        if n >= 2
             && vertex::edges(b, v, None)?
                 .iter()
                 .any(|e| !picked.contains(e))
@@ -3009,7 +3088,7 @@ pub fn without_splits_at_picks(
     let Some((all, picks, at)) = splits_out_at(k, b, picked, None)? else {
         return Ok(None);
     };
-    let pairs: HashSet<(usize, usize)> = at.values().copied().collect();
+    let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
     let mut only_splits = pairs.clone();
     for (&v, pair) in &at {
         if all.vertex_list().contains(&v)
@@ -3048,18 +3127,18 @@ pub fn without_splits_at_picks(
     Ok(Some((c, left, kept)))
 }
 
-/// The vertices two picks share, each with the places of its two picks.
-type PickVertices = HashMap<VertexId, (usize, usize)>;
+/// The vertices two or more picks share, each with the places of its picks, ascending.
+type PickVertices = HashMap<VertexId, Vec<usize>>;
 
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
-/// vertices two picks share (those of the pairs in `only`, or all of them), the picks as the
-/// copy's edges, and those vertices with the places of their two picks. `None` when the picks
-/// are not all in the copy.
+/// vertices two or more picks share (those whose picks are in `only`, or all of them), the
+/// picks as the copy's edges, and those vertices with the places of their picks. `None` when
+/// the picks are not all in the copy.
 fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
-    only: Option<&HashSet<(usize, usize)>>,
+    only: Option<&HashSet<Vec<usize>>>,
 ) -> solidcore::Result<Option<(Brep, Vec<EdgeId>, PickVertices)>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
@@ -3078,11 +3157,11 @@ fn splits_out_at(
     }
     let at: PickVertices = seen
         .into_iter()
-        .filter_map(|(v, at)| match at.as_slice() {
-            &[i, j] => Some((v, (i.min(j), i.max(j)))),
-            _ => None,
+        .filter_map(|(v, mut at)| {
+            at.sort_unstable();
+            (at.len() >= 2).then_some((v, at))
         })
-        .filter(|(_, pair)| only.is_none_or(|only| only.contains(pair)))
+        .filter(|(_, picks)| only.is_none_or(|only| only.contains(picks)))
         .collect();
     let mut free: HashSet<EdgeId> = HashSet::new();
     for &v in at.keys() {
@@ -3104,7 +3183,15 @@ fn splits_out_at(
         .copied()
         .filter(|v| !at.contains_key(v))
         .collect();
-    remove_topological_edges_and_vertices(k, &mut c, Some(&keep_edges), Some(&keep_vertices))?;
+    // the splits at the picks' vertices only: a cove's two pieces, each its own part of the
+    // turn (a block's and an upright's, one of them refitted as a B-spline by a blend before),
+    // cover each other past their own sweeps (#23831)
+    solidcore::topology::brep::p5::remove_splits_of_one_surface(
+        k,
+        &mut c,
+        Some(&keep_edges),
+        Some(&keep_vertices),
+    )?;
     c.refresh_cached_topology();
     Ok(Some((c, picks, at)))
 }
@@ -4112,13 +4199,14 @@ fn chamfer_sides_impl(
         let expect = Expect::under(k, b, Proof::default(), contract)?;
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)
-        let off = chain_off_short_seam_pieces(k, b, &picked, size.right_wedge_reach());
+        let reach = size.right_wedge_reach();
+        let off = chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach));
         let (picked, faces) = match off? {
             Some(kept) => (
+                kept.iter().map(|&(_, e)| e).collect(),
                 kept.iter()
-                    .filter_map(|&i| picked.get(i).copied())
+                    .filter_map(|&(i, _)| faces.get(i).copied())
                     .collect(),
-                kept.iter().filter_map(|&i| faces.get(i).copied()).collect(),
             ),
             None => (picked, faces),
         };

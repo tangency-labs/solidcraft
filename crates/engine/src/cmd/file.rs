@@ -1532,6 +1532,7 @@ fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPa
 fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
     let model_dir = std::path::Path::new(&board_path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let libraries = paths.libraries();
+    let paths = paths.for_board(&board_path);
     let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
@@ -1701,18 +1702,30 @@ fn at_origin(s: &mut Session, placed: &import::Placed, corner: [f64; 2]) {
 ///
 /// The names are the board's, not ours: a board drawn in KiCad 8 says `${KICAD8_3DMODEL_DIR}`
 /// while KiCad 10 may be installed, so the version in a name decides nothing. A variable is
-/// looked up in the shell first (it wins), then in KiCad's own variable table (Preferences →
+/// looked up in the shell first (it wins), then in the project's own `text_variables` (more
+/// specific than a machine-wide setting), then in KiCad's own variable table (Preferences →
 /// Configure Paths, which is the only place KiCad defines them on Linux: it sets no environment
 /// variable), and any `KICAD<n>_3DMODEL_DIR`/`KISYS3DMOD` finally lands in the 3D library that is
-/// actually installed here.
+/// actually installed here. A value may name further variables as `${NAME}`.
+#[derive(Clone, Default)]
 struct KicadPaths {
+    /// `text_variables` of the board's `.kicad_pro` ([`KicadPaths::for_board`]).
+    project: Vec<(String, String)>,
     configured: Vec<(String, String)>,
     library: Option<std::path::PathBuf>,
 }
 
 impl KicadPaths {
     fn current() -> Self {
-        Self { configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+        Self { project: Vec::new(), configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+    }
+
+    /// These paths with the variables of the project beside `board_path`. A project that is
+    /// missing, refused or malformed defines none.
+    fn for_board(&self, board_path: &str) -> Self {
+        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
+        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
+        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -1721,6 +1734,10 @@ impl KicadPaths {
         {
             return Some(value);
         }
+        // KiCad's text variable names are case-sensitive.
+        if let Some((_, value)) = self.project.iter().find(|(key, _)| key == name) {
+            return Some(value.clone());
+        }
         if let Some((_, value)) = self.configured.iter().find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty()) {
             return Some(value.clone());
         }
@@ -1728,6 +1745,37 @@ impl KicadPaths {
             return self.library.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         }
         None
+    }
+
+    /// The value of the variable `name`, with the `${…}` references inside it put in. `depth`
+    /// stops a cycle, and `budget` stops values that name each other many times over.
+    fn value(&self, name: &str, model_dir: &std::path::Path, depth: usize, budget: &mut usize) -> std::io::Result<String> {
+        if name == "KIPRJMOD" {
+            return Ok(model_dir.to_string_lossy().into_owned());
+        }
+        let unresolved = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`"));
+        if depth >= MAX_KICAD_VARIABLE_DEPTH {
+            return Err(unresolved());
+        }
+        *budget = budget.checked_sub(1).ok_or_else(unresolved)?;
+        let value = self.get(name).ok_or_else(unresolved)?;
+        let mut rest = value.as_str();
+        let mut out = String::new();
+        // Only `${…}` is read inside a value: a lone `$` or `%` can be part of a folder's name.
+        while let Some((before, after)) = rest.split_once("${") {
+            let Some((inner, after)) = after.split_once('}') else { break };
+            out.push_str(before);
+            out.push_str(&self.value(inner, model_dir, depth + 1, budget)?);
+            if out.len() > MAX_KICAD_VARIABLE_BYTES {
+                return Err(unresolved());
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        if out.len() > MAX_KICAD_VARIABLE_BYTES {
+            return Err(unresolved());
+        }
+        Ok(out)
     }
 
     /// The folders a board's model references may lead to even when an agent's scope does not
@@ -1747,6 +1795,7 @@ impl KicadPaths {
     }
 
     fn resolve(&self, path: &str, model_dir: &std::path::Path) -> std::io::Result<String> {
+        let mut budget = MAX_KICAD_VARIABLE_USES;
         let mut expanded = String::with_capacity(path.len());
         let mut chars = path.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -1775,14 +1824,9 @@ impl KicadPaths {
                 if name.is_empty() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty environment variable in model path"));
                 }
-                if name == "KIPRJMOD" {
-                    expanded.push_str(&model_dir.to_string_lossy());
-                } else {
-                    expanded.push_str(
-                        &self
-                            .get(&name)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`")))?,
-                    );
+                expanded.push_str(&self.value(&name, model_dir, 0, &mut budget)?);
+                if expanded.len() > MAX_KICAD_VARIABLE_BYTES {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "model path is too long once its variables are put in"));
                 }
             } else {
                 expanded.push(ch);
@@ -1792,6 +1836,22 @@ impl KicadPaths {
         let resolved = if resolved.is_absolute() { resolved.to_path_buf() } else { model_dir.join(resolved) };
         Ok(resolved.to_string_lossy().into_owned())
     }
+}
+
+/// How deeply variables may name variables in a model path, how many may be put into one path,
+/// and how long the result may grow.
+const MAX_KICAD_VARIABLE_DEPTH: usize = 8;
+const MAX_KICAD_VARIABLE_USES: usize = 64;
+const MAX_KICAD_VARIABLE_BYTES: usize = 32 * 1024;
+
+/// The `text_variables` table of a `.kicad_pro`, as text; anything unexpected is no variable.
+fn kicad_project_variables_of(bytes: &[u8]) -> Vec<(String, String)> {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    let Some(vars) = json.get("text_variables").and_then(Value::as_object) else { return Vec::new() };
+    vars.iter()
+        .filter_map(|(name, value)| value.as_str().filter(|text| !text.is_empty()).map(|text| (name.clone(), text.to_string())))
+        .take(256)
+        .collect()
 }
 
 /// KiCad's own variable table — `environment.vars` in `kicad_common.json` — from the newest
@@ -4815,7 +4875,7 @@ mod tests {
             )
             .unwrap();
         };
-        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], library: None };
+        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], ..Default::default() };
         let open = |model: &str| {
             write_board(model);
             let scope = PathScope::new([]).with_design_file(&board.to_string_lossy());
@@ -4842,6 +4902,69 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A model path may use the project's own `text_variables`, whose values may name further
+    /// variables (`${KIPRJMOD}/..` is the usual one).
+    #[test]
+    fn a_models_path_may_use_the_projects_text_variables() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-project-vars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw").join("board"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            library.join("part.wrl"),
+            b"#VRML V2.0 utf8
+Shape { geometry Box { size 2 2 2 } }",
+        )
+        .unwrap();
+        let board = project.join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_PROJECT_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(base.join("hw").join("board").join("board.kicad_pro"), r#"{"text_variables": {"SC_TEST_PROJECT_LIB": "${KIPRJMOD}/../lib"}}"#)
+            .unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_PROJECT_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The shell beats the project and the project beats KiCad's own table; variables that name
+    /// each other, without end or many times over, are an error; a damaged project defines none.
+    #[test]
+    fn project_variables_have_their_precedence_and_their_limits() {
+        let vars = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let paths = KicadPaths {
+            project: vars(&[
+                ("PATH", "project"),
+                ("SC_TEST_BOTH", "project"),
+                ("A", "${B}"),
+                ("B", "${A}"),
+                ("SELF", "${SELF}"),
+                ("WIDE", "${W1}${W1}${W1}${W1}${W1}${W1}${W1}${W1}"),
+                ("W1", "${W2}${W2}${W2}${W2}${W2}${W2}${W2}${W2}"),
+                ("W2", "x"),
+            ]),
+            configured: vars(&[("SC_TEST_BOTH", "configured")]),
+            library: None,
+        };
+        assert_eq!(paths.get("PATH"), std::env::var("PATH").ok());
+        assert_eq!(paths.get("SC_TEST_BOTH").as_deref(), Some("project"));
+        for model in ["${A}/part.wrl", "${SELF}/part.wrl", "${WIDE}/part.wrl"] {
+            assert!(paths.resolve(model, std::path::Path::new("board")).is_err(), "{model}");
+        }
+        assert!(kicad_project_variables_of(b"{not json").is_empty());
+        assert!(kicad_project_variables_of(br#"{"text_variables": [1]}"#).is_empty());
     }
 
     /// The KiCad options of `doc.open`'s schema are the ones the format table offers for a board.
