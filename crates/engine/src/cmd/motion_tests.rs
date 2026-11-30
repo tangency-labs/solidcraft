@@ -1328,50 +1328,102 @@ fn export_animation_reuses_sequence_with_slot_motions_for_study_and_explode() {
 
 #[test]
 fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
     let mut s = rail();
     run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
     let dir = out_dir("seq_fallback");
-    let gif = dir.join("fallback.gif");
 
     let fallback_calls = Arc::new(Mutex::new(0usize));
-    let cpu = {
+    let counted_cpu = {
         let calls = Arc::clone(&fallback_calls);
-        move |_scene: &solidcraft_viewport::Scene, _cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+        move |scene: &solidcraft_viewport::Scene, cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
             *calls.lock().unwrap() += 1;
-            Ok(crate::capture::Picture { rgba: vec![180u8; w as usize * h as usize * 4], renderer: "cpu" })
+            cpu(scene, cam, w, h)
         }
     };
+    let assert_visible_pngs = |folder: &std::path::Path, count: usize| -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        for k in 1..=count {
+            let bytes = std::fs::read(folder.join(format!("frame-{k:04}.png"))).unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (32, 32));
+            let raw = img.into_raw();
+            let (pixels, _) = raw.as_chunks::<4>();
+            assert!(pixels.iter().all(|px| px[3] > 0), "frame {k} must be opaque");
+            let colors: BTreeSet<[u8; 4]> = pixels.iter().copied().collect();
+            assert!(colors.len() > 2, "frame {k} should show rendered geometry, got {} colors", colors.len());
+            out.push(raw);
+        }
+        assert_ne!(out[0], out[out.len() - 1], "motion should advance across fallback frames");
+        out
+    };
 
-    // 1) Sequence creation error falls back to per-frame renderer for all frames.
+    // 1) Sequence creation error (device lost) falls back to CPU renderer for all frames.
+    let setup_dir = dir.join("setup_device_lost");
     let fail_setup = |_scene: &solidcraft_viewport::Scene,
                       _w: u32,
                       _h: u32|
-     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Err("device lost".into()) };
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Err("GPU device lost".into()) };
     let r = super::animation::export_with_sequence(
         &s,
-        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
-        Some(&cpu),
+        &json!({"study": "Push", "path": setup_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
         Some(&fail_setup),
     )
     .unwrap();
     assert_eq!(r["frames"], 3, "{r}");
     assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&setup_dir, 3);
 
-    // 2) Mid-export sequence error on frame 1 drops the sequence and renders remaining frames via fallback.
+    // 2) A sequence that rejects a fully transparent readback drops the sequence and renders visible CPU frames.
     *fallback_calls.lock().unwrap() = 0;
-    struct FailSecondFrame(usize);
-    impl crate::capture::Sequence for FailSecondFrame {
+    let transparent_dir = dir.join("transparent_frame");
+    struct TransparentFrameSeq;
+    impl crate::capture::Sequence for TransparentFrameSeq {
         fn render(
             &mut self,
             _cam: &solidcraft_viewport::Camera,
             _motions: &[crate::capture::SlotMotion],
         ) -> std::result::Result<crate::capture::Picture, String> {
+            Err("GPU picture was fully transparent".into())
+        }
+    }
+    let fail_transparent = |_scene: &solidcraft_viewport::Scene,
+                            _w: u32,
+                            _h: u32|
+     -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(TransparentFrameSeq))) };
+    let r_trans = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": transparent_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
+        Some(&fail_transparent),
+    )
+    .unwrap();
+    assert_eq!(r_trans["frames"], 3, "{r_trans}");
+    assert_eq!(*fallback_calls.lock().unwrap(), 3);
+    assert_visible_pngs(&transparent_dir, 3);
+
+    // 3) Mid-export DeviceLost on frame 1 drops the sequence and renders remaining frames visibly via fallback.
+    *fallback_calls.lock().unwrap() = 0;
+    let mid_dir = dir.join("mid_device_lost");
+    struct FailSecondFrame(usize);
+    impl crate::capture::Sequence for FailSecondFrame {
+        fn render(
+            &mut self,
+            cam: &solidcraft_viewport::Camera,
+            motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            let _ = (cam, motions);
             self.0 += 1;
             if self.0 >= 2 {
-                Err("device lost mid-export".into())
+                Err("GPU device lost".into())
             } else {
-                Ok(crate::capture::Picture { rgba: vec![120u8; 16 * 16 * 4], renderer: "gpu" })
+                // Non-zero-alpha sentinel pixel mixed with opaque shades for frame 0; frames 1+ fall back to CPU.
+                let mut rgba = vec![120u8; 32 * 32 * 4];
+                rgba[0] = 200;
+                rgba[4] = 80;
+                Ok(crate::capture::Picture { rgba, renderer: "gpu" })
             }
         }
     }
@@ -1381,13 +1433,15 @@ fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
      -> std::result::Result<Option<Box<dyn crate::capture::Sequence>>, String> { Ok(Some(Box::new(FailSecondFrame(0)))) };
     let r2 = super::animation::export_with_sequence(
         &s,
-        &json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 3, "width": 16, "height": 16}),
-        Some(&cpu),
+        &json!({"study": "Push", "path": mid_dir.to_string_lossy(), "samples": 3, "width": 32, "height": 32}),
+        Some(&counted_cpu),
         Some(&fail_mid),
     )
     .unwrap();
     assert_eq!(r2["frames"], 3, "{r2}");
     assert_eq!(*fallback_calls.lock().unwrap(), 2, "frame 0 used sequence, frames 1 and 2 fell back");
+    let mid_frames = assert_visible_pngs(&mid_dir, 3);
+    assert_ne!(mid_frames[1], mid_frames[2], "fallback frames 1 and 2 should advance motion");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

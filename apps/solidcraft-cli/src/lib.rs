@@ -1510,6 +1510,9 @@ impl solidcraft_engine::capture::Sequence for CliSequence {
     ) -> Result<solidcraft_engine::capture::Picture, String> {
         let renderer = self.0.renderer();
         let rgba = self.0.render(cam, motions).map_err(|e| e.to_string())?;
+        if !self.0.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
+            return Err("GPU picture was fully transparent".into());
+        }
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
     }
 }

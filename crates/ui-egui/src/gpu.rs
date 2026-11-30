@@ -197,13 +197,30 @@ impl solidcraft_engine::capture::Sequence for GpuSequence {
         motions: &[solidcraft_engine::capture::SlotMotion],
     ) -> Result<solidcraft_engine::capture::Picture, String> {
         let renderer = self.seq.renderer();
-        let rgba = self.seq.render(cam, motions).map_err(|e| e.to_string())?;
-        if !self.seq.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
-            log::warn!("GPU sequence frame was fully transparent; falling back to per-frame renderer");
-            return Err("GPU picture was fully transparent".into());
-        }
-        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+        sequence_result(self.seq.render(cam, motions), renderer, self.seq.is_transparent())
     }
+}
+
+/// Whether a captured RGBA buffer holds only zero-alpha pixels.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_all_transparent_rgba(rgba: &[u8]) -> bool {
+    !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0)
+}
+
+/// Validates one frame returned by [`CaptureSequence::render`], rejecting device loss and
+/// all-zero-alpha readbacks on opaque sequences so the caller can fall back per frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn sequence_result(
+    captured: solidcraft_viewport_gpu::Result<Vec<u8>>,
+    renderer: &'static str,
+    transparent: bool,
+) -> Result<solidcraft_engine::capture::Picture, String> {
+    let rgba = captured.map_err(|e| e.to_string())?;
+    if !transparent && is_all_transparent_rgba(&rgba) {
+        log::warn!("GPU sequence frame was fully transparent; falling back to per-frame renderer");
+        return Err("GPU picture was fully transparent".into());
+    }
+    Ok(solidcraft_engine::capture::Picture { rgba, renderer })
 }
 
 /// Draw this process's headless pictures with `capturer`; once its device is lost (the graphics
@@ -241,7 +258,7 @@ fn picture_result(
     match captured {
         // Capturer draws an opaque backdrop before the model. An entirely transparent picture
         // cannot be a successful capture, even when the readback reports no error (#15986).
-        Ok(rgba) if !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) => {
+        Ok(rgba) if is_all_transparent_rgba(&rgba) => {
             log::warn!("GPU picture was fully transparent; drawing it with the CPU rasterizer");
             Ok(cpu())
         }
@@ -284,6 +301,20 @@ mod cpu_picture_tests {
         assert_eq!(&p.rgba[..4], &[0, 0, 0, 0], "a corner is clear");
         let centre = (32 * 64 + 32) * 4;
         assert_eq!(p.rgba[centre + 3], 255, "the part is opaque");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sequence_result_rejects_opaque_transparent_and_device_lost() {
+        let transparent_buf = vec![0u8; 4 * 4 * 4];
+        let err_opaque = super::sequence_result(Ok(transparent_buf.clone()), "gpu", false).err().unwrap();
+        assert!(err_opaque.contains("transparent"), "{err_opaque}");
+
+        let ok_transparent = super::sequence_result(Ok(transparent_buf), "gpu", true).unwrap();
+        assert_eq!(ok_transparent.renderer, "gpu");
+
+        let err_lost = super::sequence_result(Err(solidcraft_viewport_gpu::GpuError::DeviceLost), "gpu", false).err().unwrap();
+        assert!(!err_lost.is_empty());
     }
 }
 
