@@ -347,11 +347,18 @@ fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
         // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
         let mut chords = crate::keymap::chord_keys(input).into_iter();
         let mut pressed = false;
+        // A right Alt press taken here takes its release too: left alone, the release would read
+        // as AltGr held from the frame's start in the later shortcut pass.
+        let mut take_altgr_release = false;
         input.events.retain(|event| {
             if !matches!(event, egui::Event::Key { .. }) {
                 return true;
             }
             let Some(chord) = chords.next() else { return true };
+            if chord.key == egui::Key::AltRight && !chord.pressed && take_altgr_release {
+                take_altgr_release = false;
+                return false;
+            }
             if chord.pressed {
                 // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
                 let raw = chord.raw;
@@ -360,6 +367,7 @@ fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
                 }
                 if keys.contains(&crate::keymap::key_name(chord.key, chord.modifiers)) {
                     pressed |= !chord.repeat;
+                    take_altgr_release |= chord.key == egui::Key::AltRight;
                     return false;
                 }
             }

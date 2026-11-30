@@ -262,6 +262,22 @@ unless the same call gives `unfold_method` or `unfold_value`.
 - Bends of separate features do not close toward each other.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
+- A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+  the edge by the rule's `relief_width` at each corner of the hole: its bend reliefs lie there,
+  inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
+  to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
+  no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
+  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  hole, or the build is refused, saying why:
+  - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
+    more than X, or make the hole longer);
+  - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
+  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
+    tongue keeps the edge's whole width and lies along the hole's sides);
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
+    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `two flanges at a corner of a hole run into each other when laid flat: …`;
+  - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 
 ## Flat pattern and exports
 

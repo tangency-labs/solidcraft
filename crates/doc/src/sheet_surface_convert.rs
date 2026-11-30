@@ -148,7 +148,7 @@ pub fn corner_relief(shape: ReliefShape) -> CornerRelief {
 const ALONGSIDE: f64 = 1.0 - 1e-9;
 
 /// Relief sizes below this (mm) are not cut, as on a flanged sheet.
-const MIN_RELIEF: f64 = 0.01;
+pub(crate) const MIN_RELIEF: f64 = 0.01;
 
 /// A body converted to sheet metal: its sheet of panels and joints and their development, the body's face each panel
 /// is and where that face puts the panel's frame in space, a point on the edge of each joint,
@@ -4638,6 +4638,8 @@ impl SurfaceSheet {
         let seeds = if keep_origins { self.panel_origin_seeds() } else { Vec::new() };
         let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
+        // A flange on a hole's edge must lie clear in the hole when laid flat.
+        crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;

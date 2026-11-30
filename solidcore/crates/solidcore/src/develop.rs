@@ -56,6 +56,10 @@
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
 //! | [`cut_holes`]                | none (`cut: model`, #732)            |
+//! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
+//! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
+//! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
+//! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -73,6 +77,7 @@ mod fold;
 pub mod hermite;
 mod holes;
 mod layout;
+mod meet;
 mod perforation;
 pub(crate) mod plane;
 mod refusal;
@@ -96,6 +101,7 @@ pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};
 pub use holes::{note_beside, same_circle, Circle};
 pub use layout::{crossings, curve_through, develop};
+pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{
     cut_holes, flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal,
 };
