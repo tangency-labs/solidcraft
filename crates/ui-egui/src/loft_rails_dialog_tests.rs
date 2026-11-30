@@ -511,7 +511,6 @@ fn loft_rail_row_labels_are_translated() {
 /// 20/3 · (400 + 100 + 200). Editing the loft brings its sections back and keeps the result.
 #[test]
 fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
-    use solidcore_record::Vec3;
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low"})).unwrap();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"})).unwrap();
@@ -524,7 +523,7 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
             .into_iter()
             .find(|f| f.plane_normal.is_some_and(|n| (n.z > 0.99) == up && n.z.abs() > 0.99))
             .unwrap();
-        Sel::Face { body: body.into(), index: f.index, point: Vec3::new(1.0, 2.0, if up { 10.0 } else { 30.0 }) }
+        Sel::Face { body: body.into(), index: f.index, point: [1.0, 2.0, if up { 10.0 } else { 30.0 }].into() }
     };
     let picks = vec![face(&h, "Low", true), face(&h, "High", false)];
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
