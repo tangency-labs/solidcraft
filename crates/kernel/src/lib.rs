@@ -749,6 +749,7 @@ pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
+pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
 pub use tolerance_heal::ToleranceHeal;
