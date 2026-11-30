@@ -13,6 +13,7 @@
 use solidcore_ops::sweep::centerline::straightened_planes;
 use solidcore_ops::sweep::controlled::Piece;
 use solidcore_record::{Loop2, Plane};
+use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::build::PathSeg;
