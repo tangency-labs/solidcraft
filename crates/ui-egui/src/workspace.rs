@@ -55,7 +55,7 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
         return crate::plugin_workspaces::enter(app, workspace);
     }
     if !matches!(workspace, "design" | "render" | "drawing") {
-        return Err(app.tr("ui.plugin_workspace.unknown").to_owned());
+        return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
     // the user away from the built-in workspaces.
@@ -219,7 +219,7 @@ pub(crate) fn switcher_available(app: &crate::SolveApp) -> bool {
 fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     use solidcraft_views::ViewKind;
     if !switcher_available(app) {
-        return Err(solidcraft_ui_text::tr("workspace_focus.finish_operation").into());
+        return Err(tr!("workspace_focus.finish_operation").into());
     }
     let kind = match workspace {
         "design" => ViewKind::Model,
@@ -276,7 +276,7 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
     let reply = app.run("tab.view.open", serde_json::json!({"kind":kind.key(), "subject":subject, "reuse":false, "window":origin}))?;
     let id = reply.get("id").and_then(serde_json::Value::as_u64).unwrap_or_else(|| app.docs.views.active().id);
     if !app.docs.views.get(id).is_some_and(|view| view.kind == kind) {
-        return Err(solidcraft_ui_text::tr("workspace_focus.view_unavailable").into());
+        return Err(tr!("workspace_focus.view_unavailable").into());
     }
     if was_tiled && !app.docs.views.tiles().is_some_and(|tiles| tiles.contains(id)) {
         crate::documents::change_views(app, |views| {
@@ -1477,6 +1477,7 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             entries: runtime.entries,
+            panel_entries: Default::default(),
             ribbon_groups: Vec::new(),
             images: Default::default(),
             declarations: runtime.ui.unwrap(),
@@ -2667,6 +2668,14 @@ mod tests {
         s.execute("file.export", &json!({"path": h.dir.join("part2.step")})).unwrap();
         h.step(&json!({"choose_file": "part1.solidcraft"})).unwrap();
         h.step(&json!({"start": "component.insert_design"})).unwrap();
+        // The picked design waits in Insert Design's options panel; OK inserts it.
+        for _ in 0..600 {
+            if h.app.dialog.is_some() {
+                break;
+            }
+            h.frames(1);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         // The file pick and the insert finish on later frames; wait for them like the STEP case below
         // instead of assuming three frames is enough on a loaded machine.
         for _ in 0..600 {
@@ -3176,7 +3185,7 @@ mod tests {
                 assert!(!painted(&h, "Finish Sketch"));
                 if away == sheet {
                     assert!(crate::drawing_workspace::inspector_visible(&h.app));
-                    assert!(painted(&h, h.app.tr("cmd.drawing_sheet_set")), "the focused Sheet's property inspector paints instead");
+                    assert!(painted(&h, tr!(h.app, "cmd.drawing_sheet_set")), "the focused Sheet's property inspector paints instead");
                     h.app.preferences.workspace_follows_view = false;
                     assert!(crate::sketch_palette::editing(&h.app), "legacy switching retains the old global palette condition");
                     h.app.preferences.workspace_follows_view = true;

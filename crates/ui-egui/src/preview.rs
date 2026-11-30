@@ -1110,7 +1110,12 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let p = s.preview(cmds).map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-            let combine = combine_of(cmds);
+            let mut combine = combine_of(cmds);
+            // A placed tool's ghost is drawn where the placement puts its copy, not where the
+            // tool body is (#23542).
+            if let Some(k) = combine.as_mut() {
+                k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+            }
             // A plugin run's new bodies in the colours Run gives them (#19707).
             let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
             let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
@@ -1427,22 +1432,46 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
 /// when its rules can't be met. The Combine is the one the commands make, or the feature they
 /// redefine. `None` without a placement.
 fn combine_freedom(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<Value> {
-    let id = cmds.iter().zip(&p.replies).find_map(|((command, params), reply)| match command.as_str() {
-        "solid.combine" => reply.get("feature").and_then(Value::as_u64),
-        "timeline.redefine" => params.get("feature").and_then(Value::as_u64),
-        _ => None,
-    })?;
+    let id = combine_feature(cmds, p)?;
     Some(match p.model.combine_placement(&p.doc, id)? {
         Ok(placed) => serde_json::json!({"dof": placed.dof}),
         Err(e) => serde_json::json!({"error": e.to_string()}),
     })
 }
 
-/// A combine being previewed: its operation, its target and its tools.
+/// The Combine feature the previewed commands make, or the one they redefine.
+fn combine_feature(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<u64> {
+    cmds.iter().zip(&p.replies).find_map(|((command, params), reply)| match command.as_str() {
+        "solid.combine" => reply.get("feature").and_then(Value::as_u64),
+        "timeline.redefine" => params.get("feature").and_then(Value::as_u64),
+        _ => None,
+    })
+}
+
+/// A combine being previewed: its operation, its target and its tools, and where its placement
+/// moves the tool's copy (a transform of the tool's own coordinates, #23542).
 struct Combine {
     op: String,
     target: String,
     tools: Vec<String>,
+    placed: Option<solidcraft_engine::doc::Mat>,
+}
+
+/// `m` moved by `place`: a placed tool's copy, drawn where it cuts.
+fn placed_mesh(m: &Mesh, place: &solidcraft_engine::doc::Mat) -> Mesh {
+    let mut out = m.clone();
+    for p in &mut out.positions {
+        *p = solidcraft_engine::doc::apply_point(place, *p);
+    }
+    for n in &mut out.normals {
+        *n = solidcraft_engine::doc::apply_vector(place, *n);
+    }
+    for line in &mut out.edges {
+        for p in line.iter_mut() {
+            *p = solidcraft_engine::doc::apply_point(place, *p);
+        }
+    }
+    out
 }
 
 /// The combine the commands make or redefine, if they do.
@@ -1457,6 +1486,7 @@ fn combine_of(cmds: &[(String, Value)]) -> Option<Combine> {
             op: p.get("operation").and_then(Value::as_str).unwrap_or("join").to_string(),
             target: p.get("target").and_then(Value::as_str)?.to_string(),
             tools: solidcraft_engine::params::string_list_or_default(p, "tools"),
+            placed: None,
         })
     })
 }
@@ -1657,7 +1687,10 @@ fn build_scene(
         if !gone && !replaced.contains(&b.name) && !kept_cutter {
             continue;
         }
-        let m = b.mesh();
+        let m = match combine.and_then(|k| k.placed.as_ref()) {
+            Some(place) if tool => std::sync::Arc::new(placed_mesh(&b.mesh(), place)),
+            _ => b.mesh(),
+        };
         // A join's target and tools stay apart under the pointer, as they are picked: hovered,
         // each is outlined by its own shape, not the whole joined body.
         if combine.is_some_and(|k| k.op == "join" && (tool || k.target == b.name)) {

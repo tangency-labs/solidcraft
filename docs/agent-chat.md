@@ -111,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed

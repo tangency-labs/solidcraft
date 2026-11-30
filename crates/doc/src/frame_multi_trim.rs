@@ -26,30 +26,47 @@ pub fn squared_outline(regions: &[Region2]) -> Vec<Region2> {
     regions.iter().map(|r| Region2 { outer: squared(&r.outer), holes: Vec::new() }).collect()
 }
 
-/// `outline` with each arc between two lines replaced by the point where the lines meet, when that point lies within
-/// twice the arc's radius of both its ends: lines nearly parallel round an arc meet far out, and that corner would
-/// stand out of the section and cut ends nowhere near the tube, so the arc stays (claude_fusion `fill.squared` keeps
-/// the shape when a squared corner stands out of its radius).
+/// `outline` with each outside corner's arc between two lines replaced by the point where the lines meet ([`cornered`]).
+/// Only an outside corner's: squaring an inside corner's (an angle's or a channel's root fillet) would cut into the
+/// member's material.
 fn squared(outline: &Loop2) -> Loop2 {
+    cornered(outline, |inside, _| !inside)
+}
+
+/// `outline` with each inside corner's fillet of radius at most `gap` between two lines replaced by the point where the
+/// lines meet ([`cornered`]). Grown by `gap`, such a fillet would turn inside out; grown by `gap`, the sharp corner gives
+/// exactly the same outline: every point of the fillet's fill lies at least `gap` from where the grown lines meet once
+/// `gap` reaches its radius, so the fill adds nothing to the grown shape. A radius within the kernel's offset tolerance
+/// (1e-6) above the gap counts too: its grown arc would be no bigger than that, and the kernel refuses it.
+fn sharpened(outline: &Loop2, gap: f64) -> Loop2 {
+    cornered(outline, |inside, radius| inside && radius <= gap + 1e-6)
+}
+
+/// `outline` with each arc between two lines that `which` picks (from whether it is an inside corner's and its radius)
+/// replaced by the point where the lines meet. An outside corner's is replaced only when that point lies within twice
+/// the arc's radius of both its ends: lines nearly parallel round an arc meet far out, and that corner would stand out
+/// of the section and cut ends nowhere near the tube, so the arc stays (claude_fusion `fill.squared` keeps the shape
+/// when a squared corner stands out of its radius). An inside corner's point lies in the material the fillet fills, so
+/// it never stands out, however sharp the corner.
+fn cornered(outline: &Loop2, which: impl Fn(bool, f64) -> bool) -> Loop2 {
     let segs = &outline.segs;
     let n = segs.len();
     let line = |k: usize| match segs.get(k.checked_rem(n)?) {
         Some(Seg2::Line { a, b }) => Some((*a, *b)),
         _ => None,
     };
-    // Only an outside corner's arc is squared: squaring an inside corner's (an angle's or a channel's root fillet)
-    // would cut into the member's material.
     let inside = solidcraft_kernel::planar::inside_corner_arcs(outline);
-    // The corner replacing segment k, when it is an outside corner's arc between two lines that meet near it.
+    // The corner replacing segment k, when it is a picked arc between two lines that meet near it.
     let corner = |k: usize| {
         let at = k.checked_rem(n)?;
         let arc = segs.get(at)?;
         let Seg2::Arc { radius, .. } = *arc else { return None };
-        if inside.get(at).copied().unwrap_or(false) {
+        let inside = inside.get(at).copied().unwrap_or(false);
+        if !which(inside, radius.abs()) {
             return None;
         }
         let at = meet(line(k + n - 1)?, line(k + 1)?)?;
-        (at.dist(arc.start()).max(at.dist(arc.end())) <= 2.0 * radius.abs()).then_some(at)
+        (inside || at.dist(arc.start()).max(at.dist(arc.end())) <= 2.0 * radius.abs()).then_some(at)
     };
     let segs = segs
         .iter()
@@ -132,13 +149,17 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
         let refuse = |_| {
             DocError::Invalid(format!(
                 "not supported yet: a weld gap of {gap} mm round this member profile, whose outline can't grow by it (an inside \
-                 corner's radius smaller than the gap, or an arc meeting a side at a sharp corner)"
+                 corner's rounding it can't grow round, an arc meeting a side at a sharp corner, or a side the gap \
+                 swallows)"
             ))
         };
         let grown = outline
             .iter()
             .map(|r| {
                 let ccw = if r.outer.is_ccw() { r.outer.clone() } else { r.outer.reversed() };
+                // An inside corner's fillet no bigger than the gap grows to the same shape as its sharp corner, which
+                // can grow: a beam's or a channel's root radius smaller than the gap.
+                let ccw = sharpened(&ccw, gap);
                 Ok(Region2 {
                     outer: Loop2 { segs: kernel::offset_loop(&ccw, gap).map_err(refuse)?.into_iter().flatten().collect() },
                     holes: Vec::new(),

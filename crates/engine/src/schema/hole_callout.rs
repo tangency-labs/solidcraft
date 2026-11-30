@@ -78,6 +78,30 @@ pub struct CalloutParams {
     /// else `en`.
     #[serde(default)]
     pub language: Option<String>,
+    /// Where the count of holes alike goes: `before` (the default, `2× Ø6 THRU`) or `after`
+    /// (`Ø6 THRU (x2)`).
+    #[serde(default)]
+    pub count: CountPlaceParam,
+}
+
+/// Where a hole callout writes its count of holes alike, when more than one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CountPlaceParam {
+    /// Before its first line: `2× Ø6 THRU`.
+    #[default]
+    Before,
+    /// After its first line: `Ø6 THRU (x2)`.
+    After,
+}
+
+impl From<CountPlaceParam> for doc::CountPlace {
+    fn from(count: CountPlaceParam) -> Self {
+        match count {
+            CountPlaceParam::Before => doc::CountPlace::Before,
+            CountPlaceParam::After => doc::CountPlace::After,
+        }
+    }
 }
 
 /// The hole a callout names, by its ids as given.

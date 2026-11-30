@@ -320,7 +320,18 @@ fn draw_level(
             let speed = if number.speed.is_finite() && number.speed > 0.0 { number.speed } else { 1.0 };
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
-                    ui.put(rect, egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix))
+                    ui.put(rect, |ui: &mut egui::Ui| {
+                        let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
+                        // egui's own reading: spaces ignored, the Unicode minus taken.
+                        crate::add_plain_number(ui, drag, |text| {
+                            text.chars()
+                                .filter(|c| !c.is_whitespace())
+                                .map(|c| if c == '\u{2212}' { '-' } else { c })
+                                .collect::<String>()
+                                .parse()
+                                .ok()
+                        })
+                    })
                 })
                 .inner;
             seen.auxiliary.push(response.id);

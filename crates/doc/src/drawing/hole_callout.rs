@@ -200,6 +200,26 @@ pub struct TextStyle {
     pub decimals: u8,
     /// The drawing's content language, a BCP 47 tag.
     pub language: String,
+    /// Where the count of holes alike goes.
+    pub count: CountPlace,
+}
+
+/// Where a callout writes how many holes it describes, when more than one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountPlace {
+    /// Before the first line, `2× Ø6 THRU` (ISO 129-1).
+    #[default]
+    Before,
+    /// After the first line, `Ø6 THRU (x2)`.
+    After,
+}
+
+impl CountPlace {
+    /// Whether it is the default, before.
+    pub fn is_before(&self) -> bool {
+        *self == CountPlace::Before
+    }
 }
 
 impl TextStyle {
@@ -1192,7 +1212,11 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
     let len = |mm: f64| length(mm, style);
     let diameter = len(c.diameter)?;
-    let count = if c.count > 1 { format!("{}× ", c.count) } else { String::new() };
+    let (count, after) = match (c.count > 1, style.count) {
+        (false, _) => (String::new(), String::new()),
+        (true, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
+        (true, CountPlace::After) => (String::new(), format!(" (x{})", c.count)),
+    };
     // A thread at least as deep as a blind hole runs its length: one line, as with no depth of
     // its own (the feature keeps a thread within the hole's wall, so it is never deeper).
     let thread_depth = match (c.thread_depth, &c.extent) {
@@ -1213,6 +1237,9 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
         Form::Simple | Form::Drilled { .. } => {}
         Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
         Form::Countersink { diameter, angle } => lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, degrees(angle)?)),
+    }
+    if let Some(first) = lines.first_mut() {
+        first.push_str(&after);
     }
     Ok(lines)
 }
@@ -1294,7 +1321,7 @@ mod tests {
     use super::*;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {
-        TextStyle { units: units.into(), decimals, language: language.into() }
+        TextStyle { units: units.into(), decimals, language: language.into(), count: CountPlace::Before }
     }
 
     fn callout(count: usize, extent: Extent, form: Form) -> HoleCallout {
@@ -1312,6 +1339,16 @@ mod tests {
             start_face: String::new(),
             direction: [0.0, 0.0, -1.0],
         }
+    }
+
+    /// With the count after, it closes the first line, `(xN)`, and the other lines have none.
+    #[test]
+    fn text_can_put_the_count_after_the_first_line() {
+        let after = TextStyle { count: CountPlace::After, ..style("mm", 1, "en") };
+        let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        assert_eq!(text(&cb, &after).unwrap(), ["Ø6.6 THRU (x2)", "⌴ Ø11.0 ↧ 6.8"]);
+        let one = callout(1, Extent::Through, Form::Simple);
+        assert_eq!(text(&one, &after).unwrap(), ["Ø6.6 THRU"]);
     }
 
     #[test]
