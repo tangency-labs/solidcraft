@@ -184,6 +184,14 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         change(&mut builder);
     }
     let event_loop = builder.build()?;
+    // OpenGL makes its surfaces on the display the instance was made for, so the instance gets the
+    // window system's display, as eframe gives it. Without it GL finds no display to match the
+    // window and the start fails or hangs (X11, Wayland).
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu.wgpu_setup
+        && setup.display_handle.is_none()
+    {
+        setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
+    }
     let ctx = egui::Context::default();
     ctx.set_embed_viewports(false);
     let proxy = event_loop.create_proxy();
