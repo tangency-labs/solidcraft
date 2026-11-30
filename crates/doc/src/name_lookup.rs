@@ -325,14 +325,14 @@ fn recover_align_projected_edge(b: &ModelBody, saved_body: &str, name: &str, nea
     {
         return None;
     }
-    let record = b.body.record();
-    let mut on = record.edges.iter().enumerate().filter(|(i, edge)| {
-        let tolerance = record.tolerance.max(edge.tolerance);
-        tolerance.is_finite() && solidcraft_kernel::edge_distance(&b.body, *i, near).ok().flatten().is_some_and(|d| d <= tolerance)
+    let topology = b.body.topology();
+    let body_tolerance = b.body.tolerance();
+    let mut on = (0..topology.edge_count()).filter(|&i| {
+        let tolerance = b.body.edge_tolerance(i).map_or(f64::NAN, |t| body_tolerance.max(t));
+        tolerance.is_finite() && solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= tolerance)
     });
-    let edge = on.next().filter(|_| on.next().is_none())?.0;
-    let found = record.edges.get(edge)?;
-    if found.uses.len() != 2 {
+    let edge = on.next().filter(|_| on.next().is_none())?;
+    if topology.edge_uses(edge)?.len() != 2 {
         return None;
     }
     let mut ancestor = b;
@@ -373,13 +373,17 @@ fn recover_align_projected_edge(b: &ModelBody, saved_body: &str, name: &str, nea
     let faces = naming::names(b);
     // An ordinary face name, where Align happened to retain one by overlap, must still
     // name an incident face. Only this Align's unreliable ordinals are read at the point.
-    let incident = |edge: &solidcore_record::brep::Edge| {
+    let incident = |edge: usize| {
         read.faces.iter().all(|face| match &face.base {
             Base::Made { feature, role: Role::Index(_) } if feature.0 == align => true,
-            _ => edge.uses.iter().any(|u| crate::history_names::matches(&faces, u.face as usize, &face.to_string()).is_some_and(exactly)),
+            _ => topology
+                .edge_uses(edge)
+                .into_iter()
+                .flatten()
+                .any(|u| crate::history_names::matches(&faces, u.face as usize, &face.to_string()).is_some_and(exactly)),
         })
     };
-    if !incident(found) {
+    if !incident(edge) {
         return None;
     }
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })

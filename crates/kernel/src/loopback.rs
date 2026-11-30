@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh, HeldPlane, HeldSurface};
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
 
@@ -158,10 +158,43 @@ impl HeldBody for Loopback {
         Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
     }
 
+    fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
+        Some(curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))))
+    }
+
+    fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
+    }
+
+    fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
         None
+    }
+}
+
+/// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
+#[derive(Debug)]
+struct LoopbackCurve(crate::EdgeCurve);
+
+impl HeldCurve for LoopbackCurve {
+    fn interval(&self) -> [f64; 2] {
+        self.0.interval()
+    }
+
+    fn point(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.tangent(t).map(|p| [p.x, p.y, p.z])
     }
 }
 

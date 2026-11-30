@@ -150,6 +150,22 @@ pub struct HeldPlane {
     pub y: [f64; 3],
 }
 
+/// The curve an edge of a held body runs on, over the edge ([`HeldBody::edge_curve`]): the
+/// parameter range the edge covers, and the curve's points and tangents in it. The parameter is
+/// the kernel's own (any monotone parameter along the edge will do): the router asks only for
+/// points, tangents and the range, never compares parameters across kernels.
+pub trait HeldCurve: Send + Sync + std::fmt::Debug {
+    /// The edge's parameter range, from its start vertex to its end vertex as the edge runs.
+    fn interval(&self) -> [f64; 2];
+
+    /// The curve's point at `t`. `None` where it has none (`t` not finite, say).
+    fn point(&self, t: f64) -> Option<[f64; 3]>;
+
+    /// The curve's unit tangent at `t`, along the edge's parameter. `None` where the curve has
+    /// none: it stops there (a pole), or a value is not finite.
+    fn tangent(&self, t: f64) -> Option<[f64; 3]>;
+}
+
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
 /// behind one handle.
 pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
@@ -235,6 +251,24 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// face is flat: a plane, or a B-spline face the kernel finds flat. `Some(Ok(None))`: the face
     /// is not flat. `None`: the router reads the record's.
     fn face_plane(&self, _face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        None
+    }
+
+    /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
+    /// the router reads the record's.
+    fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// Edge `edge`'s tolerance (mm): how far its curve may stand off the faces it bounds and its
+    /// vertices, as the record it exports holds it. `None`: the router reads the record's.
+    fn edge_tolerance(&self, _edge: u64) -> Option<Result<f64, BackendError>> {
+        None
+    }
+
+    /// Vertex `vertex`'s tolerance (mm): how far the edges that meet there may end from its point,
+    /// as the record it exports holds it. `None`: the router reads the record's.
+    fn vertex_tolerance(&self, _vertex: u64) -> Option<Result<f64, BackendError>> {
         None
     }
 }
