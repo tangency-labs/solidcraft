@@ -590,14 +590,12 @@ struct BendCorner {
     at: [f64; 2],
 }
 
-/// Region `r` run on past its edge from `a` to `z` (a line of its outline) by `by`, square across
-/// it, out to a modelled bend's sharp. At each end, the line before or after the edge is carried
-/// on to the sharp where it heads out across the edge; elsewhere (it runs on along the edge's
-/// line, or is round) the end steps out square to the edge, a step the bend's setback takes up
-/// again.
+/// Region `r` run on past its edge from `a` to `z` (a line of its outline, or of one of its holes:
+/// a tongue bent up from the edge of an opening) by `by`, square across it, out to a modelled
+/// bend's sharp. At each end, the line before or after the edge is carried on to the sharp where
+/// it heads out across the edge; elsewhere (it runs on along the edge's line, or is round) the end
+/// steps out square to the edge, a step the bend's setback takes up again.
 fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, tol: f64) -> std::result::Result<(Region2, RegionOrigins), String> {
-    let segs = &r.outer.segs;
-    let n = segs.len();
     let near = tol * 100.0;
     // The line of the outline the edge lies along (the outline may run on along it past the
     // edge's ends), and the edge's ends in the line's own order.
@@ -607,11 +605,13 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
         let u = (x - p).dot(d);
         ((x - p - d * u).len() <= near && u >= -near && u <= p.dist(q) + near).then_some(u)
     };
-    let (k, line, ua, uz) = segs
-        .iter()
+    // The outline first, then the holes: loop `li` (0 the outline) and its line `k`.
+    let (li, segs, k, line, ua, uz) = std::iter::once(&r.outer)
+        .chain(&r.holes)
         .enumerate()
-        .find_map(|(k, s)| Some((k, s, along(s, a)?, along(s, z)?)))
-        .ok_or("meets a modelled bend along an edge that is not on a line of its outline")?;
+        .find_map(|(li, l)| l.segs.iter().enumerate().find_map(|(k, s)| Some((li, &l.segs, k, s, along(s, a)?, along(s, z)?))))
+        .ok_or("meets a modelled bend along an edge that is not on a line of its outline or of a hole")?;
+    let n = segs.len();
     let (p, q) = if ua <= uz { (a, z) } else { (z, a) };
     let d = (q - p).normalized().ok_or("meets a modelled bend along an edge with no length")?;
     let extent = crate::sheet_surface_cuts::loop_box(&r.outer).size().len().max(1e-9);
@@ -634,7 +634,7 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
     // p..q may be only part of the current outline segment, especially after earlier joins.
     // Without contributor intervals, only a singleton parent can certify either new edge.
     let mut observer = FlatWork::new();
-    let parent = source.outer.get(k).unwrap_or(&None);
+    let parent = source.loop_at(li).and_then(|l| l.get(k)).unwrap_or(&None);
     let tag = if matches!(parent.as_deref(), Some([_])) && charge_sources(&mut observer, std::iter::once(parent), 4, false) {
         split_sources(parent)
     } else {
