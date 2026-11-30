@@ -35,7 +35,7 @@ use crate::schema::file::{
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
-use crate::schema::save::{SaveAsParams, SaveParams, SaveResult, SignedSave};
+use crate::schema::save::{PackageParams, PackageResult, SaveAsParams, SaveParams, SaveResult, SignedSave};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -175,6 +175,19 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save)",
+        )),
+    CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
+        .icon("save")
+        .noundo()
+        .contract(&PACKAGE_CONTRACT)
+        .output(output_schema_for::<PackageResult>)
+        .params(concat!(
+            "path (a new design file, .sc as a rule; not the design's own file or one it links) — saves a copy of the design and everything it links as one plain design file to send: ",
+            "every linked design, and every design those link, comes in as a component with its own history, as component.break_link brings it, the links are cut, and the rebuild cache is left out (opening the file rebuilds it); imported bodies stay. ",
+            "The open design, its file and its linked files are not changed. A link whose history can't come in (its file is missing, unreadable or not allowed) keeps the bodies it last read and is named in not_included; ",
+            "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
+            "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
+            "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
         )),
     CommandSpec::new("file.verify", "Verify Signature", crate::checked!("file.verify", verify)).any_part()
         .icon("shield")
@@ -445,6 +458,7 @@ const NEW_DESIGN_CONTRACT: TypedContract<NewDesignParams> = TypedContract::new()
 const EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportParams> = crate::schema::TypedContract::new();
 const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
+const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
 const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStepParams> = crate::schema::TypedContract::new();
@@ -3619,6 +3633,53 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
     )
+}
+
+/// `file.package` (#23178): the design with every link broken
+/// ([`super::component_link::unlinked`]), written to a new file without the rebuild cache. The
+/// session's own design and file stay as they are.
+fn package(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.package";
+    let path = path_arg(p, cmd)?.to_string();
+    let format = str_(p, "format").unwrap_or(default_design_format(&path));
+    let compression = str_(p, "compression").unwrap_or("compact");
+    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
+    if keep_history && !as_mesh.is_empty() {
+        return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
+    }
+    let _quality = mesh_quality(p, cmd)?;
+    // The package is a new file: never the design it is made from, nor a file that design links.
+    let target = std::path::Path::new(&path);
+    if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
+        return Err(bad(cmd, format!("{path} is this design's own file: package it to a new file, so the design stays as it is")));
+    }
+    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target)) {
+        return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
+    }
+    if !keep_history {
+        return Err(bad(cmd, "a package without history isn't available in this build yet; package with `keep_history: true`"));
+    }
+    let unlinked = super::component_link::unlinked(s)?;
+    let mut package = unlinked.session;
+    // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
+    // the history. No links are left, so every imported body is in the file.
+    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
+    let mut warnings = unlinked.warnings;
+    warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    serde_json::to_value(PackageResult {
+        path,
+        bytes: saved["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()).unwrap_or(0),
+        brought_in: unlinked.brought_in,
+        not_included: unlinked.not_included,
+        notices: unlinked.notices,
+        breps: Vec::new(),
+        meshes: Vec::new(),
+        left_out: Vec::new(),
+        warnings,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one

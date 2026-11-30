@@ -450,11 +450,11 @@ fn chord_value<E: serde::de::Error>(v: &Value) -> Result<Option<f64>, E> {
 }
 
 /// `chord` of a command whose contract derives its reading: `null` is left out.
-fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     chord_value(&Value::deserialize(d)?)
 }
 
-fn chord_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn chord_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["number", "null"], "minimum": solidcraft_io::MIN_CHORD, "maximum": solidcraft_io::MAX_CHORD})
 }
 
