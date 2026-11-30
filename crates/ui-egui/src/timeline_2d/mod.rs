@@ -107,6 +107,34 @@ mod tests {
         assert_eq!(state.focused_joint(), None);
     }
 
+    /// Group Features asks for the new group's name, as in the 1D timeline.
+    #[test]
+    fn grouping_from_the_2d_timeline_asks_for_the_name() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"name": "Base", "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"name": "Lid", "length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "timeline_2d:Base"}})).unwrap();
+        // Past the double-click time: a double click opens the feature to edit.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "ctrl": true})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.frames(2);
+        let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
+        let rename = h.app.menu.rename.as_ref().expect("the name box opens");
+        assert!(matches!(rename.what, crate::context_menu::RenameWhat::TimelineGroup(g) if g == group));
+        h.step(&json!({"text": "Mounting"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
+    }
+
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
     /// selection made elsewhere shows in the 2D Timeline.
     #[test]
