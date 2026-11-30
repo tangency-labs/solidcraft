@@ -23,7 +23,7 @@ use serde_json::Value;
 use solidcraft_kernel::affine::distance_along;
 
 use super::{Head, HoleWall, Shape, shape, unified};
-use crate::params::{bad, bool_, num};
+use crate::params::{bad, bool_, opt_num};
 use crate::{Result, Session, Vec3};
 
 /// The largest gap between the layers of one stack the kernel joins (mm): `inspect.hole_stacks`'s.
@@ -81,7 +81,7 @@ impl Opts {
         };
         let amount = |k: &str, default: f64, positive: bool, max: f64| match p.get(k) {
             None | Some(Value::Null) => Ok(default),
-            Some(_) => num(p, k)
+            Some(_) => opt_num(cmd, p, k)?
                 .filter(|x| *x <= max && if positive { *x > 0.0 } else { *x >= 0.0 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` must be a number {} 0 to {max}", if positive { "above" } else { "from" }))),
         };

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::CommandSpec;
 use super::parts::stack::{LENGTH_EPS, Scene, WASHER_SLACK, clears_floor, screw_dims, seat_of, size_label};
-use crate::params::{bad, num};
+use crate::params::{bad, opt_num};
 use crate::schema::fastener_rationalize::{Candidate, FastenerRationalize, FastenerRationalizeParams, Sku};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -74,7 +74,7 @@ fn rationalize(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let max_extension = match p.get("max_extension_mm") {
         None | Some(Value::Null) => 5.0,
-        Some(_) => num(p, "max_extension_mm")
+        Some(_) => opt_num(cmd, p, "max_extension_mm")?
             .filter(|x| (0.0..=1000.0).contains(x))
             .ok_or_else(|| bad(cmd, "`max_extension_mm` must be a number from 0 to 1000"))?,
     };

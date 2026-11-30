@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGrid
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
-use crate::params::{bad, bool_, opt_expr, req_expr, str_, string_list};
+use crate::params::{bad, bool_, expr, opt_expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
