@@ -2101,6 +2101,10 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How many characters of a searched folder a warning shows: more than an ordinary path has, as
+/// every missing model has such a warning.
+const MAX_SHOWN_FOLDER: usize = 300;
+
 /// The warning for a model that could not be read. The loader's reason starts with the path it
 /// tried (`<path>: no such file or directory (os error 2)`): a missing file says which folder was
 /// searched, in words rather than the operating system's, so the reader knows where to look.
@@ -2126,6 +2130,11 @@ fn load_failure(reference: &str, reason: &str, board_folder: Option<&Path>) -> S
             (None, _) => String::new(),
         };
         if !folder.is_empty() {
+            // A very long folder is told by its end, which tells folders apart.
+            let folder = match folder.char_indices().rev().nth(MAX_SHOWN_FOLDER - 1) {
+                Some((start, _)) if start > 0 => format!("…{}", &folder[start..]),
+                _ => folder,
+            };
             return format!("{label}: not found in {folder}");
         }
     }

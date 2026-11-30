@@ -1753,7 +1753,14 @@ impl KicadPaths {
         if name == "KIPRJMOD" {
             return Ok(model_dir.to_string_lossy().into_owned());
         }
-        let unresolved = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`"));
+        let unresolved = || {
+            // Every model that names the variable has a warning with its name.
+            let mut shown: String = name.chars().take(60).collect();
+            if shown.len() < name.len() {
+                shown.push('…');
+            }
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{shown}`"))
+        };
         if depth >= MAX_KICAD_VARIABLE_DEPTH {
             return Err(unresolved());
         }
@@ -1832,6 +1839,9 @@ impl KicadPaths {
                 expanded.push(ch);
             }
         }
+        if expanded.len() > MAX_KICAD_VARIABLE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "model path is too long once its variables are put in"));
+        }
         let resolved = std::path::Path::new(&expanded);
         let resolved = if resolved.is_absolute() { resolved.to_path_buf() } else { model_dir.join(resolved) };
         Ok(resolved.to_string_lossy().into_owned())
@@ -1839,18 +1849,22 @@ impl KicadPaths {
 }
 
 /// How deeply variables may name variables in a model path, how many may be put into one path,
-/// and how long the result may grow.
+/// and how many bytes a project variable's name or value, and the resulting path, may have (the
+/// longest path Linux opens).
 const MAX_KICAD_VARIABLE_DEPTH: usize = 8;
 const MAX_KICAD_VARIABLE_USES: usize = 64;
-const MAX_KICAD_VARIABLE_BYTES: usize = 32 * 1024;
+const MAX_KICAD_VARIABLE_BYTES: usize = 4096;
 
-/// The `text_variables` table of a `.kicad_pro`, as text; anything unexpected is no variable.
+/// The `text_variables` table of a `.kicad_pro`, as text; anything unexpected, or too long to be
+/// part of a path, is no variable.
 fn kicad_project_variables_of(bytes: &[u8]) -> Vec<(String, String)> {
     let Ok(json) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
     let Some(vars) = json.get("text_variables").and_then(Value::as_object) else { return Vec::new() };
     vars.iter()
-        .filter_map(|(name, value)| value.as_str().filter(|text| !text.is_empty()).map(|text| (name.clone(), text.to_string())))
+        .filter_map(|(name, value)| value.as_str().filter(|text| !text.is_empty()).map(|text| (name, text)))
+        .filter(|(name, text)| name.len() <= MAX_KICAD_VARIABLE_BYTES && text.len() <= MAX_KICAD_VARIABLE_BYTES)
         .take(256)
+        .map(|(name, text)| (name.clone(), text.to_string()))
         .collect()
 }
 
@@ -4965,6 +4979,39 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         assert!(kicad_project_variables_of(b"{not json").is_empty());
         assert!(kicad_project_variables_of(br#"{"text_variables": [1]}"#).is_empty());
+        // The text after the last variable counts too, and a name or a value too long for a path
+        // defines nothing.
+        let long = "x".repeat(MAX_KICAD_VARIABLE_BYTES + 1);
+        assert!(paths.resolve(&format!("${{W2}}/{long}.wrl"), std::path::Path::new("board")).is_err());
+        let project = json!({"text_variables": {"LONG": &long, &long: "folder", "SHORT": "folder"}}).to_string();
+        assert_eq!(kicad_project_variables_of(project.as_bytes()), vars(&[("SHORT", "folder")]));
+    }
+
+    /// A warning does not repeat a whole variable name, however long the project made it: every
+    /// model that names the variable has such a warning.
+    #[test]
+    fn a_long_variable_name_does_not_make_the_warnings_grow() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-long-variable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let board = base.join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\") (model \"${SC_TEST_LONG}/part.wrl\")))",
+        )
+        .unwrap();
+        // One name the project's reader drops, and one just short enough for it to keep.
+        for length in [1 << 20, 4000] {
+            let project = json!({"text_variables": {"SC_TEST_LONG": format!("${{{}}}", "x".repeat(length))}});
+            std::fs::write(base.join("board.kicad_pro"), project.to_string()).unwrap();
+            let options = solidcraft_io::KicadOptions::default();
+            let reply = add_kicad_with(&mut Session::default(), &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+            let warnings = reply["warnings"].to_string();
+            assert!(warnings.contains("unresolved environment variable"), "{}", &warnings[..warnings.len().min(500)]);
+            assert!(warnings.len() < 2000, "{} bytes of warnings", warnings.len());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The KiCad options of `doc.open`'s schema are the ones the format table offers for a board.

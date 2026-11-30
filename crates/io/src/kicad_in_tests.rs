@@ -419,6 +419,11 @@ fn missing_model_warnings_name_the_folder_and_repeats_are_counted() {
             imported.feature.warnings
         );
     }
+    // A folder's name is told as far as a reader needs it, with its end, which tells folders apart.
+    let mut long = |_: &str| Err(format!("/{}/jst/JST_SH.step: No such file or directory (os error 2)", "é".repeat(4000)));
+    let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut long).unwrap();
+    let line = imported.feature.warnings.iter().find(|w| w.contains("JST_SH")).unwrap();
+    assert!(line.starts_with("JST_SH.step: not found in …é") && line.ends_with("é/jst (x3)") && line.len() < 1000, "{line}");
     let mut unset = |_: &str| Err("unresolved environment variable `EASYEDA2KICAD`".to_string());
     let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut unset).unwrap();
     let lines: Vec<&String> = imported.feature.warnings.iter().filter(|w| w.contains("EASYEDA2KICAD")).collect();
