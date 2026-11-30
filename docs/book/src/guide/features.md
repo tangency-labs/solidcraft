@@ -68,6 +68,13 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
+turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
+shows their count and combined length, including arc lengths, and updates as the selection changes.
+The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
+For one or two items, use the readout or the Measure tool (I); two items show their distance and
+angle rather than a cumulative path length.
+
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
 number (1, 2 or 5 times a power of ten) in the design's units, and it changes as you zoom. In an
