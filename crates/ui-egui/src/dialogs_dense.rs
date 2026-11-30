@@ -25,6 +25,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
+        Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
@@ -560,6 +561,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         // The cell's profile shows with the Sketch shape only.
         let shown = crate::dialogs_cell_grid::shown_picks(c);
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, shown);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
+        // A list of a network's curves names each curve, with its own continuity and strength (#24168).
+        enter |= crate::boundary_curves::input_rows(app, d, ui);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Corner Overrides shows among Frame Member's own rows, under the corner settings.
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..2);
@@ -618,6 +622,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             enter |= crate::dialogs_shaft_spline::rows(app, ui, k, &d.inputs)
         }
+        Kind::InsertDesign(f) => crate::dialogs_insert_design::rows(ui, f),
         Kind::Sketch => {
             let edge_on = edge_on_origin_planes(&app.cam);
             if !edge_on.is_empty() {

@@ -71,6 +71,7 @@ pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
 pub use inline_params::Defined;
 pub mod joints;
+pub mod json_budget;
 pub mod json_layout;
 mod lineage;
 pub mod metadata;
@@ -291,6 +292,7 @@ pub use eval::to_end_is_flat;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
+pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_reusing;
 pub use expr::Expr;
@@ -506,3 +508,9 @@ mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;
+
+/// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
+/// Path for file-based readers of `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");

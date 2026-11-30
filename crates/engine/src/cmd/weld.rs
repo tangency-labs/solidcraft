@@ -122,7 +122,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(CMD, "a weld topology pick requires an exact body"));
                     }
                     let exact = &body.body;
-                    let face = pick.face.is_some() || (pick.edge.is_none() && ["groove", "area"].contains(&group.as_str()));
+                    let face = pick.face.is_some() || (pick.edge.is_none() && ["groove", "area", "backing"].contains(&group.as_str()));
                     let count = if face { exact.face_count() } else { exact.edge_count() };
                     if pick.index.is_none_or(|index| index >= count) {
                         return Err(bad(CMD, "picked topology index does not exist"));
