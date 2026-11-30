@@ -11289,12 +11289,22 @@ fn hole_body_normals(
 /// `tol` of it but outside the band [`Body::face_normal_at`] samples. `Ok(None)` when the face
 /// has no normal there (an apex); `Err` when the kernel refuses.
 fn hole_face_normal(body: &Body, face: usize, p: Vec3, tol: f64) -> kernel::Result<Option<Vec3>> {
-    match body.face_normal_at(face, p)? {
+    match normal_if_the_face_has_one(body.face_normal_at(face, p))? {
         Some(n) => Ok(Some(n)),
         None => match body.point_lies_on_face(face, p, tol)? {
-            Some(foot) => body.face_normal_at(face, foot),
+            Some(foot) => normal_if_the_face_has_one(body.face_normal_at(face, foot)),
             None => Ok(None),
         },
+    }
+}
+
+/// A face's normal at a point, where the face has none there (a sphere's pole, a cone's apex,
+/// a face with material on both sides) read as no normal from that face: the other faces at
+/// the point still answer. Only a kernel that fails to answer fails the hole.
+fn normal_if_the_face_has_one(found: kernel::Result<Option<Vec3>>) -> kernel::Result<Option<Vec3>> {
+    match found {
+        Err(kernel::KernelError::Invalid(_)) => Ok(None),
+        other => other,
     }
 }
 
