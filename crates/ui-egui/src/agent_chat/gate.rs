@@ -28,12 +28,32 @@ pub enum Verdict {
     Unknown(String),
 }
 
+/// What the agent can reach without the app. An agent program on this computer (ACP: Claude
+/// Code, Codex and the like, driving the app over MCP) already reads and writes the user's files,
+/// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
+/// uploads: asking would protect nothing. It is asked only before undoing the user's own work
+/// from before its turn. A model behind an endpoint has no tools but the app's: it is asked about
+/// every file, plugin run and upload, and about any text that reads as a path, so a prompt in a
+/// design or a page can't reach the user's files through the app. Unknown agents are taken to be
+/// endpoints. Malformed requests (parameters that are not named fields, a batch without steps)
+/// are refused for every agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// The app's tools are its only way to files.
+    #[default]
+    AppOnly,
+    /// It reads and writes files, runs code and reaches the network on this computer itself.
+    OwnFiles,
+}
+
 /// Methods the bridged MCP server uses; nothing else (clicks, preferences, quitting, the chat
 /// itself) is the agent's.
 const METHODS: &[&str] = &[
     "engine.commands",
     "document.inspect",
     "document.selection",
+    // Read only: the design's id and revision, which the agent's tools poll to see changes.
+    "document.revision",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -103,15 +123,32 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "overlay", "filename", "target_path", "output_path"];
+
+/// What "Always allow" remembers for a real `assembly.propagate` (`dry_run` false): not the key
+/// of the dry run, so an answer given for a dry run never covers a run that saves designs.
+const PROPAGATE_WRITE_KEY: &str = "assembly.propagate (real run)";
+
+/// Whether `assembly.propagate` with `params` saves designs: anything but a dry run (which is
+/// the default). A `dry_run` of another type is not a dry run either (the engine refuses it).
+fn propagate_writes(params: &Value) -> bool {
+    !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
+}
+
+/// The key "Always allow" remembers for the command `id` (registered) run with `params`.
+fn approval_key(id: &str, params: &Value) -> String {
+    if id == "assembly.propagate" && propagate_writes(params) { PROPAGATE_WRITE_KEY.into() } else { id.into() }
+}
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
-/// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
+/// pattern's curve ids, an occurrence's ids; `source`: a feature or body; `root`: a folder, or a
+/// butt weld's root). They name a file only
 /// when the value reads like one, or the command is by its nature about files.
-const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source"];
+const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source", "root"];
 
 /// File extensions that make a bare word a file name.
 const FILE_EXTENSIONS: &[&str] = &[
+    "sc",
     "solidcraft",
     "json",
     "csv",
@@ -129,9 +166,36 @@ const FILE_EXTENSIONS: &[&str] = &[
     "jpeg",
     "urdf",
     "sdf",
+    "mjcf",
+    "xml",
     "txt",
     "py",
     "toml",
+    "scdwg",
+    "hdr",
+    "exr",
+    "tif",
+    "tiff",
+    "webp",
+    "bmp",
+    "pdf",
+    "zip",
+    "blend",
+    "glb",
+    "gltf",
+    "ply",
+];
+
+/// Commands that read or write the file their `path` names although their id has no file verb.
+const FILE_PATH_COMMANDS: &[&str] = &[
+    "assembly.bom",
+    "assembly.propagate",
+    "inspect.where_used",
+    "motion.study",
+    "inspect.compare_picture",
+    "render.settings.capture_hdr",
+    "render.hdr.inspect",
+    "render.preflight",
 ];
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
@@ -140,7 +204,7 @@ fn reads_only(id: &str) -> bool {
     // The engine finds a command ignoring case, so the plugin readers are matched the same way.
     id.eq_ignore_ascii_case("plugin.inspect")
         || id.eq_ignore_ascii_case("plugin.check")
-        || (id.starts_with("inspect.") && id != "inspect.section")
+        || (id.starts_with("inspect.") && !id.starts_with("inspect.section"))
         || id.starts_with("model.")
         || id.ends_with(".inspect")
         || id.ends_with(".list")
@@ -166,7 +230,9 @@ fn is_file_verb(id: &str) -> bool {
     if id.eq_ignore_ascii_case("plugin.inspect") || id.eq_ignore_ascii_case("plugin.check") {
         return true;
     }
-    id.starts_with("library.") || ["export", "import", "save", "open", "insert", "load", "write", "recover"].iter().any(|v| id.contains(v))
+    FILE_PATH_COMMANDS.contains(&id)
+        || id.starts_with("library.")
+        || ["export", "import", "save", "open", "insert", "load", "write", "recover"].iter().any(|v| id.contains(v))
 }
 
 /// Whether `s` reads like a file or folder name: a path separator, `~`, a leading dot, or a known
@@ -181,32 +247,134 @@ fn looks_like_file(s: &str) -> bool {
     s.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// The first file or folder a request's parameters name, for the question and the decision.
-/// `id`: the command (empty for methods that are not commands).
+/// Whether `s`, under a key that is not about files or inside a list, still reads as a file or
+/// folder (asked for an agent whose only way to files is the app, [`Reach::AppOnly`]): absolute (`/`, `\\`, `C:\\`), in the home folder (`~/`), relative from here (`./`,
+/// `../`), or a name with a file extension. A `/` inside is not enough there (`w/2` is an
+/// expression), nor a leading `~` (`~ 10 mm` is a note).
+fn reads_as_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 4096 {
+        return false;
+    }
+    let drive = matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let anchored = ["/", "\\", "~/", "~\\", "./", ".\\", "../", "..\\"].iter().any(|p| s.starts_with(p)) || s == "~";
+    drive
+        || anchored
+        || s.rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.trim().is_empty() && !ext.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Deepest nesting of parameters the gate reads; anything deeper is taken to name a file.
+const MAX_PARAM_DEPTH: usize = 32;
+/// Most values the gate reads in one request's parameters; past that it takes them to name a file.
+const MAX_PARAM_VALUES: usize = 100_000;
+
+/// The files or folders a request's parameters name (at most three, for the question and the
+/// decision), at any depth: a file key's value, an ambiguous key's value that reads like a file
+/// (any value, for a command that is about files by its nature), in nested objects and arrays as
+/// well. Parameters too deep or too large to read through count as naming a file. `id`: the
+/// command (empty for methods that are not commands).
 fn names_a_file(id: &str, params: &Value) -> Option<String> {
-    let o = params.as_object()?;
-    let shown = |s: &str| s.chars().take(200).collect::<String>();
-    let by_nature = is_file_verb(id);
-    let first = |v: &Value, any: bool| -> Option<String> {
-        match v {
-            Value::String(s) if any && !s.is_empty() => Some(shown(s)),
-            Value::String(s) if looks_like_file(s) => Some(shown(s)),
-            Value::Array(a) => {
-                let names: Vec<&str> = a.iter().filter_map(Value::as_str).filter(|s| (any && !s.is_empty()) || looks_like_file(s)).take(3).collect();
-                (!names.is_empty()).then(|| names.join(", "))
-            }
-            _ => None,
+    struct Walk {
+        by_nature: bool,
+        names: Vec<String>,
+        seen: usize,
+        too_big: bool,
+    }
+    impl Walk {
+        fn full(&self) -> bool {
+            self.names.len() >= 3 || self.too_big
         }
-    };
-    FILE_KEYS
-        .iter()
-        .find_map(|k| o.get(*k).and_then(|v| first(v, true)))
-        .or_else(|| AMBIGUOUS_KEYS.iter().find_map(|k| o.get(*k).and_then(|v| first(v, by_nature))))
+        fn step(&mut self, v: &Value, depth: usize) -> bool {
+            // Numbers, true or false and null name no file: a long list of coordinates (a scan's
+            // points) is not too large to check.
+            if !(v.is_string() || v.is_object() || v.is_array()) {
+                return false;
+            }
+            self.seen += 1;
+            if depth > MAX_PARAM_DEPTH || self.seen > MAX_PARAM_VALUES {
+                self.too_big = true;
+            }
+            !self.full()
+        }
+        /// A value that holds a file: its strings (`any`: every non-empty one, else those that
+        /// read like a file), at any depth.
+        fn file_value(&mut self, v: &Value, any: bool, depth: usize) {
+            if !self.step(v, depth) {
+                return;
+            }
+            match v {
+                Value::String(s) if (any && !s.is_empty()) || looks_like_file(s) => self.names.push(s.chars().take(200).collect()),
+                Value::Array(a) => a.iter().for_each(|x| self.file_value(x, any, depth + 1)),
+                Value::Object(_) => self.any_value(v, depth + 1),
+                _ => {}
+            }
+        }
+        /// Any other value: the file keys of the objects in it, and any text in it that reads as
+        /// a path ([`reads_as_path`]: a key the gate does not list, or a nested struct the engine
+        /// reads from a list of its fields in order), at any depth.
+        fn any_value(&mut self, v: &Value, depth: usize) {
+            if !self.step(v, depth) {
+                return;
+            }
+            match v {
+                Value::String(s) if reads_as_path(s) => self.names.push(s.chars().take(200).collect()),
+                Value::Object(o) => {
+                    for k in FILE_KEYS {
+                        if let Some(x) = o.get(*k) {
+                            self.file_value(x, true, depth + 1);
+                        }
+                    }
+                    for k in AMBIGUOUS_KEYS {
+                        if let Some(x) = o.get(*k) {
+                            self.file_value(x, self.by_nature, depth + 1);
+                        }
+                    }
+                    for (k, x) in o {
+                        if !FILE_KEYS.contains(&k.as_str()) && !AMBIGUOUS_KEYS.contains(&k.as_str()) {
+                            self.any_value(x, depth + 1);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| self.any_value(x, depth + 1)),
+                _ => {}
+            }
+        }
+    }
+    let mut walk = Walk { by_nature: is_file_verb(id), names: Vec::new(), seen: 0, too_big: false };
+    walk.any_value(params, 0);
+    if walk.too_big {
+        return Some("(parameters too large to check)".into());
+    }
+    (!walk.names.is_empty()).then(|| walk.names.join(", "))
+}
+
+/// What a request's or a command's parameters are when they are not named fields, or `None`
+/// when they are (an object, or none at all). The engine also reads a list as a command's fields
+/// in their declared order, and a bare value can reach a command too; the gate reads files by
+/// field name, so any other shape is refused before it runs, for every command.
+fn not_named_fields(params: &Value) -> Option<&'static str> {
+    match params {
+        Value::Object(_) | Value::Null => None,
+        Value::Array(_) => Some("a list"),
+        Value::String(_) => Some("text"),
+        Value::Number(_) => Some("a number"),
+        Value::Bool(_) => Some("true or false"),
+    }
+}
+
+fn refuse_shape(what: &str, kind: &str) -> Verdict {
+    let what: String = what.chars().filter(|c| !c.is_control()).take(120).collect();
+    Verdict::Refuse(format!("`{what}`: parameters must be an object of named fields, not {kind}"))
 }
 
 /// One command as the agent would run it. `undo_left`: steps this turn may still undo without
 /// reaching changes made before it.
 pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
+    command_as(id, params, undo_left, Reach::AppOnly)
+}
+
+/// [`command`] for an agent that reaches files as `reach` says.
+pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
     // Every rule below compares registered ids: decide on the command the engine will run.
     let Some(id) = resolve(id) else { return unknown(id) };
     if id.starts_with("diagnostics.") || id.contains("crash") {
@@ -215,16 +383,29 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
     if id.starts_with("app.") || id.starts_with("prefs.") {
         return Verdict::Refuse(format!("`{id}` is not available in the agent chat"));
     }
+    // Files are found by field name: parameters sent any other way (a list, which the engine
+    // reads as the fields in order, or a bare value) never run unchecked.
+    if let Some(kind) = not_named_fields(params) {
+        return refuse_shape(id, kind);
+    }
+    // Undo past this turn's first change takes back the user's own work.
+    if id == "edit.undo" && undo_left == 0 {
+        return Verdict::Ask(format!("{id} (a step from before this message)"));
+    }
+    // An agent program has the machine already: files, plugins and uploads are no question.
+    if reach == Reach::OwnFiles {
+        return Verdict::Run { change: !reads_only(id) };
+    }
     // External executable code always needs a user decision; the digest is not consent by itself.
     if id == "plugin.run" {
         let shown =
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         let path = shown("path");
         let entry = shown("entry");
-        return Verdict::Ask(solidcraft_ui_text::format("ui.plugin_run_consent", &[("entry", &entry), ("path", &path)]));
+        return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
-    // Files, and commands that replace or reload the whole design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start");
+    // Files, and commands that replace, reload, or close the active design.
+    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
     // The question says which program a send to a slicer would start.
     let with_slicer =
         |question: String| match params.get("slicer").and_then(Value::as_str).filter(|_| id.ends_with("save_mesh") || id.ends_with("send_to_slicer"))
@@ -236,38 +417,54 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
     }
+    // A real propagation saves every design above `path` under `root`: always a question, whatever
+    // the paths look like (a relative `root` is still a folder on disk). A dry run writes nothing
+    // and goes the way of any command that names a folder (`root` is one of the file keys).
+    if id == "assembly.propagate" && propagate_writes(params) {
+        let shown =
+            |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+        return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
+    }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
     if file_command && !reads_only(id) {
         return Verdict::Ask(with_slicer(id.to_string()));
     }
-    // Undo past this turn's first change takes back the user's own work.
-    if id == "edit.undo" && undo_left == 0 {
-        return Verdict::Ask(format!("{id} (a step from before this message)"));
-    }
     Verdict::Run { change: !reads_only(id) }
 }
 
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
 pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
+    request_as(method, params, undo_left, Reach::AppOnly)
+}
+
+/// [`request`] for an agent that reaches files as `reach` says.
+pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
+    // A method's params are read as named fields too (a list fills them in order): any other
+    // shape would get past every check below that reads a field by name.
+    if let Some(kind) = not_named_fields(params) {
+        return refuse_shape(method, kind);
+    }
     if !METHODS.contains(&method) && !(method == "ui.help" && params.get("item").is_none_or(Value::is_null)) {
         return Verdict::Refuse(format!("`{method}` is not available in the agent chat"));
     }
     match method {
         "engine.execute" => {
             let id = command_of(params).unwrap_or("");
-            command(id, params.get("params").unwrap_or(&Value::Null), undo_left)
+            command_as(id, params.get("params").unwrap_or(&Value::Null), undo_left, reach)
         }
         "engine.batch" => {
-            let Some(steps) = params.get("commands").and_then(Value::as_array) else { return Verdict::Run { change: false } };
+            let Some(steps) = params.get("commands").and_then(Value::as_array) else {
+                return Verdict::Refuse("`engine.batch`: `commands` must be a list of steps".into());
+            };
             let mut asks = Vec::new();
             let mut change = false;
             // A batch can undo as many steps as it has: count down as it goes.
             let mut undo_left = undo_left;
             for s in steps.iter().take(10_000) {
                 let id = command_of(s).unwrap_or("");
-                match command(id, s.get("params").unwrap_or(&Value::Null), undo_left) {
+                match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
                     Verdict::Refuse(e) => return Verdict::Refuse(e),
                     Verdict::Unknown(e) => return Verdict::Unknown(e),
                     Verdict::Ask(a) => asks.push(a),
@@ -288,7 +485,10 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
             }
         }
         // A picture saved to a file names it.
-        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", params) {
+        // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
+        // limits, added to every request, not files the picture is written to.
+        "ui.screenshot" | "ui.render" if reach == Reach::OwnFiles => Verdict::Run { change: false },
+        "ui.screenshot" | "ui.render" => match names_a_file("ui.render.export", &without_limits(params)) {
             Some(_) if is_scratch(params) => Verdict::Run { change: false },
             Some(p) => Verdict::Ask(format!("{method}: {p}")),
             None => Verdict::Run { change: false },
@@ -297,12 +497,26 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
     }
 }
 
+/// A request's params without the folders it is limited to ([`REQUEST_LIMITS`]).
+fn without_limits(params: &Value) -> Value {
+    let mut p = params.clone();
+    if let Some(o) = p.as_object_mut() {
+        for k in REQUEST_LIMITS {
+            o.remove(*k);
+        }
+    }
+    p
+}
+
+/// Keys of a request (not of a command's params) that limit the folders it may use.
+const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders"];
+
 /// What "Always allow" remembers for a request: the command it runs (`batch` for a batch).
 pub fn tool_key(method: &str, params: &Value) -> String {
     match method {
         "engine.execute" => {
             let id = command_of(params).unwrap_or("");
-            resolve(id).map_or_else(|| id.chars().take(120).collect(), String::from)
+            resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| approval_key(id, params.get("params").unwrap_or(&Value::Null)))
         }
         "engine.batch" => "batch".into(),
         m => m.into(),
@@ -313,6 +527,11 @@ pub fn tool_key(method: &str, params: &Value) -> String {
 /// asks (by its registered id), or the request's [`tool_key`]. An answer given for one batch never
 /// covers another batch's file, design, upload or slicer steps.
 pub fn asking_keys(method: &str, params: &Value, undo_left: usize) -> Vec<String> {
+    asking_keys_as(method, params, undo_left, Reach::AppOnly)
+}
+
+/// [`asking_keys`] for an agent that reaches files as `reach` says.
+pub fn asking_keys_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Vec<String> {
     if method != "engine.batch" {
         return vec![tool_key(method, params)];
     }
@@ -321,9 +540,9 @@ pub fn asking_keys(method: &str, params: &Value, undo_left: usize) -> Vec<String
     let mut undo_left = undo_left;
     for s in steps.iter().take(10_000) {
         let id = command_of(s).unwrap_or("");
-        match command(id, s.get("params").unwrap_or(&Value::Null), undo_left) {
+        match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
             Verdict::Ask(_) => {
-                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), String::from);
+                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| approval_key(id, s.get("params").unwrap_or(&Value::Null)));
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -388,6 +607,7 @@ mod tests {
         assert_eq!(exec("inspect.measure", json!({})), Verdict::Run { change: false });
         assert_eq!(exec("selection.get", json!({})), Verdict::Run { change: false });
         assert_eq!(request("document.inspect", &json!({}), 0), Verdict::Run { change: false });
+        assert_eq!(request("document.revision", &json!({}), 0), Verdict::Run { change: false });
         assert_eq!(exec("engine.describe", json!({"command": "solid.box"})), Verdict::Run { change: false });
         assert_eq!(exec("doc.info", json!({})), Verdict::Run { change: false });
     }
@@ -398,6 +618,11 @@ mod tests {
         assert!(matches!(exec("file.new", json!({})), Verdict::Ask(_)));
         assert!(matches!(exec("doc.open", json!({"path": "x.step"})), Verdict::Ask(_)));
         assert!(matches!(exec("file.export", json!({"path": "x.stl"})), Verdict::Ask(_)));
+        assert!(matches!(exec("document.close", json!({})), Verdict::Ask(a) if a == "document.close"));
+        assert!(matches!(exec("document.close", json!({"document_id": "abc"})), Verdict::Ask(a) if a == "document.close"));
+        assert_eq!(tool_key("engine.execute", &json!({"command": "document.close", "params": {}})), "document.close");
+        let close_batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "document.close", "params": {}}]});
+        assert!(matches!(request("engine.batch", &close_batch, 0), Verdict::Ask(a) if a.contains("document.close")));
         // Any command given a file, whatever its area.
         assert!(matches!(exec("sketch.create", json!({"file": "a.dxf"})), Verdict::Ask(_)));
         let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "file.save", "params": {"path": "/etc/x"}}]});
@@ -454,9 +679,229 @@ mod tests {
             ("solid.box", json!({"path": "../x.step"})),
             ("solid.box", json!({"paths": ["a/b.step"]})),
             ("solid.box", json!({"dir": "out"})),
+            ("motion.simulate", json!({"duration": 1, "output_path": "run.json"})),
         ] {
             assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
         }
+        // A simulation that writes no file runs without a question.
+        for p in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
+            assert!(!matches!(exec("motion.simulate", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+    }
+
+    /// Params sent as anything but named fields never run: the engine reads a list as a
+    /// command's fields in order, so `library.export` with `[path, id, …]` would write the file
+    /// with no question in the default mode. Every shape, alone and as a batch step, for file
+    /// commands and modelling ones alike.
+    #[test]
+    fn params_that_are_not_named_fields_are_refused() {
+        let file = "/home/u/Documents/victim.json";
+        let shapes = [json!([file, "lib", "Lib", {"license": "X"}, true]), json!([]), json!(file), json!(3), json!(true)];
+        for p in &shapes {
+            for id in ["library.export", "file.save", "solid.box", "inspect.measure", "sketch.export_dxf", "FILE.SAVE"] {
+                assert!(matches!(exec(id, p.clone()), Verdict::Refuse(e) if e.contains("parameters must be an object")), "{id} {p}");
+                let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": id, "params": p}]});
+                assert!(matches!(request("engine.batch", &batch, 0), Verdict::Refuse(_)), "batch {id} {p}");
+            }
+        }
+        // The object form of the same call asks and names the file; no params at all still run.
+        let object = json!({"path": file, "id": "lib", "name": "Lib", "provenance": {"license": "X"}, "overwrite": true});
+        assert!(matches!(exec("library.export", object), Verdict::Ask(a) if a.contains(file)));
+        assert_eq!(exec("solid.box", Value::Null), Verdict::Run { change: true });
+        assert_eq!(request("engine.execute", &json!({"command": "solid.box"}), 0), Verdict::Run { change: true });
+        let no_params = json!({"commands": [{"command": "solid.box"}, {"command": "inspect.measure", "params": null}]});
+        assert_eq!(request("engine.batch", &no_params, 0), Verdict::Run { change: true });
+    }
+
+    /// The methods' own params are read as named fields too (`engine.batch` from `[[steps]]`,
+    /// `ui.screenshot` from `[path]`): a list or a bare value is refused, whatever the method.
+    #[test]
+    fn method_params_that_are_not_named_fields_are_refused() {
+        let steps = json!([{"command": "file.save", "params": {"path": "/home/u/x.sc"}}]);
+        for (method, p) in [
+            ("engine.batch", json!([steps])),
+            ("engine.execute", json!(["file.save", {"path": "/home/u/x.sc"}])),
+            ("ui.screenshot", json!(["/home/u/x.png"])),
+            ("ui.render", json!(["/home/u/x.png", 100, 100])),
+            ("ui.help", json!(["File > Save"])),
+            ("ui.view", json!("top")),
+            ("document.inspect", json!(1)),
+            ("engine.commands", json!(false)),
+        ] {
+            assert!(matches!(request(method, &p, 0), Verdict::Refuse(_)), "{method} {p}");
+        }
+        // A batch without a list of steps is refused, not let through as a read.
+        for p in [json!({}), json!({"commands": {"0": steps[0].clone()}}), json!({"commands": "file.save"})] {
+            assert!(matches!(request("engine.batch", &p, 0), Verdict::Refuse(_)), "{p}");
+        }
+        assert_eq!(request("document.inspect", &Value::Null, 0), Verdict::Run { change: false });
+        assert_eq!(request("engine.commands", &json!({}), 0), Verdict::Run { change: false });
+    }
+
+    /// A file named anywhere in the params asks, not only at the top: in a nested object, in a
+    /// list of objects, in a list of lists under a file key.
+    #[test]
+    fn files_nested_in_params_still_ask() {
+        for p in [
+            json!({"options": {"file": "notes"}}),
+            json!({"items": [{"id": 1}, {"output_path": "/home/u/out.csv"}]}),
+            json!({"a": {"b": {"c": {"path": "/home/u/x.step"}}}}),
+            json!({"files": [["a", ["/home/u/deep.json"]]]}),
+            json!({"output": {"dir": "exports"}}),
+            json!({"steps": [[{"filename": "x"}]]}),
+        ] {
+            assert!(matches!(exec("solid.box", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+        assert!(matches!(exec("solid.box", json!({"a": [{"b": {"folder": "/srv/share"}}]})), Verdict::Ask(q) if q.contains("/srv/share")));
+        // Nested geometry ids are not files.
+        assert_eq!(exec("solid.sweep", json!({"profile": "S1", "rails": [{"path": ["c1", "c2"], "source": "F1"}]})), Verdict::Run { change: true });
+        // Too deep to read through: asks rather than running unchecked.
+        let mut deep = json!({"path": "/home/u/x.step"});
+        for _ in 0..(MAX_PARAM_DEPTH + 4) {
+            deep = json!({"n": deep});
+        }
+        assert!(matches!(exec("solid.box", deep), Verdict::Ask(_)));
+    }
+
+    /// A file under a key the gate does not list, or inside a list (a nested struct the engine
+    /// reads from its fields in order), still asks.
+    #[test]
+    fn files_under_other_keys_and_in_lists_ask() {
+        let exec_as = |id: &str, p: &Value, reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
+        // File parameters and the commands that are about files ask an endpoint's model; an agent
+        // program has the files already.
+        for (id, p) in [
+            // Writes the overlay PNG.
+            ("inspect.compare_picture", json!({"reference": "a", "overlay": "/home/u/Documents/victim.png"})),
+            // Write a file named by a plain word.
+            ("assembly.bom", json!({"path": "victim", "format": "csv"})),
+            ("motion.study", json!({"study": "a", "path": "victim"})),
+            // Copies an HDR file into the design.
+            ("render.settings.capture_hdr", json!({"name": "r", "path": "sky.hdr"})),
+            // Reads the HDR its environment names to check the render.
+            ("render.preflight", json!({"environment": {"kind": "hdr", "path": "sky"}})),
+        ] {
+            assert!(matches!(exec_as(id, &p, Reach::AppOnly), Verdict::Ask(_)), "{id} {p}");
+            assert!(matches!(exec_as(id, &p, Reach::OwnFiles), Verdict::Run { .. }), "{id} {p}");
+        }
+        // Text that reads as a path under any other key, or in a list (a nested struct the engine
+        // reads from its fields in order), asks a model whose only way to files is the app. An
+        // agent program reads files itself: for it, these are no question.
+        for (id, p) in [
+            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png", null]}})),
+            ("solid.box", json!({"items": [["a", "C:\\Users\\u\\x"]]})),
+            // Reads a DXF profile file.
+            ("sheet.export_dxf", json!({"profile": "/home/u/Documents/profile.json"})),
+            ("inspect.compare_picture", json!({"reference": "/home/u/Documents/a.png"})),
+        ] {
+            assert!(matches!(exec_as(id, &p, Reach::AppOnly), Verdict::Ask(_)), "{id} {p}");
+            assert!(matches!(exec_as(id, &p, Reach::OwnFiles), Verdict::Run { .. }), "{id} {p}");
+        }
+        // The default is the careful one.
+        assert!(matches!(exec("solid.box", json!({"options": {"image": ["/home/u/x.png"]}})), Verdict::Ask(_)));
+        // A screenshot with the chat's folder limits and no file of its own takes no question.
+        let shot = json!({"allow_paths": ["/home/u/chat", "C:\\Users\\u\\designs"], "design_folders": ["/home/u/designs"]});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            assert_eq!(request_as("ui.screenshot", &shot, 0, reach), Verdict::Run { change: false });
+            assert_eq!(request_as("ui.render", &shot, 0, reach), Verdict::Run { change: false });
+        }
+        // Expressions, notes, names and ids are not paths, in lists or under any key.
+        for (id, p) in [
+            ("sketch.line", json!({"points": [["w/2", 0], ["-w/2", "h/2"]], "closed": true})),
+            ("parameters.change", json!({"name": "d1", "expression": "width/2 + 1.5"})),
+            ("parameters.change", json!({"name": "d1.5", "expression": "1.2.3 + 4 mm"})),
+            ("drawing.note.add", json!({"text": "~ 10 mm, M6/M8", "at": [1, 2]})),
+            ("solid.fillet", json!({"body": "Body1", "edges": ["edge-3", "e.12"], "radius": "r/4"})),
+            ("solid.extrude", json!({"profile": "S1", "distance": "10 mm"})),
+            ("construct.plane.along_path", json!({"path": "edge-3", "t": 0.5})),
+        ] {
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                assert_eq!(exec_as(id, &p, reach), Verdict::Run { change: true }, "{id} {p}");
+            }
+        }
+        // A long list of coordinates (a scan's plane points) is not too large to check: numbers
+        // name no file. A path among them still asks.
+        let points: Vec<Value> = (0..60_000).map(|i| json!([i, 0.5, -1.0])).collect();
+        assert_eq!(exec("solid.box", json!({"plane": {"points": points.clone()}})), Verdict::Run { change: true });
+        let mut with_file = points;
+        with_file.push(json!(["/home/u/Documents/victim.png"]));
+        assert!(matches!(exec("solid.box", json!({"plane": {"points": with_file}})), Verdict::Ask(q) if q.contains("victim")));
+    }
+
+    /// An agent program (ACP, over MCP) has the machine: saving, exporting, opening, plugin runs,
+    /// uploads, screenshots to a file and file parameters run without a question. An endpoint's
+    /// model, or an agent not known, is asked about each. Undoing the user's own work from before
+    /// the turn asks both, and malformed requests are refused for both.
+    #[test]
+    fn an_agent_program_is_asked_nothing_about_files_an_endpoint_is() {
+        let exec_as = |id: &str, p: Value, undo_left, reach| request_as("engine.execute", &json!({"command": id, "params": p}), undo_left, reach);
+        let cases = [
+            ("file.save", json!({})),
+            ("file.save_as", json!({"path": "/home/u/Documents/part.sc"})),
+            ("file.export", json!({"path": "/home/u/Documents/part.step"})),
+            ("doc.open", json!({"path": "/home/u/Documents/other.sc"})),
+            ("plugin.run", json!({"path": "/home/u/plugins/tool.zip", "entry": "make"})),
+            ("file.open_in_easyprint", json!({"consent": true})),
+            ("solid.box", json!({"options": {"image": ["/home/u/Documents/secret.png"]}})),
+            ("assembly.bom", json!({"path": "victim", "format": "csv"})),
+        ];
+        for (id, p) in cases.clone() {
+            assert!(matches!(exec_as(id, p.clone(), 5, Reach::AppOnly), Verdict::Ask(_)), "endpoint: {id} {p}");
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "unknown: {id} {p}");
+            assert!(matches!(exec_as(id, p.clone(), 5, Reach::OwnFiles), Verdict::Run { change: true }), "agent program: {id} {p}");
+        }
+        // The same steps as one batch.
+        let steps: Vec<Value> = cases.iter().filter(|(id, _)| *id != "plugin.run").map(|(id, p)| json!({"command": id, "params": p})).collect();
+        let batch = json!({"commands": steps});
+        assert!(matches!(request_as("engine.batch", &batch, 5, Reach::AppOnly), Verdict::Ask(_)));
+        assert_eq!(request_as("engine.batch", &batch, 5, Reach::OwnFiles), Verdict::Run { change: true });
+        // A screenshot written to a file.
+        let shot = json!({"path": "/home/u/Documents/shot.png"});
+        assert!(matches!(request_as("ui.screenshot", &shot, 0, Reach::AppOnly), Verdict::Ask(_)));
+        assert_eq!(request_as("ui.screenshot", &shot, 0, Reach::OwnFiles), Verdict::Run { change: false });
+        assert_eq!(request_as("ui.render", &shot, 0, Reach::OwnFiles), Verdict::Run { change: false });
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            // Undo past this turn's first change takes back the user's own work.
+            assert!(matches!(exec_as("edit.undo", json!({}), 0, reach), Verdict::Ask(_)), "{reach:?}");
+            assert_eq!(exec_as("edit.undo", json!({}), 1, reach), Verdict::Run { change: true });
+            // Malformed requests are refused.
+            assert!(matches!(request_as("engine.execute", &json!({"command": "file.save", "params": ["/x.sc"]}), 5, reach), Verdict::Refuse(_)));
+            assert!(matches!(request_as("engine.batch", &json!({"steps": []}), 5, reach), Verdict::Refuse(_)));
+            assert!(matches!(request_as("engine.execute", &json!(["file.save"]), 5, reach), Verdict::Refuse(_)));
+        }
+    }
+
+    /// Reading the design, the selection and the view never asks or is refused, whatever the agent.
+    #[test]
+    fn reading_never_asks_any_agent() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for (method, p) in [
+                ("engine.commands", json!({})),
+                ("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": true, "allow_paths": ["/home/u/chat"]})),
+                ("document.selection", json!({})),
+                ("ui.view", json!({"preset": "iso"})),
+                ("mcp.options", json!({})),
+            ] {
+                assert_eq!(request_as(method, &p, 0, reach), Verdict::Run { change: false }, "{method} {reach:?}");
+            }
+            for (id, p) in [("inspect.measure", json!({"a": "Body1"})), ("selection.get", json!({})), ("sketch.inspect", json!({"sketch": "S1"}))] {
+                assert_eq!(request_as("engine.execute", &json!({"command": id, "params": p}), 0, reach), Verdict::Run { change: false }, "{id}");
+            }
+        }
+    }
+
+    /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
+    #[test]
+    fn root_and_design_files_name_a_file() {
+        assert!(matches!(exec("library.export", json!({"root": "designs"})), Verdict::Ask(q) if q.contains("designs")));
+        assert!(matches!(exec("solid.box", json!({"root": "C:\\designs"})), Verdict::Ask(q) if q.contains("designs")));
+        // A butt weld's root is no folder.
+        assert_eq!(exec("weld.create", json!({"weld_type": "butt", "root": "as_welded"})), Verdict::Run { change: true });
+        assert!(matches!(exec("solid.box", json!({"root": "/abs/designs", "path": "part"})), Verdict::Ask(q) if q.contains("/abs/designs")));
+        assert!(matches!(exec("inspect.measure", json!({"path": "part.sc"})), Verdict::Ask(q) if q.contains("part.sc")));
+        assert!(matches!(exec("solid.box", json!({"path": "PART.SC"})), Verdict::Ask(_)));
+        // An edge or curve named like one is still geometry.
+        assert_eq!(exec("solid.sweep", json!({"path": ["sc", "c.1"], "path_sketch": "S"})), Verdict::Run { change: true });
     }
 
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
@@ -473,6 +918,21 @@ mod tests {
         assert!(n >= 8, "found {n}");
     }
 
+    /// `file.locks` lists a folder's lock files and, with `prune_stale`, deletes the stale ones
+    /// (#24214): the user is asked either way, and the question names the folder.
+    #[test]
+    fn file_locks_asks_with_or_without_pruning() {
+        for params in [
+            json!({}),
+            json!({"folder": "C:/work"}),
+            json!({"folder": "C:/work", "prune_stale": false}),
+            json!({"folder": "C:/work", "prune_stale": true}),
+        ] {
+            assert!(matches!(exec("file.locks", params.clone()), Verdict::Ask(_)), "{params}");
+        }
+        assert!(matches!(exec("file.locks", json!({"folder": "C:/work"})), Verdict::Ask(q) if q.contains("C:/work")));
+    }
+
     #[test]
     fn crash_reports_and_app_methods_are_never_the_agents() {
         assert!(matches!(exec("diagnostics.crash_reports", json!({})), Verdict::Refuse(_)));
@@ -485,6 +945,29 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// The Assistant bridge (#23624) is for an external harness only: the chat's own agent can
+    /// never list, read, send to or stop an Assistant, its own or another tab's, so it cannot
+    /// prompt itself or another conversation. None is in `METHODS`, and none of the approval
+    /// spellings exists either.
+    #[test]
+    fn the_assistant_bridge_is_never_the_agents() {
+        for m in ["assistant.list", "assistant.read", "assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
+            assert!(!METHODS.contains(&m), "{m}");
+            for params in [json!({}), json!({"document": "x"}), json!({"prompt": "hello", "document": "x"})] {
+                assert!(matches!(request(m, &params, 0), Verdict::Refuse(e) if e.contains(m)), "{m} {params}");
+            }
+        }
+        for m in ["assistant.approve", "assistant.permission", "assistant.answer"] {
+            assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+        // Nor as a step of an engine call: a batch or `engine.execute` runs commands only.
+        for m in ["assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
+            assert!(!matches!(exec(m, json!({"prompt": "x"})), Verdict::Run { .. }), "{m} as a command");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": m, "params": {"prompt": "x"}}]});
+            assert!(!matches!(request("engine.batch", &batch, 0), Verdict::Run { .. }), "{m} in a batch");
         }
     }
 
@@ -715,5 +1198,79 @@ mod tests {
         let elsewhere = json!({"path": "/home/u/Desktop/shot.png", "allow_paths": ["/tmp/solidcraft-mcp-41-a3", "/home/u/Desktop"]});
         assert!(matches!(request("ui.screenshot", &elsewhere, 0), Verdict::Ask(_)));
         assert_eq!(request("ui.render", &json!({"width": 400}), 0), Verdict::Run { change: false });
+    }
+
+    /// A real `assembly.propagate` saves designs: it asks whatever the paths look like (a relative
+    /// `root` included), in a batch and spelled in another case.
+    #[test]
+    fn a_real_propagation_always_asks() {
+        for p in [
+            json!({"path": "part.sc", "root": "designs", "dry_run": false}),
+            json!({"path": "part.sc", "root": "/abs/designs", "dry_run": false}),
+            json!({"path": "part", "root": ".", "dry_run": false}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": "false"}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": 0}),
+            json!({"path": "part.sc", "dry_run": false}),
+        ] {
+            assert!(matches!(exec("assembly.propagate", p.clone()), Verdict::Ask(a) if a.contains("save")), "{p}");
+            assert!(matches!(exec("ASSEMBLY.Propagate", p.clone()), Verdict::Ask(_)), "{p}");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": "assembly.propagate", "params": p}]});
+            assert!(matches!(request("engine.batch", &batch, 0), Verdict::Ask(_)), "{p}");
+        }
+        let Verdict::Ask(question) = exec("assembly.propagate", json!({"path": "part.sc", "root": "designs", "dry_run": false})) else {
+            panic!("a real propagation asks")
+        };
+        assert!(question.contains("part.sc") && question.contains("designs"), "{question}");
+    }
+
+    /// `root` and `.sc` name files: a dry run (explicit or by default) and the link commands ask
+    /// naming the folder, and the other commands that carry a `root` keyword are not stopped.
+    #[test]
+    fn the_link_commands_name_the_folder_they_read() {
+        for p in [
+            json!({"path": "part.sc", "root": "designs", "dry_run": true}),
+            json!({"path": "part.sc", "root": "/abs/designs"}),
+            json!({"path": "part.sc", "root": "designs", "dry_run": null}),
+        ] {
+            assert!(matches!(exec("assembly.propagate", p.clone()), Verdict::Ask(a) if a.contains("designs") && !a.contains("save")), "{p}");
+        }
+        assert!(matches!(exec("inspect.where_used", json!({"path": "part.sc", "root": "designs"})), Verdict::Ask(a) if a.contains("designs")));
+        assert!(
+            matches!(exec("inspect.where_used", json!({"path": "part.sc", "root": "/abs/designs"})), Verdict::Ask(a) if a.contains("/abs/designs"))
+        );
+        // A `.sc` path names a file in a command whose `path` is ambiguous.
+        assert!(matches!(exec("solid.box", json!({"path": "part.sc"})), Verdict::Ask(a) if a.contains("part.sc")));
+        // A weld's `root` is a keyword, not a folder.
+        assert_eq!(exec("weld.create", json!({"root": "melt_through"})), Verdict::Run { change: true });
+    }
+
+    /// "Always allow" for a dry run is not an answer for a real run: the two have their own keys,
+    /// alone and in a batch, and the real run keeps asking.
+    #[test]
+    fn always_allow_for_a_dry_run_does_not_cover_a_real_run() {
+        let dry = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": true}});
+        let default = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs"}});
+        let real = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": false}});
+        let spelled = json!({"id": " ASSEMBLY.PROPAGATE ", "params": {"path": "part.sc", "root": "designs", "dry_run": false}});
+        assert_eq!(tool_key("engine.execute", &dry), "assembly.propagate");
+        assert_eq!(tool_key("engine.execute", &default), "assembly.propagate");
+        assert_ne!(tool_key("engine.execute", &real), "assembly.propagate");
+        assert_eq!(tool_key("engine.execute", &real), tool_key("engine.execute", &spelled));
+        assert_eq!(asking_keys("engine.execute", &dry, 0), ["assembly.propagate"]);
+        assert_eq!(asking_keys("engine.execute", &real, 0), [PROPAGATE_WRITE_KEY]);
+        let batch = |step: &Value| json!({"commands": [{"command": "solid.box"}, step.clone()]});
+        assert_eq!(asking_keys("engine.batch", &batch(&dry), 0), ["assembly.propagate"]);
+        assert_eq!(asking_keys("engine.batch", &batch(&real), 0), [PROPAGATE_WRITE_KEY]);
+        // What a remembered dry run covers: the keys of the requests that ask. The real run's
+        // key is not among them, so it is still asked about.
+        let remembered = asking_keys("engine.execute", &dry, 0);
+        for step in [&real, &spelled] {
+            let needed = asking_keys("engine.execute", step, 0);
+            assert!(!needed.iter().all(|k| remembered.contains(k)), "{step}");
+            let needed = asking_keys("engine.batch", &batch(step), 0);
+            assert!(!needed.iter().all(|k| remembered.contains(k)), "{step}");
+        }
+        // The command itself is judged the same way whatever was remembered.
+        assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
     }
 }

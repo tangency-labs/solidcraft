@@ -105,6 +105,7 @@
 //!   otherwise solves globally on the base, which finds a point on a closed surface's seam
 //!   once at each end of the period and refuses the two answers.
 
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::{
     face_owner, offset_compute_inward_vector, offset_evaluate_1st, offset_evaluate_point,
     offset_local_point_solve, surface_global_point_solve, ConstantRadiusAssistedFs, InitialValues,
@@ -144,6 +145,7 @@ use crate::intersect::adv_surface_intersector::NoSurfaceHandle;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::intersect::surface_intersector::p4::LawIntersectionOptions;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -206,6 +208,73 @@ fn interval_at<'a>(ivls: &'a mut ExtentNd, i: usize, op: &'static str) -> Result
         .ok_or_else(|| SolidError::invalid_input(op, "rIntervals index out of range"))
 }
 
+/// The variable radius solver's stations on a closed edge (its curve ends where it starts),
+/// their t (`user_doubles[0]`) unwrapped along the loop; `None` where the edge is open or no t
+/// moves. Each station's t is its foot on the edge's curve, and the station that closes the
+/// loop, at the point where the curve both starts and ends, takes the curve's first parameter
+/// rather than its last: sorted by t, the loop's last station came first, the round's
+/// stations stopped short of its end, and `Build` seeded its stations from feet a loop apart
+/// (a variable round of a cylinder's rim failed, #18542). In the trace's order (the stations'
+/// curve parameter) each t is moved by whole loops to within half a loop of the one before,
+/// and all of them then by whole loops to put their middle within the curve's interval.
+fn closed_loop_ts(
+    leader: &BSplineCurve,
+    points: &[TsectPnt],
+    tol: f64,
+) -> Result<Option<Vec<TsectPnt>>> {
+    let whole = leader.natural_interval();
+    let period = whole.length();
+    if !(period > 0.0 && period.is_finite()) || points.len() < 2 {
+        return Ok(None);
+    }
+    let start = leader.evaluate_point(whole.min())?;
+    let end = leader.evaluate_point(whole.max())?;
+    if start.distance(end) > tol {
+        return Ok(None);
+    }
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|&i, &j| {
+        let cp = |i: usize| points.get(i).map_or(f64::NAN, |p| p.curve_parameter);
+        cp(i).total_cmp(&cp(j))
+    });
+    let mut out = points.to_vec();
+    let mut prev: Option<f64> = None;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &i in &order {
+        let Some(slot) = out.get_mut(i).and_then(|p| p.user_doubles.first_mut()) else {
+            continue;
+        };
+        if !slot.is_finite() {
+            continue;
+        }
+        if let Some(p) = prev {
+            *slot += ((p - *slot) / period).round() * period;
+        }
+        prev = Some(*slot);
+        lo = lo.min(*slot);
+        hi = hi.max(*slot);
+    }
+    // (the stations' middle within the curve's interval: a whole loop's stations then start
+    // at its first parameter, one piece's lie on its own part of the loop)
+    let shift = if lo.is_finite() && hi.is_finite() {
+        let mid = 0.5 * (lo + hi);
+        let within = 0.5 * (whole.min() + whole.max());
+        ((within - mid) / period).round() * period
+    } else {
+        0.0
+    };
+    let mut moved = false;
+    for (p, q) in out.iter_mut().zip(points) {
+        if let (Some(t), Some(&t0)) = (p.user_doubles.first_mut(), q.user_doubles.first()) {
+            if t.is_finite() {
+                *t += shift;
+                moved |= *t != t0;
+            }
+        }
+    }
+    Ok(moved.then_some(out))
+}
+
 /// Upstream `if (status != SM_SUCCESS) return SM_ERR;` after loading the equations: any
 /// failure becomes `SM_ERR`, as [`SolverFailure::JacobianNotLoaded`] caused by the
 /// failure; [`SolidError::Unported`] and [`SolidError::InvalidInput`] (an input upstream
@@ -216,6 +285,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
         e if e.is_not_certified() => e,
         SolidError::Unported { .. }
         | SolidError::Cancelled { .. }
+        | SolidError::OutOfFuel { .. }
         | SolidError::InvalidInput { .. }
         | SolidError::PortInvariant { .. } => e,
         _ => Failure::new(op, BlendFailure::Solver(SolverFailure::JacobianNotLoaded))
@@ -530,6 +600,44 @@ fn within_closed_turn(domain: Extent1d, closed: Extent1d, wraps: bool) -> (Exten
     (domain.intersect(&closed).unwrap_or(domain), false)
 }
 
+/// The first guess of `pnt`'s foot on an edge support (an offset over the pipe, whose fan runs
+/// along the `fan` parameter): the pipe's point nearest `pnt` along the edge, at the middle of the
+/// fan. `None` for a surface that is no edge support (`fan` `None`), or where the pipe's drop fails.
+pub(crate) fn edge_support_guess(
+    k: &Kernel,
+    base: &Surface,
+    fan: Option<FanParameter>,
+    pnt: Point3,
+) -> Result<Option<Point2>> {
+    let Some(fan) = fan else {
+        return Ok(None);
+    };
+    let crate::surface::surface::SurfaceKind::OffsetSurface(off) = base.kind() else {
+        return Ok(None);
+    };
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let mid = Point2::new(
+        0.5 * (domain.min().x + domain.max().x),
+        0.5 * (domain.min().y + domain.max().y),
+    );
+    let pipe = off.base_surface();
+    let dropped = pipe.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        pnt,
+        &domain,
+        &crate::surface::surface::p5::DropPointOptions::default(),
+    )?;
+    if !dropped.success {
+        return Ok(None);
+    }
+    let mut g = dropped.result_uv;
+    match fan {
+        FanParameter::V => g.y = mid.y,
+        FanParameter::U => g.x = mid.x,
+    }
+    Ok(Some(g))
+}
+
 /// [`constant_radius_load_initial_values`] inside the temporary change.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
@@ -701,24 +809,37 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             }
         }
 
-        // If we didn't get a good enough uv on surface2, try a global solve
+        // If we didn't get a good enough uv on surface2, take an edge support's guess, else
+        // try a global solve (the closed pipe's seam gives it two feet).
         if !found_uv {
-            let sols = surface_global_point_solve(
-                k,
-                base2,
-                face_owner(brep.as_deref_mut(), base2_id),
-                &base2.natural_uv_domain_with_nurb(k)?,
-                pnt,
-                EFF_ZERO_SQ,
-            )?;
-            let [s] = *sols.as_slice() else {
-                return Err(SolidError::blend_trace(
-                    OP,
-                    TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
-                ));
-            };
-            srf2_guess_uv.x = s.x;
-            srf2_guess_uv.y = s.y;
+            let fan = fs
+                .solver
+                .rolled_edges
+                .get(other_rail)
+                .copied()
+                .flatten()
+                .map(|rolled| rolled.fan);
+            if let Some(g) = edge_support_guess(k, base2, fan, pnt)? {
+                srf2_guess_uv.x = g.x;
+                srf2_guess_uv.y = g.y;
+            } else {
+                let sols = surface_global_point_solve(
+                    k,
+                    base2,
+                    face_owner(brep.as_deref_mut(), base2_id),
+                    &base2.natural_uv_domain_with_nurb(k)?,
+                    pnt,
+                    EFF_ZERO_SQ,
+                )?;
+                let [s] = *sols.as_slice() else {
+                    return Err(SolidError::blend_trace(
+                        OP,
+                        TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
+                    ));
+                };
+                srf2_guess_uv.x = s.x;
+                srf2_guess_uv.y = s.y;
+            }
         }
 
         // Before we add the rGuessT values, drop point to other offset surface
@@ -2857,6 +2978,17 @@ impl CircularCrossSectionFsg {
         };
         let [center_line, rail1, rail2] = curves;
         let [uv1, uv2] = &inputs.uv;
+        // (the whole loop's stations unwrapped before they are shared out, so that each
+        // piece's lie on its own part of a closed edge)
+        let unwrapped = match inputs.ball.law.as_ref() {
+            Some(LawBall {
+                has_edgeuse: true,
+                edge: Some(edge),
+                ..
+            }) => closed_loop_ts(edge, inputs.points, approx_tol_3d)?,
+            _ => None,
+        };
+        let all_points = unwrapped.as_deref().unwrap_or(inputs.points);
         for span in ends.windows(2) {
             let [from, to] = *span else {
                 continue;
@@ -2872,8 +3004,7 @@ impl CircularCrossSectionFsg {
                 let mut interval = Extent1d::from_min_max(from, to);
                 curve.trim(k, &mut interval, TrimMode::Notify)?;
             }
-            let points: Vec<TsectPnt> = inputs
-                .points
+            let points: Vec<TsectPnt> = all_points
                 .iter()
                 .filter(|p| from <= p.curve_parameter && p.curve_parameter <= to)
                 .cloned()
@@ -3204,6 +3335,10 @@ impl CircularCrossSectionFsg {
                     return Ok(None);
                 }
                 let mut leader = edge.copy();
+                // (on a closed edge the station that closes the loop is dropped on its start:
+                // its t unwrapped to the loop's end)
+                let unwrapped = closed_loop_ts(&leader, points, approx_tol_3d)?;
+                let points = unwrapped.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about
                 // 1e-9 mm, and every move of the round's frame (its recertificate is taken in its
@@ -3521,7 +3656,7 @@ impl super::p1::LinearCrossSectionFsg {
             };
         }
         let [n1, n2] = inward;
-        let wedge = PI - n1.dot(n2).clamp(-1.0, 1.0).acos();
+        let wedge = PI - det::acos(n1.dot(n2).clamp(-1.0, 1.0));
         let (offsets, chamfer) = match (solver_type, ball.radii, ball.chord) {
             (FilletSolverType::ConstRadius, Some(r), _) => {
                 if !(r[0] > approx_tol_3d && r[1] > approx_tol_3d) {
@@ -4636,5 +4771,70 @@ mod tests {
         let before = same.copy();
         scale_to_joint(&a, &mut same).expect("scale");
         assert_eq!(same.control_points().ok(), before.control_points().ok());
+    }
+
+    /// An edge support's closed pipe has two feet at its seam (the edge's vertex azimuth); the
+    /// first guess is the edge point at the fan's middle, also off the seam.
+    #[test]
+    fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
+        use crate::blend::edge_support::edge_support;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(p(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let base = &e.surface;
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (domain.min().y + domain.max().y);
+
+        let seam = p(5.5, 0.0, 10.0);
+        let feet = surface_global_point_solve(&k, base, None, &domain, seam, EFF_ZERO_SQ).unwrap();
+        assert_eq!(feet.len(), 2);
+        for foot in &feet {
+            let on_edge = base.evaluate_point(&k, *foot).unwrap();
+            assert!((on_edge - p(7.0, 0.0, 10.0)).length() < 1e-12);
+        }
+        assert!(((feet[0].x - feet[1].x).abs() - 1.0).abs() < 1e-12);
+        let seam_guess = edge_support_guess(&k, base, Some(FanParameter::V), seam)
+            .unwrap()
+            .unwrap();
+        let on_seam = base.evaluate_point(&k, seam_guess).unwrap();
+        assert!((on_seam - p(7.0, 0.0, 10.0)).length() < 1e-12);
+        assert_eq!(seam_guess.y, mid_v);
+
+        let pnt = p(-5.5, 0.0, 10.0);
+        let g = edge_support_guess(&k, base, Some(FanParameter::V), pnt)
+            .unwrap()
+            .unwrap();
+        let on_edge = base.evaluate_point(&k, g).unwrap();
+        assert!((on_edge - p(-7.0, 0.0, 10.0)).length() < 1e-12);
+        assert_eq!(g.y, mid_v);
+        let pipe: Surface = crate::surface::offset_surface::OffsetSurface::new(
+            &k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let off_pt = pipe.evaluate_point(&k, g).unwrap();
+        assert!((off_pt - p(-7.0 - 10.0 * c, 0.0, 10.0 + 10.0 * c)).length() < 1e-12);
+    }
+
+    /// A plane has no edge support guess: the guess is only for a rail rolled onto an edge.
+    #[test]
+    fn a_face_has_no_edge_support_guess() {
+        let k = Kernel::default();
+        let g = edge_support_guess(&k, &plane(Vec3::Y), None, p(0.5, 0.5, 2.0)).unwrap();
+        assert!(g.is_none());
     }
 }

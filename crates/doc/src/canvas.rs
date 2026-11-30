@@ -108,7 +108,7 @@ impl Canvas {
         let aspect = if pw == 0 { 1.0 } else { f64::from(ph) / f64::from(pw) };
         // The kernel's frame: both edges long enough and not along one line.
         let xy = |p: Vec2| [p.x, p.y];
-        let [bl, br, tr, tl] = solidcore_ops::affine::rect_of_aspect(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
+        let [bl, br, tr, tl] = solidcraft_kernel::affine::rect_of_aspect(xy(bl), xy(br), tl.map(xy), aspect)?.map(|[x, y]| Vec2::new(x, y));
         Some(if self.flip { [br, bl, tl, tr] } else { [bl, br, tr, tl] })
     }
     /// The image file.
@@ -151,6 +151,13 @@ impl crate::Document {
             return Ok(p);
         }
         Ok(Plane::new(crate::apply_point(&m, p.origin), crate::apply_vector(&m, p.x), crate::apply_vector(&m, p.y)).unwrap_or(p))
+    }
+
+    /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes
+    /// its place in history from that sketch, so it is not shown until the sketch is.
+    pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {
+        let (Some(anchor), Some(marker)) = (&c.anchor, self.marker) else { return false };
+        self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
     }
 
     /// A canvas's corners in the world: the bottom-left, bottom-right, top-right and top-left of

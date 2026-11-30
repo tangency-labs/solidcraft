@@ -4,7 +4,16 @@ A design is a tree of **components**. **New Component** (`component.create`) add
 **Create Components from Bodies** (`component.from_bodies`) turns bodies into components. Each
 component has its own origin, bodies, sketches and timeline entries. The **active component**
 (the radio button in the browser) receives new sketches and features; the others are drawn
-faded.
+faded. Points and directions you give a command are in world coordinates even when the active
+component is moved or turned: a box's corner and its length, width and height along X, Y and Z,
+or a cylinder's base and its axis, land where you asked in the world (a box in a component turned
+by other than quarter turns keeps its sides along the component's axes). A plane name such as `XY`
+is the active component's own.
+
+**Activate Parent** (`component.activate.parent`), at the right end of the **MODEL** tab while a
+component is active, activates the component one level up: a part inside a subassembly goes back
+to the subassembly, and the top component goes back to the design. A double-click on empty space
+in the view does the same, unless Preferences, Design, `double_click_components` is off.
 
 Sketches drawn on a part's face while the design was active belong to the design, so they
 collect in its Sketches folder. **Move Sketches to Their Parts**
@@ -132,9 +141,9 @@ go to the new `.sc` file at its origin, with the parameters they use, and the co
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
-The menu offers Extract only for a component that can leave: nothing outside uses its sketches
-or changes its bodies, no bodies were moved into or out of it, and none of its subcomponents is
-joined to the rest of the design.
+A component can leave when nothing outside uses its sketches or changes its bodies, no bodies
+were moved into or out of it, and none of its subcomponents is joined to the rest of the design.
+When it can't, the menu shows Extract greyed out, and hovering it says why.
 
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
@@ -167,6 +176,19 @@ pointing out of the face with its y into it, or with `"corner": [x, y, z]` at th
 point, its x and y running along the two edges into the face. The edge, the face and the corner
 are found again by name, so a bracket set 40 mm in from a panel's corner (a planar joint with
 values `[40, 40, 0]`) stays 40 mm in from that corner when the panel changes size.
+
+To center a slider in a slot, open **Constrain** and turn on **Center between two faces**.
+Pick the two parallel walls of the slot, then pick the reference on the slider. Pick a plane
+that marks the slider's middle, or turn on **Center the part by two faces** and pick its two
+parallel faces. For a round part, pick its cylindrical face or axis instead. The rule follows
+the named faces when the design changes. A slider can still slide along the walls and turn
+about their normal; a round part's axis stays in the halfway plane.
+
+Scripts pass `"faces": [[x, y, z], [x, y, z]]` as a joint origin, with one point on each of two
+parallel faces of the same occurrence. Use `assembly.constraint.create` with `"type": "center"`
+for the plane or two-face case, or `joint.create` with `"type": "line_on_plane"` for an axis.
+For a part with a datum at its middle, **Construct → Midplane** followed by a mate to that
+datum is also an option.
 
 A joint's Z offset, angle, values and the minimum and maximum of its limits can be typed as
 expressions over the design's parameters (`"offset": "gap + 2"`, `"values": ["travel"]`,
@@ -216,8 +238,10 @@ which suits scripts and agents checking a whole assembly:
 It returns `overlaps` (pairs sharing at least `min_volume`, 0.01 mm³ by default, with the shared
 volume, area, box and centre), `near` (pairs closer than `clearance`, with the distance and the
 two nearest points; a contact sharing less than `min_volume` is listed here at 0 with its
-`overlap_mm3`), `nearest` (each body's `nearest` closest bodies) and `unchecked` (pairs whose
-overlap could not be worked out, with the reason). `against` limits the check to pairs with one
+`overlap_mm3`), `nearest` (each body's `nearest` closest checked bodies, omitting pairs in
+`unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
+the non-boolean minimum `distance_mm` when computable).
+`against` limits the check to pairs with one
 body in `bodies` and the other in `against`, and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
@@ -412,6 +436,11 @@ are drawn by the same renderer as `solidcraft-cli snapshot`, on a copy of the de
 changed. A GIF keeps one palette for all its frames, so colours don't flicker, and stores only
 what changed from one frame to the next. Frames are capped: at most 1000, and a GIF holds at most
 2^26 pixels of frames (about 160 frames of 800 × 500).
+An automatic exploded view moves the occupied sibling groups immediately below their common
+enclosing occurrence. If all the parts are inside one subassembly, the view separates those parts
+rather than moving the enclosing subassembly as a whole. Each group's centre moves away from the
+mean of their centres by the chosen scale times its offset. At least two occupied groups are needed.
+
 An exploded view animates the same way: give its name or id as `view` (instead of a `study` or a
 `joint`) and the parts come apart at a steady pace, from the assembled placement to where the view
 shows them; `back: true` brings them back together, exploded at the middle frame. That takes 41
@@ -525,6 +554,15 @@ automatic STEP refresh. Use **Break Link** on the
 component to keep an independent copy, or pass `link: false` to `file.insert_step`. Older designs keep their unlinked imports. The web app keeps independent
 copies because uploaded files have no disk source path.
 
+A file that an installed **importer plugin** reads links the same way: **Insert Design** takes it
+(`component.insert_design` with `path`, and `format` and `options` to choose the importer). The
+link remembers which plugin and version read the file, with its options. **Update Links** asks
+that plugin to read the file again when it changed, and keeps placements, names and joints as
+for any linked part. If the plugin is not installed or is turned off, the link says which plugin
+and version it needs and the component keeps its last bodies. A file read by a plugin is not
+read again by itself when a tab comes back; use **Update Links**. **Break Link** keeps the
+bodies and forgets both the file and the plugin.
+
 An assembly can be saved without the bodies of its linked parts:
 `file.save {linked_bodies: false}` (or `file.save_as`). The file then keeps each link, with its
 placements, joints and face names, and no copy of the part's bodies, so it stays small and a
@@ -538,10 +576,15 @@ which. So does a link whose part file changed since the assembly read it, and a 
 older SolidCraft that kept no record of the file it read: run **Update Links**, then save again. A `.sc` assembly saved this way has no saved model, so it is evaluated when it opens. A
 part that is a plain `.json` design is evaluated the first time it is read this way, and that
 evaluation is kept on this computer with the reused imports (**Clear Reused Imports** removes
-them), so later opens read an unchanged part without building it again. The
-mesh bodies of a linked part stay in the assembly's file, and so do the bodies of a linked STEP
-file. There is no button for this yet: run
-the command from a script, the command line or an agent.
+them), so later opens read an unchanged part without building it again. A linked STEP file
+(**Insert STEP**) is left out the same way and read again from the STEP file when the assembly
+opens; if the STEP file changed meanwhile, its new bodies come in and **List Links** shows it as
+changed. A STEP file inserted with `reader: "cadmpeg"` keeps its bodies in the file, because
+reading it again gives STEP text, not the records it was read into. Each save without linked
+bodies names it in its warnings. The mesh bodies a linked part brings (an STL or 3MF inserted in
+the part) are left out with its solids and read back with them. An STL, 3MF or OBJ inserted
+straight into the assembly is not linked, so it stays in the file. There is no button for this
+yet: run the command from a script, the command line or an agent.
 
 Linked files from other folders load after you allow them. When an assembly opens, the parts in
 its own folder, or below it, are read again by themselves as above. If a changed part is in
@@ -565,12 +608,179 @@ opens, so there `component.update_links` is the way to bring in changed parts.
 
 To edit the source, right-click a linked component or occurrence in the Browser and choose
 **Open Linked Design**. It opens the part in another tab and reports if its file is missing.
-**Break Link** (`component.break_link`) keeps the bodies and forgets the file, and
-`component.links` lists the links, whether their files are found, and whether they changed since
+**Break Link** (`component.break_link`) brings the linked design's history in: its features,
+sketches, subcomponents, joints, looks and the user parameters they use become the component's
+own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
+forgotten. The component keeps its name, every placement, the joints on it and the looks given in
+the assembly; links inside the linked design are broken the same way, so nothing stays linked.
+When the file can't be read, the component keeps its bodies without history and a warning names
+the file. A link that keeps a design's components is the exception: they are already components
+here, so they stay as ordinary components with the bodies the link read and the design's history
+is not brought in (it would add its components a second time; the reply's notices say so). One
+undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design.
+
+When a part changes, the designs that link it, and the ones that link those, are out of date.
+`inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of
+every `.sc` design under `root` (no geometry is opened), and answers each design that links `path`
+directly or through others once, with its depth, and the order that puts children before parents.
+`assembly.propagate` (same keys, and `dry_run?`, true by default) follows that order: a dry run
+opens each design in memory and reports what updating it would do (changes, joint conflicts,
+features that would fail), writing nothing; with `dry_run: false` each design is opened on its own, its
+links updated as `component.update_links` does, and saved, so the master reads the subassembly
+after the subassembly has read the part. The design open in the session is never replaced or
+changed; it is skipped when it is one of those to update, as is a design another tab or app has
+open or a newer SolidCraft saved (a dry run shows both as skipped). A design with a link read by
+an importer plugin is skipped too: the plugin's code runs only with your go, so update its links
+in the app (`component.update_links`). A design with a link it can't
+read, or whose update makes a feature fail that did not fail before, is not saved and is reported
+as failed; the designs that link a failed or skipped design are not updated either (they are
+reported as skipped and named in a warning). A dry run evaluates each parent against its children
+as they are on disk, not as the run would update them, so above the first level its `updated`
+list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
+`unreadable_count`), since one of them may link the changed design. A cancelled run
+may already have saved the first designs, which go in bottom-up order: a dry run shows what is
+left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders, 32
+folder levels, 10000 links a design and 100000 links in all, inside the folders the caller may use, and says when a cap cut it short. It skips
+folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
+drawing's sources, plain `.json` designs and drawings are not scanned.
+
+A linked design that has components of its own can come in as a **linked subassembly**. As
+shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its
+components** in Insert Design's options to link it as a subassembly, or choose **Keep Its
+Components** in the linked component's menu.
+The components of the linked design then become components inside the linked
+component. Each keeps its name and its part properties. A component that the linked design
+places several times is one component here, with one occurrence for each place. The Browser
+shows these components under the linked component and marks them with a lock. The bill of
+materials counts them at any depth. An assembly with two occurrences of a linked subassembly
+lists each of its components twice. `assembly.mass_properties` lists the components inside a
+subassembly at its first occurrence only, with a warning, as it does for any subassembly that
+is placed more than once. With `every_placement: true` it lists and weighs them in each
+occurrence. A further occurrence is in the rigid groups as the first one is: what a joint moves
+there is a group of its own. A design with 100,000 placements or more is refused with
+`every_placement: true`, because its list would not be complete.
+
+The linked design decides what is inside a linked subassembly. In this design you cannot do
+these things to one of its components:
+
+- move, copy, ground, delete or unlock it on its own;
+- rename it or change its part properties;
+- make a component, a sketch or a feature inside it;
+- move a body or a sketch into it or out of it.
+
+To change something, open the linked design (**Open Linked Design** in the component's menu),
+save it, and use **Update Links** here. **Update Links** adds the components that the linked
+design has gained. It removes the components that the linked design has lost. A joint that was
+made to a removed component is removed too, and the reply names it. The other components keep
+their occurrences and the joints made to them. An occurrence that the linked design has moved
+into another of its components keeps the joints and joint origins made to it too, also those
+on one of its origin planes or axes. A gear or a cam of this design keeps the round face or
+the tip picked on it. **Break Link** keeps the components and makes them ordinary components
+of this design, with the bodies the link read; it does not bring the linked design's history in,
+since its components are already here (a notice says so). A flexible occurrence becomes rigid
+first, so it shows the design as it was saved.
+
+Each occurrence of a linked subassembly is **rigid** or **flexible**. The menu of the
+occurrence changes this at any time. The **saved pose** is where the linked design was saved
+with its components.
+
+- A **rigid** occurrence shows the saved pose and moves as one body. The joints of the linked
+  design are not joints of this design. A joint from this design to one of its components
+  moves the whole occurrence. You cannot join two components of one rigid occurrence.
+- A **flexible** occurrence (**Make Flexible**, `component.link_mode {component, occurrence,
+  flexible: true}`) has the joints of the linked design as joints of this design. **Drive
+  Joints** and motion studies then move its components. Each flexible occurrence has its own
+  pose. For example, two occurrences of one gas strut can have different lengths. **Make
+  Rigid** removes the joints and shows the saved pose again. It does not need the file of the
+  linked design.
+
+A new occurrence is rigid. It is flexible when you ask for that: **Flexible** in Insert
+Design's options, or `flexible: true` on `component.insert_design`, `component.relink` or
+`component.link_mode`. A linked design without joints always gives rigid occurrences.
+
+The joints of a flexible occurrence:
+
+- **Names.** A joint has the name that it has in the linked design. When a joint here already
+  has that name, the name of the occurrence comes first (`hinge:2: Hinge`).
+- **Owner.** The joints belong to the linked design. You cannot delete them or edit them here,
+  and you cannot add or remove a motion link between two of them. **Update Links** writes them
+  again and keeps their values.
+- **Joints from this design.** A joint to a component that the linked design's joints move is
+  on that component. A joint to any other component of the occurrence moves the whole
+  occurrence. You cannot join two components that those joints do not move.
+- **A component in several places.** When the linked design places a moved component in more
+  than one place, a joint from this design can go to its first place only.
+- **Move.** **Move** and a drag in the view act on the occurrence that you picked. The
+  **Move** handles go when you pick the component in another occurrence: start **Move** again
+  there. `joint.reach` takes `path` for that: the occurrence ids from the top of the assembly
+  down.
+
+More about flexible occurrences:
+
+- **Copies.** **Copy** and **Paste** of a flexible occurrence make a flexible copy in the same
+  pose, with its own joints. **Paste New** makes ordinary components at the saved pose. A
+  pattern makes rigid occurrences.
+- **Ground.** Joints move only what is grounded or joined to something grounded. Ground the
+  occurrence, or join it to a grounded component, before you drive its joints. **Drive Joints**
+  names the occurrence when it is not connected.
+- **Repeated parent.** When the occurrence is inside a component that has several occurrences,
+  it shows the same pose in each of them.
+- **Features read the saved pose.** A feature that reads another component reads a flexible
+  occurrence at the saved pose. You cannot put a sketch on a face of a flexible occurrence, or
+  mirror, pattern or copy one of its bodies, while its pose differs from the saved pose. The
+  same holds for the other picks that a feature keeps on a component standing in a pose: an
+  edge for a construction axis, an edge projected into a sketch, the face an extrude runs to.
+  The command says so. Make the occurrence rigid before you pick there.
+- **Levels.** A flexible occurrence also has the joints that its linked design has for the
+  flexible occurrences inside it, at every level. Each of those has its own pose here too. For
+  example, a machine with two units of two hinges each can have its four hinges at four
+  angles. A rigid occurrence on the way shows everything below it in the saved pose. To move
+  a mechanism two levels down, make each level flexible: the lower levels in their linked
+  designs, and the top level here.
+- **Gears and cams.** The motion links between the joints of the linked design come with
+  them. A gear, a rack and pinion or a screw keeps its ratio, and a cam keeps the follower
+  travel that the linked design worked out. You change them in the linked design. **Update
+  Links** then reads the new ratio or travel.
+- **Whole occurrences.** An exploded view moves a linked subassembly as one occurrence, rigid
+  or flexible. It has no steps for the components inside it. URDF export writes the pose that
+  is shown, without the joints of the linked design.
+- **Break Link** makes every occurrence rigid first, then keeps the components as ordinary
+  components with the bodies the link read.
+
+**Keep Its Components** changes a link that puts all bodies into the one linked component. The
+menu offers it on every such link. A
+joint that was picked on a face of that component then stays where it is, as a fixed frame, and
+the reply names it. Pick its face again to make it follow the face.
+
+When the linked design has no components of its own, **Keep Its Components** says so in the
+status line. Nothing else changes until the design has some: **Update Links** keeps them from
+then on.
+
+Once a design is picked, **Insert Design** shows its options on the right, and **OK** inserts
+it. **Keep its components** makes a linked subassembly. It starts off: all bodies go into the
+one linked component, as in earlier versions. **Flexible** makes the new occurrence flexible.
+It starts off too, and it needs the first one: the panel greys it until that one is ticked. A
+paste of a copied linked component keeps its components as the last Insert Design did, and
+comes in rigid. In scripts, use `structure` and
+`flexible` on `component.insert_design` (both
+default to `false`, and `flexible` keeps the components as `structure` does),
+`component.relink` and `component.link_mode`. `component.link_mode` takes
+`occurrence` for one occurrence. Without `occurrence`, the command changes every occurrence.
+`component.links` reports `structure` and the flexible occurrences of each link. A linked
+design with more than 5,000 components or 20,000 occurrences is too large for a link to keep.
+With `structure: true` it is refused. With `flexible` alone it goes into one component, and
+the reply says so.
+
+**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Replace with Link** and `component.copies` compare a component body for body with such a
+link. They refuse a link that keeps its design's components, and the message says how to go
+on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.
+Given a design file (`path`), **Replace with Link** uses a link of the earlier kind to that
+file when this design has one.
 
 To edit a linked part where it sits, double-click it, in the Browser or on one of its faces in
 the view, or choose **Edit in Place** from its menu. Its design opens in a tab of its own with the
@@ -600,6 +810,16 @@ new linked component; the other occurrences keep the old source. Scripts pass th
 `component.relink {component, occurrence, path}`, and the reply's `component` is then the one
 the occurrence shows and `previous_component` the one it showed.
 
+Relink Source leaves the linked bodies' names as they are, unless the new source has another
+number of bodies, when they take the source's names. **Relink Source and Use Its Names…**
+(in the same menu) gives the bodies the new source's names instead: what the design keeps under
+the old names (materials, appearances, later features that name the body) follows each body to
+its new name, and the linked feature takes the source design's name when it still had its
+component's. The component's own name stays yours, and a body whose new name another body
+already has keeps its name and is reported in the warnings. Scripts pass `names: "keep"`
+(the default) or `names: "sync"`; it applies when the whole component is relinked, not to one
+placement shown by `occurrence`, which shows a component made from the new source.
+
 Scripts use `component.relink {component, path}`. The reply includes `previous_path`, `path`,
 `warnings`, `joint_errors` and `joint_conflicts`. Changed geometry can invalidate a joint's
 face reference: relinking reports those joints in the reply and UI status/message history;
@@ -621,7 +841,9 @@ uses its first placement; `occurrence.properties` selects a specific instance. R
 measures the complete assembly. A placement that counts as a reference (a bill of materials
 type, below) adds nothing, nor does anything inside it; the component or occurrence measured
 counts whatever its type. Volumes are summed, including overlapping bodies, rather than
-measuring their union. The same workflow is available through `component.properties` and
+measuring their union. A placement's Properties also shows where it sits: **Position** and
+**Rotation** (angle, then axis), with **Frame** choosing between **In parent** and **World**, and
+**Copy matrix** for the matrix `occurrence.move` takes. The same workflow is available through `component.properties` and
 `occurrence.properties`; see
 [placement and measurement details](https://github.com/tangency-labs/solidcraft/blob/main/docs/assembly-properties.md).
 
@@ -632,9 +854,20 @@ revision, other tools' data under a reverse-DNS key (the same rules as the desig
 properties), and free text properties such as a material grade or a finish. Every occurrence of
 the component shares them, Paste New copies them, and they are saved with the component.
 `component.metadata {component}` reads them and
-`component.metadata.set {component, part_number?, description?, revision?, bom_type?, material?, bom_quantity?, virtual?, values?, properties?}`
+`component.metadata.set {component, part_number?, description?, revision?, bom_type?, material?, finish?, bom_quantity?, virtual?, values?, properties?}`
 changes them in one undo step (an empty value removes a field). The root component is the
-design itself: its properties are `document.metadata`'s. Standard parts (`parts.insert`) get a
+design itself: its properties are `document.metadata`'s.
+
+A part's **material** is what it is ordered as ("5052-H32, 0.090 in", "CRS, 16 ga") and its
+**finish** is free text ("powder coat, RAL 9005, matt", "zinc plate, clear", "#4 brushed, grain
+along length"); masking and no-coat notes stay ordinary notes. Both are text of your own: the
+windows offer common finishes to pick from and never hold you to them. A design that is one part has
+no component to hold them, so the design carries them itself: `document.metadata.set {values:
+{material, finish}}` (Design Properties in the window). They are in the bill of materials (a
+`finish` column in the rows and the CSV), in a drawing's parts list (a FINISH column you add with the table's columns; a new list
+keeps its columns) and in its title block, whose Material and Finish cells read them with nothing typed over. A part
+that has only a free property named `finish` (as parts did before) shows that one wherever a finish
+is shown. Standard parts (`parts.insert`) get a
 part number from their standard and size (`ISO 4762 M6x20`, `GOST 7798-70 M12x60`, or a bearing's
 designation) and a description; **Change Part Size** renumbers them, keeping a field you changed yourself.
 
@@ -705,7 +938,7 @@ in the one material an assembly around it shares, so two parts typed in as S355 
 S355. Where several definitions share a row, the first one's static material wins. It doesn't change
 the mass, which still comes from the bodies, and clearing it (empty or null) brings the worked-out
 material back.
-A free property such as a material grade stays in `properties`. `mass: true` adds `mass_g`: what one of the row's parts weighs in grams, with
+Each row also has `finish`: the part's finish, else a free property named `finish`. A free property such as a material grade stays in `properties`. `mass: true` adds `mass_g`: what one of the row's parts weighs in grams, with
 what is placed inside it except what the list shows as rows of their own beside it, so the rows of any
 list add up to the assembly. It adds `total_mass_g` beside the rows too: what the assembly weighs, measured
 from the design rather than added up from the rows. At the top level a row weighs all it holds. In parts only a part's contents
@@ -714,7 +947,7 @@ one (all it holds) and an inseparable one (all but its purchased parts). A refer
 nothing. Every part is measured for it, once per definition, so it takes longer. It is `null` when nothing
 in the part has a body, a body can't be measured, or the definitions sharing the row's part number weigh
 differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). `path` writes them to a `.csv` file
-(the columns item, part_number, description, revision, count, definition, material and quantity, every field
+(the columns item, part_number, description, revision, count, definition, material, quantity and finish (a column added later goes last, so the others keep their places), every field
 quoted, and a field that a spreadsheet would run as a formula written with a `'` before it so the
 spreadsheet shows it as text; children follow their row) or a `.json` file. A formula field is one that
 starts with `=`, `+`, `-` or `@`, their full-width forms, a tab or a line break, after any spaces and

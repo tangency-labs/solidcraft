@@ -17,12 +17,14 @@ use crate::SurfaceSheet;
 
 /// What the builder of a folded sheet made from surfaces sews a face for (see
 /// `sheet_surface_fold::solid`): one of a piece's two caps, on the sheet's surface or the other
-/// face, `at` the middle of the piece, or a wall along the run of its outline from `a` through
-/// `mid` to `b` (flat coordinates).
-#[derive(Clone, Copy, Debug)]
+/// face, `at` the middle of the piece, a wall along the run of its outline from `a` through
+/// `mid` to `b` (flat coordinates), or a face of the sheet's `bead`th bead (see
+/// [`crate::sheet_surface_bead::Form`]).
+#[derive(Clone, Debug)]
 pub(crate) enum FaceRole {
     Cap { surface: bool, at: Vec2 },
-    Wall { a: Vec2, b: Vec2, mid: Vec2 },
+    Wall { a: Vec2, b: Vec2, mid: Vec2, source: Option<Vec<crate::sheet_surface::ConvertedEdge>> },
+    Bead { bead: usize, face: solidcraft_develop::BeadFace },
 }
 
 /// What each face of a folded sheet made from surfaces (#6748) was made for, as its builder makes
@@ -33,6 +35,8 @@ pub(crate) struct FaceNamer<'a> {
     dev: &'a Development,
     /// What made each panel, by its key (see [`PanelMade`]).
     recipes: &'a [(String, PanelMade)],
+    /// The sheet's beads, which name their own faces.
+    beads: &'a [crate::SurfaceBead],
     /// Each panel's rims in the flat, and what made each (see [`rim_edges`]).
     rims: Vec<Vec<(Vec2, Vec2, Option<RimEdge>)>>,
     /// Each corner relief cut from the flat (see [`Development::cuts`]), with the panels the two
@@ -48,6 +52,7 @@ impl<'a> FaceNamer<'a> {
         pieces: &[(Piece, Region2)],
         curves: &[(String, String, Vec2, Vec2)],
         recipes: &'a [(String, PanelMade)],
+        beads: &'a [crate::SurfaceBead],
     ) -> FaceNamer<'a> {
         let rims = (0..sheet.panels.len())
             .map(|i| {
@@ -83,7 +88,7 @@ impl<'a> FaceNamer<'a> {
                 _ => None,
             })
             .collect();
-        FaceNamer { sheet, dev, recipes, rims, reliefs }
+        FaceNamer { sheet, dev, recipes, beads, rims, reliefs }
     }
 
     /// What the face made for `role` of `piece` was made for, as the sheet reports it to the model
@@ -92,8 +97,9 @@ impl<'a> FaceNamer<'a> {
     /// a bend's curved face or end by the panel the bend makes; a tab's cap, along its bend; a
     /// corner relief's wall by its corner's two bends, along the relief's outline from where it
     /// meets the first bend's zone (see [`relief_start`]); a hole's wall (see [`HoleRecord`],
-    /// `holes`), along its sketch curve. None for a wall nothing says what made (the model names
-    /// it from geometry). A fold's piece's caps and rims are its panel's (see [`root`]): pieces of
+    /// `holes`), along its sketch curve; a bead's face by its feature and centreline (see
+    /// [`crate::sheet_surface_bead::face_role`]). None for a wall nothing says what made (the model
+    /// names it from geometry). A fold's piece's caps and rims are its panel's (see [`root`]): pieces of
     /// the faces the fold parted.
     pub(crate) fn part(&self, piece: Piece, role: FaceRole, holes: &[HoleRecord]) -> Option<(SheetPart, Option<f64>)> {
         let key = |i: usize| self.sheet.panels.get(i).map(|p| p.name.clone());
@@ -122,8 +128,24 @@ impl<'a> FaceNamer<'a> {
             Some((part, Some(along)))
         };
         match (piece, role) {
-            (Piece::Panel(i), FaceRole::Cap { surface, .. }) => Some((SheetPart::Cap { panel: parted(i)?, surface }, None)),
-            (Piece::Panel(i), FaceRole::Wall { a, b, mid }) => {
+            (_, FaceRole::Bead { bead, face }) => {
+                let b = self.beads.get(bead)?;
+                Some((SheetPart::Bead { feature: b.feature, curve: b.curve.clone(), face: crate::sheet_surface_bead::face_role(face) }, None))
+            }
+            // A cap's pieces (a fold parts the panel) in the order of their panels' keys, which
+            // say what made each (see `PanelMade`): exact, never a build order. It finds each
+            // piece in the body before, and the folds' roles that name it (see `fold_cap_roles`),
+            // for pieces nothing around them tells apart (a round panel's, #21300).
+            (Piece::Panel(i), FaceRole::Cap { surface, .. }) => {
+                let (r, mine) = (root(self.sheet, self.recipes, i), key(i)?);
+                let pieces = self.sheet.panels.iter().enumerate().filter(|(k, _)| root(self.sheet, self.recipes, *k) == r);
+                let before = pieces.filter(|(_, p)| p.name < mine).count();
+                Some((SheetPart::Cap { panel: key(r)?, surface }, Some(before as f64)))
+            }
+            (Piece::Panel(i), FaceRole::Wall { a, b, mid, source }) => {
+                if let Some([edge]) = source.as_deref() {
+                    return Some((SheetPart::Rim { panel: parted(i)?, edge: RimEdge::Converted { edge: edge.edge, faces: edge.faces } }, None));
+                }
                 let m = (a + b) * 0.5;
                 if let Some(relief) = cut([a, mid, b]).filter(|(p, _)| matches!(p, SheetPart::Relief { .. })) {
                     return Some(relief);
@@ -143,13 +165,14 @@ impl<'a> FaceNamer<'a> {
                     // Where the bend turns toward the material, the sheet's surface runs round its
                     // outside.
                     FaceRole::Cap { surface, .. } => Some((SheetPart::Bend { panel: made, outer: surface == bend.toward_material }, None)),
-                    FaceRole::Wall { a, b, mid } => {
+                    FaceRole::Wall { a, b, mid, .. } => {
                         let m = (a + b) * 0.5;
                         match (0..2).find(|&k| on(m, zone.near[k], zone.far[k])) {
                             Some(k) => Some((SheetPart::BendEnd { panel: made, at_origin: k == 0 }, None)),
                             None => cut([a, mid, b]),
                         }
                     }
+                    FaceRole::Bead { .. } => None,
                 }
             }
             (Piece::Tab(z, _), FaceRole::Cap { surface, at }) => {
@@ -159,7 +182,7 @@ impl<'a> FaceNamer<'a> {
                 let along = (zone.near[1] - zone.near[0]).normalized().map(|d| (at - zone.near[0]).dot(d));
                 Some((SheetPart::Tab { panel: key(joint.b.panel)?, surface }, along))
             }
-            (Piece::Tab(..), FaceRole::Wall { a, b, mid }) => cut([a, mid, b]),
+            (Piece::Tab(..), FaceRole::Wall { a, b, mid, .. }) => cut([a, mid, b]),
         }
     }
 }
@@ -414,6 +437,89 @@ fn rim_edges(
     out.retain(|(a, b, _, _)| !on_zone(*a, *b));
     out
 }
+
+/// The folds' roles of each face of `sheet`'s body that is a piece of a panel's cap folds parted
+/// (see `Lineage::cap_pieces`), `None` for any other face: for each fold that parted the panel the
+/// piece is on or a panel it came from, `F<fold>:fold:<n>` where the piece is on the `n`th part
+/// that fold folded (see `PanelMade::Fold`), else `F<fold>:fold:stay` (the piece was still on the
+/// panel it folded, and stayed). What made each panel, never
+/// where it lies. The cap's place (see [`FaceNamer::part`]) is its piece's rank among its panel's
+/// pieces by key: where it can't be read (a piece without its cap), no piece of that cap has roles.
+pub(crate) fn fold_cap_roles(sheet: &crate::SurfaceSheet) -> Vec<Option<Vec<String>>> {
+    let recipes = &sheet.recipes;
+    let panels = &sheet.sheet.panels;
+    let made = |key: &str| recipes.iter().find(|(k, _)| k == key).map(|(_, m)| m);
+    // The keys of each cap's pieces, in order: the pieces of the panel the cap is named after.
+    let pieces_of = |root_key: &str| -> Vec<&str> {
+        let Some(r) = panels.iter().position(|p| p.name == root_key) else { return Vec::new() };
+        let mut keys: Vec<&str> =
+            panels.iter().enumerate().filter(|(k, _)| root(&sheet.sheet, recipes, *k) == r).map(|(_, p)| p.name.as_str()).collect();
+        keys.sort_unstable();
+        keys
+    };
+    // The places each cap has, which must be one per piece.
+    let mut places: std::collections::HashMap<&SheetPart, std::collections::BTreeSet<usize>> = std::collections::HashMap::new();
+    for x in sheet.parts.iter().flatten() {
+        if let (SheetPart::Cap { .. }, Some(place)) = (&x.part, x.place) {
+            places.entry(&x.part).or_default().insert(place);
+        }
+    }
+    // The roles of the piece on panel `key`: the panel and every panel it came from, through folds.
+    let roles = |key: &str| -> Vec<String> {
+        let mut chain: Vec<&str> = vec![key];
+        for _ in 0..panels.len() {
+            let Some(PanelMade::Fold { from, .. }) = chain.last().and_then(|k| made(k)) else { break };
+            chain.push(from.as_str());
+        }
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut folded: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        for (k, m) in recipes {
+            if let PanelMade::Fold { feature, place, .. } = m
+                && chain.contains(&k.as_str())
+            {
+                folded.insert(*feature);
+                out.insert(format!("F{feature}:{FOLD_ROLE}{place}"));
+            }
+        }
+        // A fold of a panel the piece is on, or came from, left it where it was, unless the piece
+        // had left that panel before (a fold made earlier parted it off): recipes are in the order
+        // they were made.
+        let made_at = |key: &str| recipes.iter().position(|(k, _)| k == key);
+        for (at, (_, m)) in recipes.iter().enumerate() {
+            let PanelMade::Fold { feature, from, .. } = m else { continue };
+            if folded.contains(feature) {
+                continue;
+            }
+            let Some(k) = chain.iter().position(|c| c == from) else { continue };
+            let left_after = match k.checked_sub(1).and_then(|c| chain.get(c)) {
+                None => true,
+                Some(child) => made_at(child).is_some_and(|c| c > at),
+            };
+            if left_after {
+                out.insert(format!("F{feature}:{FOLD_ROLE}stay"));
+            }
+        }
+        out.into_iter().collect()
+    };
+    sheet
+        .parts
+        .iter()
+        .map(|x| {
+            let x = x.as_ref()?;
+            let (SheetPart::Cap { panel, .. }, Some(place)) = (&x.part, x.place) else { return None };
+            let keys = pieces_of(panel);
+            if keys.len() < 2 || places.get(&x.part).map(std::collections::BTreeSet::len) != Some(keys.len()) {
+                return None;
+            }
+            let roles = roles(keys.get(place.checked_sub(1)?)?);
+            (!roles.is_empty()).then_some(roles)
+        })
+        .collect()
+}
+
+/// What starts a fold's role of a piece of a panel's cap (`F30:fold:1`, see [`fold_cap_roles`]):
+/// no face has it.
+pub(crate) const FOLD_ROLE: &str = "fold:";
 
 /// The panel whose faces panel `i`'s caps and rims are pieces of: the panel a fold parted it from
 /// (by its key, through every fold), whose chart a fold's piece keeps, else `i` itself.

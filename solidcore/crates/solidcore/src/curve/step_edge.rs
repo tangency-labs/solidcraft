@@ -88,8 +88,8 @@ impl StepEdgeInterval {
 /// invert in closed form ([`Curve::step_inversion`]); the other kinds drop the vertex
 /// on the curve's natural interval ([`Curve::drop_point`], on a closed curve the drop
 /// of [`crate::topology::brep_constructor::BrepConstructor::set_limits`]). A vertex
-/// off its curve is not refused: it takes that parameter (on a line and a circle the
-/// nearest curve point; on an ellipse, parabola or hyperbola the inversion of its
+/// off its curve is not refused: it takes that parameter (on a line, a circle and an
+/// ellipse the nearest curve point; on a parabola or hyperbola the inversion of its
 /// coordinates in the curve's frame, the nearest point only for points on the curve;
 /// on the other kinds the nearest point), and its distance to the curve point there
 /// is [`StepEdgeInterval::start_gap`] / [`StepEdgeInterval::end_gap`], for the caller
@@ -365,6 +365,7 @@ mod tests {
     use crate::curve::line::Line;
     use crate::curve::parabola::Parabola;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::det;
     use crate::math::Vec3;
     use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 
@@ -405,7 +406,7 @@ mod tests {
     /// The point at `deg` degrees on the circle of radius `r` about the origin in XY.
     fn on_circle(r: f64, deg: f64) -> Point3 {
         let a = deg.to_radians();
-        p(r * a.cos(), r * a.sin(), 0.0)
+        p(r * det::cos(a), r * det::sin(a), 0.0)
     }
 
     fn circle(k: &Kernel, r: f64) -> Curve {
@@ -549,7 +550,7 @@ mod tests {
             Ellipse::create_canonical(&k, &Axis2Placement::IDENTITY, 3.0, 1.0, None, None).unwrap(),
         );
         let t = 45f64.to_radians();
-        let v = pair(p(3.0 * t.cos(), t.sin(), 0.0), p(-3.0, 0.0, 0.0));
+        let v = pair(p(3.0 * det::cos(t), det::sin(t), 0.0), p(-3.0, 0.0, 0.0));
         assert_edge(
             &edge_interval(&k, &c, v, true, TOL).unwrap(),
             45.0,
@@ -622,7 +623,7 @@ mod tests {
             1.0,
             3,
         ));
-        let at = |t: f64| p(2.0 * t.cosh(), t.sinh(), 0.0);
+        let at = |t: f64| p(2.0 * det::cosh(t), det::sinh(t), 0.0);
         let v = pair(at(0.5), at(-1.0));
         assert_edge(
             &edge_interval(&k, &c, v, false, TOL).unwrap(),
