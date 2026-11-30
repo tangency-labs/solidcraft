@@ -1255,7 +1255,11 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
         p.extend(slot.iter().cloned());
         let b = extrude(&p, Z, 20.0, 0.0, DraftCorner::default(), true).unwrap();
         let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "left {left}, right {right}: {}", report.text);
+        assert!(
+            report.is_valid(),
+            "left {left}, right {right}: {}",
+            report.text
+        );
         assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
         // A wall per curve and two caps; round each cap an edge per curve, and up the walls an
         // edge at each of the profile's points (the outer loop's 8, a point per circle, the
@@ -1269,7 +1273,10 @@ fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
         );
         let want = 20.0 * area_bounded(&p);
         let got = b.volume(1e-10).unwrap();
-        assert!(rel(got, want) < 1e-9, "left {left}, right {right}: volume {got}, want {want}");
+        assert!(
+            rel(got, want) < 1e-9,
+            "left {left}, right {right}: volume {got}, want {want}"
+        );
     }
 }
 
