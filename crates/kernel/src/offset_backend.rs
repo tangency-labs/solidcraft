@@ -262,6 +262,9 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                                   (a thin crest or ridge, for example)"
                 .into(),
             Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
+                                           (a hole or a boss that crosses the round's edge on the open face, for example)"
+                .into(),
             Why::Collapses { radius, .. } => {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
