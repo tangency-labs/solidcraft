@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_geom::prelude::*;
 
 use crate::linalg::{Sym, solve_psd};

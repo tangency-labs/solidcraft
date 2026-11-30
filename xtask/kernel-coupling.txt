@@ -12,7 +12,6 @@
 dep apps/solidcraft-cli solidcore-record
 dep crates/develop solidcore-record
 dep crates/doc solidcore-record
-dep crates/dynamics solidcore-record
 dep crates/engine solidcore-record
 dep crates/exchange solidcore-record
 dep crates/geom solidcore-record
@@ -29,7 +28,6 @@ dep crates/viewport-gpu solidcore-tess
 refs apps/solidcraft-cli 20
 refs crates/develop 35
 refs crates/doc 837
-refs crates/dynamics 5
 refs crates/engine 1366
 refs crates/exchange 15
 refs crates/geom 223
