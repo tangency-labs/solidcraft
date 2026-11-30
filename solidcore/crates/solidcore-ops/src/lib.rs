@@ -44,6 +44,7 @@ pub mod blend_surface;
 pub mod board_drill;
 pub mod body;
 pub mod boolean;
+pub mod bore_copies;
 pub mod bspline;
 pub mod cancel;
 pub mod cap;
