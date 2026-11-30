@@ -1,5 +1,7 @@
 //! A round rolls over a smooth far edge of its face, the whole length (not upstream;
-//! solidcore-native): before its trace, a round's solver rolls its ball on the face beyond on
+//! solidcore-native), and a chamfer the same way (#3465: its linear section joins the feet of
+//! the point a fixed offset from each face, so it rolls as the ball does): before its trace, a
+//! round's solver rolls its ball on the face beyond on
 //! each side where the ball's contact lies past the face's smooth far edge all along the
 //! round's edge. A lone round is decided in closed form, along a straight edge between faces
 //! each a plane or a circular cylinder parallel to it only
@@ -48,6 +50,7 @@ use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover}
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -55,10 +58,12 @@ use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::query::api_queries::face_normal_at_uv;
 use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p1 as face_p1;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
@@ -169,7 +174,8 @@ struct Inputs {
 }
 
 impl FilletSession<'_> {
-    /// A constant round of circular section whose ball's contact lies past a smooth far edge
+    /// A constant round of circular section, or a chamfer (the linear section on the same two
+    /// offsets, #3465), whose ball's contact lies past a smooth far edge
     /// of a face beside it, all along its edge, rolls on the face beyond: that side's solver
     /// offset surface is replaced by one of the same offset (its sign following the faces'
     /// normals across the edge) on the face beyond's surface, owned by that face, in the solver
@@ -450,16 +456,20 @@ impl FilletSession<'_> {
     }
 
     /// The edge, faces, offsets and tangency of solver `id` when it is a constant round of
-    /// circular section with an edge use on each side, else `None`.
+    /// circular section, or a chamfer's linear one, with an edge use on each side, else `None`.
     fn rollover_inputs(&self, id: FilletSolverId) -> Result<Option<Inputs>> {
         let object = self.objects.solver(id)?;
         let base = object.base();
-        let circular = base
-            .fsg
-            .as_ref()
-            .map(FilletSurfaceGenerator::fillet_surface_generator_type)
-            == Some(FilletSurfaceGeneratorType::Circular);
-        if !matches!(object, SolverObject::ConstantRadius(_)) || !circular {
+        // a chamfer is the linear section between the feet of the same point, a fixed offset
+        // from each face (`ChamferDefinition::offsets`), so it rolls over as a round does
+        // (#3465)
+        let rolls = matches!(
+            base.fsg
+                .as_ref()
+                .map(FilletSurfaceGenerator::fillet_surface_generator_type),
+            Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
+        );
+        if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
             return Ok(None);
         }
         let tangency = base.tangency_tolerance;
@@ -1832,7 +1842,8 @@ fn rail_within_face(
         gap,
     };
     for other in others {
-        if rail_clear_of(k, target, other, &pieces, gap)? {
+        let bound_box = trimmed_box(k, target, other)?;
+        if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
             continue;
         }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
@@ -1848,8 +1859,8 @@ struct RailEndCheck<'a> {
     face: FaceId,
     orig_face: Option<FaceId>,
     surface: &'a Surface,
-    face_domain: &'a crate::geom::extent2d::Extent2d,
-    domain: &'a crate::geom::extent2d::Extent2d,
+    face_domain: &'a Extent2d,
+    domain: &'a Extent2d,
     curve: &'a Curve,
     lo: f64,
     hi: f64,
@@ -1870,8 +1881,8 @@ fn point_on_face(
     target: &mut Brep,
     face: FaceId,
     surface: &Surface,
-    face_domain: &crate::geom::extent2d::Extent2d,
-    natural_domain: &crate::geom::extent2d::Extent2d,
+    face_domain: &Extent2d,
+    natural_domain: &Extent2d,
     point: Point3,
     surface_tol: f64,
     tolerance: f64,
@@ -2359,6 +2370,59 @@ fn rail_clear_of(
     pieces: &[RailPiece],
     gap: f64,
 ) -> Result<bool> {
+    rail_clear_of_within(k, target, face, None, pieces, gap)
+}
+
+/// The UV box of `face`'s trims where the face lies on a plane or a circular cylinder: its
+/// points lie inside that box there, as neither surface has a singular point a face could hold
+/// inside its loops without an edge, and a face that wraps round a cylinder has its seam's
+/// edge (or its two rims) span the whole period. `None` for any other surface, for trims whose
+/// box is not inside the face's UV domain, or for trims that cannot be read: the face's UV
+/// domain bounds it then. A face split from a larger one keeps that face's domain (each piece
+/// of a cylinder split along a rim keeps the whole height, #3465), and a bound over that domain
+/// is the distance to the whole surface there, the other piece's points included.
+///
+/// # Errors
+/// Those of the face lookup; a cancellation.
+fn trimmed_box(k: &Kernel, target: &mut Brep, face: FaceId) -> Result<Option<Extent2d>> {
+    let record = target.face(face)?;
+    let simple = match record.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Plane(_)) => true,
+        Some(SurfaceKind::Cone(c)) => c.is_cylinder(),
+        _ => false,
+    };
+    if !simple {
+        return Ok(None);
+    }
+    let domain = record.uv_domain;
+    let Some(found) = probe(face_p1::calculate_uv_domain_from_uv_trim_curves(
+        k, target, face, false, false, false,
+    ))?
+    else {
+        return Ok(None);
+    };
+    let (lo, hi) = (found.domain.min(), found.domain.max());
+    let inside = lo.x <= hi.x
+        && lo.y <= hi.y
+        && lo.x >= domain.min().x
+        && lo.y >= domain.min().y
+        && hi.x <= domain.max().x
+        && hi.y <= domain.max().y;
+    Ok(inside.then_some(found.domain))
+}
+
+/// [`rail_clear_of`] with `face` bounded over `uv_box`, or over its own UV domain where `None`.
+///
+/// # Errors
+/// Those of the bound; a cancellation.
+fn rail_clear_of_within(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    uv_box: Option<&Extent2d>,
+    pieces: &[RailPiece],
+    gap: f64,
+) -> Result<bool> {
     use crate::nurbs::math::gamma;
     let mut stack: Vec<RailPiece> = pieces.iter().rev().cloned().collect();
     let mut bounded = 0;
@@ -2372,8 +2436,27 @@ fn rail_clear_of(
             return Ok(false);
         };
         let want = (radius + gap) * (1.0 + gamma(2));
-        let lower =
-            crate::query::distance_bound::face_distance_lower_bound(k, target, face, centre, want)?;
+        let lower = match uv_box {
+            Some(uv_box) => {
+                let surface =
+                    crate::topology::face::p2::surface(target, face)?.ok_or_else(|| {
+                        Failure::new(OP, BlendFailure::FaceHasNoSurface)
+                            .with_status(SM_ERR_NULL_POINTER)
+                            .at(EntityRef::Face(face))
+                            .into_error()
+                    })?;
+                crate::query::distance_bound::surface_distance_lower_bound(
+                    k,
+                    surface,
+                    Some(uv_box),
+                    centre,
+                    want,
+                )?
+            }
+            None => crate::query::distance_bound::face_distance_lower_bound(
+                k, target, face, centre, want,
+            )?,
+        };
         let clear = (lower - radius) * (1.0 - gamma(1));
         if clear > gap {
             continue;
