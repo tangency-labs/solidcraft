@@ -324,10 +324,14 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     Ok((e.a, e.b, d))
 }
 
+/// How far (mm) an edge's end may lie from a corner of its panel's outline or holes and still be
+/// that corner: the same point, to the chart's rounding.
+const AT_CORNER: f64 = 1e-9;
+
 /// The hole of `region` the straight edge from `a` to `b` runs along, if it is a hole's edge: a
 /// flange there is an internal flange, or tongue, its flat lying in the hole.
 fn edge_hole(region: &Region2, a: Vec2, b: Vec2) -> Option<&Loop2> {
-    let on = |l: &&Loop2| l.segs.iter().any(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
+    let on = |l: &&Loop2| l.segs.iter().any(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= AT_CORNER && y.dist(b) <= AT_CORNER));
     region.holes.iter().find(on)
 }
 
@@ -3441,11 +3445,21 @@ impl SurfaceSheet {
     }
 
     pub fn add_hem(&mut self, pick: Vec3, length: f64, gap: f64, flip: bool) -> Result<usize> {
-        let edge = self
+        let whole = self
             .free_edge_at(pick)?
             .ok_or_else(|| DocError::Invalid("pick a free edge of the sheet (one no bend, seam or cut runs along)".into()))?;
-        let edge = self.edge_left_by_cuts(edge, pick)?;
-        self.add_hem_on(edge, length, gap, flip)
+        let edge = self.edge_left_by_cuts(whole, pick)?;
+        let corners = self.hole_corners(&whole, &edge);
+        self.add_hem_on(edge, corners, length, gap, flip)
+    }
+
+    /// Which ends of `edge`, what the sheet's cuts left of the free edge `whole` (see
+    /// [`SurfaceSheet::edge_left_by_cuts`]), are corners of a hole of its panel, at `a` and at `b`:
+    /// where `whole` runs along a hole (see [`edge_hole`]), the ends `edge` keeps of it. An end a cut
+    /// made is no corner, nor is any end of an edge of the outline.
+    pub fn hole_corners(&self, whole: &FreeEdge, edge: &FreeEdge) -> [bool; 2] {
+        let on_hole = self.sheet.panels.get(whole.panel).is_some_and(|x| edge_hole(&x.region, whole.a, whole.b).is_some());
+        [on_hole && edge.a.dist(whole.a) <= AT_CORNER, on_hole && edge.b.dist(whole.b) <= AT_CORNER]
     }
 
     /// What the sheet's cuts leave of the free edge `edge` (see [`Cut`]: cuts that cross a joint,
@@ -3508,7 +3522,7 @@ impl SurfaceSheet {
     }
 
     /// [`SurfaceSheet::add_hem`] on an edge already found.
-    pub fn add_hem_on(&mut self, edge: FreeEdge, length: f64, gap: f64, flip: bool) -> Result<usize> {
+    pub fn add_hem_on(&mut self, edge: FreeEdge, corners: [bool; 2], length: f64, gap: f64, flip: bool) -> Result<usize> {
         let (a, b, d) = straight(&edge)?;
         let t = self.sheet.thickness;
         // A NaN gap or length fails every comparison below, so none would refuse it, and an
@@ -3535,17 +3549,15 @@ impl SurfaceSheet {
         }
         // Over the face opposite the pick: toward the material from the sheet's surface.
         let toward = edge.far_face == flip;
-        // On a hole's edge the hem gives up the bend relief's width at each corner of the hole, as
-        // a flange there does (see `flanges_on`): its flat lies in the hole clear of the hole's
-        // sides.
-        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
-            Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
-            _ => 0.0,
-        };
-        let len = a.dist(b) - 2.0 * inset;
+        // On a hole's edge the hem gives up the bend relief's width at each corner of the hole its
+        // edge reaches (`corners`, see `hole_corners`), as a flange there does (see `flanges_on`):
+        // its flat lies in the hole clear of the hole's sides. An end a cut made gives up nothing.
+        let width = if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF { self.reliefs.width } else { 0.0 };
+        let inset = (if corners[0] { width } else { 0.0 }, if corners[1] { width } else { 0.0 });
+        let len = a.dist(b) - inset.0 - inset.1;
         if !(len > 1e-9) {
             return err(format!(
-                "a hem on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                "a hem on a hole's edge gives up the bend relief's width, {width:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
                 a.dist(b)
             ));
         }
@@ -3559,7 +3571,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
         };
-        Ok(self.add_panel("hem", &edge, a + d * inset, d, len, leg, bend))
+        Ok(self.add_panel("hem", &edge, a + d * inset.0, d, len, leg, bend))
     }
 }
 
@@ -5809,7 +5821,7 @@ mod tests {
             (f64::INFINITY, 1.0, "the hem length is not finite"),
         ];
         for (length, gap, why) in cases {
-            let e = sheet.add_hem_on(edge, length, gap, false).err().map(|e| e.to_string()).unwrap_or_default();
+            let e = sheet.add_hem_on(edge, [false; 2], length, gap, false).err().map(|e| e.to_string()).unwrap_or_default();
             assert_eq!(e, why, "length {length}, gap {gap}");
             assert!(sheet == before, "length {length}, gap {gap}: the sheet changed");
         }

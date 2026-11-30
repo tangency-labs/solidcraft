@@ -3258,6 +3258,26 @@ fn flanges_on_two_stretches_of_a_holes_split_edge_must_not_overlap_when_laid_fla
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A hem on what a cut in the flat left of a hole's edge gives up the bend relief's width only at
+/// the hole's corner it keeps: a plate's bottom flange cut, unfolded, by a box across its bend
+/// and over the hole's bottom edge from x 80 to 100, a hem picked on the rest (x 100 … 120) runs
+/// 18, from the cut to the relief's 2 short of the hole's corner: not 16 (given up at the cut as
+/// well), nor 20 (its flat along the hole's side).
+#[test]
+fn a_hem_on_a_holes_edge_a_cut_shortened_gives_up_the_relief_width_only_at_the_holes_corner() {
+    let mut s = Session::default();
+    plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 0, 2]], "height": 20, "angle": 90}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [60, -30, -1], "length": 40, "width": 65, "height": 6, "operation": "cut", "name": "Trim"}));
+    run(&mut s, "sheet.refold", json!({}));
+    run(&mut s, "sheet.hem", json!({"edges": [[110, 30, 2]], "length": 10, "gap": 1}));
+    assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+    let f = flat(&mut s);
+    let lengths: Vec<f64> = f["bends"].as_array().into_iter().flatten().filter_map(|b| b["length"].as_f64()).collect();
+    assert!(lengths.iter().any(|l| (l - 18.0).abs() < 1e-9), "{lengths:?}: {f}");
+}
+
 /// A tongue follows its hole through the history: the hole moved 30 to the left by a parameter,
 /// the tongue moves with it (its bend from x 52 … 88, the relief width inside the hole's corners),
 /// and the sheet unfolds, refolds and reopens alike. In a hole with rounded corners (r 5) it takes
