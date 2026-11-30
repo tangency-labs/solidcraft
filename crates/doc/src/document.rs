@@ -1458,6 +1458,9 @@ pub enum FeatureKind {
         /// differs from the feature's legacy list of pinned body names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body_name_template: Option<String>,
+        /// First copy index for {i}; omitted means 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
         features: Vec<FeatureId>,
         pattern: PatternKind,
         /// Copy these bodies (as new bodies) instead of replaying features.

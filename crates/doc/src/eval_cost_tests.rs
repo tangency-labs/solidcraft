@@ -2691,6 +2691,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2751,6 +2752,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2835,6 +2837,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
 fn pattern_along_x(feature: u64) -> FeatureKind {
     FeatureKind::Pattern {
         body_name_template: None,
+        body_name_start: None,
         features: vec![FeatureId(feature)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::X),
@@ -6169,6 +6172,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6405,6 +6409,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6529,6 +6534,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
         body_name_template: None,
+        body_name_start: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::Y),
@@ -9175,6 +9181,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         .add_feature(
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(base_cut)],
                 pattern: serde_json::from_value(serde_json::json!({
                     "type": "rectangular",
@@ -9698,6 +9705,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
             .add_feature(
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features: vec![FeatureId(cut_id)],
                     pattern: serde_json::from_value(serde_json::json!({
                         "type": "rectangular",

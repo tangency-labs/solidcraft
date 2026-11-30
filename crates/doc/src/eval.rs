@@ -16717,8 +16717,16 @@ fn pattern_bodies(
             return Err(DocError::Invalid("body_name_template must contain {i} when creating more than one copy".into()));
         }
         let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
-        for i in 1..=bodies.len().saturating_mul(mats.len()) {
-            let name = template.replace("{i}", &i.to_string()).trim().to_string();
+        let start = match &f.kind {
+            FeatureKind::Pattern { body_name_start, .. } => body_name_start.unwrap_or(1),
+            _ => 1,
+        };
+        for offset in 0..bodies.len().saturating_mul(mats.len()) {
+            let i = u64::try_from(offset)
+                .ok()
+                .and_then(|offset| start.checked_add(offset))
+                .ok_or_else(|| DocError::Invalid("body_name_start index overflow".into()))?;
+            let name = template.replace("{i}", &i.to_string()).replace("{j}", "1").trim().to_string();
             if !taken.insert(name.clone()) {
                 return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
             }
@@ -18750,7 +18758,7 @@ struct ReplayInputs<'a> {
     history: &'a ReplayHistory<'a>,
 }
 
-/// Apply transformed copies of the tools of `features` (patterns, mirrors).
+/// Apply transformed copies of feature tools.
 #[allow(clippy::too_many_arguments)]
 fn replay(
     doc: &Document,
@@ -18759,6 +18767,24 @@ fn replay(
     st: &mut ModelState,
     features: &[FeatureId],
     mats: &[Mat],
+    history: &ReplayHistory<'_>,
+    warning: &mut Option<String>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
+    let plan = copy_plan(doc, vals, st, f.component, features, mats)?;
+    replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
+}
+
+/// Apply a replay plan without changing its flattened face instances.
+#[allow(clippy::too_many_arguments)]
+fn replay_planned(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    features: &[FeatureId],
+    plan: Vec<(&Feature, Vec<Mat>, usize)>,
+    mut produced: Option<(&mut BTreeMap<String, usize>, usize)>,
     history: &ReplayHistory<'_>,
     warning: &mut Option<String>,
     sources: Option<&SourceStates>,
@@ -19234,7 +19260,6 @@ fn replay(
     }
     let (mut missed, mut total) = (0usize, 0usize);
     let own = f.component;
-    let plan = copy_plan(doc, vals, st, own, features, mats)?;
     // A source's named faces are looked up in the model as it was before any copy was made: the
     // copy of an earlier source (a boss joined to the body) changes the faces a later source (a cut
     // starting on the boss) names, though the later source means the original's (#11792).
@@ -19242,9 +19267,53 @@ fn replay(
     // mean the original's edges, which the first hole's copy has already cut into.
     let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
     let inputs = ReplayInputs { named_from: named_from.as_ref(), history };
-    let batch_limit = joined_tools_limit().max(1);
+    // Track creation where replay applies each matrix, independently of lineage.
+    let mut outer = Vec::new();
+    let plan = if let Some((_, copies)) = &produced {
+        let mut single = Vec::new();
+        for (src, moved, first) in plan {
+            if moved.is_empty() {
+                continue;
+            }
+            let per_copy = moved
+                .len()
+                .checked_div(*copies)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| DocError::Invalid("Cannot determine outer feature pattern copy".into()))?;
+            if moved.len() % *copies != 0 {
+                return Err(DocError::Invalid("Ambiguous outer feature pattern copy".into()));
+            }
+            for (k, matrix) in moved.into_iter().enumerate() {
+                single.push((src, vec![matrix], first + k));
+                outer.push(k / per_copy + 1);
+            }
+        }
+        single
+    } else {
+        plan
+    };
+    let batch_limit = if produced.is_some() { 1 } else { joined_tools_limit().max(1) };
+    let mut previous: Option<(std::collections::HashSet<String>, usize)> = None;
+    let record = |previous: &mut Option<(std::collections::HashSet<String>, usize)>,
+                  produced: &mut Option<(&mut BTreeMap<String, usize>, usize)>,
+                  st: &ModelState| {
+        if let Some((names, instance)) = previous.take()
+            && let Some((produced, _)) = produced
+        {
+            for body in &st.bodies {
+                if !names.contains(&body.name) {
+                    produced.insert(body.name.clone(), instance);
+                }
+            }
+        }
+    };
+
     let mut pending: Option<ReplayCutBatch<'_>> = None;
-    for (src, mats, first) in &plan {
+    for (entry, (src, mats, first)) in plan.iter().enumerate() {
+        record(&mut previous, &mut produced, st);
+        if let Some(&instance) = outer.get(entry) {
+            previous = Some((st.bodies.iter().map(|b| b.name.clone()).collect(), instance));
+        }
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, .. } | FeatureKind::Chamfer { edges, distance: radius, .. } = &src.kind {
             if let Some(batch) = pending.take() {
@@ -19622,6 +19691,7 @@ fn replay(
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
     }
+    record(&mut previous, &mut produced, st);
     if missed > 0 {
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
     }
@@ -22436,8 +22506,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, .. } => {
-            if body_name_template.is_some() && (bodies.is_empty() || !components.is_empty() || *join) {
+        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, body_name_start, .. } => {
+            if body_name_template.is_some() && (!components.is_empty() || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
             // Component placements are reconciled on the document after evaluation (#12116).
@@ -22448,7 +22518,54 @@ fn eval_feature_kind(
             let mats = own_copies(doc, vals, st, f)?;
             let before = st.bodies.len();
             if bodies.is_empty() {
-                replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
+                if let Some(template) = body_name_template {
+                    if template.trim().is_empty() || (mats.len() > 1 && !template.contains("{i}")) {
+                        return Err(DocError::Invalid("body_name_template must be nonempty and contain {i} for multiple copies".into()));
+                    }
+                    let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+                    // Observe identity at each application, before a cut can remove or
+                    // insert bodies. The plan groups nested matrices by outer copy;
+                    // retain its flattened `first` for persistent face naming.
+                    let plan = copy_plan(doc, vals, st, f.component, features, &mats)?;
+                    let mut produced = BTreeMap::new();
+                    replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
+                    let mut counts = BTreeMap::<usize, usize>::new();
+                    let mut renamed = BTreeMap::new();
+                    for body in &mut st.bodies {
+                        let Some(&instance) = produced.get(&body.name) else { continue };
+                        let i = u64::try_from(instance - 1)
+                            .ok()
+                            .and_then(|offset| body_name_start.unwrap_or(1).checked_add(offset))
+                            .ok_or_else(|| DocError::Invalid("body_name_start index overflow".into()))?;
+                        let j = counts.entry(instance).or_default();
+                        *j += 1;
+                        if *j > 1 && !template.contains("{j}") {
+                            return Err(DocError::Invalid("body_name_template requires {j} when a feature copy adds multiple bodies".into()));
+                        }
+                        let name = template.replace("{i}", &i.to_string()).replace("{j}", &j.to_string()).trim().to_string();
+                        if !taken.insert(name.clone()) {
+                            return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
+                        }
+                        renamed.insert(body.name.clone(), name.clone());
+                        // The body's worked-out face names follow it, as `Model::rename_body` keeps them.
+                        body.names = body.names.renamed(&body.name, &name);
+                        body.name = name;
+                    }
+                    // Cosmetic threads were attached during replay under the temporary names.
+                    // Remap once, so a final name matching another temporary name cannot cascade.
+                    for thread in &mut st.threads {
+                        if let Some(name) = renamed.get(&thread.body) {
+                            thread.body.clone_from(name);
+                        }
+                    }
+                    for sheet in &mut st.surface_sheets {
+                        if let Some(name) = renamed.get(&sheet.body) {
+                            sheet.body.clone_from(name);
+                        }
+                    }
+                } else {
+                    replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
+                }
                 return if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies

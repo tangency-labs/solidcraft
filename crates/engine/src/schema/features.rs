@@ -1203,9 +1203,13 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1246,7 +1250,14 @@ pub struct PatternCircularParams {
 #[serde(untagged)]
 pub enum PatternResult {
     /// With `features` or `bodies`.
-    Feature(Box<FeatureResult>),
+    Feature {
+        #[serde(flatten)]
+        result: Box<FeatureResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
+    },
     /// With `components`.
     Components {
         /// The new occurrences' ids.
@@ -1395,9 +1406,13 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1621,9 +1636,13 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,

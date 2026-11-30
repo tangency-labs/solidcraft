@@ -518,6 +518,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Pattern {
             body_name_template: _,
+            body_name_start: _,
             features,
             pattern,
             bodies,
