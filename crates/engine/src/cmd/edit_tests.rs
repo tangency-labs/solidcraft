@@ -3997,3 +3997,119 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
+
+/// An assembly for Package without history: Plate (a box with a hole, placed at x 100) holding
+/// Pin (a box, moved 5, 5 in it, held by a rigid joint), and Other (a box) at the root.
+fn flatten_assembly() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "plate_h", "expression": "12 mm"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+    let (plate, plate_occ) = (plate["component"].as_u64().unwrap(), plate["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "plate_h", "body_name": "PlateBody"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 4, "height": 20, "operation": "cut", "targets": ["PlateBody"]}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": plate}));
+    let pin_occ = pin["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "body_name": "PinBody"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": pin_occ, "translate": [5, 5, 0]}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "PinHold", "type": "rigid", "a": {"occurrence": plate_occ, "point": [0, 0, 0]}, "b": {"occurrence": pin_occ, "point": [5, 5, 0]}, "quiet": true}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Other"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "OtherBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate_occ, "translate": [100, 0, 0]}));
+    s
+}
+
+/// Each body where the design shows it: its box (rounded to µm) and whether it is a mesh.
+fn placed_bodies(s: &Session) -> std::collections::BTreeMap<String, ([i64; 6], bool)> {
+    let r = |v: f64| (v * 1000.0).round() as i64;
+    s.world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let m = b.mesh_bounds();
+            (b.name.clone(), ([r(m.min.x), r(m.min.y), r(m.min.z), r(m.max.x), r(m.max.y), r(m.max.z)], b.body.is_mesh()))
+        })
+        .collect()
+}
+
+/// Package without history (#23179): the copy has one base feature per body and nothing else in
+/// its timeline, no parameters or links; the B-rep bodies are the same exact solids, the one asked
+/// for as a mesh is a mesh body, every body stands where it stood, the components and their
+/// placements stay, and the design it came from is not changed. Saved and opened again, it is
+/// the same.
+#[test]
+fn package_without_history_keeps_each_body_as_brep_or_mesh_and_the_assembly() {
+    use crate::cmd::package_flatten::{BodyKind, FlattenOptions, flattened};
+    use solidcraft_doc::FeatureKind;
+    use std::collections::BTreeMap;
+
+    let s = flatten_assembly();
+    let design = s.doc.clone();
+    let before = placed_bodies(&s);
+    let plate = body_shape(&s, "PlateBody");
+    let opts = FlattenOptions { bodies: BTreeMap::from([("PinBody".to_string(), BodyKind::Mesh)]), ..FlattenOptions::default() };
+    let out = flattened(&s, &opts).unwrap();
+    assert_eq!(s.doc, design, "the design it came from is not changed");
+    let mut breps = out.breps.clone();
+    breps.sort();
+    assert_eq!(breps, ["OtherBody", "PlateBody"]);
+    assert_eq!(out.meshes, ["PinBody"]);
+    // A mesh body is in it, so the joints stay out unless asked for, and the reply says so.
+    assert!(out.left_out.iter().any(|l| l.contains("joints")), "{:?}", out.left_out);
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-flatten-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("flat.sc");
+    let mut copy = out.session;
+    run(&mut copy, "file.save_as", json!({"path": path, "cache": false}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": path}));
+    for f in [&copy, &back] {
+        assert!(f.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(f.doc.features.len(), 3, "one base feature per body: {:?}", feature_names(f));
+        assert!(f.doc.features.iter().all(|x| matches!(x.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. })));
+        assert!(f.doc.params.is_empty() && f.doc.links.is_empty() && f.doc.configs.is_empty());
+        assert!(f.doc.assembly.joints.is_empty());
+        assert_eq!(
+            f.doc.components.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            design.components.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(f.doc.occurrences.len(), design.occurrences.len());
+        assert_eq!(placed_bodies(f), before.iter().map(|(n, (bx, _))| (n.clone(), (*bx, n == "PinBody"))).collect(), "every body where it stood");
+        same_body_shape(plate, body_shape(f, "PlateBody"));
+        let pin = f.model.state();
+        assert!(pin.body("PinBody").unwrap().body.is_mesh());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Package without history keeps the joints when every body stays exact, and refuses a body
+/// name the design doesn't have and a design that still has links, changing nothing.
+#[test]
+fn package_without_history_keeps_joints_for_brep_and_refuses_unknown_bodies() {
+    use crate::cmd::package_flatten::{BodyKind, FlattenOptions, flattened};
+    use std::collections::BTreeMap;
+
+    let s = flatten_assembly();
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.meshes.is_empty() && out.left_out.is_empty(), "{:?}", out.left_out);
+    assert_eq!(out.session.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["PinHold"]);
+    assert_eq!(placed_bodies(&out.session), placed_bodies(&s));
+
+    let all_mesh = flattened(&s, &FlattenOptions { default: BodyKind::Mesh, joints: Some(true), ..FlattenOptions::default() }).unwrap();
+    assert_eq!(all_mesh.meshes.len(), 3);
+    assert!(all_mesh.session.model.state().bodies.iter().all(|b| b.body.is_mesh()));
+
+    let unknown = FlattenOptions { bodies: BTreeMap::from([("Nope".to_string(), BodyKind::Mesh)]), ..FlattenOptions::default() };
+    assert!(flattened(&s, &unknown).err().unwrap().to_string().contains("Nope"));
+    let mut linked = s.scratch();
+    linked.doc_mut().links.insert(1, solidcraft_doc::DesignLink::default());
+    assert!(flattened(&linked, &FlattenOptions::default()).is_err());
+}
