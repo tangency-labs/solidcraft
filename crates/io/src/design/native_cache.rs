@@ -52,40 +52,163 @@ fn matrix(t: &[[f64; 4]; 4]) -> Vec<f64> {
     t.iter().flatten().copied().collect()
 }
 
-/// Encode a saved model in `space` bytes (manifest and payload together). Identical bodies (the
-/// same part placed many times) are stored once; a placed copy of a part records the part and its
-/// matrix, so it shows that part's display as it did before saving. A model too big for `space`
-/// keeps fewer states, then its final state only ([`SavedModel::thinned`], #3220); an error when
-/// not even that fits.
+thread_local! {
+    static LAST_CACHE_REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn set_last_cache_refusal(reason: String) {
+    LAST_CACHE_REFUSAL.with(|r| *r.borrow_mut() = Some(reason));
+}
+
+/// The specific reason saving the model cache was refused during the last write on this thread, if any.
+pub fn take_last_cache_refusal() -> Option<String> {
+    LAST_CACHE_REFUSAL.with(|r| r.borrow_mut().take())
+}
+
+thread_local! {
+    static LAST_CACHE_PARTIAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn set_last_cache_partial(note: String) {
+    LAST_CACHE_PARTIAL.with(|r| *r.borrow_mut() = Some(note));
+}
+
+/// What a model cache saved around bodies that could not be stored exactly left out during the last
+/// write on this thread (the bodies and features, and why), if it did (#21610).
+pub fn take_last_cache_partial() -> Option<String> {
+    LAST_CACHE_PARTIAL.with(|r| r.borrow_mut().take())
+}
+
+/// Counts bytes written without allocating a compressed output buffer.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact Deflate-compressed byte length of `bytes` as [`PackageWriter`] stores `entry`.
+/// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
+pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
+    use std::io::Write as _;
+    let level = u32::try_from(part_level(entry, bytes.len()).clamp(0, 9)).unwrap_or(1);
+    let mut encoder = flate2::write::DeflateEncoder::new(ByteCount(0), flate2::Compression::new(level));
+    for piece in bytes.chunks(1 << 20) {
+        if crate::safe_write::cancelled() {
+            return Err(cancelled());
+        }
+        encoder.write_all(piece).map_err(invalid)?;
+    }
+    let counter = encoder.finish().map_err(invalid)?;
+    Ok(counter.0)
+}
+
+/// Which size limit prevented keeping a model cache candidate.
+enum FitError {
+    Manifest(usize),
+    Payload(usize),
+    Expanded(usize),
+    Compressed(usize),
+}
+
+/// Encode a saved model in `space` bytes (both compressed file budget and unpacked expanded
+/// budget). See [`encode_model_with_budget`].
+#[cfg(test)]
 pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    let encoded = Encoded::of(model)?;
+    encode_model_with_budget(model, document, space, space)
+}
+
+/// Encode a saved model within `file_space` compressed bytes on disk and `expanded_space`
+/// uncompressed bytes in the reader's expanded-package budget (#18815). Identical bodies (the
+/// same part placed many times) are stored once; a placed copy of a part records the part and its
+/// matrix, so it shows that part's display as it did before saving. A model too big for either
+/// budget keeps fewer states, then its final state only ([`SavedModel::thinned`], #3220); an
+/// error when not even that fits. A body that does not survive the round-trip is no reason to
+/// drop the whole cache: the states that hold it are left out (a state lists all its bodies), the
+/// note of what was left out is [`take_last_cache_partial`], and an error naming the body, its
+/// feature and why ([`take_last_cache_refusal`]) only when the final state holds it (#21610).
+pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let encoded = Encoded::of(model, document)?;
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
-    let cap = max_manifest();
-    // Which limit a cache of this size is over, with the sizes, or none.
-    let refusal = |manifest: &[u8], payload: &[u8]| {
-        if manifest.len() > cap {
-            Some(format!("its manifest is {} MB, over the {} MB allowed", manifest.len() >> 20, cap >> 20))
-        } else if manifest.len().saturating_add(payload.len()) > space {
-            Some(format!(
-                "manifest and bodies are {} MB, over the {} MB room in the file",
-                manifest.len().saturating_add(payload.len()) >> 20,
-                space >> 20
-            ))
-        } else {
-            None
+    let max_payload = max_design();
+    let cap = max_manifest().min(max_payload);
+    let describe = |err: &FitError| match err {
+        FitError::Manifest(len) => format!("its manifest is {} MB, over the {} MB allowed", len >> 20, cap >> 20),
+        FitError::Payload(len) => format!("its bodies are {} MB, over the {} MB allowed", len >> 20, max_payload >> 20),
+        FitError::Expanded(raw) => {
+            format!("unpacked manifest and bodies are {} MB, over the {} MB unpacked room in the file", raw >> 20, expanded_space >> 20)
+        }
+        FitError::Compressed(compressed) => {
+            format!("compressed manifest and bodies are {} MB, over the {} MB room in the file", compressed >> 20, file_space >> 20)
         }
     };
-    let fits = |manifest: &[u8], payload: &[u8]| refusal(manifest, payload).is_none();
+    // Check unpacked reader limits first (manifest cap, payload part limit, and expanded-package
+    // limit) so the container never fails `expanded package too large` on open, then check the
+    // on-disk budget against Deflate-compressed bytes (#18815).
+    let check_fits = |manifest: &[u8], payload: &[u8]| -> Result<std::result::Result<(), FitError>> {
+        if manifest.len() > cap {
+            return Ok(Err(FitError::Manifest(manifest.len())));
+        }
+        if payload.len() > max_payload {
+            return Ok(Err(FitError::Payload(payload.len())));
+        }
+        let raw = manifest.len().saturating_add(payload.len());
+        if raw > expanded_space {
+            return Ok(Err(FitError::Expanded(raw)));
+        }
+        // Fast path: even worst-case incompressible Deflate stored blocks fit within `file_space`,
+        // avoiding a duplicate compression pass on ordinary saves.
+        if raw.saturating_add(raw / 1000).saturating_add(64) <= file_space {
+            return Ok(Ok(()));
+        }
+        let compressed = deflated_len(manifest, MANIFEST)?.saturating_add(deflated_len(payload, PAYLOAD)?);
+        if compressed > file_space {
+            return Ok(Err(FitError::Compressed(compressed)));
+        }
+        Ok(Ok(()))
+    };
+    let next_budget = |current: usize, err: &FitError| match err {
+        FitError::Manifest(len) => current.saturating_sub(len.saturating_sub(cap)).saturating_sub(1),
+        FitError::Payload(len) => current.saturating_sub(len.saturating_sub(max_payload)).saturating_sub(1),
+        FitError::Expanded(raw) => current.saturating_sub(raw.saturating_sub(expanded_space)).saturating_sub(1),
+        FitError::Compressed(compressed) => {
+            let scaled = (current as u128).saturating_mul(file_space as u128) / ((*compressed).max(1) as u128);
+            usize::try_from(scaled).unwrap_or(usize::MAX).min(current.saturating_sub(1))
+        }
+    };
+    let max_raw = expanded_space.min(max_payload.saturating_add(cap));
+    let mut budget = max_raw;
     let mut why: Option<String> = None;
-    if total <= space {
+    // A body that did not survive the round-trip cannot be in a cache. The format keeps whole
+    // states (each lists all of its bodies) and a body is no record of its own, so what can be
+    // kept is the states without such a body: the cache of the model as a whole is not tried,
+    // the thinning below leaves those states out, and opening evaluates their features again.
+    // When the final state holds one there is nothing sound to keep: no cache, for the reason
+    // the body gives, not a size budget (#21610).
+    let failing = !encoded.failures.is_empty();
+    if failing {
+        log::info!("the model cache cannot hold {} body(ies); keeping the states without them", encoded.failures.len());
+    } else if total <= expanded_space.min(max_payload) {
         let every: Vec<usize> = (0..model.bodies.len()).collect();
-        if let Ok((manifest, data)) = encoded.cache(&model.records, &every, document)
-            && fits(&manifest, &data)
-        {
-            return Ok((manifest, data));
+        if let Ok((manifest, data)) = encoded.cache(&model.records, &every, document) {
+            match check_fits(&manifest, &data)? {
+                Ok(()) => return Ok((manifest, data)),
+                Err(err) => {
+                    why = Some(describe(&err));
+                    let raw = manifest.len().saturating_add(data.len());
+                    budget = max_raw.min(next_budget(raw, &err));
+                }
+            }
         }
     } else {
-        why = Some(format!("its bodies are {} MB, over the {} MB room in the file", total >> 20, space >> 20));
+        why =
+            Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
     // Fewer states. The bodies are encoded already: a state costs the slices it adds.
     let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
@@ -94,13 +217,19 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
         .iter()
         .map(|(s, placed)| std::iter::once(s).chain(placed.as_ref().and_then(|(part, _)| encoded.parts.get(*part))).map(|s| (*s, size(s))).collect())
         .collect();
-    let mut budget = space.min(max_design());
     for _ in 0..16 {
-        let Some((thin, kept, counted)) = model.thinned(&pieces, budget) else { break };
-        // Only the final state, which is kept whatever it costs: nothing smaller is left to try. What
-        // it counted is about what its cache holds, so over `space` it does not fit.
+        let Some((thin, kept, counted)) = model.thinned_without(&pieces, budget, &encoded.unusable) else { break };
+        // Only the final state, which is kept whatever it costs: nothing smaller is left to try.
+        // Break early only when its unpacked bytes already exceed the unpacked budget; a final
+        // state larger than `file_space` uncompressed may still fit once Deflate-compressed.
         let smallest = counted > budget;
-        if smallest && counted > space {
+        if smallest && counted > max_raw {
+            // With bodies left out the whole model was never tried: say the size too, so the
+            // refusal does not blame those bodies alone.
+            if why.is_none() {
+                why =
+                    Some(format!("its final state alone is {} MB unpacked, over the {} MB unpacked room in the file", counted >> 20, max_raw >> 20));
+            }
             break;
         }
         let Ok((manifest, data)) = encoded.cache(&thin.records, &kept, document) else {
@@ -111,32 +240,71 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
             budget = counted / 2;
             continue;
         };
-        if fits(&manifest, &data) {
-            let features = thin.records.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            log::info!(
-                "the model cache ({} MB) does not fit the design file: saved the states of {} of {} features ({} MB), opening evaluates the others again",
-                total >> 20,
-                features.iter().filter(|f| f.get("state").is_some()).count(),
-                features.len(),
-                manifest.len().saturating_add(data.len()) >> 20
-            );
-            return Ok((manifest, data));
+        match check_fits(&manifest, &data)? {
+            Ok(()) => {
+                let features = thin.records.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                if failing {
+                    let with_state = |records: &Value| {
+                        records.get("features").and_then(Value::as_array).map_or(0, |l| l.iter().filter(|f| f.get("state").is_some()).count())
+                    };
+                    let left_out = with_state(&model.records).saturating_sub(with_state(&thin.records));
+                    let note = partial_note(&encoded.failures, left_out);
+                    log::info!("the model cache is partial: {note}");
+                    set_last_cache_partial(note);
+                    return Ok((manifest, data));
+                }
+                log::info!(
+                    "the model cache ({} MB) does not fit the design file: saved the states of {} of {} features ({} MB), opening evaluates the others again",
+                    total >> 20,
+                    features.iter().filter(|f| f.get("state").is_some()).count(),
+                    features.len(),
+                    manifest.len().saturating_add(data.len()) >> 20
+                );
+                return Ok((manifest, data));
+            }
+            Err(err) => {
+                why = Some(describe(&err));
+                if smallest {
+                    break;
+                }
+                // What the choice did not count (the bodies' table, the slices) or compression
+                // ratio took the room: choose again within less than it counted, so each try keeps less.
+                budget = next_budget(counted, &err);
+            }
         }
-        why = refusal(&manifest, &data).or(why);
-        if smallest {
-            break;
-        }
-        // What the choice did not count (the bodies' table, the slices) took the room: choose again
-        // within that much less than it counted, so each try keeps less.
-        let over = manifest.len().saturating_add(data.len()).saturating_sub(space).max(manifest.len().saturating_sub(cap));
-        budget = counted.saturating_sub(over).saturating_sub(1);
     }
-    log::info!(
-        "the model cache ({} MB) does not fit the design file: saved without it ({})",
-        total >> 20,
-        why.as_deref().unwrap_or("not even its final state fits")
-    );
+    // Not a budget problem: a body the cache cannot hold is in the final state (or in every state
+    // that fits), and the reason is the body's own.
+    if let (true, None, Some(first)) = (failing, &why, encoded.failures.first()) {
+        let refusal = match encoded.failures.len() {
+            1 => first.clone(),
+            n => format!("{first} ({} more bodies could not be stored exactly either)", n - 1),
+        };
+        log::info!("the model cache could not be saved: {refusal}");
+        set_last_cache_refusal(refusal.clone());
+        return Err(invalid(refusal));
+    }
+    let mut refusal_reason = why.unwrap_or_else(|| "not even its final state fits the design file budget".into());
+    // The states without the bodies that could not be stored did not fit either: say both.
+    if let Some(first) = encoded.failures.first() {
+        refusal_reason = format!("{first}; and the states without such bodies do not fit either: {refusal_reason}");
+    }
+    log::info!("the model cache ({} MB) does not fit the design file: saved without it ({refusal_reason})", total >> 20,);
+    set_last_cache_refusal(refusal_reason);
     Err(invalid("model cache size"))
+}
+
+/// What the save says of a cache kept around bodies it could not store exactly (#21610): each
+/// body with its feature and the reason (as [`Encoded::of`] words it), and how many features were
+/// left without a cached state, which opening evaluates again.
+fn partial_note(failures: &[String], left_out: usize) -> String {
+    const SHOWN: usize = 5;
+    let mut named = failures.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if failures.len() > SHOWN {
+        named = format!("{named}; and {} more", failures.len() - SHOWN);
+    }
+    let features = if left_out == 1 { "feature" } else { "features" };
+    format!("{named}; {left_out} {features} left without a cached state, which opening this design will evaluate again")
 }
 
 /// A model's bodies, each encoded once and identical ones stored once (keyed by the SHA-256 of
@@ -149,13 +317,16 @@ struct Encoded {
     bodies: Vec<(usize, Option<(usize, [[f64; 4]; 4])>)>,
     /// Each placed part's slice.
     parts: Vec<usize>,
+    /// Why each body that could not be stored exactly was refused (first seen first), naming the
+    /// body, its feature and the reason. A body that has one has no slice: [`NO_SLICE`] stands
+    /// in its place, and no cache keeps it (#21610).
+    failures: Vec<String>,
+    /// Per model body: whether it, or the part its display shows, is among the failures.
+    unusable: Vec<bool>,
 }
 
-/// What a decoded body must share with the one encoded: its faces, edges, vertices and shells.
-fn same_topology(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count(), x.shell_count());
-    counts(a) == counts(b)
-}
+/// The slice of a body that could not be stored: none, so a cache that asked for it is refused.
+const NO_SLICE: usize = usize::MAX;
 
 /// The start of a mesh body's slice. A mesh body (an imported STL or 3MF) has no B-rep for the
 /// native encoding: its slice is its triangles as they are, with its colour and paint, which is
@@ -270,8 +441,50 @@ fn decode_cached_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
     if bytes.starts_with(MESH_TAG) { decode_mesh_body(bytes) } else { solidcraft_kernel::decode_native_body(bytes).ok() }
 }
 
+/// Pre-encode identity key for deduplicating identical bodies (same record/mesh, size, colour,
+/// paint and encoded metadata pointers) before running native encode + round-trip decode + SHA-256.
+/// Paired with [`solidcraft_kernel::Body::same`] so differences in boundary protection are never
+/// collapsed.
+#[derive(PartialEq, Eq, Hash)]
+struct BodyEncodeKey<'a> {
+    is_mesh: bool,
+    record_ptr: usize,
+    mesh_ptr: usize,
+    size_bits: u64,
+    color_bits: Option<[u32; 3]>,
+    paint_bits: Option<(u32, Option<&'a str>, Vec<(usize, [u32; 3], u32, Option<&'a str>)>)>,
+    splits_ptr: usize,
+    face_sources_ptr: usize,
+    history_ptr: usize,
+}
+
+impl<'a> BodyEncodeKey<'a> {
+    fn of(b: &'a solidcraft_kernel::Body) -> Self {
+        Self {
+            is_mesh: b.is_mesh(),
+            record_ptr: std::ptr::from_ref(b.record()).addr(),
+            mesh_ptr: b.triangle_mesh().map_or(0, |(p, _)| p.as_ptr() as usize),
+            size_bits: b.size().to_bits(),
+            color_bits: b.color().map(|[r, g, bl]| [r.to_bits(), g.to_bits(), bl.to_bits()]),
+            paint_bits: b.paint().map(|p| {
+                (
+                    p.opacity.to_bits(),
+                    p.name.as_deref(),
+                    p.faces
+                        .iter()
+                        .map(|f| (f.face, [f.color[0].to_bits(), f.color[1].to_bits(), f.color[2].to_bits()], f.opacity.to_bits(), f.name.as_deref()))
+                        .collect(),
+                )
+            }),
+            splits_ptr: b.split_lines().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize),
+            face_sources_ptr: b.face_sources().map_or(0, |s| s.as_ptr() as usize),
+            history_ptr: b.history().map_or(0, |h| std::ptr::from_ref(h).addr()),
+        }
+    }
+}
+
 impl Encoded {
-    fn of(model: &SavedModel) -> Result<Self> {
+    fn of(model: &SavedModel, document: &[u8]) -> Result<Self> {
         // What to encode: every body, and the part every placed copy shows.
         let mut shares: Vec<solidcraft_kernel::DisplayShare> = Vec::new();
         let mut share_index = std::collections::HashMap::new();
@@ -286,32 +499,149 @@ impl Encoded {
             }));
         }
         let bodies: Vec<&solidcraft_kernel::Body> = model.bodies.iter().chain(shares.iter().map(|s| s.original())).collect();
+        // Deduplicate identical bodies before encoding, round-trip decoding and hashing: repeated
+        // body instances (and shared display parts) then encode once instead of once per record,
+        // while preserving first-seen slice order and refusal attribution byte for byte.
+        let mut unique_bodies: Vec<&solidcraft_kernel::Body> = Vec::new();
+        let mut unique_first_idx: Vec<usize> = Vec::new();
+        let mut body_to_unique: Vec<usize> = Vec::with_capacity(bodies.len());
+        {
+            let mut by_key: std::collections::HashMap<BodyEncodeKey<'_>, Vec<usize>> = std::collections::HashMap::with_capacity(bodies.len());
+            for (idx, &b) in bodies.iter().enumerate() {
+                let bucket = by_key.entry(BodyEncodeKey::of(b)).or_default();
+                let found = bucket.iter().copied().find(|&u| unique_bodies.get(u).is_some_and(|other| b.same(other)));
+                let u = match found {
+                    Some(existing) => existing,
+                    None => {
+                        let u = unique_bodies.len();
+                        unique_bodies.push(b);
+                        unique_first_idx.push(idx);
+                        bucket.push(u);
+                        u
+                    }
+                };
+                body_to_unique.push(u);
+            }
+        }
+        #[cfg(test)]
+        ENCODED_UNIQUE.with(|n| n.set(n.get() + unique_bodies.len()));
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
-        // another body. Then the model isn't kept, and opening the design evaluates it.
-        let encoded = solidcraft_kernel::map_on_threads(&bodies, 16, |b| {
+        // another body. Then no state that holds it is kept (a state lists all of its bodies, so
+        // it cannot be kept without one), and opening the design evaluates those again; when
+        // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
+        let encoded = solidcraft_kernel::map_on_threads(&unique_bodies, 16, |b| {
             if b.is_mesh() {
-                let bytes = encode_mesh_body(b)?;
-                return decode_mesh_body(&bytes).is_some_and(|back| same_mesh(b, &back)).then_some(bytes);
+                let Some(bytes) = encode_mesh_body(b) else {
+                    return Err("mesh body could not be encoded".into());
+                };
+                let Some(back) = decode_mesh_body(&bytes) else {
+                    return Err("mesh body could not be decoded back".into());
+                };
+                if !same_mesh(b, &back) {
+                    return Err("mesh body differed on round-trip".into());
+                }
+                return Ok(bytes);
             }
-            let bytes = solidcraft_kernel::encode_native_body(b).ok()?;
-            let back = solidcraft_kernel::decode_native_body(&bytes).ok()?;
-            same_topology(b, &back).then_some(bytes)
+            let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
+            let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
+            let (fa, ea, va, sa) = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
+            let (fb, eb, vb, sb) = (back.face_count(), back.edge_count(), back.vertex_count(), back.shell_count());
+            if (fa, ea, va, sa) != (fb, eb, vb, sb) {
+                return Err(format!(
+                    "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
+                ));
+            }
+            Ok(bytes)
         });
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
-        let mut index = Vec::with_capacity(encoded.len());
-        for bytes in encoded {
-            let bytes = bytes.flatten().ok_or_else(|| invalid("body not stored exactly"))?;
-            let next = slices.len();
-            let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
-            if i == next {
-                slices.push(bytes);
+        let mut unique_slices = Vec::with_capacity(encoded.len());
+        let mut failed_unique = vec![false; encoded.len()];
+        let mut failures = Vec::new();
+        for (u, res) in encoded.into_iter().enumerate() {
+            let detail = match res {
+                Some(Ok(bytes)) => {
+                    let next = slices.len();
+                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    if i == next {
+                        slices.push(bytes);
+                    }
+                    unique_slices.push(i);
+                    continue;
+                }
+                Some(Err(d)) => d,
+                None => "body encoding worker failed".to_string(),
+            };
+            let idx = unique_first_idx.get(u).copied().unwrap_or(u);
+            let body_index = if idx < model.bodies.len() {
+                Some(idx)
+            } else {
+                let share_idx = idx - model.bodies.len();
+                placed.iter().position(|p| p.as_ref().map(|(part, _)| *part == share_idx).unwrap_or(false))
+            };
+            let (body_name, feature_id) = body_index
+                .and_then(|bi| {
+                    let model_bodies = model.records.get("model_bodies")?.as_array()?;
+                    for entry in model_bodies {
+                        if entry.get("body").and_then(Value::as_u64) == Some(bi as u64) {
+                            let name = entry.get("name").and_then(Value::as_str).map(String::from);
+                            let feat = entry.get("feature").and_then(Value::as_u64);
+                            return Some((name, feat));
+                        }
+                    }
+                    None
+                })
+                .unwrap_or((None, None));
+            let body_name = body_name.filter(|s| !s.is_empty());
+            let feature_name = feature_id
+                .and_then(|fid| {
+                    let doc_val = serde_json::from_slice::<Value>(document).ok()?;
+                    let features = doc_val.get("features")?.as_array()?;
+                    for f in features {
+                        if f.get("id").and_then(Value::as_u64) == Some(fid) {
+                            return f.get("name").and_then(Value::as_str).map(String::from);
+                        }
+                    }
+                    None
+                })
+                .filter(|s| !s.is_empty());
+            let refusal = match (&body_name, &feature_name) {
+                (Some(b), Some(f)) => format!("body '{b}' in feature '{f}' could not be stored exactly: {detail}"),
+                (Some(b), None) => format!("body '{b}' could not be stored exactly: {detail}"),
+                (None, Some(f)) => format!("a body in feature '{f}' could not be stored exactly: {detail}"),
+                (None, None) => format!("a body could not be stored exactly: {detail}"),
+            };
+            log::info!("the model cache cannot hold a body: {refusal}");
+            failures.push(refusal);
+            if let Some(failed) = failed_unique.get_mut(u) {
+                *failed = true;
             }
-            index.push(i);
+            unique_slices.push(NO_SLICE);
         }
+        let index: Vec<usize> = body_to_unique.iter().filter_map(|&u| unique_slices.get(u).copied()).collect();
         let (body_slices, part_slices) = index.split_at_checked(model.bodies.len()).ok_or_else(|| invalid("cached body count"))?;
-        Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec() })
+        // A body is unusable when its own encoding failed, or the part its display shows did.
+        let mut unusable = vec![false; model.bodies.len()];
+        for (at, _) in body_to_unique.iter().enumerate().filter(|(_, u)| failed_unique.get(**u) == Some(&true)) {
+            match at.checked_sub(model.bodies.len()) {
+                None => {
+                    if let Some(flag) = unusable.get_mut(at) {
+                        *flag = true;
+                    }
+                }
+                Some(part) => {
+                    for (b, shown) in placed.iter().enumerate() {
+                        if shown.as_ref().is_some_and(|(p, _)| *p == part)
+                            && let Some(flag) = unusable.get_mut(b)
+                        {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec(), failures, unusable })
     }
 
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices
@@ -409,23 +739,38 @@ pub fn read_design_geometry(bytes: &[u8]) -> Option<std::sync::Arc<ModelState>> 
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.geometry()?.final_state().ok()
 }
 
-/// Whether `manifest` is a model cache of this build's evaluation source and kernel for `document`.
-/// The application version and commit that wrote it are not asked: another version of the same
-/// evaluation source computed the same model.
-fn current(manifest: &Value, document: &[u8]) -> bool {
+/// How a model cache stands to this build, for its document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheStanding {
+    /// This build's evaluation source and platform computed it: it is this document's model.
+    Current,
+    /// Another evaluation source or platform computed it (an earlier or later version, or the
+    /// same version on another operating system): the same format, producer and kernel, for
+    /// exactly this document, but not this build's result. Only ever shown while this build
+    /// evaluates the design ([`crate::DesignFile::stale`]); never adopted as the model.
+    Stale,
+}
+
+/// How `manifest` stands to this build for `document`: `None` when it is not a model cache of
+/// this format, producer and kernel for exactly `document`. The application version and commit
+/// that wrote it are not asked: another version of the same evaluation source computed the
+/// same model.
+fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    is("format", FORMAT)
-        && is("producer", PRODUCER)
-        && is("evaluation", &evaluation())
-        && is("kernel", KERNEL)
-        && is("document", &digest(document))
-        && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")))
+    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", KERNEL) && is("document", &digest(document))) {
+        return None;
+    }
+    let ours =
+        is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
+    Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
 #[cfg(test)]
 thread_local! {
     /// How often reading a model cache validated its document (tests count it).
     pub(super) static VALIDATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many unique bodies `Encoded::of` sent through native/mesh encoding (tests count it).
+    pub(super) static ENCODED_UNIQUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
@@ -435,25 +780,33 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    read_geometry(reader, document, true)
+    current_only(read_geometry(reader, document, true))
+}
+
+fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
+    match read? {
+        (model, CacheStanding::Current) => Ok(model),
+        (_, CacheStanding::Stale) => Err(invalid("model cache key")),
+    }
 }
 
 /// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
 /// migrations and validation and fails the open when they fail, so validating it here as well
 /// parsed and validated a large design twice (the model is dropped with the failed open).
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
+/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
+pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     read_geometry(reader, document, false)
 }
 
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<SavedModel> {
+/// The model cache and how it stands. A stale cache is decoded with every bound and check a
+/// current one has: it is the same untrusted input.
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     if container.get("format").and_then(Value::as_str) != Some(VERSION) {
         return Err(invalid("container version"));
     }
     let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
-    if !current(&manifest, document) {
-        return Err(invalid("model cache key"));
-    }
+    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
@@ -510,7 +863,7 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
         bodies.push(b);
     }
     let records = manifest.get_mut("model").map(Value::take).ok_or_else(|| invalid("cached model"))?;
-    Ok(SavedModel { records, bodies })
+    Ok((SavedModel { records, bodies }, standing))
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.

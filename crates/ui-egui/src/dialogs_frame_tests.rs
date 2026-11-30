@@ -128,6 +128,36 @@ fn a_picked_section_and_the_placement() {
     assert!(m.all && m.mirror && m.name == "Rail" && m.angle == "15 deg" && ANCHORS[m.anchor].0 == "bottom", "{m:?}");
 }
 
+/// The Up Axis row: a part drawn with Y up picks Y, the command gets `up: "Y"`, and Edit Feature
+/// shows the member's own axis and keeps it; Z, the default, is left out of the command.
+#[test]
+fn the_up_axis_row_sets_and_keeps_the_members_up_axis() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines);
+    assert_eq!(UP_AXES[member(&mut d).up].0, "Z");
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1.get("up").is_none(), "{}", c[0].1);
+    member(&mut d).up = UP_AXES.iter().position(|a| a.0 == "Y").unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["up"], json!("Y"), "{}", c[0].1);
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(UP_AXES[member(&mut e).up].0, "Y");
+    member(&mut e).angle = "90 deg".into();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["up"], json!("Y"), "{}", c[0].1);
+    run_all(&mut app, c);
+    let FeatureKind::FrameMember { up, angle, .. } = &app.session.doc.feature(f).unwrap().kind else { panic!() };
+    assert_eq!((up, angle.as_deref()), (&frame::UpAxis::Y, Some("90 deg")));
+    // Back to Z: the axis is dropped, not kept from the feature.
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).up = 0;
+    let c = apply_commands(&app, &e).unwrap();
+    assert!(c[0].1["params"].get("up").is_none(), "{}", c[0].1);
+}
+
 /// A member whose section is a whole profile sketch keeps it when edited: the dialog shows the
 /// sketch rather than picking every region of it, which would fill the tube's hole.
 #[test]
@@ -198,6 +228,55 @@ fn an_edit_keeps_each_groups_located_point() {
     let groups = frame::member_groups(&app.session.doc.feature(f).unwrap().kind);
     assert_eq!(groups.iter().map(|g| g.locate).collect::<Vec<_>>(), [Some([10.0, 5.0]), None]);
     assert_eq!(groups[1].body_name.as_deref(), Some("Post"));
+}
+
+/// Edit Feature shows a located member's Offset A and B, worked out once from its `locate` and
+/// its anchor; OK keeps the located point as it was.
+#[test]
+fn an_edit_shows_the_offsets_of_a_located_member() {
+    let mut app = frame_app();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "50 mm".to_string()], "the tube's bottom is 50 mm from its line");
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
+}
+
+/// A parameter a profile dimension names, changed while the dialog is open, moves the anchors: the
+/// offsets stay as they were and `locate` is worked out again from them, as OK would.
+#[test]
+fn a_parameter_change_while_open_works_locate_out_again() {
+    let mut app = frame_app();
+    app.run("parameters.add", json!({"name": "H", "expression": "40 mm"})).unwrap();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": "H", "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "50 mm".to_string()]);
+    app.run("parameters.change", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    let (inputs, extra, mut m) = (e.inputs.clone(), e.extra.clone(), member(&mut e).clone());
+    super::sync_offset(&app, &mut m, &inputs, &extra);
+    // The bottom is 30 mm below the centre now; 50 mm from the line is 80 mm.
+    assert_eq!(m.locate, Some([0.0, -80.0]));
+    assert_eq!(m.offset, ["0 mm".to_string(), "50 mm".to_string()], "the offsets are kept");
+}
+
+/// A `locate` the engine takes can be farther from the anchor than any one coordinate may be: an
+/// unchanged edit keeps it, and only a `locate` past the largest profile is refused.
+#[test]
+fn an_edit_keeps_a_located_point_far_from_its_anchor() {
+    let mut app = frame_app();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, 10000]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "-10020 mm".to_string()]);
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["locate"], json!([0.0, 10000.0]), "{}", c[0].1);
+    member(&mut e).offset[1] = "-20000 mm".into();
+    assert!(apply_commands(&app, &e).is_err());
 }
 
 /// Without lines there is nothing to place; lines and the section in one sketch are refused.
@@ -935,6 +1014,8 @@ fn railed_box() -> SolveApp {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     app
 }
@@ -1195,6 +1276,8 @@ fn from_above(app: &mut SolveApp) {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
 }
 
@@ -2848,7 +2931,7 @@ fn group_buttons_stay_visible_and_new_group_is_clickable_at_default_dialog_width
     for (width, height) in [(1280, 720), (800, 600)] {
         for count in [1, 3] {
             let mut h = Harness::new();
-            h.app = frame_app();
+            *h.app = frame_app();
             h.call("ui.resize", json!({"width": width, "height": height}));
             let lines = frame_lines(&h.app);
             let mut d = dialog_on(&mut h.app, &lines[..1]);
@@ -3032,6 +3115,101 @@ fn a_face_target_is_the_exact_face_picked() {
     assert!(plane["path"].is_array(), "{}", c[0].1);
 }
 
+/// A point picked as a target is `{point}`, a sketch line `{line}`; Edit Feature shows the point
+/// again and keeps the line as saved.
+#[test]
+fn a_point_or_line_target_extends_the_member_to_it() {
+    let mut app = post_and_rail();
+    app.run("construct.point.vertex", json!({"point": {"point": [400, 30, 0]}, "name": "Stop"})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Stops"})).unwrap();
+    app.run("sketch.line", json!({"points": [[450, -50], [450, 50]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.find_feature("Stops").unwrap().id;
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"point": {"construct_point": "Stop"}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"line": {"sketch": sketch, "curve": "l1"}}]), "{}", c[0].1);
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.max.x - 450.0).abs() < 1e-6, "{b:?}");
+
+    // Edit Feature keeps the line as saved; a point shows as its pick.
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &e.kind else { panic!("not a trim") };
+    assert!(e.inputs[1].items.is_empty() && t.keep && t.kept.len() == 1, "{:?}", t.kept);
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    app.run(
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim", "params": {"members": ["Rail"], "to": {"point": {"construct_point": "Stop"}}}}),
+    )
+    .unwrap();
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into() }]);
+
+    // A saved point goes back as the feature saved it, not as the pick that shows it: the
+    // origin of the design here, a fixed point a snap leaves behind.
+    let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into() }, snap.clone())];
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
+}
+
+/// An edge or corner of a member, clicked near or caught in a window, butts the member as its
+/// body or a face does; an edge of any other body is a line.
+#[test]
+fn an_edge_of_a_member_is_the_member() {
+    let mut app = post_and_rail();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let at = solidcore_record::Vec3::new(22.5, 0.0, 22.5);
+    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: at }, Sel::Vertex { body: "Post".into(), point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+}
+
+/// A curved face picked as a target is `{surface}`, a body that isn't a member `{body}`; a flat
+/// face is still a plane.
+#[test]
+fn a_curved_face_or_a_body_target_copes_the_member() {
+    let mut app = post_and_rail();
+    app.run("solid.cylinder", json!({"radius": 50, "height": 200, "base": [450, 0, -100], "body_name": "Pin"})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let st = app.session.world_state().unwrap();
+    let pin = st.body("Pin").unwrap();
+    let faces = pin.body.faces(0.01).unwrap();
+    let side = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
+    let top = faces.iter().find(|f| f.plane_normal.is_some()).unwrap();
+    let at = solidcore_record::Vec3::new(400.0, 0.0, 0.0);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: side.index, point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"surface": {"face": [400.0, 0.0, 0.0]}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"body": "Pin"}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: top.index, point: top.centroid }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1["to"][0]["plane"].is_object(), "{}", c[0].1);
+    // Coped to the pin's side, the rail ends on it; Edit Feature shows the body pick again.
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::Body { name: "Pin".into() }]);
+}
+
 #[test]
 fn a_changed_member_face_target_follows_its_actual_face() {
     let mut app = post_and_rail();
@@ -3200,7 +3378,7 @@ fn gusset_edit_restores_the_outline_from_the_clip_expression() {
 /// Click each icon and verify both the resulting plate bounds and translated accessible names.
 fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
     let mut h = crate::scenario::Harness::new();
-    h.app = gusset_with_picked_supports();
+    *h.app = gusset_with_picked_supports();
     h.app.home.open = false;
     h.app.start("frame.gusset");
     h.frames(3);
@@ -3228,7 +3406,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
     h.frames(3);
     let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
     for id in ["ui.gusset.negative", "ui.gusset.center", "ui.gusset.positive"] {
-        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr(id))), "{id}");
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr_by_id(id))), "{id}");
     }
 }
 

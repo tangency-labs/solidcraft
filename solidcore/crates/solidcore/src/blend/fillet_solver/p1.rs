@@ -115,6 +115,7 @@
 //! tangency-labs/smlib 66b02de passes on (`SER`) are returned (WR-661); upstream drops them.
 //!
 
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::{InitialValues, JacobianLoad, OffsetSurface, SurfaceId};
@@ -143,6 +144,7 @@ use crate::intersect::point_class::ClassGeometry;
 use crate::intersect::point_class::{ClassObject, PointClassType};
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -185,6 +187,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
         e if e.is_not_certified() => e,
         SolidError::Unported { .. }
         | SolidError::Cancelled { .. }
+        | SolidError::OutOfFuel { .. }
         | SolidError::InvalidInput { .. }
         | SolidError::PortInvariant { .. } => e,
         _ => Failure::new(op, BlendFailure::Solver(SolverFailure::JacobianNotLoaded))
@@ -516,6 +519,18 @@ impl FilletSurfaceGenerator {
             )? {
                 return Ok((s, None));
             }
+            if ball
+                .chamfer
+                .and_then(
+                    crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback,
+                )
+                .is_some()
+            {
+                return Err(SolidError::surface(
+                    OP,
+                    crate::error::surface::SurfaceFailure::NetNotCertified,
+                ));
+            }
         }
         let uv = [uv1, uv2];
         let [s1, s2] = surfaces;
@@ -617,6 +632,16 @@ impl Default for FilletSolverOffsetsData {
 
 // ---- the solver ------------------------------------------------------------------------
 
+/// A sharp edge a rail rolled onto: its support is the edge's pipe, over the fan the parameter
+/// `fan` runs along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolledEdge {
+    /// The edge.
+    pub edge: EdgeId,
+    /// The parameter of the support that runs over the fan between the edge's faces.
+    pub fan: FanParameter,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 pub struct FilletSolver {
@@ -669,6 +694,14 @@ pub struct FilletSolver {
     /// Fork `m_abTraceAcross` (WR-609): `[surface][u, v]`, whether that parameter
     /// direction runs across the edge (gets [`FilletSolver::trace_reach`]).
     pub trace_across: [[bool; 2]; 2],
+    /// How far (3D) the trace's base surface domains reach past their own at least along
+    /// the filleted edge (`0` = by the extension factor alone;
+    /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
+    /// obliquely backward past the filleted edge's end.
+    pub trace_reach_along: f64,
+    /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
+    /// (gets [`FilletSolver::trace_reach_along`]).
+    pub trace_along: [[bool; 2]; 2],
     /// `m_dConversionTol` (`SM_EFF_ZERO / 10`).
     pub conversion_tol: f64,
     /// `m_bReverseTrim`.
@@ -703,6 +736,9 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
+    /// then names the face beyond it).
+    pub rolled_edges: [Option<RolledEdge>; 2],
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -711,11 +747,50 @@ pub struct FilletSolver {
     /// (`ball_section_at`) is solved, extended past it (as upstream) for every other solve, the
     /// trace's included.
     pub seam_domain: SeamDomain,
+    /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
+    /// are named before the trace ([`RailEndNames`]).
+    pub rail_end_names: RailEndNames,
+}
+
+/// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
+/// closed base are named before the trace (`c1_collect_points`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RailEndNames {
+    /// On their edge use's trim curve's side of the seam where some lie across it and some do
+    /// not: the ball's contact crosses the seam between the rail's ends.
+    #[default]
+    TrimCurveSide,
+    /// On the base of rail `rail` (0 or 1), in its natural domain: the rails never cross its
+    /// seam, which ends short of them (a closed blend's Join whose side seam ends inside the
+    /// band, `FilletCorner::seam_short_of_rails`); the other base as [`Self::TrimCurveSide`].
+    InDomain {
+        /// The rail whose base's seam ends short of the rails.
+        rail: usize,
+    },
 }
 
 impl FilletSolver {
     /// `SmFilletSolver_TYPE` (`GetType`).
     pub const TYPE: i64 = FILLET_SOLVER_TYPE;
+
+    /// The common setback when a constant-distance solver traces a chamfer by
+    /// its equal setbacks. Its rolling radius depends on the normals at the feet.
+    pub(crate) fn station_setback(&self) -> Option<f64> {
+        self.chamfer.and_then(
+            crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback,
+        )
+    }
+
+    /// Reject a Newton trial outside the equal-setback radius domain.
+    pub(crate) fn check_station_radius(&self, radius: f64, op: &'static str) -> Result<()> {
+        if self.station_setback().is_some() && !(radius.is_finite() && radius >= 0.0) {
+            return Err(SolidError::invalid_input(
+                op,
+                "the equal-setback radius must be finite and nonnegative",
+            ));
+        }
+        Ok(())
+    }
 
     /// `SmFilletSolver(crContext, dThisApproxTol3d, dThisAngTolRad,
     /// dTangencyTolerance)` without its fillet geometry: no edge uses, surfaces or
@@ -729,6 +804,7 @@ impl FilletSolver {
     #[must_use]
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
+            rolled_edges: [None, None],
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -747,6 +823,8 @@ impl FilletSolver {
             surface_extension_factor: 0.5,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
+            trace_reach_along: 0.0,
+            trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,
             extend_before: false,
@@ -759,6 +837,7 @@ impl FilletSolver {
             rolled_faces: [None, None],
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
+            rail_end_names: RailEndNames::TrimCurveSide,
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }
@@ -2037,7 +2116,9 @@ pub(crate) fn seam_periods(k: &Kernel, surface: &Surface) -> Result<[Option<Exte
             Err(e)
                 if matches!(
                     e,
-                    SolidError::Unported { .. } | SolidError::Cancelled { .. }
+                    SolidError::Unported { .. }
+                        | SolidError::Cancelled { .. }
+                        | SolidError::OutOfFuel { .. }
                 ) || e.is_not_certified() =>
             {
                 return Err(e);
@@ -2049,6 +2130,54 @@ pub(crate) fn seam_periods(k: &Kernel, surface: &Surface) -> Result<[Option<Exte
         }
     }
     Ok(out)
+}
+
+/// Not upstream: the name of the point `uv` of `surface` nearest `near`. A surface that
+/// closes on itself in a direction ([`seam_periods`]) names each of its points once per
+/// period there; a solve that continues from `near` across the seam (a trace along an edge
+/// use, a section solved from its parameters) needs the name on `near`'s side of the seam,
+/// not the one the surface's own interval gives. `uv` is moved by whole periods only, so it
+/// stays the same point of the surface. Not along a direction that collapses at `near` (a
+/// sphere's pole): there `near`'s parameter is an arbitrary label, not a side of the seam,
+/// and the name nearest it could lie a quarter period outside the domain; a predicate that
+/// cannot evaluate reads as collapsed, and `uv` keeps its name.
+///
+/// # Errors
+///
+/// Those of [`seam_periods`], and an unported or cancelled singularity test.
+pub(crate) fn period_name_nearest(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    near: Point2,
+) -> Result<Point2> {
+    let sing = match surface.is_singularity(k, near, EFF_ZERO, false) {
+        Ok(sing) => sing,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => crate::surface::surface::p5::Singularity {
+            singular: true,
+            direction: SurfParamType::Neither,
+        },
+    };
+    let collapsed = |dir: SurfParamType| {
+        sing.direction == dir
+            || (sing.singular
+                && matches!(sing.direction, SurfParamType::Neither | SurfParamType::Both))
+    };
+    let mut named = uv;
+    let periods = seam_periods(k, surface)?;
+    for (period, (value, near, dir)) in periods.iter().zip([
+        (&mut named.x, near.x, SurfParamType::U),
+        (&mut named.y, near.y, SurfParamType::V),
+    ]) {
+        if let Some(interval) = period {
+            if !collapsed(dir) {
+                let length = interval.length();
+                *value += length * ((near - *value) / length).round();
+            }
+        }
+    }
+    Ok(named)
 }
 
 /// Not upstream (solidcore-native, #15767): the solve parameters `index` and `index + 1`,
@@ -2086,7 +2215,9 @@ fn bool_status(r: Result<bool>) -> Result<bool> {
         Err(e)
             if matches!(
                 e,
-                SolidError::Unported { .. } | SolidError::Cancelled { .. }
+                SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }
             ) || e.is_not_certified() =>
         {
             Err(e)
@@ -2105,7 +2236,9 @@ fn singularity_status(
         Err(e)
             if matches!(
                 e,
-                SolidError::Unported { .. } | SolidError::Cancelled { .. }
+                SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }
             ) || e.is_not_certified() =>
         {
             Err(e)
@@ -3081,6 +3214,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
     }
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
+        self.solver.check_station_radius(radius, OP)?;
         let (i, o) = (self.surf_index, 1 - self.surf_index);
         let d = radius * self.orientation;
         let od = radius * self.other_orientation;
@@ -3159,8 +3293,33 @@ impl<'a> FindClippedRadiusEfo<'a> {
         Ok(p.distance(op))
     }
 
-    /// `Evaluate(dRadius, rdFOfT, rdFPrimeOfT, rbFoundAnswer)`: `F` is the rail point
-    /// distance minus the target distance at the boundary crossing for `radius`, `F'`
+    fn constraint(&mut self, k: &Kernel, radius: f64, uv: Point2, other_uv: Point2) -> Result<f64> {
+        if let Some(setback) = self.solver.station_setback() {
+            let mut inward = [Vec3::ZERO; 2];
+            for ((normal, rail), (uv, orientation)) in inward
+                .iter_mut()
+                .zip([self.surf_index, 1 - self.surf_index])
+                .zip([(uv, self.orientation), (other_uv, self.other_orientation)])
+            {
+                let offset = &mut self
+                    .solver
+                    .surface_mut(rail)?
+                    .ok_or_else(|| invalid("no offset surface"))?
+                    .surface
+                    .surface;
+                *normal = orientation
+                    * offset.evaluate_normal_extending(k, uv, Side::Left, Side::Left)?;
+            }
+            let (target, _) =
+                crate::blend::fillet_standard_solver::p1::equal_setback_radius(setback, inward)?;
+            Ok(radius - target)
+        } else {
+            Ok(self.base_points(k, uv, other_uv)? - self.target_distance)
+        }
+    }
+
+    /// `Evaluate(dRadius, rdFOfT, rdFPrimeOfT, rbFoundAnswer)`: `F` is the station's
+    /// chord or setback constraint at the boundary crossing for `radius`, `F'`
     /// its forward difference over `SM_ZONE_TOL_3D`. Returns `(F, F', found)`; the
     /// out-parameters upstream leaves on a failure path are in
     /// [`Self::last_f_of_t`], [`Self::last_f_prime`] and [`Self::last_found`].
@@ -3193,8 +3352,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
             self.uv.x = t_found;
             self.uv.y = self.iso_param;
         }
-        let distance = self.base_points(k, self.uv, self.other_uv)?;
-        let f_of_t = distance - self.target_distance;
+        let f_of_t = self.constraint(k, radius, self.uv, self.other_uv)?;
         self.last_f_of_t = f_of_t;
         if f_of_t.abs() < EFF_ZERO {
             found = true;
@@ -3215,8 +3373,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
         } else {
             Point2::new(t_found, self.iso_param)
         };
-        let distance1 = self.base_points(k, uv_found, other_uv_found)?;
-        let f_prime = (distance1 - self.target_distance - f_of_t) / step_size;
+        let f_prime = (self.constraint(k, radius, uv_found, other_uv_found)? - f_of_t) / step_size;
         self.last_f_prime = f_prime;
         Ok((f_of_t, f_prime, found))
     }
@@ -3595,7 +3752,7 @@ pub(crate) fn test_manifold_tangent_rollover_at(
 
     // Test tangency. Note, we're comparing vectors that would be perpendicular when
     // the Faces are tangent.
-    let dot_limit = (PI / 2.0 - tangency_tol_rad).cos(); // [B683]
+    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
     if bin_vec2.dot(faceuse_normal).abs() > dot_limit {
         return Ok((false, opposite_normals));
     }
@@ -3710,7 +3867,6 @@ pub fn trim_rail(k: &Kernel, b: &mut Brep, rail: EdgeId, trim_interval: &Extent1
     // path reads it
     tk.seed = k.seed;
     tk.cancel.clone_from(&k.cancel);
-    tk.fixes.bspline_trim_preserves_uv_spans = k.fixes.bspline_trim_preserves_uv_spans;
     b.edge_mut(rail)?
         .curve
         .as_mut()

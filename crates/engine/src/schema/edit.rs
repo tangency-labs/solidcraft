@@ -148,6 +148,9 @@ pub struct CheckpointResult {
     /// dropped (`forget`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<bool>,
+    /// True when restoring reattaches or removes a transient Form editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_restored: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -537,7 +540,7 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A feature that failed once something was deleted.
+/// A feature that worked before a change and now fails to build.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FailingFeature {
     /// The feature's name.
@@ -639,6 +642,12 @@ marker_params!(
     "Move the history marker right after a feature, or to a number of features from the start, or to the end: the features after it are not built, and the selection is cleared. `timeline.rollback` does the same."
 );
 
+/// `timeline.step_back` and `timeline.step_forward` take no parameters: the marker steps one
+/// feature from where it is now.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineStepParams {}
+
 /// What `timeline.rollback` and `timeline.roll_to` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineMarkerResult {
@@ -713,6 +722,9 @@ fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
 pub struct TimelineSuppressResult {
     #[serde(flatten)]
     pub changed: SuppressChanged,
+    /// Features that worked before the change and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -776,6 +788,9 @@ pub struct TimelineEditResult {
     pub recomputed: usize,
     /// How many features took an earlier result for the same inputs instead of being rebuilt.
     pub restored: usize,
+    /// Features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1187,7 +1202,7 @@ impl JsonSchema for CommandParams {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged) and `next_pair`, a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name.",
+            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged) and `next_pair`, a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name. Body patterns accept a `body_name_template` string or a `body_names` list of pinned names; giving both is refused.",
             "type": "object"
         })
     }
@@ -1361,7 +1376,8 @@ pub struct TimelineMovedToGroup {
 
 /// Move features and folders (with everything in them) to a place in the timeline and into a
 /// folder, together, as one block and one undo step. The block keeps the order its features had.
-/// Give at least one of `features` and `groups`. Refused when a feature that worked would fail.
+/// Give at least one of `features` and `groups`. Refused when a feature that worked would fail,
+/// unless `allow_errors` is true.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_many_needs_an_item)]
 pub struct TimelineMoveManyParams {
@@ -1390,6 +1406,11 @@ pub struct TimelineMoveManyParams {
     #[serde(default, deserialize_with = "active_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub active: Option<bool>,
+    /// True: make the move even when it breaks features that worked; they are listed in `broken`.
+    /// Default: false, the move is refused. `null` is read as absent.
+    #[serde(default, deserialize_with = "allow_errors_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub allow_errors: Option<bool>,
 }
 
 /// What `timeline.move_many` returns.
@@ -1404,6 +1425,10 @@ pub struct TimelineMoved {
     pub group: Option<u64>,
     /// The slot asked for, as a whole number of at least 0.
     pub position: usize,
+    /// With `allow_errors`: the features the move broke; empty when it broke none. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Vec<BrokenFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1539,7 +1564,8 @@ pub struct TimelineRedefineParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CommandId")]
     pub command: Option<CommandId>,
-    /// That command's parameters. Default: none.
+    /// That command's parameters. Body patterns also accept `body_name_template` as
+    /// `body_names`; both must be nonempty strings and agree if supplied together. Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
 }
@@ -1614,8 +1640,8 @@ mod tests {
         MarkerPosition, NewName, PaletteParams, RedoParams, RedoResult, RepeatParams, RestoreCheckpointParams, SelectModeParams, SelectModeResult,
         SetFields, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
         TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult,
-        TimelineRenameParams, TimelineRenameResult, TimelineRollToParams, TimelineRollbackParams, TimelineSuppressParams, TimelineSuppressResult,
-        ToggleVisibilityParams, UndoParams, UndoResult,
+        TimelineRenameParams, TimelineRenameResult, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
+        TimelineSuppressResult, ToggleVisibilityParams, UndoParams, UndoResult,
     };
     use super::{
         TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
@@ -1681,6 +1707,7 @@ mod tests {
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
+        assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature"]);
         assert_keys(input_schema_for::<TimelineSuppressParams>(), &["feature", "features", "groups", "suppressed"]);
         assert_keys(input_schema_for::<TimelineEditParams>(), &["feature", "set"]);
@@ -1689,7 +1716,7 @@ mod tests {
         assert_keys(input_schema_for::<TimelineUngroupParams>(), &["group", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameGroupParams>(), &["group", "name"]);
         assert_keys(input_schema_for::<TimelineMoveToGroupParams>(), &["features", "group", "groups", "joints"]);
-        assert_keys(input_schema_for::<TimelineMoveManyParams>(), &["active", "features", "group", "groups", "position"]);
+        assert_keys(input_schema_for::<TimelineMoveManyParams>(), &["active", "allow_errors", "features", "group", "groups", "position"]);
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "allow_errors", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "allow_errors", "features", "position"]);
         assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
@@ -1815,6 +1842,7 @@ mod tests {
             ("timeline.move_many", json!({"features": [1], "position": 1e9})),
             ("timeline.move_many", json!({"features": [1], "position": 0, "active": "yes"})),
             ("timeline.move_many", json!({"features": [1], "position": 0, "group": "a"})),
+            ("timeline.move_many", json!({"features": [1], "position": 0, "allow_errors": 0})),
             ("timeline.reorder", json!({})),
             ("timeline.reorder", json!({"feature": 1})),
             ("timeline.reorder", json!({"feature": null, "position": 0})),
@@ -2032,6 +2060,35 @@ mod tests {
         matches(output_schema_for::<TimelineDeleteResult>(), "timeline.delete", &r);
     }
 
+    #[test]
+    fn edit_and_suppress_report_newly_failing_features() {
+        for (command, params, schema) in [
+            ("timeline.edit", json!({"feature": "Base", "set": {"body_names": ["Renamed"]}}), output_schema_for::<TimelineEditResult>()),
+            ("timeline.suppress", json!({"feature": "Base", "suppressed": true}), output_schema_for::<TimelineSuppressResult>()),
+        ] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}))
+                .unwrap();
+            let cut = s
+                .execute(
+                    "solid.box",
+                    &json!({"name": "Pocket", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+                )
+                .unwrap();
+            let cut_id = cut["feature"].as_u64().unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_none());
+
+            let reply = s.execute(command, &params).unwrap();
+            let error = s.model.result(cut_id).unwrap().error.as_ref().unwrap();
+            assert_eq!(reply["failing"], json!([{"feature": "Pocket", "error": error}]), "{command}");
+            matches(schema, command, &reply);
+
+            let again = s.execute(command, &params).unwrap();
+            assert!(s.model.result(cut_id).unwrap().error.is_some());
+            assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
+    }
+
     /// A call that works today gets no warning and none that would be refused in strict: what the
     /// types accept is what the handlers read, case by case (the other forms are in
     /// `timeline_replies_match_the_output_schema`).
@@ -2117,6 +2174,7 @@ mod tests {
             }
         };
         takes(input_schema_for::<TimelineComputeAllParams>(), &[(json!({}), true)]);
+        takes(input_schema_for::<TimelineStepParams>(), &[(json!({}), true), (json!({"position": 1}), false)]);
         takes(
             input_schema_for::<TimelineDeleteParams>(),
             &[
@@ -2403,6 +2461,10 @@ mod tests {
         let r = run("timeline.reorder_many", json!({"features": ["Pad"], "position": 1, "allow_errors": true}));
         assert!(r["broken"].as_array().is_some_and(|b| !b.is_empty()), "{r}");
         matches(output_schema_for::<TimelineReorderedMany>(), "timeline.reorder_many", &r);
+        run("edit.undo", json!({}));
+        let r = run("timeline.move_many", json!({"features": ["Pad"], "position": 1, "allow_errors": true}));
+        assert!(r["broken"].as_array().is_some_and(|b| !b.is_empty()), "{r}");
+        matches(output_schema_for::<TimelineMoved>(), "timeline.move_many", &r);
     }
 
     /// A call that works today gets no warning and none that would be refused in strict: what the
@@ -2452,6 +2514,7 @@ mod tests {
             ("timeline.move_to_group", json!({"group": "a"}), "`group` must be a timeline folder id"),
             ("timeline.move_many", json!({"features": [1], "position": "1"}), "`position` must be a number"),
             ("timeline.move_many", json!({"features": [1], "position": 1, "active": "yes"}), "`active` must be true or false"),
+            ("timeline.move_many", json!({"features": [1], "position": 1, "allow_errors": "yes"}), "`allow_errors` must be true or false"),
             ("timeline.reorder", json!({"feature": 1, "position": 1e9}), "`position` must be a number"),
             ("timeline.reorder", json!({"feature": null, "position": 1}), "`feature` must be an id or name"),
             ("timeline.reorder_many", json!({"features": [], "position": 1}), "`features` must list at least one feature"),
@@ -2533,6 +2596,8 @@ mod tests {
                 (json!({"position": 1}), false),
                 (json!({"features": [1], "position": 1e9}), false),
                 (json!({"features": [1], "position": 1, "active": 1}), false),
+                (json!({"features": [1], "position": 1, "allow_errors": true}), true),
+                (json!({"features": [1], "position": 1, "allow_errors": "yes"}), false),
             ],
         );
         takes(
