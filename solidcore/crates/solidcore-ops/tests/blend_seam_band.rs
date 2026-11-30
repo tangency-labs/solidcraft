@@ -15,6 +15,7 @@ mod common;
 
 use common::*;
 
+use solidcore::blend::chain_seams::seam_turns_off_chain;
 use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
@@ -111,13 +112,28 @@ fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize
     Ok((volume(b), b.counts().unwrap()[0]))
 }
 
-/// The blend on the stand-in with the pin's seam at `seam` equals the one with the seam at
-/// `twin`.
-fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64, twin: f64) {
+/// The twin's body takes no seam turn: its seam is already in the gap's middle, so it is the
+/// blend as main builds it, not one through the turn under test.
+fn takes_no_turn(b: &Body, at: [f64; 3]) {
+    let i = edge_near(b, at);
+    let (k, mut brep) = kernel_copy(b);
+    let e = brep.edge_list()[i];
+    let turns = seam_turns_off_chain(&k, &mut brep, &[e]).unwrap();
+    assert!(turns.is_empty(), "the twin takes a seam turn");
+}
+
+/// The blend on the stand-in with the pin's seam at `seam` equals the one with the seam in the
+/// middle of the gap the opening leaves on the pin (the twin, which takes no turn): the
+/// opening's sides on the pin r 3 are where 3 cos(angle) is `dx` - 1 and `dx` + 1.
+fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64) {
     all_fixes();
+    let sides = (((dx + 1.0) / 3.0).acos() + ((dx - 1.0) / 3.0).acos()).to_degrees();
+    let twin = 0.5 * sides - 180.0;
     // the opening's +Y point, on the pin r 3 about (20, y, 5)
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
-    let reference = blended(&cross_hole(pin(), twin, dx), kind, size, at)
+    let twin_body = cross_hole(pin(), twin, dx);
+    takes_no_turn(&twin_body, at);
+    let reference = blended(&twin_body, kind, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let got = blended(&cross_hole(pin(), seam, dx), kind, size, at)
         .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
@@ -132,12 +148,12 @@ fn equals_twin(dx: f64, kind: Blend, size: f64, seam: f64, twin: f64) {
 
 #[test]
 fn round_r0_6_beside_the_pins_seam_equals_its_twin() {
-    equals_twin(0.5, Blend::Round, 0.6, SEAM, SEAM - 90.0);
+    equals_twin(0.5, Blend::Round, 0.6, SEAM);
 }
 
 #[test]
 fn round_r0_4_beside_the_pins_seam_equals_its_twin() {
-    equals_twin(1.0, Blend::Round, 0.4, SEAM, SEAM - 90.0);
+    equals_twin(1.0, Blend::Round, 0.4, SEAM);
 }
 
 #[test]
@@ -150,19 +166,21 @@ fn round_r0_5_of_a_centred_hole_beside_the_pins_seam_equals_its_twin() {
 
 #[test]
 fn chamfer_0_8_beside_the_pins_seam_equals_its_twin() {
-    equals_twin(0.5, Blend::Chamfer, 0.8, SEAM, SEAM - 90.0);
+    equals_twin(0.5, Blend::Chamfer, 0.8, SEAM);
 }
 
 #[test]
 fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
-    equals_twin(1.0, Blend::Chamfer, 0.3, SEAM, SEAM - 90.0);
+    equals_twin(1.0, Blend::Chamfer, 0.3, SEAM);
 }
 
 /// A sweep of the seam through the band beside the opening: every placement builds the blend of
 /// the placement `twin`, far from it. The failures, listed.
 fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], twin: f64) {
     all_fixes();
-    let reference = blended(&build(twin), Blend::Round, size, at)
+    let twin_body = build(twin);
+    takes_no_turn(&twin_body, at);
+    let reference = blended(&twin_body, Blend::Round, size, at)
         .unwrap_or_else(|e| panic!("the twin (seam at {twin}) builds: {e}"));
     let mut failed = Vec::new();
     for &seam in seams {
@@ -185,7 +203,8 @@ const CORNER_EDGE: &str = concat!(
 
 /// A sweep of the seam through the band beside the opening: every placement refuses a round of
 /// `size` with `want` (its `Debug` text) and leaves the body as it was given, valid and of its
-/// volume. The placements that do otherwise, listed.
+/// volume (the public blend's rollback: no seam is turned on these faces). The placements that
+/// do otherwise, listed.
 fn refuses(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], want: &str) {
     all_fixes();
     let mut failed = Vec::new();

@@ -50,7 +50,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
-use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams};
+use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
 use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -1074,22 +1074,38 @@ struct Made {
 ///
 /// Before the session, the seams of the cylinders beside the chain that do not meet it are
 /// turned into the widest gap the chain leaves ([`seam_turns_off_chain`], solidcore#3459); once
-/// the pass is stitched they are put back ([`seams_back`]). A pass refused before that leaves
-/// `b` as it was given. Cones and spheres are not turned: see `chain_seams`.
+/// the pass is stitched they are put back ([`seams_back`]). The turn and the pass run under
+/// [`Brep::with_rollback`]: a pass with a turn that is refused or fails leaves `b` exactly as it
+/// was given. Cones and spheres are not turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
-    let before = face_set(b);
     let turns = seam_turns_off_chain(k, b, p.edges)?;
-    let given = if turns.is_empty() {
-        None
-    } else {
-        Some(b.clone_standing_for_self_keeping_definitions()?)
-    };
-    let turned = turn_seams(k, b, turns)?;
+    if turns.is_empty() {
+        return pass_on(k, b, p, stopped, &[]);
+    }
+    b.with_rollback(
+        |b| {
+            let turned = turn_seams(k, b, turns)?;
+            pass_on(k, b, p, stopped, &turned)
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
+
+/// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
+/// the pass is stitched.
+fn pass_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turned: &[TurnedSeam],
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let before = face_set(b);
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
@@ -1179,29 +1195,22 @@ fn pass(
         Ok(d) => d,
         Err(refusal) => {
             b.refresh_cached_topology();
-            let refusal = match refusal {
+            return Ok(Err(match refusal {
                 Refused::Error(e @ Error::TooLarge { .. }) => {
                     Refused::Error(sized_on(k, b, fit_edge, e)?)
                 }
                 r => r,
-            };
-            if let Some(given) = given {
-                *b = given;
-            }
-            return Ok(Err(refusal));
+            }));
         }
     };
     let stitched = stitch_and_orient(k, b, &StitchAndOrientOptions::default());
     // the cached topology, true again for what reads the body next
     b.refresh_cached_topology();
     if let Err(e) = stitched {
-        if let Some(given) = given {
-            *b = given;
-        }
         return Ok(Err(Refused::Error(status(e))));
     }
     if !turned.is_empty() {
-        seams_back(k, b, &turned)?;
+        seams_back(k, b, turned)?;
         b.refresh_cached_topology();
     }
     let faces: Vec<FaceId> = b

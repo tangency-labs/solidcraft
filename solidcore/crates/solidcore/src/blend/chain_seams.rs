@@ -39,6 +39,7 @@
 use crate::curve::curve::Curve;
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::surface::spline_seam::spline_seam_at;
@@ -57,7 +58,7 @@ const OP: &str = "blend::chain_seams";
 pub struct TurnedSeam {
     /// Its surface before.
     pub was: Surface,
-    /// Its surface turned about its axis, or with its seam on another u isoline.
+    /// Its surface turned about its axis.
     pub turned: Surface,
 }
 
@@ -149,21 +150,23 @@ pub fn turn_seams(
     Ok(made)
 }
 
-/// The seams `turned` put back once the blend has built: every face of `b` on a turned surface
-/// ([`Surface::approx_eq`]: the face the turn was made on, or a piece of it) is given the
-/// surface it had ([`turn_seam`]), so the seam's ruling is the input's and the edges the turned
-/// seam split are whole again.
+/// The seams `turned` put back once the blend has built: every face of `b` on a turned
+/// cylinder (the same placement and radius, to the bit: the face the turn was made on, or a
+/// piece of it) is given the surface it had ([`turn_seam`]), so the seam's ruling is the
+/// input's and the edges the turned seam split are whole again. A turn of another surface is
+/// left as it is.
 ///
 /// # Errors
-/// Those of the face walk, [`Surface::approx_eq`] and [`turn_seam`].
+/// Those of the face walk and [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
+        let Some(placed) = cylinder_placed(&t.turned) else {
+            continue;
+        };
         let mut on = Vec::new();
         for &f in b.face_list() {
-            if let Some(s) = b.face(f)?.surface.as_ref() {
-                if s.approx_eq(k, &t.turned)? {
-                    on.push(f);
-                }
+            if b.face(f)?.surface.as_ref().and_then(cylinder_placed) == Some(placed) {
+                on.push(f);
             }
         }
         for f in on {
@@ -171,6 +174,16 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
         }
     }
     Ok(())
+}
+
+/// A cylinder's placement and radius, the key [`seams_back`] finds a turned cylinder's faces by.
+fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
+    match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => {
+            Some((*c.rev().position(), c.radius(0.0).to_bits()))
+        }
+        _ => None,
+    }
 }
 
 /// The surface of face `f` (a cone, sphere or torus closed about its axis) turned about its
