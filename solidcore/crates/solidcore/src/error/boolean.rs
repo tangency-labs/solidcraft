@@ -298,6 +298,17 @@ pub enum BooleanFailure {
         /// The entity of the other operand it was asked to be related to.
         asked: PlacedEntity,
     },
+    /// Not upstream (#19680): an intersection curve runs beside a seam of a face it lies in,
+    /// its end `gap` across the curve from the seam's point, past the `band` within which
+    /// the seam stands for the curve, so the seam's vertex was kept apart from the curve's
+    /// end (docs/booleans.md, "What a vertex stands for"); the merge then could not place
+    /// the curve beside the seam (its failure is the cause). Class `failed`.
+    CurveBesideSeamUnplaced {
+        /// How far across the curve the seam's point lies from the curve's end.
+        gap: f64,
+        /// The distance within which the seam stands for the curve.
+        band: f64,
+    },
     /// An intersection curve from a vertex back to it leaves the reach of its ends (the
     /// vertex definition's tolerance, the proto edge's and the distance to its ends), so it
     /// can be neither split onto the vertex nor dropped (WR-214). Class `failed`.
@@ -412,6 +423,7 @@ impl BooleanFailure {
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::AbsorbedCoverReachesVertex { .. }
             | Self::SelfLoopLeavesReach { .. }
+            | Self::CurveBesideSeamUnplaced { .. }
             | Self::Defect { .. }
             | Self::FaceWithoutSurface
             | Self::EdgeWithoutCurve
@@ -481,6 +493,7 @@ impl BooleanFailure {
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
             | Self::SelfLoopLeavesReach { .. }
+            | Self::CurveBesideSeamUnplaced { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SliceNeedsSheet
             | Self::SolidLeaks { .. }
@@ -530,6 +543,7 @@ impl BooleanFailure {
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
             | Self::SelfLoopLeavesReach { .. }
+            | Self::CurveBesideSeamUnplaced { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SolidLeaks { .. }
             | Self::StageFailed { .. }
@@ -684,6 +698,13 @@ impl core::fmt::Display for BooleanFailure {
                 "{} failed: {entity} of {side} is related to {mate} and was asked for {asked}: \
                  another entity is already related to the other one",
                 BooleanStage::Relate
+            ),
+            Self::CurveBesideSeamUnplaced { gap, band } => write!(
+                f,
+                "{} failed: an intersection curve runs beside a seam {gap} across from the \
+                 seam's vertex, past the {band} within which the seam stands for it, and the \
+                 merge cannot place it beside the seam",
+                BooleanStage::Merge
             ),
             Self::SelfLoopLeavesReach { reach } => write!(
                 f,
@@ -921,6 +942,14 @@ mod tests {
                 K::Failed,
             ),
             (F::SelfLoopLeavesReach { reach: 0.5 }, SM_ERR, K::Failed),
+            (
+                F::CurveBesideSeamUnplaced {
+                    gap: 0.5,
+                    band: 0.25,
+                },
+                SM_ERR,
+                K::Failed,
+            ),
             (F::LoopVertexUnrelated, NULL, K::Failed),
             (F::IntersectionCurveNotCopyable, SM_ERR, K::Unsupported),
             (F::DegenerateCurveOnEdges, SM_ERR, K::Unsupported),

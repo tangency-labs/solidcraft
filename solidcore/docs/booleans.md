@@ -660,6 +660,39 @@ vertex lies at the lower one (1.2e-5 in the union), and the circle's two halves 
 (Level2 "Edge/Vertex gap", twice). The corner now has 2.0e-5 and the seam vertex 4.3e-5, 7.5e-5
 from its neighbours.
 
+At a seam the vertex and the edge proof below keep one rule. A seam bounds no material ("Seams and
+poles"), so a vertex on it stands for the end of a curve lying in the seam's face only where "One
+edge or two" would take the seam for the curve there: within the curve's reach across it, at most
+the band of both tolerances. A point on a seam (on the seam edge, or on a vertex a seam ends at)
+and the end of such a curve are not one proto vertex where the point is proved farther across the
+curve than that, and two proto vertices holding them are not combined, whichever came first
+(`seam_point_off_curve_end`, `proto_topology/p3.rs`; the marks each proto vertex holds,
+`SeamMark`, `proto_topology/p1/proto.rs`). "Across" is read the way the edge proof reads it. A
+curve that crosses the seam is known along the seam only to its reach over the sine of the
+crossing angle ("One point or two"), so the point may slide along the seam (within the capture
+distance) before its distance from the curve's tangent line is read: a crossing is never kept
+apart, only a curve running beside the seam. Where the curve leaves the ball the vertex would
+have once the end is its own (twice the gap, above), the curve is read against the seam's line
+again: a curve that comes within the band there is the seam piece by the proof, the ball covering
+its end, and the vertex takes the end. A vertex at which the seam ends on a boundary of material
+also holds a point by the coincidence rule, and an end whose own classification lies on the seam
+meets it there. A seam vertex that took the end of a curve running beside the seam from farther
+across left the curve and the seam piece two edges between the same two vertices, a sliver of the
+face between them (`SmFace` tests 33 and 34), or the loop open across the cut. Where the
+merge cannot yet place a curve kept apart from a seam vertex beside the seam (a notch whose
+slanted face misses its cylinder's seam line by 2.35e-5 at one cap,
+`issue_2538_tilted_notch_on_a_slant_edge.rs`), its internal failure is refused by name,
+`CurveBesideSeamUnplaced` (`beside_seam_named`, `boolean/merge/p4.rs`), rather than the
+sliver body. A hole of radius
+0.145 in a 2 mm extrusion of a closed spline that leans 7° at its seam, the hole's wall passing
+1e-5 to 1.8e-5 from the seam, meets the spline wall in a line 7.8e-5 to 1.4e-4 from the seam; the
+hole's rims cross the seam at the same 7°, so each crossing is known 7.9e-5 along its rim and took
+the line's end, and the B-spline side proves no reach for the line, so the seam stands for it only
+within 2e-5. The line now keeps its own two vertices, and the short pieces of rim and outline
+between them and the seam vertices, within the wall's thickness of each other, are one edge each
+(`solidcore-ops` `boolean.rs`,
+`a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`).
+
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
 are proved one curve: every point of each within the sum of their tolerances (the larger of the
@@ -773,7 +806,8 @@ end vertex, which the proto vertices hold apart from the vertex: the bar the sea
 far off (`a_cut_whose_seam_edge_ends_within_tolerance_across_the_seam_is_valid`) came out empty.
 
 "One edge or two" takes a seam for an intersection curve by the same reach
-(`find_edge_proved_along`, given the crossing face's surface), and the loop check takes an edge as
+(`find_edge_proved_along`, given the crossing face's surface), a vertex on a seam takes a curve's
+end only within it ("What a vertex stands for"), and the loop check takes an edge as
 running along a periodic side of its face's domain only within the edge's own tolerance
 (`is_edgeuse_side_in_surface`). `HasSeamProblem` (face test 36) classifies the face's own seam
 curve against its edges within both tolerances, as upstream does (`SourceReach::Boundary`), so it

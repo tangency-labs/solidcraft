@@ -13,6 +13,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, zone_tol3d};
+use crate::intersect::curve_class::p1::SourceReach;
 use crate::intersect::curve_class::{src_zone_tol_3d_of, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
     object_zone_tol_3d, ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
@@ -2726,6 +2727,15 @@ pub struct ProtoTopologyManager<O> {
     /// Not upstream: the uncertainty regions of the points each listed proto vertex was
     /// made of or took in ([`ProtoTopologyManager::find_proto_vertex_within`]).
     regions: Vec<(ProtoVertexId, DeclaredContact)>,
+    /// Not upstream (#19680): the points on a seam and the ends of intersection curves each
+    /// listed proto vertex was made of or took in, which decide whether a seam vertex may
+    /// stand for a curve's end (docs/booleans.md, "What a vertex stands for").
+    seam_marks: Vec<(ProtoVertexId, SeamMark<O>)>,
+    /// Not upstream (#19680): the first point on a seam kept apart from a curve's end
+    /// running beside the seam ([`ProtoTopologyManager::kept_beside_seam`]): its distance
+    /// across the curve and the distance the seam stands for the curve within. Noted from
+    /// the lookups, which read the manager only.
+    kept_beside_seam: core::cell::Cell<Option<(f64, f64)>>,
     /// Not upstream (#15718): pairs (B-rep 1's edge, B-rep 2's edge) of line edges whose
     /// two ends lie within their intersection tolerance of each other, end for end: one
     /// coincident interval, so a point where the two cross is no event and gets no vertex
@@ -2736,6 +2746,47 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+}
+
+/// Not upstream (#19680): what a proto vertex holds that decides whether a vertex on a seam
+/// may stand for the end of a curve (docs/booleans.md, "What a vertex stands for"): a seam
+/// bounds no material, so a curve ends at a seam vertex only where the seam would stand
+/// for the curve there, within the distance across the curve that "One edge or two" reads
+/// the seam at for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeamMark<O> {
+    /// A point on a seam of `face` (on the seam edge, or a vertex the seam ends at), the
+    /// seam known to `zone`.
+    Seam {
+        /// The face the seam is a seam of.
+        face: O,
+        /// The point.
+        at: Point3,
+        /// The seam's (or the vertex's) zone tolerance.
+        zone: f64,
+        /// Whether the point is a vertex at which the seam ends on a boundary of material
+        /// (no pole): a point is on it by the coincidence rule.
+        bounds_material: bool,
+        /// The seam's unit direction at the point, where it is known.
+        along: Option<Vec3>,
+    },
+    /// The end of an intersection curve: `curve` at parameter `t`, the curve lying in
+    /// `faces`, known along itself to `own` and across itself to `reach`.
+    CurveEnd {
+        /// The faces the curve lies in, but for one on whose seam the end itself lies (the
+        /// curve meets that seam there).
+        faces: [Option<O>; 2],
+        /// The curve.
+        curve: O,
+        /// Its parameter at the end.
+        t: f64,
+        /// Its parameter at its other end.
+        toward: f64,
+        /// Its tolerance.
+        own: f64,
+        /// How far across itself it is known.
+        reach: SourceReach,
+    },
 }
 
 /// Not upstream: a contact point that a rule of the intersector proves one point although
@@ -2954,6 +3005,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             skipped_speck_vertices: Vec::new(),
             declared_contacts: Vec::new(),
             regions: Vec::new(),
+            seam_marks: Vec::new(),
+            kept_beside_seam: core::cell::Cell::new(None),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
         })
@@ -3106,6 +3159,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn reset(&mut self) {
         self.declared_contacts.clear();
         self.regions.clear();
+        self.seam_marks.clear();
         self.pvs.clear();
         self.pes.clear();
         self.pfs.clear();
@@ -3116,6 +3170,36 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// took in, so that later points are compared with it.
     pub fn note_region(&mut self, pv: ProtoVertexId, region: DeclaredContact) {
         self.regions.push((pv, region));
+    }
+
+    /// Not upstream (#19680): notes `mark`, a point on a seam or a curve's end that `pv` was
+    /// made of or took in.
+    pub(crate) fn note_seam_mark(&mut self, pv: ProtoVertexId, mark: SeamMark<O>) {
+        self.seam_marks.push((pv, mark));
+    }
+
+    /// Not upstream (#19680): notes a seam point kept apart from a curve's end beside it
+    /// (`(gap, band)`), the first one only.
+    pub(crate) fn note_kept_beside_seam(&self, apart: (f64, f64)) {
+        if self.kept_beside_seam.get().is_none() {
+            self.kept_beside_seam.set(Some(apart));
+        }
+    }
+
+    /// Not upstream (#19680): the first seam point kept apart from the end of a curve
+    /// running beside the seam, as `(gap, band)`: the Boolean names its refusal by it when
+    /// the merge cannot then place the curve.
+    #[must_use]
+    pub fn kept_beside_seam(&self) -> Option<(f64, f64)> {
+        self.kept_beside_seam.get()
+    }
+
+    /// Not upstream (#19680): the seam marks `pv` holds.
+    pub(crate) fn seam_marks_of(&self, pv: ProtoVertexId) -> impl Iterator<Item = &SeamMark<O>> {
+        self.seam_marks
+            .iter()
+            .filter(move |(of, _)| *of == pv)
+            .map(|(_, mark)| mark)
     }
 
     /// Not upstream: the contact points proved one point
@@ -4023,6 +4107,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 *of = pv;
             }
         }
+        // (#19680) and its points' seam marks
+        for (of, _) in &mut self.seam_marks {
+            if *of == other {
+                *of = pv;
+            }
+        }
         Ok(())
     }
 
@@ -4401,6 +4491,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         geometry: &impl super::super::p2::ProtoBrep<O>,
     ) -> Result<()> {
         self.combine_proto_vertices_if(k, |this, of, id| {
+            // (#19680) a point on a seam and a curve's end off it stay two
+            let marks: Vec<_> = this.seam_marks_of(of).copied().collect();
+            let vertices = this.operand_vertices_of(of)?;
+            if this.seam_marks_conflict(k, geometry, id, &marks, &vertices)? {
+                return Ok(false);
+            }
             for &def in this.pv(Some(of))?.vertex_definitions() {
                 let def = this.vd(def)?;
                 if this.proto_vertex_incidence_conflicts(
@@ -4444,6 +4540,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 self.delete_proto_vertex_object(gone);
                 // (a region whose proto vertex is gone without a combine reaches nothing)
                 self.regions.retain(|(at, _)| *at != gone);
+                self.seam_marks.retain(|(at, _)| *at != gone);
                 combined = true;
             }
         }

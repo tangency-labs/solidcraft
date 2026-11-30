@@ -206,6 +206,12 @@ pub struct FixedGaps {
 /// `p1::MergeState<Relations>`, shared notification records and caller attributes.
 /// Defaults replace only calls into genuinely unported dependencies.
 pub trait ManifoldIntersector {
+    /// Not upstream (#19680): the intersection's note of a seam point kept apart from the
+    /// end of a curve running beside the seam, as `(gap, band)` (`ProtoTopologyManager::
+    /// kept_beside_seam`); `None` where none was, or the intersector keeps no proto topology.
+    fn kept_beside_seam(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// `SmBrep::Transform` for the temporary scope's surviving operands. The
     /// adapter supplies notification records and selects the operand's live
     /// kernel from `other`; attributes are the same store used during the body.
@@ -2954,6 +2960,29 @@ fn editing_stages(
     Ok(false)
 }
 
+/// Not upstream (#19680): `error` named by its cause where the intersection kept a seam
+/// point apart from the end of a curve running beside the seam (`kept`, `(gap, band)`):
+/// a seam vertex stands for a curve's end only within the distance the edge proof reads
+/// the seam at for the curve (docs/booleans.md, "What a vertex stands for"), and where the
+/// merge then cannot place the curve beside the seam (an internal topology failure, no
+/// Boolean refusal of its own), the Boolean is refused as
+/// [`BooleanFailure::CurveBesideSeamUnplaced`], with the merge's failure as its cause.
+/// Every other error, and every error without a keep-apart, is passed on as it is.
+fn beside_seam_named(kept: Option<(f64, f64)>, error: SolidError) -> SolidError {
+    let Some((gap, band)) = kept else {
+        return error;
+    };
+    if error.boolean_failure().is_some()
+        || error.is_unported_or_cancelled()
+        || !matches!(error, SolidError::Failed(_))
+    {
+        return error;
+    }
+    Failure::new(OP, BooleanFailure::CurveBesideSeamUnplaced { gap, band })
+        .caused_by(error)
+        .into_error()
+}
+
 /// Perform the manifold Boolean using the canonical intersector adapter. The
 /// optional caller lock is bound to both operand contexts and remains locked on
 /// return; an internally created lock is always released. `manifold` is the
@@ -3115,7 +3144,7 @@ fn manifold_boolean_translated(
     if let Err(error) = intersect {
         a.set_editing_enabled(edit_a);
         b.set_editing_enabled(edit_b);
-        return Err(error);
+        return Err(beside_seam_named(intersector.kept_beside_seam(), error));
     }
     let bind = kernels.mark_action(|contexts| lock.set_context_pair(contexts, 0, second));
     if let Err(error) = bind {
@@ -3172,7 +3201,7 @@ fn manifold_boolean_translated(
     a.set_editing_enabled(edit_a);
     b.set_editing_enabled(edit_b);
     released?;
-    result?;
+    result.map_err(|e| beside_seam_named(intersector.kept_beside_seam(), e))?;
     if operation == BooleanOperation::ExtractSeparate {
         for (source, reverse, sets, components) in [
             (

@@ -857,6 +857,10 @@ impl RegionLookup for Regions<'_> {
 }
 
 impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
+    fn kept_beside_seam(&self) -> Option<(f64, f64)> {
+        self.intersector.kept_beside_seam
+    }
+
     fn transform_brep(
         &mut self,
         kernels: &mut BooleanKernels<'_>,

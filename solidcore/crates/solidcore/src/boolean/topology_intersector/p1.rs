@@ -1281,6 +1281,10 @@ pub struct TopologyIntersector<O> {
     subset: Option<BTreeSet<O>>,
     /// `m_pProtoTopoMgr`.
     pub(super) proto_topo_mgr: Option<ProtoTopologyManager<O>>,
+    /// Not upstream (#19680): the proto topology's note of a seam point kept apart from
+    /// the end of a curve beside the seam (`(gap, band)`), kept past the manager's
+    /// teardown for the merge's refusal.
+    pub(crate) kept_beside_seam: Option<(f64, f64)>,
     /// Not upstream: the operand vertices put on the other operand's line edges before
     /// intersecting (`split_edges_at_vertices`), as pairs (B-rep 1's vertex, B-rep 2's).
     pub(super) vertices_on_edges: Vec<(O, O)>,
@@ -1782,6 +1786,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             intersection_table: None,
             subset: None,
             proto_topo_mgr: None,
+            kept_beside_seam: None,
             vertices_on_edges: Vec::new(),
             coincident_line_edges: Vec::new(),
         }

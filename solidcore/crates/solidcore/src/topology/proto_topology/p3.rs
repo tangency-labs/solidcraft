@@ -160,9 +160,10 @@ use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact,
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{
-    coincidence_reach_3d, contact_tol_3d, xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d,
-    USE_DEFAULT,
+    coincidence_reach_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
+    xsect_tol_3d_from_zones, zone_tol3d, USE_DEFAULT,
 };
+use crate::intersect::curve_class::p1::SourceReach;
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
@@ -174,6 +175,7 @@ use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZE
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::gamma;
 use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
@@ -181,7 +183,7 @@ use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use super::p1::proto::{can_imprint, find_position_from_pcs, topo_dimension};
 use super::p1::DeclaredContact;
 use super::p1::{
-    EdgeDefId, ProtoEdgeId, ProtoFaceId, ProtoTopologyManager, ProtoVertexId, VertexDefId,
+    EdgeDefId, ProtoEdgeId, ProtoFaceId, ProtoTopologyManager, ProtoVertexId, SeamMark, VertexDefId,
 };
 use super::p2::ProtoBrep;
 
@@ -426,7 +428,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &mut PointClassification<O>,
         pc2: &mut PointClassification<O>,
     ) -> Result<(Option<ProtoVertexId>, bool)> {
-        self.find_or_create_proto_vertex_crossing(k, geometry, pc1, pc2, None, [false; 2])
+        self.find_or_create_proto_vertex_crossing(k, geometry, pc1, pc2, None, None, [false; 2])
     }
 
     /// [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`] for an end of a curve
@@ -438,11 +440,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// is known to its tolerance alone. Not upstream (tangency-labs/solidcore#3339): `along`
     /// says, for `pc1` and `pc2`, whether the interval runs along the seam its end lies on
     /// ([`runs_along_seam`]): the curve does not cross that seam there, so it fixes no reach
-    /// along it.
+    /// along it. Not upstream (#19680): `known` is the curve's own tolerance and how far
+    /// across itself it is known; a point on a seam and the end of such a curve lying in
+    /// the seam's face are not one proto vertex where the point lies outside the curve's
+    /// region about its end, read with the reach "One edge or two" reads the seam at for
+    /// the curve ([`seam_point_off_curve_end`]).
     ///
     /// # Errors
     ///
     /// As [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`].
+    #[allow(clippy::too_many_arguments)]
     pub fn find_or_create_proto_vertex_crossing(
         &mut self,
         k: &Kernel,
@@ -450,6 +457,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &mut PointClassification<O>,
         pc2: &mut PointClassification<O>,
         crossing: Option<(O, f64)>,
+        known: Option<(f64, SourceReach, f64)>,
         along: [bool; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         // Skip PtXSects that don't classify to Region, Face, Edge, or Vertex in both Breps
@@ -543,12 +551,28 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let region = crossing_region(
             k, geometry, crossing, along, pc1, pc2, position, point_tol, limit,
         )?;
+        // (#19680) what the point holds on a seam, and the curve end it is
+        let marks = seam_marks_of_pcs(k, geometry, [pc1, pc2], position, crossing, known)?;
+        let on_vertices: Vec<O> = [pc1.vertex_object(), pc2.vertex_object()]
+            .into_iter()
+            .flatten()
+            .collect();
         let within =
             self.find_proto_vertex_within_if(k, position, point_tol, Some(&region), |id| {
-                self.proto_vertex_incidence_conflicts(k, geometry, id, [pc1, pc2])
-                    .map(|conflict| !conflict)
+                Ok(
+                    !self.proto_vertex_incidence_conflicts(k, geometry, id, [pc1, pc2])?
+                        && !self.seam_marks_conflict(k, geometry, id, &marks, &on_vertices)?,
+                )
             })?;
-        let found = self.find_proto_vertex_holding(k, geometry, position, pc1, pc2, within)?;
+        let found = self.find_proto_vertex_holding(
+            k,
+            geometry,
+            position,
+            pc1,
+            pc2,
+            within,
+            (&marks, &on_vertices),
+        )?;
         // Not upstream: a point classified on a vertex is that vertex's point, whatever the
         // position found for the pair (the average of the two objects' points), so the proto
         // vertex also holds the ball of each vertex's own point: a later point on the vertex
@@ -571,6 +595,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             for r in held {
                 self.note_region(pv, r);
             }
+            for mark in marks {
+                self.note_seam_mark(pv, mark);
+            }
             // AddVertexDefinition(rPC1, rPC2, pNewVD): status ignored upstream
             // (passed on as the fork does, bcc6f01)
             self.add_vertex_definition_from_pcs(k, geometry, pv, pc1, pc2)?;
@@ -583,6 +610,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             self.note_region(pv, region);
             for r in held {
                 self.note_region(pv, r);
+            }
+            for mark in marks {
+                self.note_seam_mark(pv, mark);
             }
         }
         Ok((created, created.is_some()))
@@ -673,6 +703,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let cc_curve = classification1.curve();
         let this_ivl = ci1.interval;
         let tol = ti_approx_tol_3d;
+        // (#19680) the curve's own tolerance and how far across itself it is known: an
+        // intersection curve whose reach was not read may lie anywhere within the band
+        let own = xsect_tol3d(k, classification1.src_zone_tol_3d());
+        let reach = classification1
+            .source_reach()
+            .unwrap_or(SourceReach::Unbounded);
 
         // DD3: Check for overlapping PEs (the status is ignored upstream; passed on as the
         // fork does, bcc6f01).
@@ -714,6 +750,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci1.start,
                 &mut ci2.start,
                 crossing,
+                Some((own, reach, ci1.interval.max())),
                 along,
             ))? {
                 Ok(r) => start_pv = r.0,
@@ -747,6 +784,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci1.end,
                 &mut ci2.end,
                 crossing,
+                Some((own, reach, ci1.interval.min())),
                 along,
             ))? {
                 Ok(r) => end_pv = r.0,
@@ -2869,6 +2907,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
         within: Option<ProtoVertexId>,
+        (marks, on_vertices): (&[SeamMark<O>], &[O]),
     ) -> Result<Option<ProtoVertexId>> {
         let distance = |id: ProtoVertexId| -> Result<f64> {
             let pv = self
@@ -2885,6 +2924,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if Some(id) == within
                 || !self.is_same_edge_face_crossing(k, geometry, id, pc1, pc2)?
                 || self.proto_vertex_incidence_conflicts(k, geometry, id, [pc1, pc2])?
+                || self.seam_marks_conflict(k, geometry, id, marks, on_vertices)?
             {
                 continue;
             }
@@ -2895,6 +2935,93 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(held)
+    }
+
+    /// Not upstream (#19680): whether the proto vertex `id` and a point with the seam
+    /// marks `incoming` are not one proto vertex: a point on a seam of one and the end of
+    /// a curve lying in that seam's face of the other, the point outside the curve's
+    /// region about its end ([`seam_point_off_curve_end`]; docs/booleans.md, "What a vertex
+    /// stands for").
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve's evaluation.
+    pub(crate) fn seam_marks_conflict(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        id: ProtoVertexId,
+        incoming: &[SeamMark<O>],
+        vertices: &[O],
+    ) -> Result<bool> {
+        // A point on an operand's vertex is that vertex's point: a proto vertex holding the
+        // same vertex is the same place, whatever the seam says (two would relate the vertex
+        // to two mates).
+        if !vertices.is_empty() && self.holds_any_vertex(id, vertices)? {
+            return Ok(false);
+        }
+        let limit = crate::query::face::p2::proto_vertex_capture_distance(self);
+        for held in self.seam_marks_of(id) {
+            for mark in incoming {
+                let apart = match seam_point_off_curve_end(k, geometry, held, mark, limit)? {
+                    Some(apart) => Some(apart),
+                    None => seam_point_off_curve_end(k, geometry, mark, held, limit)?,
+                };
+                if let Some(apart) = apart {
+                    self.note_kept_beside_seam(apart);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (#19680): whether a vertex definition of `id` lies on one of the operand
+    /// vertices `vertices`.
+    ///
+    /// # Errors
+    ///
+    /// For a deleted proto vertex or vertex definition.
+    pub(crate) fn holds_any_vertex(&self, id: ProtoVertexId, vertices: &[O]) -> Result<bool> {
+        let pv = self
+            .proto_vertex(id)
+            .ok_or(dangling("proto vertex is deleted"))?;
+        for &def in pv.vertex_definitions() {
+            let def = self
+                .vertex_def(def)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            for which in [1, 2] {
+                if def
+                    .brep_point_classif(which)
+                    .vertex_object()
+                    .is_some_and(|v| vertices.contains(&v))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (#19680): the operand vertices the definitions of `id` lie on.
+    ///
+    /// # Errors
+    ///
+    /// For a deleted proto vertex or vertex definition.
+    pub(crate) fn operand_vertices_of(&self, id: ProtoVertexId) -> Result<Vec<O>> {
+        let pv = self
+            .proto_vertex(id)
+            .ok_or(dangling("proto vertex is deleted"))?;
+        let mut out = Vec::new();
+        for &def in pv.vertex_definitions() {
+            let def = self
+                .vertex_def(def)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            for which in [1, 2] {
+                out.extend(def.brep_point_classif(which).vertex_object());
+            }
+        }
+        Ok(out)
     }
 
     /// A shared event must keep each fixed native vertex on every opposite defining face.
@@ -3220,6 +3347,257 @@ fn edge_direction<O: ClassObject>(
         let len = t.length();
         (len.is_finite() && len > 0.0).then(|| t / len)
     }))
+}
+
+/// Not upstream (#19680): the seam marks of a point classified as `pcs` at `position`: for
+/// each classification on a seam of its face (on the seam edge, or on a vertex the seam
+/// ends at) the point on the seam, and with `crossing` and `known` the end of that curve,
+/// lying in the two classifications' faces but for a face on whose seam the end itself
+/// lies (the curve meets that seam there).
+///
+/// # Errors
+///
+/// Those of the topology walks and the zone tolerances.
+fn seam_marks_of_pcs<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    pcs: [&PointClassification<O>; 2],
+    position: Point3,
+    crossing: Option<(O, f64)>,
+    known: Option<(f64, SourceReach, f64)>,
+) -> Result<Vec<SeamMark<O>>> {
+    let mut marks = Vec::new();
+    for pc in pcs {
+        let Some(face) = pc.face() else {
+            continue;
+        };
+        let at = match pc.point_class() {
+            PointClassType::Edge => match pc.edge_object() {
+                Some(e) if on_seam_of(k, geometry, e, face)?.is_some() => {
+                    Some((position, false, edge_direction(k, geometry, pc)?))
+                }
+                _ => None,
+            },
+            PointClassType::Vertex => match pc.vertex_object() {
+                Some(v) => match on_seam_of(k, geometry, v, face)? {
+                    Some((pole, along)) => Some((geometry.vertex_point(v)?, !pole, along)),
+                    None => None,
+                },
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some((at, bounds_material, along)) = at {
+            marks.push(SeamMark::Seam {
+                face,
+                at,
+                zone: pc.obj_zone_tol_3d(k, geometry)?,
+                bounds_material,
+                along,
+            });
+        }
+    }
+    if let (Some((curve, t)), Some((own, reach, toward))) = (crossing, known) {
+        let [pc1, pc2] = pcs;
+        // (a face on whose seam the end itself lies: the curve meets that seam there)
+        let mut faces = [pc1.face(), pc2.face()];
+        for mark in &marks {
+            if let SeamMark::Seam { face, .. } = mark {
+                for slot in &mut faces {
+                    if *slot == Some(*face) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        marks.push(SeamMark::CurveEnd {
+            faces,
+            curve,
+            t,
+            toward,
+            own,
+            reach,
+        });
+    }
+    Ok(marks)
+}
+
+/// Not upstream (#19680): whether `object`, an edge or a vertex, lies on a seam of `face`:
+/// the edge is one (the face on both sides of it), or the vertex is an end of one. `None`
+/// where it does not; else whether it bounds no material at all (a seam edge, or a pole:
+/// a vertex all of whose edges are seams of the face) and, for a vertex, the unit direction
+/// of a seam at it (for an edge its classification gives it: [`edge_direction`]).
+///
+/// # Errors
+///
+/// Those of the topology walks and the seam curve's evaluation.
+fn on_seam_of<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    object: O,
+    face: O,
+) -> Result<Option<(bool, Option<Vec3>)>> {
+    let (Some((b, entity)), Some((fb, EntityRef::Face(f)))) = (
+        geometry.topology_entity(object),
+        geometry.topology_entity(face),
+    ) else {
+        return Ok(None);
+    };
+    if !core::ptr::eq(b, fb) {
+        return Ok(None);
+    }
+    match entity {
+        EntityRef::Edge(e) => {
+            Ok(crate::topology::edge::face_on_both_sides(b, e, f)?.then_some((true, None)))
+        }
+        EntityRef::Vertex(v) => {
+            let (mut along, mut seams, mut others) = (None, 0usize, 0usize);
+            for e in crate::topology::vertex::edges(b, v, None)? {
+                if !crate::topology::edge::face_on_both_sides(b, e, f)? {
+                    others += 1;
+                    continue;
+                }
+                seams += 1;
+                if along.is_none() {
+                    let edge = b.edge(e)?;
+                    if let Some(curve) = edge.curve.as_ref() {
+                        let at_start = crate::topology::edge::start_vertex(b, e)? == Some(v);
+                        let t = if at_start {
+                            edge.interval.min()
+                        } else {
+                            edge.interval.max()
+                        };
+                        along = curve
+                            .evaluate(k, t, 1, true, false)?
+                            .get(1)
+                            .copied()
+                            .and_then(|d| {
+                                let len = d.length();
+                                (len.is_finite() && len > 0.0).then(|| d / len)
+                            });
+                    }
+                }
+            }
+            Ok((seams > 0).then_some((others == 0, along)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Not upstream (#19680): whether `seam`, a point on a seam, lies farther across the curve
+/// whose end `end` is than the seam would stand for the curve, the curve lying in the
+/// seam's face. A seam bounds no material and adds nothing (docs/booleans.md, "Seams and
+/// poles"), so a vertex on it stands for the curve's end only where the seam would stand
+/// for the curve there: within the curve's reach across it, at most the band of both
+/// tolerances ([`SourceReach::contact_tolerance`], as "One edge or two" reads the seam for
+/// the curve in `find_edge_proved_along`). A curve that crosses the seam is known along
+/// the seam only to its reach over the sine of the crossing angle ("One point or two"),
+/// so the point is read as it may lie anywhere along the seam within `limit` (the capture
+/// distance): what is left is how far the seam passes from the curve's tangent line
+/// there, the point's distance across a curve that runs beside the seam, and nothing for
+/// one that crosses it. Where the curve leaves the ball the vertex would then have (twice
+/// the gap), it is read against the seam's line again: a curve that comes within the band
+/// there is the seam piece by the proof, the ball covering its end. A vertex at which the seam
+/// ends on a boundary of material holds a point by the coincidence rule as well (within
+/// the larger of the two tolerances). A seam vertex that took the end of a curve running
+/// beside the seam from farther across left the curve and the seam two edges between the
+/// same two vertices, with a sliver of the face between them (#19680). Any other pair of
+/// marks is no conflict; the point is off only where that is proved (the distance less its
+/// rounding).
+///
+/// # Errors
+///
+/// Those of the curve's evaluation. `Some` with the point's distance across the curve and
+/// the distance the seam stands for it within, where the two are kept apart.
+fn seam_point_off_curve_end<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    seam: &SeamMark<O>,
+    end: &SeamMark<O>,
+    limit: f64,
+) -> Result<Option<(f64, f64)>> {
+    let (
+        &SeamMark::Seam {
+            face,
+            at,
+            zone,
+            bounds_material,
+            along,
+        },
+        &SeamMark::CurveEnd {
+            faces,
+            curve,
+            t,
+            toward,
+            own,
+            reach,
+        },
+    ) = (seam, end)
+    else {
+        return Ok(None);
+    };
+    if !faces.contains(&Some(face)) {
+        return Ok(None);
+    }
+    let Some(curve) = geometry.curve(curve) else {
+        return Ok(None);
+    };
+    let values = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&on_curve), Some(&tangent)) = (values.first(), values.get(1)) else {
+        return Ok(None);
+    };
+    let speed = tangent.length();
+    if !(speed.is_finite() && speed > 0.0) {
+        return Ok(None);
+    }
+    let unit = tangent / speed;
+    let rounding = gamma(8) * (at.length() + on_curve.length() + limit);
+    let across = reach.contact_tolerance(own, own + zone);
+    // across the curve's tangent line, the point slid along the seam within `limit`
+    let across_line = |v: Vec3| v - unit * v.dot(unit);
+    let w = across_line(at - on_curve);
+    let off = match along {
+        Some(s) => {
+            let slide = across_line(s);
+            let room = slide.dot(slide);
+            let by = if room > 0.0 {
+                (-w.dot(slide) / room).max(-limit).min(limit)
+            } else {
+                0.0
+            };
+            (w + slide * by).length()
+        }
+        None => w.length(),
+    };
+    if off.is_nan() || off - rounding <= across {
+        return Ok(None);
+    }
+    if bounds_material {
+        let size = at.max_dimension().max(on_curve.max_dimension());
+        if within_coincidence_tol(k, at.distance(on_curve), own, zone, size) {
+            return Ok(None);
+        }
+    }
+    // Where the curve leaves the ball the vertex would have once it is the curve's end
+    // (twice the gap: "What a vertex stands for"), "One edge or two" reads it against the
+    // seam: within the band there, the vertex and the seam stand for the curve together.
+    let ball = 2.0 * at.distance(on_curve);
+    let step = ball / speed;
+    let left = toward - t;
+    if !(step.is_finite() && step < left.abs()) {
+        // (the ball would hold the whole curve: no edge proof reads it)
+        return Ok(None);
+    }
+    let past = curve.evaluate_point(k, t + step.copysign(left))?;
+    let from_seam = past - at;
+    let beside = match along {
+        Some(s) => (from_seam - s * from_seam.dot(s)).length(),
+        None => from_seam.length(),
+    };
+    if beside.is_nan() || beside - rounding <= across {
+        return Ok(None);
+    }
+    Ok(Some((off, across)))
 }
 
 /// Not upstream: the uncertainty region of a point at `position`, known to `tolerance`,

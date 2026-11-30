@@ -390,6 +390,17 @@ pub enum Error {
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// A Boolean in which an intersection curve runs beside a seam of a face, its end `gap`
+    /// across it from the seam's vertex, past the `band` within which the seam stands for the
+    /// curve (`docs/booleans.md`, "What a vertex stands for"), and the merge cannot place the
+    /// curve beside the seam: the operation refuses rather than return a body with a sliver
+    /// between the two. Status `SM_ERR`.
+    CurveBesideSeam {
+        /// How far across the curve the seam's vertex lies from the curve's end.
+        gap: f64,
+        /// The distance within which the seam stands for the curve.
+        band: f64,
+    },
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -646,6 +657,7 @@ impl Error {
             Error::Reentered => "Reentered",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::CurveBesideSeam { .. } => "CurveBesideSeam",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -1313,6 +1325,11 @@ impl std::fmt::Display for Error {
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
             ),
+            Error::CurveBesideSeam { gap, band } => write!(
+                f,
+                "an intersection curve runs beside a seam {gap} across from its vertex, past \
+                 the {band} within which the seam stands for it, and the merge cannot place it"
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1466,6 +1483,19 @@ fn typed(e: SolidError) -> Error {
                 _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
         }
+        // a curve beside a seam the merge cannot place (#19680), by its type
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::CurveBesideSeamUnplaced { .. })
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::CurveBesideSeamUnplaced { gap, band }) => {
+                    Error::CurveBesideSeam { gap, band }
+                }
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
+            }
+        }
         // compute_point_parameters' ambiguous point solve, by its type: the status stays `SM_ERR`
         // (the table in `error/intersect.rs`), the count travels with it
         e if matches!(
@@ -1511,6 +1541,36 @@ mod not_one_foot_tests {
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
         );
+    }
+}
+
+/// The kernel-to-ops typing of a curve beside a seam the merge cannot place (#19680): a named
+/// refusal with its two distances, whatever failure of the merge it names.
+#[cfg(test)]
+mod curve_beside_seam_tests {
+    use super::{status, Error};
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::Failure;
+
+    #[test]
+    fn the_kernel_refusal_becomes_the_typed_error() {
+        let e = Failure::new(
+            "boolean::merge::p4",
+            BooleanFailure::CurveBesideSeamUnplaced {
+                gap: 2.5e-5,
+                band: 1e-5,
+            },
+        )
+        .into_error();
+        let typed = status(e);
+        assert_eq!(
+            typed,
+            Error::CurveBesideSeam {
+                gap: 2.5e-5,
+                band: 1e-5
+            }
+        );
+        assert_eq!(typed.name(), "CurveBesideSeam");
     }
 }
 

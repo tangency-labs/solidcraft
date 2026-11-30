@@ -1482,6 +1482,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 .map(|(e1, e2, _)| (e1, e2))
                 .collect(),
         );
+        self.kept_beside_seam = None;
         self.proto_topo_mgr = Some(mgr);
 
         // Intersect Topology; if that didn't work, quit before we mess up the Breps.
@@ -1516,6 +1517,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // `SetRelationships` (which only reads the proto topology) and the same
                 // manager teardown, so UB-175 is decided here as below
                 if let Some(mut mgr) = self.proto_topo_mgr.take() {
+                    self.kept_beside_seam = mgr.kept_beside_seam();
                     if !e.is_cancelled() && teardown_reads_freed(&mgr) {
                         k.note_upstream_ub("UB-175");
                     }
@@ -1534,6 +1536,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // all done - clean up and exit
         let mut reads_freed = false;
         if let Some(mut mgr) = self.proto_topo_mgr.take() {
+            self.kept_beside_seam = mgr.kept_beside_seam();
             reads_freed = teardown_reads_freed(&mgr);
             deleted.extend(mgr.destroy());
         }
