@@ -9,7 +9,8 @@
     "ui.tab_slot.relief_side_tip": "The wall each T-bone relief bites into",
     "ui.tab_slot.relief_tab_roots": "Also relieve the tab roots on the tab plate",
     "ui.tab_slot.relief_tab_roots_tip": "Round reliefs where each tab meets the tab plate, so the plate sits flat on the slot plate",
-    "ui.tab_slot.relief_tip": "Round reliefs at the joint's inside corners, so the square tab fits a router-cut slot. None: a laser joint"
+    "ui.tab_slot.relief_tip": "Round reliefs at the joint's inside corners, so the square tab fits a router-cut slot. None: a laser joint",
+    "ui.tab_slot.summary_relief": "{relief} reliefs for a {diameter} bit"
   },
   "ar": {
     "ui.tab_slot.bit_diameter": "قطر اللقمة",
@@ -21,7 +22,8 @@
     "ui.tab_slot.relief_side_tip": "الجدار الذي يدخل فيه كل تفريغ T-bone",
     "ui.tab_slot.relief_tab_roots": "فرّغ أيضًا جذور الألسنة على لوح الألسنة",
     "ui.tab_slot.relief_tab_roots_tip": "تفريغات دائرية حيث يلتقي كل لسان بلوح الألسنة، ليستقر اللوح مستويًا على لوح الشقوق",
-    "ui.tab_slot.relief_tip": "تفريغات دائرية في الزوايا الداخلية للوصلة، ليدخل اللسان المربع في شق مقطوع بالراوتر. بلا: وصلة ليزر"
+    "ui.tab_slot.relief_tip": "تفريغات دائرية في الزوايا الداخلية للوصلة، ليدخل اللسان المربع في شق مقطوع بالراوتر. بلا: وصلة ليزر",
+    "ui.tab_slot.summary_relief": "تفريغات {relief} للقمة قطرها {diameter}"
   },
   "he": {
     "ui.tab_slot.bit_diameter": "קוטר המקדח",
@@ -33,7 +35,8 @@
     "ui.tab_slot.relief_side_tip": "הדופן שאליה נכנס כל שקע T-bone",
     "ui.tab_slot.relief_tab_roots": "צור שקעים גם בבסיסי הלשוניות בלוח הלשוניות",
     "ui.tab_slot.relief_tab_roots_tip": "שקעים עגולים במקום שבו כל לשונית פוגשת את לוח הלשוניות, כדי שהלוח ישב שטוח על לוח החריצים",
-    "ui.tab_slot.relief_tip": "שקעים עגולים בפינות הפנימיות של המחבר, כדי שהלשונית המרובעת תיכנס לחריץ שנחתך בנתב. ללא: מחבר לייזר"
+    "ui.tab_slot.relief_tip": "שקעים עגולים בפינות הפנימיות של המחבר, כדי שהלשונית המרובעת תיכנס לחריץ שנחתך בנתב. ללא: מחבר לייזר",
+    "ui.tab_slot.summary_relief": "שקעי {relief} למקדח בקוטר {diameter}"
   },
   "ja": {
     "ui.tab_slot.bit_diameter": "ビット径",
@@ -45,7 +48,8 @@
     "ui.tab_slot.relief_side_tip": "各Tボーンの逃げが食い込む壁",
     "ui.tab_slot.relief_tab_roots": "タブ板のタブの付け根にも逃げを付ける",
     "ui.tab_slot.relief_tab_roots_tip": "各タブがタブ板と接する所に丸い逃げを付け、タブ板がスロット板に平らに当たるようにします",
-    "ui.tab_slot.relief_tip": "継手の内角に丸い逃げを付け、角形のタブがルーターで切ったスロットに入るようにします。なし: レーザー用の継手"
+    "ui.tab_slot.relief_tip": "継手の内角に丸い逃げを付け、角形のタブがルーターで切ったスロットに入るようにします。なし: レーザー用の継手",
+    "ui.tab_slot.summary_relief": "{diameter} のビット用の{relief}の逃げ"
   },
   "vi": {
     "ui.tab_slot.bit_diameter": "Đường kính mũi",
@@ -57,7 +61,8 @@
     "ui.tab_slot.relief_side_tip": "Thành mà mỗi hốc thoát T-bone ăn vào",
     "ui.tab_slot.relief_tab_roots": "Cũng khoét chân các mộng trên tấm có mộng",
     "ui.tab_slot.relief_tab_roots_tip": "Hốc thoát tròn ở chỗ mỗi mộng gặp tấm có mộng, để tấm nằm phẳng trên tấm có rãnh",
-    "ui.tab_slot.relief_tip": "Hốc thoát tròn ở các góc trong của mối ghép, để mộng vuông vào được rãnh cắt bằng router. Không: mối ghép laser"
+    "ui.tab_slot.relief_tip": "Hốc thoát tròn ở các góc trong của mối ghép, để mộng vuông vào được rãnh cắt bằng router. Không: mối ghép laser",
+    "ui.tab_slot.summary_relief": "Hốc thoát {relief} cho mũi {diameter}"
   },
   "zh": {
     "ui.tab_slot.bit_diameter": "刀具直径",
@@ -69,6 +74,7 @@
     "ui.tab_slot.relief_side_tip": "每个 T 形骨让位切入的壁",
     "ui.tab_slot.relief_tab_roots": "同时在榫板上的榫根处让位",
     "ui.tab_slot.relief_tab_roots_tip": "在每个榫与榫板相接处加圆形让位，使榫板平贴在槽板上",
-    "ui.tab_slot.relief_tip": "在接合处的内角加圆形让位，使方形榫能插入雕刻机切出的槽。无：激光接合"
+    "ui.tab_slot.relief_tip": "在接合处的内角加圆形让位，使方形榫能插入雕刻机切出的槽。无：激光接合",
+    "ui.tab_slot.summary_relief": "{diameter} 刀具的{relief}让位"
   }
 }

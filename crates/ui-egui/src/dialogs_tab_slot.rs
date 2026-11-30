@@ -90,6 +90,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [S
             let text = l.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
             ui.add(egui::Label::new(text).wrap());
         }
+        if let Some((id, args)) = relief_summary(t) {
+            ui.add(egui::Label::new(l.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())).wrap());
+        }
     }
     enter
 }
@@ -168,6 +171,14 @@ fn summary_args(reply: &Value) -> Vec<(&'static str, Vec<(&'static str, String)>
         lines.push(("ui.tab_slot.summary_skipped", vec![("count", skipped.len().to_string()), ("list", skipped.join(", "))]));
     }
     lines
+}
+
+/// The summary's relief line, as (message id, arguments): the relief's style and the bit, when
+/// the dialog cuts one; none for a laser joint.
+fn relief_summary(t: &TabSlot) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    let style = ["ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"].get(t.relief.checked_sub(1)?)?;
+    let args = vec![("relief", solidcraft_ui_text::tr_by_id(style).to_string()), ("diameter", t.bit_diameter.trim().to_string())];
+    Some(("ui.tab_slot.summary_relief", args))
 }
 
 /// One row with a tooltip over the whole of it (label and field).
@@ -280,6 +291,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = kind
     else {
@@ -299,6 +314,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         width_jitter: text(width_jitter),
         tip_chamfer: text(tip_chamfer),
         seed: text(seed),
+        relief: relief.map_or(0, |r| RELIEFS.iter().position(|id| *id == r.id()).unwrap_or(0)),
+        bit_diameter: text(bit_diameter),
+        relief_side: usize::from(*relief_side == Some(solidcraft_engine::doc::dogbone::DogboneSide::Shorter)),
+        relief_tab_roots: relief_tab_roots.unwrap_or(true),
     };
     // The picks hold source names, the selection world names: prefill each plate with the
     // world body it shows as (the first placed instance of it when it sits in one).
@@ -495,5 +514,47 @@ mod edit_tests {
         assert_eq!(lines[1].1, [("count", "2".to_string()), ("list", "Back → Bottom is the other way round, Side → Bottom".to_string())]);
         assert_eq!(lines[0].1, [("plate_joints", "0 plate joints".to_string()), ("tabs", "0 tabs".to_string())]);
         assert_eq!(summary_args(&json!({})).len(), 1, "an empty reply still has the counts line");
+    }
+
+    /// Edit Feature refills the relief rows from the record, and OK sends the same relief keys
+    /// back; a design without a relief refills none and sends none.
+    #[test]
+    fn tab_slot_for_feature_refills_the_relief() {
+        crate::i18n::install();
+        for (relief, keys) in [
+            (json!({"relief": "tbone", "bit_diameter": "3 mm", "relief_side": "shorter", "relief_tab_roots": false}), (2, "3 mm", 1, false)),
+            (json!({"relief": "dogbone", "bit_diameter": "6 mm"}), (1, "6 mm", 0, true)),
+            (json!({}), (0, "", 0, true)),
+        ] {
+            let mut s = Session::default();
+            for (corner, size, name) in [([0, 0, 0], [160, 100, 6], "Bottom"), ([20, 30, 6], [120, 6, 60], "Wall")] {
+                let p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
+                s.execute("solid.box", &p).unwrap();
+            }
+            let mut p = json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "count": "2", "tab_width": "12 mm"});
+            p.as_object_mut().unwrap().extend(relief.as_object().unwrap().clone());
+            s.execute("solid.tab_slot", &p).unwrap();
+            let app = SolveApp::new(s, Services::default());
+            let kind = app.session.doc.features.last().unwrap().kind.clone();
+            let (Kind::TabSlot(t), inputs, extra) = for_feature(&app, &kind).unwrap() else { panic!("not a tab and slot") };
+            assert_eq!((t.relief, t.bit_diameter.as_str(), t.relief_side, t.relief_tab_roots), keys, "{relief}");
+            let args = commands(&app, &t, &inputs, &extra).unwrap().remove(0).1;
+            let sent: Map<String, Value> = ["relief", "bit_diameter", "relief_side", "relief_tab_roots"]
+                .into_iter()
+                .filter_map(|k| Some((k.to_string(), args.get(k)?.clone())))
+                .collect();
+            // A dogbone's roots default to on, which the dialog sends as it shows them.
+            let mut want = relief.as_object().unwrap().clone();
+            if want.contains_key("relief") {
+                want.entry("relief_tab_roots").or_insert(json!(true));
+            }
+            assert_eq!(sent, want, "{args}");
+            let line = relief_summary(&t);
+            assert_eq!(line.is_some(), t.relief != 0, "{relief}");
+            if let Some((id, args)) = line {
+                let text = solidcraft_ui_text::locale().format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+                assert!(text.contains(keys.1), "{text}");
+            }
+        }
     }
 }
