@@ -672,23 +672,6 @@ fn faces_are_picked_on_the_box_and_on_its_working_copy() {
     .unwrap();
 }
 
-/// A pick skips an entity whose query returns an SMLib status, as the capi skips any status
-/// other than `SM_SUCCESS`; any other solidcore error fails the pick.
-#[test]
-fn a_solidcore_error_in_a_pick_is_an_error() {
-    use super::answer;
-    use super::blend::pick;
-    use solidcore::SolidError;
-    let all = [0usize, 1];
-    let points = [[0.0; 3]];
-    let status = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::sm_err("q")) } else { Ok(0.5) }));
-    assert_eq!(status.unwrap().unwrap().0, vec![1], "a status skips the entity");
-    let other = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::invalid_input("q", "owner")) } else { Ok(0.5) }));
-    assert!(matches!(other, Err(SolidError::InvalidInput { .. })), "{other:?}");
-    let unported = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::unported("Sm::X", "u")) } else { Ok(0.5) }));
-    assert!(matches!(unported, Err(SolidError::Unported { .. })), "{unported:?}");
-}
-
 /// A stepped block, 40 x 30 x 10 with its half x < 20 raised to 20 (rig case
 /// shell/cov-replace-face-step-onto-the-higher-face, the fork's `offset_faces_close_a_step_wall`):
 /// a top moved onto the other's plane closes the step wall between them to nothing, and the tops

@@ -2312,7 +2312,11 @@ fn a_block_offsets_as_a_solid_sharp_or_rounded() {
     for d in [0.0, f64::NAN, 2e6] {
         assert_eq!(offset_solid(&x, d, false), Err(Error::Argument), "{d}");
     }
-    assert_eq!(volume(&x), ABC, "refused before the kernel, the body is as it was");
+    assert_eq!(
+        volume(&x),
+        ABC,
+        "refused before the kernel, the body is as it was"
+    );
     let p = plate();
     let before = p.to_smb(false).unwrap();
     assert_eq!(
@@ -2439,10 +2443,7 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     .map(Body::new)
     .unwrap();
     let before = y.to_smb(false).unwrap();
-    assert_eq!(
-        thicken(&y, 1.0, false),
-        Err(Error::NotSolid)
-    );
+    assert_eq!(thicken(&y, 1.0, false), Err(Error::NotSolid));
     assert_eq!(y.to_smb(false).unwrap(), before);
 }
 

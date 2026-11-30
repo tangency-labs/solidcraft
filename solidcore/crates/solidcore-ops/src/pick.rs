@@ -399,6 +399,38 @@ mod tests {
             nearest(3, &pts(&[0.9]), 0.5, 1e-6, skip).unwrap(),
             Err(Miss::None(0))
         );
+        // a distance whose solve answers with a kernel status passes its entity over (the
+        // capi skips any status other than success); any other kernel error fails the pick
+        let failing = |e: fn() -> solidcore::SolidError| {
+            move |x: usize, p: Point3| {
+                answer(if x == 0 {
+                    Err(e())
+                } else {
+                    Ok((at[x] - p.x).abs())
+                })
+            }
+        };
+        let status = || {
+            solidcore::error::Failure::new(
+                "test::q",
+                solidcore::error::boolean::BooleanFailure::TreeBooleanFailed,
+            )
+            .into_error()
+        };
+        assert_eq!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(status)).unwrap(),
+            Ok(vec![1])
+        );
+        let invalid = || solidcore::SolidError::invalid_input("test::q", "owner");
+        assert!(matches!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(invalid)),
+            Err(solidcore::SolidError::InvalidInput { .. })
+        ));
+        let unported = || solidcore::SolidError::unported("Sm::X", "u");
+        assert!(matches!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(unported)),
+            Err(solidcore::SolidError::Unported { .. })
+        ));
     }
 
     /// On a 10 x 20 x 30 box: an edge's middle picks that edge (its closest point is the point,

@@ -9,9 +9,9 @@
 //! that fails without saying why names where a face's outline touches itself, where one does
 //! (#18568).
 
+use super::Body;
 use super::blend::{Miss, points_ok, tolerance_ok};
 use super::call::ops_as;
-use super::Body;
 use crate::{Error, Result};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
