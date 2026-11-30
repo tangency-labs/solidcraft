@@ -182,6 +182,7 @@ fn shell_planar_format13_keeps_v12_documents_and_refuses_future() {
     crate::format::pieces_in_shell_order(&mut legacy["features"]);
     for f in legacy["features"].as_array_mut().into_iter().flatten() {
         f["kernel_piece_order"] = json!(true);
+        f["least_face_piece_order"] = json!(true);
     }
     assert_eq!(legacy, current, "the migration preserves every prior field");
     legacy["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
@@ -425,6 +426,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         None,
     )
@@ -449,6 +451,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         Some("Pocket"),
     )

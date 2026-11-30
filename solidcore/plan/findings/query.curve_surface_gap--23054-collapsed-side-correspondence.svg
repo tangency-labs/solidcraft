@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="780" height="440" viewBox="0 0 780 440">
+  <title>gap-collapsed-side</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="780" height="440" fill="#ffffff"/>
+    <rect id="net_box_before" data-name="net box before" x="60" y="110" width="260" height="260" fill="#f0f0f0" stroke="#555555" stroke-miterlimit="10"/>
+    <rect id="net_box_after" data-name="net box after" x="460" y="110" width="260" height="260" fill="#f0f0f0" stroke="#555555" stroke-miterlimit="10"/>
+    <line id="collapsed_side_before" data-name="collapsed side before" x1="60" y1="110" x2="60" y2="370" fill="none" stroke="#555555" stroke-width="4" stroke-miterlimit="10"/>
+    <line id="collapsed_side_after" data-name="collapsed side after" x1="460" y1="110" x2="460" y2="370" fill="none" stroke="#555555" stroke-width="4" stroke-miterlimit="10"/>
+    <line id="true_correspondence_before" data-name="true correspondence before" x1="60" y1="110" x2="320" y2="110" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line id="true_correspondence_after" data-name="true correspondence after" x1="460" y1="110" x2="720" y2="110" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <path id="W_before" data-name="W before" d="M320 110 L112 110 C100 110 92 104 86 108 C78 128 68 170 60 190" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <line id="W_after" data-name="W after" x1="720" y1="113" x2="460" y2="113" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle cx="86" cy="110" r="3" fill="#000000"/>
+    <circle cx="112" cy="110" r="3" fill="#000000"/>
+    <circle cx="138" cy="110" r="3" fill="#000000"/>
+    <circle cx="164" cy="110" r="3" fill="#000000"/>
+    <circle cx="190" cy="110" r="3" fill="#000000"/>
+    <circle cx="216" cy="110" r="3" fill="#000000"/>
+    <circle cx="242" cy="110" r="3" fill="#000000"/>
+    <circle cx="268" cy="110" r="3" fill="#000000"/>
+    <circle cx="294" cy="110" r="3" fill="#000000"/>
+    <circle cx="320" cy="110" r="3" fill="#000000"/>
+    <circle id="dropped_end" data-name="dropped end" cx="60" cy="190" r="4" fill="#000000"/>
+    <circle cx="486" cy="110" r="3" fill="#000000"/>
+    <circle cx="512" cy="110" r="3" fill="#000000"/>
+    <circle cx="538" cy="110" r="3" fill="#000000"/>
+    <circle cx="564" cy="110" r="3" fill="#000000"/>
+    <circle cx="590" cy="110" r="3" fill="#000000"/>
+    <circle cx="616" cy="110" r="3" fill="#000000"/>
+    <circle cx="642" cy="110" r="3" fill="#000000"/>
+    <circle cx="668" cy="110" r="3" fill="#000000"/>
+    <circle cx="694" cy="110" r="3" fill="#000000"/>
+    <circle cx="720" cy="110" r="3" fill="#000000"/>
+    <circle id="dropped_end__left" data-name="dropped end, left" cx="460" cy="190" r="4" fill="#ffffff" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle id="slid_end" data-name="slid end" cx="460" cy="110" r="4" fill="#555555"/>
+    <path id="slide_arrow" data-name="slide arrow" d="M460 182 L460 122 M455 130 L460 120 L465 130" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="4 3"/>
+    <line id="leader_W" data-name="leader W" x1="74" y1="150" x2="110" y2="180" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 60 70)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">As dropped</tspan></text>
+    <text transform="matrix(1 0 0 1 460 70)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">End slid back</tspan></text>
+    <text transform="matrix(1 0 0 1 60 98)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">samples of the curve&apos;s nearest points, v = 1</tspan></text>
+    <text transform="matrix(1 0 0 1 460 98)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">samples of the curve&apos;s nearest points, v = 1</tspan></text>
+    <text transform="matrix(1 0 0 1 72 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">the drop at the apex takes another v</tspan></text>
+    <text transform="matrix(1 0 0 1 112 192)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the cubic W leaves the side between the last two</tspan></text>
+    <text transform="matrix(1 0 0 1 472 156)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">the end takes its neighbour&apos;s v:</tspan></text>
+    <text transform="matrix(1 0 0 1 472 174)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">the same point in space</tspan></text>
+    <text transform="matrix(1 0 0 1 60 392)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">side u = 0: one point in space (the apex)</tspan></text>
+    <text transform="matrix(1 0 0 1 460 392)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">side u = 0: one point in space (the apex)</tspan></text>
+    <text transform="matrix(1 0 0 1 60 420)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">proved gap 11.6 for a line 2e-12 off its face</tspan></text>
+    <text transform="matrix(1 0 0 1 460 420)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">proved gap 2.5e-7</tspan></text>
+    <text transform="matrix(1 0 0 1 326 374)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">u</tspan></text>
+    <text transform="matrix(1 0 0 1 726 374)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">u</tspan></text>
+    <text transform="matrix(1 0 0 1 44 116)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">v</tspan></text>
+    <text transform="matrix(1 0 0 1 444 116)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">v</tspan></text>
+  </g>
+</svg>

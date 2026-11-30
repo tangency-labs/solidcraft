@@ -442,7 +442,7 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::MeshTolerance::chord(tol)).ok()?;
+    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
     // Each face's distance from the point (its nearest triangle).
     let mut near: HashMap<u32, f64> = HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
@@ -459,20 +459,21 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
     // tolerance of the nearest, the point lies on the one whose own surface it is nearest (a
-    // cylinder: within its extent).
+    // cylinder: within its extent; a planar face's triangles are already exact, so never score it
+    // against its unbounded infinite plane).
     let mut candidates: Vec<(u32, f64)> = near.into_iter().filter(|(_, d)| *d <= nearest + tol).collect();
     candidates.sort_by_key(|(f, _)| *f);
+    let eps = (size * 1e-12).max(1e-12);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
-        let (off, cyl) = match (faces.surf(face as usize), cylinder_of(&faces, face as usize)) {
-            (_, Some((axis, o, r, internal))) => {
+        let (off, cyl) = match cylinder_of(&faces, face as usize) {
+            Some((axis, o, r, internal)) => {
                 let c = CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) };
                 (d.min(c.off(p)), Some(c))
             }
-            (Some(Surf::Plane { n, d: k }), None) => (d.min((n.dot(p) - k).abs()), None),
-            _ => (d, None),
+            None => (d, None),
         };
-        if best.as_ref().is_none_or(|(bo, _)| off < *bo) {
+        if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {
             best = Some((off, cyl));
         }
     }
