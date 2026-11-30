@@ -12846,12 +12846,13 @@ fn hole_spots_raw<'a>(
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
-            // The source hole is already drilled at `p`, so projecting `p` along `dir` with
+            // In the model the hole was placed in, the reference edges are found as the hole found
+            // them, from its spot on the face: a later feature may have rounded or cut one of them
+            // since, and its name finds no edge now (#24660). Otherwise, in the model now, the
+            // source hole is already drilled at `p`, so projecting `p` along `dir` with
             // `hole_start` shoots straight through the opening onto an opposite wall of a hollow
-            // body or the bottom of a blind bore (#23221). Resolve the reference frame from `p`
-            // and the reference edges directly. In the model the hole was placed in, the edges are
-            // found as the hole found them, from its spot on the face: a later feature may have
-            // rounded or cut one of them since, and its name finds no edge now (#24660).
+            // body or the bottom of a blind bore (#23221): the reference frame is resolved from
+            // `p` and the reference edges directly.
             let p = match placed_in {
                 _ if hole_references(f).is_empty() => p,
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,

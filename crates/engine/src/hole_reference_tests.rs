@@ -207,7 +207,10 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
         bore_at(&s, copy.0, copy.1, 10.0);
         // The copy is one more bore like the hole's, in the same one shell.
         let copied = measure(&mut s);
-        let count = |m: &Value, what: &str| m[what].as_i64().unwrap_or(-1);
+        let volume = |m: &Value| m["volume_mm3"].as_f64().expect("a volume");
+        let want = volume(&rounded) - (volume(&block) - volume(&drilled));
+        assert!((volume(&copied) - want).abs() < 1e-6 * want, "{command}: {} mm³, expected {want} mm³", volume(&copied));
+        let count = |m: &Value, what: &str| m[what].as_i64().expect("a count");
         assert_eq!(copied["kernel"]["shells"].as_i64(), Some(1), "{command}: {copied}");
         for what in ["faces", "edges", "vertices"] {
             let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
