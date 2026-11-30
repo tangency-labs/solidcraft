@@ -251,7 +251,22 @@ vertices, and the two zero-area faces between the copies keep the result from cl
 grazes a coplanar box face, `boolean_api.rs` `an_arc_grazing_a_coplanar_box_face_joins`). Shared
 ends alone relate nothing: two arcs that join the same vertices may bow apart, and a line and an
 arc that bow apart by more than the tolerance stay two edges and are imprinted. An edge with more
-than one such partner is left to the imprint.
+than one such partner is left to the imprint. An edge already related to an edge outside the other
+face that joins the same two vertices, in either body, counts as unrelated, under the same
+certified gap: that body has two edges at one place. A trough tangent to the bottom plane has the
+edge between the trough's two faces and the edge between the bottom's two faces on the line where
+they touch (Figure 3). The relation moves to the edge the coincident pair shares, and since a
+common edge then has no mate, the classify step starts again. Left on the trough's edge, the pair
+was not matched and the other body's face was classified at the trough's edge as inside: with the
+trough in the primary, its bottom face got no class, so a difference kept both faces and an
+intersection two copies of one; with the trough in the other body, a union deleted the face the
+pair shares (`engine` `a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects` and
+`..._combines_with_the_cradle_as_tool`).
+
+![A section through a block whose circular trough touches the bottom plane at one point P, with a box drawn dashed over the block's outline, filling the trough. Beside it, the neighbourhood of P enlarged: two wedges of material meet at P; above P the edge e1 between the trough's two faces, below P the edge e2 between the bottom's two faces, both at P. A note says the box's bottom is split at P, its split edge was related to e1 while the coincident bottom faces share e2, and the relation now moves to e2.](booleans/coincident-edge-pair.svg)
+
+*Figure 3. Look at P: two edges of the cradle lie there, and the coincident bottom faces share
+e2, not e1.*
 
 **Vertex placed by its best certified edge crossing.** An intersection curve that ends on an edge
 places the boolean vertex there; several curves can end on one edge near one point, and the first

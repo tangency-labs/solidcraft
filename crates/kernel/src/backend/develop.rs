@@ -6,7 +6,9 @@
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Ops as _};
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::develop::{
     BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
@@ -242,6 +244,22 @@ impl Develop for Solidcore {
     ) -> Result<Vec<HoleMass>, HoleRefusal> {
         let bends: Vec<ops::HoleBend> = bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect();
         ops::hole_masses(panels, material, &bends, holes, t).map_err(hole_refusal)
+    }
+
+    fn zone_middle(&self, zone: &Zone) -> Vec2 {
+        ops::zone_middle(zone)
+    }
+
+    fn zones_cross(&self, a: &Zone, b: &Zone) -> bool {
+        ops::zones_cross(a, b)
+    }
+
+    fn overlap_across(&self, a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+        ops::overlap_across(a, common, zone)
+    }
+
+    fn shared_edge_ways(&self, a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+        ops::shared_edge_ways(a, b, zone)
     }
 
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2> {

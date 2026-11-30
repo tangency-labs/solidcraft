@@ -243,3 +243,158 @@ fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
         );
     }
 }
+
+/// Offsetting a `TightCorner` face directly across its smooth order-1 apex `P`: `d = 0` copies
+/// the exact patch (identical concave/convex area), and non-zero offsets (`±0.5`) produce valid
+/// offset sheets on both concave and convex corners whose areas match across the normal-flip
+/// symmetry (`concave(+0.5) == convex(-0.5)` and `concave(-0.5) == convex(+0.5)`).
+#[test]
+fn tight_corner_face_offsets_in_both_directions() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{pick, BooleanOp, CheckLevel};
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+
+    let edge_at =
+        |body: &Body, p: [f64; 3]| -> usize { pick::edges(body, &[p], 1e-4).unwrap().unwrap()[0] };
+
+    // Concave #17346 pocket (r = 2, R = 5).
+    let outer = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+    let cut = make_box([10.0, 0.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+    let concave = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+    let v_edges = [
+        edge_at(&concave, [10.0, 10.0, 15.0]),
+        edge_at(&concave, [30.0, 10.0, 15.0]),
+    ];
+    blend(
+        &concave,
+        Blend::Round,
+        &v_edges,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let d2 = 2.0 * (1.0 - 0.5_f64.sqrt());
+    let floor_edges = [
+        edge_at(&concave, [10.0, 5.0, 10.0]),
+        edge_at(&concave, [20.0, 10.0, 10.0]),
+        edge_at(&concave, [30.0, 5.0, 10.0]),
+        edge_at(&concave, [10.0 + d2, 10.0 - d2, 10.0]),
+        edge_at(&concave, [30.0 - d2, 10.0 - d2, 10.0]),
+    ];
+    blend(
+        &concave,
+        Blend::Round,
+        &floor_edges,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Convex rounded box (r = 2, R = 5).
+    let convex = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+    let cv_edges = [
+        edge_at(&convex, [0.0, 0.0, 10.0]),
+        edge_at(&convex, [40.0, 0.0, 10.0]),
+        edge_at(&convex, [40.0, 20.0, 10.0]),
+        edge_at(&convex, [0.0, 20.0, 10.0]),
+    ];
+    blend(
+        &convex,
+        Blend::Round,
+        &cv_edges,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_edges = [
+        edge_at(&convex, [20.0, 0.0, 20.0]),
+        edge_at(&convex, [40.0, 10.0, 20.0]),
+        edge_at(&convex, [20.0, 20.0, 20.0]),
+        edge_at(&convex, [0.0, 10.0, 20.0]),
+        edge_at(&convex, [d2, d2, 20.0]),
+        edge_at(&convex, [40.0 - d2, d2, 20.0]),
+        edge_at(&convex, [40.0 - d2, 20.0 - d2, 20.0]),
+        edge_at(&convex, [d2, 20.0 - d2, 20.0]),
+    ];
+    blend(
+        &convex,
+        Blend::Round,
+        &top_edges,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let mut base_areas = Vec::new();
+    let mut offset_areas = Vec::new();
+    for (label, body, want_tc) in [("concave", &concave, 2usize), ("convex", &convex, 4usize)] {
+        let (rec, order) = body.to_record().unwrap();
+        let tc_faces: Vec<usize> = rec
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                matches!(
+                    &f.surface,
+                    Surface::RationalSpline { homogeneous, .. }
+                        if homogeneous.len() == 3 && homogeneous[0].len() == 3
+                )
+                .then_some(i)
+            })
+            .collect();
+        assert_eq!(tc_faces.len(), want_tc, "{label}: TightCorner face count");
+        let tc = tc_faces[0];
+        let (copy, closed) = offset_surface(body, &order, &[tc], 0.0, 0.01).unwrap();
+        assert!(!closed);
+        let check = copy.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label} d=0: check {check}");
+        let base_area = copy.area(1e-7).unwrap();
+        assert!(base_area > 1.0, "{label}: base area {base_area}");
+
+        let mut pair = [0.0_f64; 2];
+        for (idx, dist) in [-0.5_f64, 0.5_f64].into_iter().enumerate() {
+            let (off, closed) = offset_surface(body, &order, &[tc], dist, 0.01)
+                .unwrap_or_else(|e| panic!("{label} d={dist} offset failed: {e}"));
+            assert!(!closed);
+            let check = off.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{label} d={dist}: check {check}");
+            let area = off.area(1e-7).unwrap();
+            assert!(area > 0.5, "{label} d={dist}: area {area}");
+            let (off_rec, _) = off.to_record().unwrap();
+            let (reimported, _) = Body::from_record(&off_rec, false).unwrap();
+            assert!(
+                reimported.check(CheckLevel::All).unwrap().is_valid(),
+                "{label} d={dist}: reimported offset record invalid"
+            );
+            assert!(rel(reimported.area(1e-7).unwrap(), area) < 1e-6);
+            pair[idx] = area;
+        }
+        assert!(
+            pair[0] != pair[1] && (pair[0] - base_area) * (pair[1] - base_area) < 0.0,
+            "{label}: offset areas {pair:?} should bracket base area {base_area}"
+        );
+        base_areas.push(base_area);
+        offset_areas.push(pair);
+    }
+    // Concave and convex TightCorner patches have identical geometry with opposite normal signs.
+    assert!(rel(base_areas[0], base_areas[1]) < 1e-7);
+    assert!(
+        rel(offset_areas[0][0], offset_areas[1][1]) < 1e-6,
+        "concave(-0.5) {} vs convex(+0.5) {}",
+        offset_areas[0][0],
+        offset_areas[1][1]
+    );
+    assert!(
+        rel(offset_areas[0][1], offset_areas[1][0]) < 1e-6,
+        "concave(+0.5) {} vs convex(-0.5) {}",
+        offset_areas[0][1],
+        offset_areas[1][0]
+    );
+}
