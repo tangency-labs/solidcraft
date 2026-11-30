@@ -17,7 +17,7 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::check::whole;
-use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, RuledCornersParam, RuledModeParam, feature_common};
+use super::types::{AngleExpr, Direction3, FeatureCommon, LengthExpr, Point3, RuledCornersParam, RuledModeParam, feature_common};
 use crate::params;
 
 /// Make a surface body: a strip that reaches `distance` out from a chain of a body's edges, along
@@ -130,7 +130,7 @@ impl JsonSchema for RuledDirection {
         true
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = generator.subschema_for::<Point3>();
+        let mut schema = generator.subschema_for::<Direction3>();
         schema.insert(
             "description".into(),
             "Direction mode: the rulings' direction; angle mode: the reference the angle is measured from (a pull direction for a draft). Not zero. Required in direction mode; read in no other mode but angle.".into(),

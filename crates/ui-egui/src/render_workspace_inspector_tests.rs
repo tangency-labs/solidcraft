@@ -2011,6 +2011,44 @@ fn a_size_the_cpu_profile_refuses_names_the_profile_that_renders_it() {
     cpu::validate_progressive_image(&h.app).unwrap();
 }
 
+/// #23754: the workspace refuses a fixed CPU draft that asks for more camera samples than its
+/// profile publishes, in the very words the engine refuses with, and the size lists mark the
+/// presets those samples cannot render. Neither the profile nor the samples are switched.
+#[test]
+fn samples_over_the_cpu_camera_envelope_are_refused_in_the_words_the_engine_uses() {
+    use solidcraft_engine::render::job::CpuBudget;
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    h.frames(3);
+    h.app.render_workspace.view.draft.width = 2400;
+    h.app.render_workspace.view.draft.height = 1600;
+    h.app.render_workspace.view.raytrace.primary_samples = 16;
+    h.frames(3);
+    let reason = cpu::validate_progressive_image(&h.app).unwrap_err();
+    assert_eq!(reason, CpuBudget::Compact.validate_camera_sample_total(2400, 1600, 16).unwrap_err().to_string());
+    assert!(reason.contains("admits at most 16777216 camera samples: width x height x primary samples is 61440000"), "{reason}");
+    assert!(reason.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{reason}");
+    // The size lists agree: a preset the chosen samples cannot render names the profile that can.
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))).as_deref(), Some("1080p · needs Studio"));
+    assert_eq!(cpu::profile_for_size(&h.app, 2400, 1600), Some(CpuBudget::Studio));
+    assert_eq!(h.app.render_workspace.view.raytrace.budget, CpuBudget::Compact, "a hint does not change the profile");
+    assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 16, "nothing is resampled");
+    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (2400, 1600));
+
+    // The profile that admits the draft renders it without a word, and the lists stop marking.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Studio;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+    // So does the same size back inside the envelope on the compact profile.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Compact;
+    h.app.render_workspace.view.raytrace.primary_samples = 4;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+}
+
 #[test]
 fn shots_strip_render_submits_the_current_job_request() {
     let mut h = fixture();

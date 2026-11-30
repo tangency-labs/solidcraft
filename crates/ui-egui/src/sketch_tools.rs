@@ -1503,6 +1503,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         classic: false,
         arc_modes: false,
         rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+        spline_degree: 3,
         preselected: false,
         finished: false,
         brush: Default::default(),
@@ -1804,11 +1805,12 @@ pub(crate) fn two_tangent_default_radius(app: &SolveApp, tool: &Tool) -> f64 {
 }
 
 /// The fewest distinct points a spline closed into a loop takes: 3 for a fit spline, and degree +
-/// 1 for a control spline (the engine's rule for a closed control spline).
-fn closed_loop_min_points(cmd: &str) -> Option<usize> {
-    match cmd {
+/// 1 for a control spline (the engine's rule for a closed control spline), which closes only at
+/// degree 3 to 9: Control Point Spline at degree 1 or 2 does not close (#12323).
+fn closed_loop_min_points(tool: &Tool) -> Option<usize> {
+    match tool.cmd {
         "sketch.spline.fit_point" => Some(3),
-        "sketch.spline.control_point" => Some(4),
+        "sketch.spline.control_point" if tool.spline_degree >= 3 => Some(usize::from(tool.spline_degree) + 1),
         "sketch.spline.control_point_5" => Some(6),
         _ => None,
     }
@@ -1816,7 +1818,7 @@ fn closed_loop_min_points(cmd: &str) -> Option<usize> {
 
 /// A click with an extra tool.
 pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) -> Option<Vec2> {
-    let least = closed_loop_min_points(tool.cmd)?;
+    let least = closed_loop_min_points(tool)?;
     if tool.pts.len() < least || crate::drag_snap::suppressed() {
         return None;
     }
@@ -2019,7 +2021,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 // right-click finish and all previously saved splines stay natural.
                 // A stored click whose snap the Undo button took away goes as the place clicked.
                 let points: Vec<_> = tool.pts.iter().map(|p| arg(&crate::tools::standing(app, p))).collect();
-                let params = json!({"points": points, "periodic": true});
+                let mut params = json!({"points": points, "periodic": true});
+                if cmd == "sketch.spline.control_point" && tool.spline_degree != 3 {
+                    params["degree"] = json!(tool.spline_degree);
+                }
                 if app.run(cmd, params).is_ok() {
                     tool.pts.clear();
                     crate::sketch_dims::reset(tool);
@@ -2214,6 +2219,10 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
         ("sketch.slot.arc_center", [c, a, b, w]) => {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
+        }
+        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
+            json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
         }
         ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", pts) if pts.len() >= 2 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>()})
@@ -2526,7 +2535,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     {
         let world: Vec<_> = piece.iter().map(|p| ss.plane.to_world(*p)).collect();
         // In the error colour, thicker than a hover: it is what the click deletes.
-        crate::tools::paint_sketch_path(&world, 0, painter, proj, Stroke::new(4.5, tk.error));
+        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
     }
     // Extend preview: the line or arc that would be added (or the end that would move).
     if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
@@ -2534,7 +2543,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     {
         let world: Vec<_> = preview_line.iter().map(|p| ss.plane.to_world(*p)).collect();
         // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
-        crate::tools::paint_sketch_path(&world, 0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     // A Trim drag: the pieces it will remove, then the path drawn so far.
@@ -2558,7 +2567,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let faint = Stroke::new(1.0, tk.sketch_accent.gamma_multiply(0.6));
     let mode = crate::sketch_palette::mode(app);
     for w in t.pts.windows(2) {
-        crate::tools::paint_sketch_path(&[ss.plane.to_world(w[0].0), ss.plane.to_world(w[1].0)], mode, painter, proj, faint);
+        crate::tools::paint_sketch_path(&[ss.plane.to_world(w[0].0), ss.plane.to_world(w[1].0)], mode, 0.0, painter, proj, faint);
     }
     // Placing a conic's apex: the curve is the preview, and the two tangent legs it is built
     // from are a faint guide. A full-strength cursor rubber band here read as a straight line
@@ -2568,18 +2577,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         let hw = ss.plane.to_world(*h);
         if legs {
             if let Some(first) = t.pts.first() {
-                crate::tools::paint_sketch_path(&[ss.plane.to_world(first.0), hw], mode, painter, proj, faint);
+                crate::tools::paint_sketch_path(&[ss.plane.to_world(first.0), hw], mode, 0.0, painter, proj, faint);
             }
-            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, faint);
+            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, faint);
         } else if crate::sketch_line_arc::in_arc_mode(t) {
             // The Line tool switched to tangent arcs: the arc a click makes, or (straight ahead,
             // where there is none) only a faint guide.
             match crate::sketch_line_arc::preview_arc(&ss.sketch, t, *h) {
                 Some(arc) => crate::tools::paint_preview_curve(arc, &ss.plane, painter, proj, stroke, mode),
-                None => crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, faint),
+                None => crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, faint),
             }
         } else {
-            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, stroke);
+            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, stroke);
         }
     }
     if let Some(hover) = t.hover.as_ref()
@@ -3014,6 +3023,7 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         Midpoint { p, l } => (vec![l], vec![p]),
         PointOnCurve { p, c } | PointAlong { p, c, .. } => (vec![c], vec![p]),
         Symmetric { p, q, l } => (vec![l], vec![p, q]),
+        SymmetricLines { a, b, l } => (vec![a, b, l], vec![]),
         Horizontal { l } | Vertical { l } => (vec![l], vec![]),
         Parallel { a, b }
         | Perpendicular { a, b }
@@ -3053,6 +3063,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
             sk.point(p).zip(sk.point(q)).map(|(a, b)| ((a + b) * 0.5, None)).into_iter().collect()
         }
         Horizontal { l } | Vertical { l } => mid(l).into_iter().collect(),
+        SymmetricLines { a, b, .. } => [mid(a), mid(b)].into_iter().flatten().collect(),
         Parallel { a, b }
         | Perpendicular { a, b }
         | Collinear { a, b }

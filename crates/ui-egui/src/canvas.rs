@@ -2511,6 +2511,9 @@ pub struct MeasureLabels {
     gap_drawn: Vec<Option<egui::Rect>>,
     /// The dragged label's offset when the button went down (while it is held).
     grab: Option<egui::Vec2>,
+    /// The offset the pointer is on in the panel (X, Y or Z as 0, 1, 2): the view then draws
+    /// only that one of the three.
+    pub(crate) hovered_axis: Option<usize>,
 }
 
 impl MeasureLabels {
@@ -2790,15 +2793,19 @@ fn measure_components(
         if !distance.is_finite() {
             continue;
         }
+        // Another offset is hovered in the panel: this one keeps its place but is not drawn.
+        let shown = labels.hovered_axis.is_none_or(|hovered| hovered == i);
         let screen =
             proj.to_screen(start).zip(proj.to_screen(end)).filter(|(sa, sb)| sa.is_finite() && sb.is_finite() && (*sb - *sa).length_sq().is_finite());
         let (at, offset) = if let Some((sa, sb)) = screen {
             let leg = sb - sa;
             if leg.length_sq() > 1.0 {
-                painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
                 let normal = vec2(-leg.y, leg.x).normalized();
-                for p in [sa, sb] {
-                    painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                if shown {
+                    painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
+                    for p in [sa, sb] {
+                        painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                    }
                 }
                 (sa + leg * 0.5, normal * 20.0)
             } else {
@@ -2833,12 +2840,15 @@ fn measure_components(
             }
         }
         let rect = moved_label(proj, rect, labels.offset(i + 1));
+        occupied.push(rect);
+        if !shown {
+            continue;
+        }
         painter.line_segment([at, rect.center()], Stroke::new(0.8, color));
         painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, color), egui::StrokeKind::Inside);
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        occupied.push(rect);
         drag_label(ui, labels, i + 1, rect);
     }
 }

@@ -1433,6 +1433,26 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     assert!(message.contains("bracket.smp") && message.contains("export note"));
 }
 
+/// An exporter says where it wrote. A file named like an English engine sentence keeps its name in
+/// German, and the plugin's own note after it is still translated on its own.
+#[cfg(unix)]
+#[test]
+fn german_exporter_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut h = hook_dialog_harness();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let path = format!("/work/{sentence}smp");
+    h.app.plugin_menu.dialogs.last_mut().unwrap().writes = Some(vec!["smp".into()]);
+    deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path": path, "warnings":[sentence]}}));
+    poll(&mut h.app);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, format!("{} · {stitch}", tr!("plugin_export.done", path = &path)));
+}
+
 #[test]
 fn export_save_callback_queues_for_the_dialogs_original_session() {
     let mut h = hook_dialog_harness();
@@ -2181,6 +2201,35 @@ fn grouped_gears() -> Listed {
 }
 
 #[test]
+fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
+    let mut plugin = grouped_gears();
+    plugin.description = "Package description".into();
+    plugin.entries[0].input_schema = json!({"type":"object","title":"  Engrenage droit  ","description":"  Entry-specific help  "});
+    plugin.entries[1].slots = entry("bevel", "read", json!([{"kind":"ribbon","name":"Bevel Tool"}])).slots;
+    assert_eq!(command_title(&plugin, &plugin.entries[0]), "Engrenage droit");
+    assert_eq!(command_title(&plugin, &plugin.entries[1]), "Bevel Tool");
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "inspect");
+    assert_eq!(command_description(&plugin, "spur"), "Entry-specific help");
+    assert_eq!(command_description(&plugin, "bevel"), "Package description");
+    // A standalone button without a ribbon slot keeps its menu label and hover name.
+    plugin.entries[2].slots = entry("inspect", "read", json!([{"kind":"menu","name":"Inspect Tool"}])).slots;
+    plugin.entries[2].input_schema = json!({"type":"object","title":"Inspection"});
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "Inspection");
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![plugin];
+    let buttons = ribbon_buttons(&app);
+    let standalone = buttons.iter().find(|b| b.id == "plugin_entry:gears:inspect").unwrap();
+    assert_eq!(standalone.label, "Inspect Tool");
+    assert_eq!(standalone.name, format!("{}: Inspect Tool", app.plugin_menu.listed[0].name));
+    let menu = ribbon_group_rows(&app, "plugin_group:gears:0");
+    let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Tool"), ("entry:0:0", "Engrenage droit")]);
+    open_entry(&mut app, 0, 0);
+    assert_eq!(app.plugin_menu.dialog().unwrap().label, "Engrenage droit");
+    assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
+}
+
+#[test]
 fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     app.plugin_menu.listed = vec![grouped_gears()];
@@ -2441,7 +2490,7 @@ fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
     let sub = &menu_node.children;
     assert_eq!(label, "tools plugin");
     let labels: Vec<&str> = sub.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["measure…", "tidy…"]);
+    assert_eq!(labels, ["measure…", "x…"], "a ribbon slot name titles its menu row too");
 }
 
 #[test]
@@ -2521,7 +2570,7 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     // The ribbon button opens that one command's dialog, titled by it alone.
     assert!(choose_ribbon(&mut app, "plugin_entry:tools:tidy"));
     let dialog = app.plugin_menu.dialogs.pop().expect("its dialog");
-    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "tidy"));
+    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "Tidy up"));
     assert!(!choose_ribbon(&mut app, "sketch.line"), "a command's id is not a plugin's");
 
     // The ribbon group's label opens the same menu below it (a narrow ribbon trims buttons).

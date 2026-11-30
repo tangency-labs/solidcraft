@@ -360,7 +360,7 @@ under its sketch in the browser and history, with the placement it reads and its
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
 
-- **Update References** (`sketch.update_references {sketch?, capture?, files?}`) reads every
+- **Update References** (`sketch.update_references {sketch?, capture?, files?, reproject?}`) reads every
   projection where its source is now, solves and stores the sketch and rebuilds what follows,
   reporting each projection changed, unchanged, frozen or lost and any feature that failed.
   `capture: true` first captures the pending moves of the placements it reads; `files: true`
@@ -390,6 +390,13 @@ starts a pick: the edge, face or vertex clicked next becomes its source
 new geometry has the same shape. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source
 is now and only the stored sketch is behind (editing the sketch or Update References stores it).
+Each entry also says `stale` (what it stores differs from what its source gives now, a frozen
+projection too, which `status` reports as `frozen`), `lost`, `missing_edges` (the source edges,
+by persistent name, its curves were projected from that are gone) and `stale_curves` (the curves
+whose edge is gone or whose geometry differs from the source now). `sketch.update_references
+{reproject: true}` also reads the frozen projections once: their stale and orphaned curves
+are brought up to date, the healthy ones keep their ids and the constraints on them, and the
+projections stay frozen.
 
 A sketch on a construction plane built from the model (through a sketch line, through three
 points, midway between two faces…) projects, intersects, includes and holds text like a sketch
@@ -443,6 +450,16 @@ another offset. Periodic intent is stored on each curve and survives save, reope
 While drawing a fit spline, click its starting point after three distinct samples to close
 it smoothly. Right-click finishes an ordinary natural fit. Offset accepts both ellipse
 handles and dense fitted curves; the second click sets the side and distance from the curve.
+
+**Control Point Spline** draws a cubic unless you give it another degree. While the tool runs,
+the sketch palette's **Feature Options** has a **Degree** row: type a whole number from 1 to 9, or
+use its arrows. The preview follows it, also for a spline already being drawn, and the degree stays
+for the next spline until you change it. A spline with fewer than degree + 1 control points takes
+the highest degree its points allow. Clicking the first control point again closes the spline
+into a loop once it has degree + 1 points; a closed spline takes degree 3 to 9, so at degree 1 or 2
+it does not close. In a 3D sketch, a spline that leaves the plane is a 3D control point spline,
+which is always a cubic. In a script, `sketch.spline.control_point` takes the same `degree`
+(default 3).
 
 **Fit Spline Within Tolerance** turns a contour of many points into one smooth spline: give
 the points (2 to 10000, plain coordinates, in order along the contour) and a tolerance
@@ -662,8 +679,12 @@ selection leaves the tool ready for ordinary picking.
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
 moves (keeping its length) until its midpoint sits on the first line's midpoint,
-and stays centred there as either line changes. Symmetry accepts two distinct
-points and one symmetry line, regardless of where the line occurs in the selection.
+and stays centred there as either line changes. Symmetry takes two entities that
+mirror each other (two points, two lines, or two circles or arcs) and the line or point they
+mirror about, in any order: what each pick is decides its role. Two points or two circles and
+a line mirror about the line. Two lines or two circles and a point mirror about the point. With three lines,
+the one construction line or centerline among them is the symmetry line. With three lines
+without one, or three points, the last pick is the symmetry line or centre.
 Successful constraints clear the selection; rejected constraints preserve it.
 
 Under-constrained geometry is blue and fully constrained geometry turns dark, and the status

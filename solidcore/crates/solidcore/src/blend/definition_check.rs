@@ -74,7 +74,9 @@ impl CornerKind {
             BlendCornerEvent::Ball | BlendCornerEvent::SupportBall => Self::Ball,
             BlendCornerEvent::Setback => Self::Setback,
             BlendCornerEvent::End => Self::End,
-            BlendCornerEvent::Join | BlendCornerEvent::CliffJoin { .. } => Self::Join,
+            BlendCornerEvent::Join
+            | BlendCornerEvent::CliffJoin { .. }
+            | BlendCornerEvent::TightCornerJoin => Self::Join,
             BlendCornerEvent::Turn => match blend.turn {
                 BlendTurn::Mitre => Self::Mitre,
                 BlendTurn::Swept => Self::Swept,
