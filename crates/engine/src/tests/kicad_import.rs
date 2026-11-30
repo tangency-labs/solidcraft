@@ -446,3 +446,108 @@ fn the_holes_option_chooses_which_holes_are_drilled() {
     assert!(format!("{error}").contains("holes"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn edge_circles_arcs_mounting_holes_and_vias_have_exact_walls() {
+    let path = board_file("exact-circular-walls", 1.6);
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+      (gr_circle (center 6 10) (end 8 10) (layer "Edge.Cuts"))
+      (footprint "mount" (layer "F.Cu") (at 15 10)
+        (pad "" np_thru_hole circle (at 0 0) (size 4 4) (drill 4) (layers "*.Cu" "*.Mask")))
+      (gr_arc (start 22 10) (mid 24 8) (end 26 10) (layer "Edge.Cuts"))
+      (gr_arc (start 26 10) (mid 24 12) (end 22 10) (layer "Edge.Cuts"))
+      (via (at 33 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1)))"#,
+    )
+    .unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "holes": "all", "copper": "none", "silkscreen": false}));
+    assert_eq!(r["board_solid"], json!(true), "{r}");
+    let world = s.world_state().unwrap();
+    let board = &world.bodies.iter().find(|b| b.name == "board").unwrap().body;
+    let mut cylinders = Vec::new();
+    for i in 0..board.face_count() {
+        if let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) = solidcraft_kernel::face_surface(board, i) {
+            let axis = axis.vec();
+            assert!(axis.x.abs() < 1e-6 && axis.y.abs() < 1e-6 && (axis.z.abs() - 1.0).abs() < 1e-6);
+            cylinders.push((origin.x, radius));
+        }
+    }
+    for (x, radius) in [(6.0, 2.0), (15.0, 2.0), (24.0, 2.0), (33.0, 0.2)] {
+        let walls: Vec<_> = cylinders.iter().filter(|(cx, _)| (cx - x).abs() < 1e-6).collect();
+        assert_eq!(walls.len(), 1, "hole at {x}: {cylinders:?}");
+        assert!((walls[0].1 - radius).abs() < 1e-6);
+    }
+    assert_eq!(board.face_count(), 10, "six planar faces and four cylindrical walls");
+    let expected = (40.0 * 30.0 - std::f64::consts::PI * (3.0 * 4.0 + 0.04)) * 1.6;
+    assert!((volume(&mut s) - expected).abs() < expected * 1e-6);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn an_edge_cut_rounded_corner_has_a_cylindrical_wall() {
+    let path = board_file("exact-rounded-corner", 1.6);
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_line (start 0 0) (end 38 0) (layer "Edge.Cuts"))
+      (gr_arc (start 38 0) (mid 39.414213562373095 0.585786437626905) (end 40 2) (layer "Edge.Cuts"))
+      (gr_line (start 40 2) (end 40 30) (layer "Edge.Cuts"))
+      (gr_line (start 40 30) (end 0 30) (layer "Edge.Cuts"))
+      (gr_line (start 0 30) (end 0 0) (layer "Edge.Cuts")))"#,
+    )
+    .unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "copper": "none", "silkscreen": false}));
+    let world = s.world_state().unwrap();
+    let body = &world.bodies.iter().find(|b| b.name == "board").unwrap().body;
+    let cylinders: Vec<_> = (0..body.face_count())
+        .filter_map(|i| match solidcraft_kernel::face_surface(body, i) {
+            Some(solidcraft_kernel::FaceSurface::Cylinder { radius, axis, .. }) => Some((radius, axis)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cylinders.len(), 1);
+    assert!((cylinders[0].0 - 2.0).abs() < 1e-6);
+    assert!((cylinders[0].1.vec().z.abs() - 1.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
+    let path = board_file("footprint-edge-arcs", 1.6);
+    // KiCad stores back-side children already mirrored. Rotation by 90 degrees
+    // sends local (3, 0) to board (0, -3), before the Y-up conversion.
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+      (footprint "back" (layer "B.Cu") (at 10 10)
+        (fp_circle (center -3 0) (end -1 0) (layer "Edge.Cuts")))
+      (footprint "back-arcs" (layer "B.Cu") (at 20 10)
+        (fp_arc (start -5 0) (mid -3 -2) (end -1 0) (layer "Edge.Cuts"))
+        (fp_arc (start -1 0) (mid -3 2) (end -5 0) (layer "Edge.Cuts")))
+      (footprint "rotated" (layer "F.Cu") (at 30 10 90)
+        (fp_arc (start 1 0) (mid 3 -2) (end 5 0) (layer "Edge.Cuts"))
+        (fp_arc (start 5 0) (mid 3 2) (end 1 0) (layer "Edge.Cuts"))))"#,
+    )
+    .unwrap();
+    let mut s = Session::default();
+    let result = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "copper": "none", "silkscreen": false}));
+    assert_eq!(result["board_solid"], json!(true), "{result}");
+    let world = s.world_state().unwrap();
+    let body = &world.bodies.iter().find(|b| b.name == "board").unwrap().body;
+    let cylinders: Vec<_> = (0..body.face_count())
+        .filter_map(|i| match solidcraft_kernel::face_surface(body, i) {
+            Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) => Some((origin, radius)),
+            _ => None,
+        })
+        .collect();
+    // KiCad's Y points down; the importer flips it and moves the 30 mm board to start at y = 0, so y = 30 - y_kicad.
+    for (x, y) in [(7.0, 20.0), (17.0, 20.0), (30.0, 23.0)] {
+        assert!(cylinders.iter().any(|(p, r)| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (r - 2.0).abs() < 1e-6), "{cylinders:?}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

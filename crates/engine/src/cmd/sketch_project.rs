@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Ske
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, str_, vec3};
+use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
@@ -201,7 +201,7 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
 }
 
 /// Parse one reference.
-fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
+pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
     match ref_form(v).map_err(|why| bad(cmd, why))? {
         RefForm::Name(name) => match name.to_ascii_lowercase().as_str() {
             "origin" => Ok(LinkSource::Origin),
@@ -577,6 +577,12 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         LinkSource::Intersection { a, b } => {
             rename_link_body(a, renames);
             rename_link_body(b, renames);
+        }
+        LinkSource::FaceOffset { body, from, .. } => {
+            if let Some(new) = renames.get(body.as_str()) {
+                body.clone_from(new);
+            }
+            rename_link_body(from, renames);
         }
         _ => {}
     }
@@ -1123,7 +1129,7 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 }
 
 /// Add one link from `src` to the active sketch and report it.
-fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
+pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
@@ -1197,7 +1203,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None => "u".to_string(),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v") => d.to_ascii_lowercase(),
         Some(v) => {
-            let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
+            let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
             format!("{},{},{}", d.x, d.y, d.z)
         }
     };

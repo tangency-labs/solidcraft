@@ -2181,6 +2181,8 @@ impl ImageHost {
             let budget = request.cpu_budget();
             budget.validate_execution()?;
             budget.validate_image(request.width, request.height, request.raytrace.as_ref().and_then(|o| o.progressive))?;
+            let defaults = super::RaytraceOptions::default();
+            budget.validate_camera_samples(request.width, request.height, request.raytrace.as_ref().unwrap_or(&defaults))?;
             descriptor.limits = budget.image_limits(request.raytrace.as_ref().is_some_and(|o| o.progressive.is_some()));
         }
         Ok(descriptor)

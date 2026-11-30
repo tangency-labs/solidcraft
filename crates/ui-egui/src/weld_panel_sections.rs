@@ -127,7 +127,7 @@ fn types(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measuremen
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let response = if info.visible { chrome::more_button(ui, m, rect, t) } else { at_button(ui, m, rect, "more", "", Button::SmallSelected) };
         m.more_button = Some(rect);
-        let more = ui.painter().layout_no_wrap(tr("ui.weld.more_types").into(), FontId::proportional(t.font_label), t.form_ink);
+        let more = ui.painter().layout_no_wrap(tr!("ui.weld.more_types").into(), FontId::proportional(t.font_label), t.form_ink);
         let arrow_side = t.space_12 + t.space_2;
         let more_left = if info.visible {
             rect.center().x - (more.size().x + t.space_6 + arrow_side) / 2.0
@@ -154,7 +154,7 @@ fn types(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measuremen
                 )
                 .galley(pos2(icon_rect.right() + t.space_8, rect.center().y - text.size().y / 2.0), text, t.form_ink);
         }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("ui.weld.more_types")));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("ui.weld.more_types")));
         if response.clicked() {
             state.type_picker_open = !state.type_picker_open;
         }
@@ -240,7 +240,7 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Me
             kit::segmented(
                 ui,
                 &mut state.tack_mode,
-                &[tr("ui.weld.tack.pitch"), tr("ui.weld.tack.count"), tr("ui.weld.tack.points")],
+                &[tr!("ui.weld.tack.pitch"), tr!("ui.weld.tack.count"), tr!("ui.weld.tack.points")],
                 kit::Segments { compact: true, ..Default::default() },
             );
         }
@@ -258,7 +258,7 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Me
             ui.horizontal_wrapped(|ui| {
                 let mut remove = None;
                 for (index, pick) in picks(state).iter().enumerate() {
-                    let remove_label = solidcraft_ui_text::format("ui.weld.remove_pick", &[("name", pick)]);
+                    let remove_label = tr!("ui.weld.remove_pick", name = pick);
                     if kit::settings_chip(
                         ui,
                         pick,
@@ -310,9 +310,7 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Me
                 let shape = solidcraft_engine::doc::weld::GROOVES.get(state.groove).copied().unwrap_or("v");
                 kit::icons::paint_icon(ui.painter(), rect, &format!("weld_groove_{shape}"), 1.0);
                 ui.label(
-                    RichText::new(solidcraft_ui_text::format("ui.weld.groove.detected", &[("shape", tr(&format!("ui.weld.groove.{shape}")))]))
-                        .size(t.font_body)
-                        .color(t.form_dim),
+                    RichText::new(tr!("ui.weld.groove.detected", shape = tr(&format!("ui.weld.groove.{shape}")))).size(t.font_body).color(t.form_dim),
                 );
             });
         } else if kind == WhereKind::Line {
@@ -323,7 +321,7 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Me
             label(ui, "ui.weld.spot.pattern_tip", t, true);
         }
         if !matches!(state.weld_type, WeldType::Spot | WeldType::Stud) {
-            kit::segmented(ui, &mut state.side, &[tr("ui.weld.arrow"), tr("ui.weld.other")], kit::Segments { compact: true, ..Default::default() });
+            kit::segmented(ui, &mut state.side, &[tr!("ui.weld.arrow"), tr!("ui.weld.other")], kit::Segments { compact: true, ..Default::default() });
         }
     });
 }
@@ -349,11 +347,11 @@ fn expression_unit_focus(ui: &mut Ui, value: &mut String, unit: &str, t: &Tokens
 
 fn face(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measurements) {
     if state.weld_type == WeldType::Spot {
-        grey(ui, t, m, "face", tr("ui.weld.face.spot"));
+        grey(ui, t, m, "face", tr!("ui.weld.face.spot"));
         return;
     }
     if matches!(state.weld_type, WeldType::Surfacing | WeldType::Stud | WeldType::Seam | WeldType::Tack) {
-        grey(ui, t, m, "face", tr("ui.weld.face.unused"));
+        grey(ui, t, m, "face", tr!("ui.weld.face.unused"));
         return;
     }
     section(ui, t, m, "face", |ui, m| {
@@ -376,7 +374,7 @@ fn face(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measurement
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = t.space_16;
                 ui.add_enabled_ui(state.weld_type == WeldType::Butt || state.face == Face::Convex, |ui| {
-                    kit::checkbox(ui, tr("ui.weld.blend"), &mut state.blend_toes)
+                    kit::checkbox(ui, tr!("ui.weld.blend"), &mut state.blend_toes)
                 });
                 label(ui, if state.weld_type == WeldType::Butt { "ui.weld.overlap_h" } else { "ui.weld.needs_convex" }, t, true);
             });
@@ -400,18 +398,18 @@ fn extent(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measureme
         kit::settings_form(ui, t.form_label_width + t.space_6, |ui| {
             label(ui, "ui.weld.extent.whole_hint", t, true);
             ui.horizontal_wrapped(|ui| {
-                kit::checkbox(ui, tr("ui.weld.spans_short"), &mut state.spans);
+                kit::checkbox(ui, tr!("ui.weld.spans_short"), &mut state.spans);
                 let mut selected = usize::from(state.staggered);
                 kit::segmented(
                     ui,
                     &mut selected,
-                    &[tr("ui.weld.chain"), tr("ui.weld.staggered")],
+                    &[tr!("ui.weld.chain"), tr!("ui.weld.staggered")],
                     kit::Segments { small: true, compact: true, ..Default::default() },
                 );
                 state.staggered = selected == 1;
             });
             if state.spans {
-                kit::row(ui, tr("ui.weld.spans.n"), |ui| {
+                kit::row(ui, tr!("ui.weld.spans.n"), |ui| {
                     let (_, response) = kit::checked_field(ui, &mut state.span_count, "", false);
                     if state.focus_dimension == Some("n") {
                         response.request_focus();
@@ -455,8 +453,8 @@ fn notices(ui: &mut Ui, state: &WeldPanelState, t: &Tokens, m: &mut Measurements
             Container::show_backing(ui, frame, |ui| {
                 let width = ui.available_width();
                 let action_label = match &notice.action {
-                    Some(NoticeAction::UseFit(value)) => Some(solidcraft_ui_text::format("ui.weld.use_fit", &[("value", value)])),
-                    Some(NoticeAction::PickAgain) => Some(tr("ui.weld.pick_again").into()),
+                    Some(NoticeAction::UseFit(value)) => Some(tr!("ui.weld.use_fit", value = value)),
+                    Some(NoticeAction::PickAgain) => Some(tr!("ui.weld.pick_again").into()),
                     _ => None,
                 };
                 let action_width = action_label.as_ref().map_or(0.0, |s| kit::ContentWidth::button(ui, s));
@@ -519,12 +517,12 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measure
     ui.painter().text(
         pos2(disclosure.right() + t.space_6, rect.center().y),
         Align2::LEFT_CENTER,
-        tr("ui.weld.section.advanced"),
+        tr!("ui.weld.section.advanced"),
         kit::type_face::semibold(t.font_label),
         t.form_ink,
     );
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), state.advanced_open, tr("ui.weld.section.advanced"))
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), state.advanced_open, tr!("ui.weld.section.advanced"))
     });
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(state.advanced_open));
     if response.clicked() {
@@ -543,7 +541,7 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measure
             dimension_row(ui, "s", &mut state.size.s, &mut state.focus_dimension, t);
         }
         WeldType::Butt => {
-            kit::row(ui, tr("ui.weld.overlap"), |ui| {
+            kit::row(ui, tr!("ui.weld.overlap"), |ui| {
                 let (_, response) = kit::checked_field(ui, &mut state.overlap, &state.size.h, false);
                 if state.focus_dimension == Some("o") {
                     response.request_focus();
@@ -551,20 +549,20 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measure
                     state.focus_dimension = None;
                 }
             });
-            kit::checkbox(ui, tr("ui.weld.add_fillet"), &mut state.add_fillet);
+            kit::checkbox(ui, tr!("ui.weld.add_fillet"), &mut state.add_fillet);
             kit::choice_row(
                 ui,
-                tr("ui.weld.root"),
+                tr!("ui.weld.root"),
                 "root",
                 &mut state.root,
-                &[tr("ui.weld.root.as_welded"), tr("ui.weld.root.melt_through"), tr("ui.weld.root.backing_run")],
+                &[tr!("ui.weld.root.as_welded"), tr!("ui.weld.root.melt_through"), tr!("ui.weld.root.backing_run")],
             );
             let mut below = state.face == Face::Concave;
-            if kit::checkbox(ui, tr("ui.weld.butt.concave_below"), &mut below).changed() {
+            if kit::checkbox(ui, tr!("ui.weld.butt.concave_below"), &mut below).changed() {
                 state.face = if below { Face::Concave } else { Face::Flat };
             }
             if below {
-                kit::warning_caption(ui, tr("ui.weld.butt.concave_below"), tr("ui.weld.butt.concave_warning"));
+                kit::warning_caption(ui, tr!("ui.weld.butt.concave_below"), tr!("ui.weld.butt.concave_warning"));
             }
         }
         WeldType::Seam => {
@@ -583,12 +581,12 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measure
         dimension_row(ui, "b", &mut state.root_gap, &mut state.focus_dimension, t);
     }
     if matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Plug) {
-        kit::row(ui, tr("ui.weld.density"), |ui| expression_unit(ui, &mut state.density, "ui.weld.kg_m3", t));
+        kit::row(ui, tr!("ui.weld.density"), |ui| expression_unit(ui, &mut state.density, "ui.weld.kg_m3", t));
         label(ui, "ui.weld.no_mass_hint", t, true);
     }
     if state.where_kind() == WhereKind::Line {
-        kit::choice_row(ui, tr("ui.weld.ends"), "ends", &mut state.ends, &[tr("ui.weld.square"), tr("ui.weld.tapered"), tr("ui.weld.rounded")]);
-        kit::choice_row(ui, tr("ui.weld.reference_plane"), "reference_plane", &mut state.reference_plane, &[tr("ui.weld.sketch_plane_off")]);
+        kit::choice_row(ui, tr!("ui.weld.ends"), "ends", &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")]);
+        kit::choice_row(ui, tr!("ui.weld.reference_plane"), "reference_plane", &mut state.reference_plane, &[tr!("ui.weld.sketch_plane_off")]);
         label(ui, "ui.weld.floating_hint", t, true);
     }
 }
@@ -646,7 +644,7 @@ pub(super) fn show_contents_measured(
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut event = WeldPanelEvent::None;
     let mut close = false;
-    kit::panel::header(ui, "weld", tr("ui.weld.title"), || close = true);
+    kit::panel::header(ui, "weld", tr!("ui.weld.title"), || close = true);
     let header = solidcraft_ui_registry::rect_of("dialog:header");
     let symbol_height = chrome::symbol_band_height(t);
     let body_height = (card.bottom() - ui.cursor().top() - symbol_height - t.form_footer_height).max(0.0);
@@ -673,11 +671,11 @@ pub(super) fn show_contents_measured(
     }
     // One pinned section: the symbol row and the shared bar share the fill, with no rule between.
     // New weld bead occupies the left slot; the normal Cancel / OK pair stays on the right.
-    let footer = kit::footer_with_left(ui, tr("OK"), tr("ui.weld.cancel"), true, kit::Footer { no_rule: true, ..Default::default() }, |ui| {
+    let footer = kit::footer_with_left(ui, tr("OK"), tr!("ui.weld.cancel"), true, kit::Footer { no_rule: true, ..Default::default() }, |ui| {
         let response =
-            kit::icon_label_button(ui, tr("ui.weld.new_bead"), "weld_new_bead", true, false).backing_on_hover_text(tr("ui.weld.new_bead_tip"));
+            kit::icon_label_button(ui, tr!("ui.weld.new_bead"), "weld_new_bead", true, false).backing_on_hover_text(tr!("ui.weld.new_bead_tip"));
         solidcraft_ui_registry::publish_target("dialog:apply", response.rect);
-        solidcraft_ui_registry::publish_handle(&format!("dialog:{}", tr("ui.weld.new_bead")), response.rect.center());
+        solidcraft_ui_registry::publish_handle(&format!("dialog:{}", tr!("ui.weld.new_bead")), response.rect.center());
         solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(response.enabled()));
         if response.clicked() {
             event = WeldPanelEvent::NewBead;

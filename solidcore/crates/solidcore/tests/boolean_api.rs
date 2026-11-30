@@ -2550,7 +2550,7 @@ fn ray_fire_selects_nearest_hit_over_farther_face_with_smaller_u_param() {
     let make_disk = |k: &mut Kernel, seam_deg: f64, rot180: bool| -> Brep {
         let mut disk = api::create_cylinder(k, Point3::ZERO, 6.0, 2.0).unwrap();
         let rad = seam_deg.to_radians();
-        let (s, c) = rad.sin_cos();
+        let (s, c) = det::sin_cos(rad);
         let (dx, dy) = if rot180 { (-cx, -cy) } else { (cx, cy) };
         let place = Axis2Placement::new(
             Point3::new(dx, dy, 3.0),
@@ -2571,7 +2571,7 @@ fn ray_fire_selects_nearest_hit_over_farther_face_with_smaller_u_param() {
         // top plane z = 5.0.
         for z in [3.05, 4.0, 4.95, 5.0] {
             for deg in [0.0_f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
-                let (s, c) = deg.to_radians().sin_cos();
+                let (s, c) = det::sin_cos(deg.to_radians());
                 let pt = Point3::new(dx + 5.9 * c, dy + 5.9 * s, z);
                 let pc = query
                     .point_3d_classify(&k, &mut housing, pt, solidcore::math::EFF_ZERO, false)
@@ -2623,4 +2623,83 @@ fn ray_fire_selects_nearest_hit_over_farther_face_with_smaller_u_param() {
             "rot180={rot180}: embedded disk got {got} vs {want}"
         );
     }
+}
+
+/// #3212: a vertex of one operand near an edge of the other, farther from the edge's end than
+/// the two tolerances together but inside the end vertex's own, wider tolerance (a vertex
+/// grows to cover the vertices it absorbs, past its edges'). The vertex was paired with a
+/// point inside the edge, the split of the edge there took that point for the end and split
+/// nothing, and the union refused ("the edge was not split at the parameter the intersector
+/// picked"). The point is the end's coincident vertex, as the split says, and the union is
+/// made, by the union a join runs (`boolean_union_constrained`).
+#[test]
+fn a_vertex_near_an_edge_end_inside_the_end_vertex_tolerance_unions() {
+    use solidcore::boolean::api_brep::boolean_union_constrained;
+    use solidcore::topology::brep::{p1, p2};
+    let mut k = rig_kernel();
+    let p = Point3::new;
+    let mut a = api::create_box(&mut k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    p2::set_tolerance(&k, &mut a, 0.005, true, true).unwrap();
+    for f in p1::faces(&a, None).unwrap() {
+        solidcore::topology::face::p3::set_tolerance(&mut a, f, 0.005, true, true).unwrap();
+    }
+    let corner = p1::vertices(&a, None)
+        .unwrap()
+        .into_iter()
+        .find(|&v| solidcore::topology::vertex::point(&a, v).unwrap().length() < 1e-12)
+        .unwrap();
+    solidcore::topology::vertex::set_tolerance(&mut a, corner, 0.01, true, true).unwrap();
+    // b, a 0.2 box turned so that none of its edges or faces runs along a's, stands mostly
+    // outside a with its corner at (0.008, -0.0015, -0.0015): 0.0021 off a's edge along x
+    // and 0.0083 from a's corner, farther than the edge's 0.005 and b's own tolerance,
+    // inside the corner's 0.01
+    let mut b = api::create_box(&mut k, p(0.0, 0.0, 0.0), 0.2, 0.2, 0.2).unwrap();
+    let place = Axis2Placement::new(
+        p(0.008, -0.0015, -0.0015),
+        Vec3::new(1.0, -3.0, -2.0),
+        Vec3::new(3.0, 1.0, 0.0),
+    );
+    solidcore::topology::brep::p5::transform(&mut k, &mut b, &place, None, false).unwrap();
+    let mut u = boolean_union_constrained(&mut k, a, b).unwrap_or_else(|e| panic!("{e}"));
+    let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    // The part of b inside a, by hand: b's face u = 0 (x - 0.0155 = 3y + 2z) and its face
+    // v = 0.2 (3x + y = 0.2 sqrt 10 + 0.0225) cut a's faces y = 0 and z = 0 in the tetrahedron
+    // (x1, 0, 0), (x2, 0, 0), (x2, 0, d/2), (x1 + 0.9d, 0.3d, 0) with x1 = 0.0155,
+    // x2 = (0.2 sqrt 10 + 0.0225)/3 and d = x2 - x1; a's other faces lie past b. Its volume is
+    // d * d/2 * 0.3d / 6 = d^3/40 (2.0858e-4). The volume is measured to 1e-7 and the union's
+    // vertices sit within their tolerances (b's corner (0, 0.2, 0) is 0.0015 under a's face
+    // z = 0), so 1e-6, half a percent of that part.
+    let x1 = 0.0155;
+    let x2 = (0.2 * 10f64.sqrt() + 0.0225) / 3.0;
+    let d = x2 - x1;
+    let want = 1.0 + 0.2 * 0.2 * 0.2 - d * d * d / 40.0;
+    let v = volume_of(&k, &mut u);
+    assert!((v - want).abs() < 1e-6, "{v} vs {want}");
+    // Each box keeps its six faces: every cut face loses one triangle reaching its edge. Edges:
+    // a's 12 with its edge along x split in two by b (13), b's 12 with its edge u = 0, v = 0.2
+    // cut back to (x2, 0, d/2), and the 4 crossings of b's faces u = 0, v = 0.2 with a's faces
+    // y = 0, z = 0. Vertices: 8 of each box and the tetrahedron's first three corners; its
+    // fourth is b's corner (0, 0.2, 0), within a's face tolerance of z = 0.
+    assert_eq!(counts(&u), [12, 29, 19]);
+    let points: Vec<_> = p1::vertices(&u, None)
+        .unwrap()
+        .into_iter()
+        .map(|x| solidcore::topology::vertex::point(&u, x).unwrap())
+        .collect();
+    let near = |q: Point3| {
+        points
+            .iter()
+            .map(|&p| (p - q).length())
+            .fold(f64::INFINITY, f64::min)
+    };
+    // The corners on b's face v = 0.2 and a's face y = 0 are where those planes meet; the one
+    // on a's edge along x and b's face u = 0, and b's corner standing for the fourth, lie
+    // within the edge's and the face's 0.005 of them.
+    assert!(near(p(x2, 0.0, 0.0)) < 1e-9, "{points:?}");
+    assert!(near(p(x2, 0.0, d / 2.0)) < 1e-9, "{points:?}");
+    assert!(near(p(x1, 0.0, 0.0)) < 0.005, "{points:?}");
+    assert!(near(p(x1 + 0.9 * d, 0.3 * d, 0.0)) < 0.005, "{points:?}");
 }

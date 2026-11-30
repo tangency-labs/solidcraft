@@ -134,7 +134,9 @@ fn second_occurrence_drawn_wire_fit_picks_and_world_drag_stay_aligned() {
     let second = h.app.run("occurrence.copy", json!({"component":component})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[20,30,40],"axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
     h.app.run("component.activate", json!({"component":component,"occurrence":second})).unwrap();
-    h.app.run("solid.box", json!({"corner":[17,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
+    // The box's corner and sizes are along the world axes (#22426): it fills x 15..17, y 32..34,
+    // z 45..55, with a vertex at each end of the wire drawn below.
+    h.app.run("solid.box", json!({"corner":[15,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
     h.app.run("browser.visibility", json!({"paths":[[first]],"visible":false})).unwrap();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Wire"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.set_origin_shown(false);
@@ -510,7 +512,7 @@ fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "and 3D Line running: {:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
     assert_eq!(h.app.settled_cam(), before, "the view does not turn: there is no plane to face");
-    let hint = h.app.tr("sketch.hint.create3d").to_owned();
+    let hint = tr!(h.app, "sketch.hint.create3d").to_owned();
     assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint says how to leave the plane");
     // The box's top-face vertices are off the plane the sketch rests on: the line keeps them.
     for p in OFF_PLANE {
