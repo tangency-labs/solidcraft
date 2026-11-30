@@ -745,7 +745,7 @@ pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
