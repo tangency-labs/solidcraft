@@ -537,8 +537,9 @@ fn sdf_with_kinematics_has_every_link_and_joint_with_limits_relative_to_the_pose
     let _ = std::fs::remove_dir_all(&d.dir);
 }
 
-/// A model that moves is held to the world by a fixed joint on its root link, so that what the
-/// design grounds does not fall; a static one is the world's own and needs none.
+/// A model that moves is held to the world by a fixed joint on its root link when the design
+/// grounds an occurrence (the fixture's `LeafA` is), so that what it grounds does not fall; a
+/// static one is the world's own and needs none, and a design with nothing grounded stays free.
 #[test]
 fn a_moving_sdf_model_is_fixed_to_the_world_and_a_static_one_is_not() {
     let mut d = designs("sdf-world");
@@ -552,6 +553,18 @@ fn a_moving_sdf_model_is_fixed_to_the_world_and_a_static_one_is_not() {
     run(&mut d.top, "file.export_sdf", json!({"path": still, "kinematics": true, "static": true}));
     let sdf = std::fs::read_to_string(still.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
     assert!(sdf.contains("<static>true</static>") && !sdf.contains("<parent>world</parent>"), "{sdf}");
+    // Nothing grounded (the design's own parts and the placement of `Arm`): moving, but free.
+    let grounded: Vec<u64> = d.top.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+    assert!(!grounded.is_empty());
+    for id in grounded {
+        run(&mut d.top, "occurrence.ground", json!({"occurrence": id, "grounded": false}));
+    }
+    assert!(!d.top.doc.occurrences.iter().any(|o| o.grounded));
+    let free = d.dir.join("Free");
+    let r = run(&mut d.top, "file.export_sdf", json!({"path": free, "kinematics": true}));
+    let sdf = std::fs::read_to_string(free.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sdf.contains("<static>false</static>") && !sdf.contains("<parent>world</parent>"), "{sdf}");
+    assert_eq!(sdf.matches("<joint ").count() as u64, r["joints"].as_u64().unwrap_or(u64::MAX), "{r}");
     let _ = std::fs::remove_dir_all(&d.dir);
 }
 

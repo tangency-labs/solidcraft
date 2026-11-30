@@ -256,3 +256,20 @@ fn bolts_that_coincide_cannot_carry_torsion_whatever_the_rounding_of_their_mean(
     assert!(all_close(&split.axial, &[30.0; 3]), "{split:?}");
     assert_eq!(split.shear, vec![[10.0, 20.0]; 3]);
 }
+
+/// Bolts 10⁻¹² mm from one another (what projecting one point twice leaves) have a spread of 10⁻²⁴
+/// mm², far under the floor `(1e-9 mm)²` per bolt: they carry no torsion and the shear is shared
+/// in three, (30, 60)/3 = (10, 20) N, with no twist added. No pull and no bending is put on them:
+/// a bending moment would meet the same null direction and is not what this tests.
+#[test]
+fn bolts_a_hair_apart_cannot_carry_torsion() {
+    let hair = [[0.1, 0.7], [0.1 + 1e-12, 0.7], [0.1, 0.7 - 1e-12]];
+    let split = distribute(&hair, [30.0, 60.0, 0.0], [0.0, 0.0, 1000.0]);
+    assert!(!split.torsion_carried, "{split:?}");
+    for s in &split.shear {
+        assert!(close(s[0], 10.0, 1e-9) && close(s[1], 20.0, 1e-9), "{split:?}");
+    }
+    // Far apart (1 mm) the same moment is carried: T/Σr² twist, so the shears differ.
+    let apart = [[0.1, 0.7], [1.1, 0.7], [0.1, 1.7]];
+    assert!(distribute(&apart, [30.0, 60.0, 0.0], [0.0, 0.0, 1000.0]).torsion_carried);
+}

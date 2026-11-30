@@ -41,11 +41,11 @@ impl Run<'_> {
     }
 
     /// A step of `h` from `y` at `t`, finished (normalised and projected onto the joints), with
-    /// what it met on the rigid stops.
-    fn trial(&mut self, t: f64, y: &[f64], h: f64) -> Result<(Vec<f64>, Pending)> {
-        let (mut next, _) = self.raw_step(t, y, h)?;
+    /// what it met on the rigid stops and its error norm.
+    fn trial(&mut self, t: f64, y: &[f64], h: f64) -> Result<(Vec<f64>, Pending, f64)> {
+        let (mut next, err) = self.raw_step(t, y, h)?;
         let pending = self.finish_step(y, t, &mut next, t + h)?;
-        Ok((next, pending))
+        Ok((next, pending, err))
     }
 
     /// Advance `y` from `t` to `t_end` exactly, stopping at the instant each element is reached.
@@ -88,7 +88,7 @@ impl Run<'_> {
             let mut hi = h;
             if events.is_empty() && self.sys.armed_near(y, h) {
                 let half = 0.5 * h;
-                let (mid, mid_pending) = self.trial(*t, y, half)?;
+                let (mid, mid_pending, _) = self.trial(*t, y, half)?;
                 let early = self.sys.entering(y, &mid);
                 if !early.is_empty() {
                     events = early;
@@ -110,7 +110,8 @@ impl Run<'_> {
             }
             // Cut the step back to the last instant no element in `events` is past its position.
             let t0 = *t;
-            let (mut lo, mut y_lo, mut lo_pending) = (0.0, y.clone(), Pending::default());
+            // `err_lo` is the error of the probe kept at `lo` (none was taken at 0).
+            let (mut lo, mut y_lo, mut lo_pending, mut err_lo) = (0.0, y.clone(), Pending::default(), 0.0);
             for _ in 0..MAX_BISECTIONS {
                 if hi - lo <= BISECT_TOL {
                     break;
@@ -119,7 +120,7 @@ impl Run<'_> {
                 // A probe is a step taken and cut back: it counts against the step budget.
                 self.count_step(t0)?;
                 self.stats.rejected += 1;
-                let (probe, probe_pending) = self.trial(t0, y, mid_h)?;
+                let (probe, probe_pending, probe_err) = self.trial(t0, y, mid_h)?;
                 if self.sys.crossed(&probe, &events) {
                     hi = mid_h;
                     state = probe;
@@ -127,10 +128,14 @@ impl Run<'_> {
                     lo = mid_h;
                     y_lo = probe;
                     lo_pending = probe_pending;
+                    err_lo = probe_err;
                 }
             }
-            // A rough step that no probe found past an element was no crossing: it is rejected.
-            if too_rough && hi >= h {
+            // A rough step is accepted only as far as the element: it is rejected when no probe
+            // found it past an element (no crossing), or when the part kept up to the element is
+            // still out of tolerance (the error came from something other than the force that
+            // starts there, or the rough solution crosses where the accurate one does not).
+            if too_rough && (hi >= h || err_lo > 1.0) {
                 self.reject_rough(t0, h, factor, h_next)?;
                 continue;
             }

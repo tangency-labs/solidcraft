@@ -205,9 +205,14 @@ pub fn distribute(points: &[[f64; 2]], force: [f64; 3], moment: [f64; 3]) -> Bol
     let sxy: f64 = rel.iter().map(|p| p[0] * p[1]).sum();
     let (ab, bending_carried) = solve_symmetric(sxx, sxy, syy, [mc[0], -mc[1]]);
     let axial = rel.iter().map(|p| force[2] / count + ab[0] * p[1] + ab[1] * p[0]).collect();
+    // The polar moment is a spread of lengths squared: bolts that differ by the rounding of their
+    // coordinates (an ulp of the first bolt's, or of 1 mm for a group at the origin) have none.
+    // The floor is `GROUP_TOL` of that length, squared, for each bolt.
+    let scale = first[0].abs().max(first[1].abs()).max(1.0);
     let polar = sxx + syy;
-    let torsion_carried = polar > 0.0 || mc[2].abs() <= 1e-9 * (moment[2].abs() + 1e-30);
-    let twist = if polar > 0.0 { mc[2] / polar } else { 0.0 };
+    let spread = polar > (GROUP_TOL * scale) * (GROUP_TOL * scale) * count;
+    let torsion_carried = spread || mc[2].abs() <= 1e-9 * (moment[2].abs() + 1e-30);
+    let twist = if spread { mc[2] / polar } else { 0.0 };
     let shear = rel.iter().map(|p| [force[0] / count - twist * p[1], force[1] / count + twist * p[0]]).collect();
     BoltForces { axial, shear, bending_carried, torsion_carried }
 }
