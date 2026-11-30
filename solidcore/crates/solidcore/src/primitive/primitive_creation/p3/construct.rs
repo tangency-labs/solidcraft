@@ -2270,4 +2270,33 @@ mod tests {
             vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)))]
         );
     }
+
+    /// A path's short first leg that runs off the line's direction is not joined into it, though
+    /// its joint lies within the tolerance of the line through the run's ends: the leg from the
+    /// origin to (d, d, 0), d a quarter of the tolerance 1e-5, runs at 45 degrees, the line
+    /// through the run's ends at 0, and a curve sweep turns its profile with the path's direction.
+    /// A leg whose direction, carried the run's length, stays within the tolerance joins.
+    #[test]
+    fn a_path_s_short_leg_off_the_line_s_direction_stays_apart() {
+        let tol = 1e-5;
+        let d = tol / 4.0;
+        let pieces = vec![
+            path_line([0.0; 3], [d, d, 0.0]),
+            path_line([d, d, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        let out = join_collinear_path_lines(&pieces, tol).unwrap();
+        assert_eq!(ends(&out), ends(&pieces));
+        let joined = join_collinear_path_lines(
+            &[
+                path_line([0.0; 3], [0.5, 2e-6, 0.0]),
+                path_line([0.5, 2e-6, 0.0], [1.0, 0.0, 0.0]),
+            ],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(
+            ends(&joined),
+            vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)))]
+        );
+    }
 }
