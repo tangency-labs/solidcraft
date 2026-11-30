@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::kernel::SurfaceKind;
-use solidcraft_engine::doc::{FeatureKind, ModelState, PlaneRef};
+use solidcraft_engine::doc::kernel::{IssueKind, SurfaceKind};
+use solidcraft_engine::doc::{FeatureKind, Model, ModelBody, ModelState, PlaneRef, import_defects};
 
 use crate::SolveApp;
 
@@ -19,6 +19,22 @@ pub(crate) struct RefusedPart {
     /// The face the kernel refuses (in the body's face order), when it found one.
     pub face: Option<usize>,
     pub surface: Option<SurfaceKind>,
+}
+
+/// Whether `body` is flagged as needing repair: either the modelling kernel refused it when sent
+/// there, or its import report recorded [`IssueKind::NeedsRepair`].
+pub(crate) fn needs_repair(model: &Model, body: &ModelBody) -> bool {
+    body.body.smlib_refused().is_some()
+        || (!body.body.is_mesh() && import_defects::body_import_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
+}
+
+/// The first of `bodies` (names) flagged as needing repair in `model`.
+pub(crate) fn needs_repair_among<'a>(model: &Model, bodies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let st = model.state();
+    bodies.into_iter().find_map(|name| {
+        let b = st.body(name)?;
+        needs_repair(model, b).then(|| name.to_string())
+    })
 }
 
 /// The first of `bodies` (names) the kernel refused when it was last sent there, in `st`.
@@ -72,7 +88,7 @@ pub(crate) fn message(part: &RefusedPart, operation: Option<&str>) -> String {
         Some("intersect") => "refused.intersect",
         _ => "refused.change",
     };
-    format!("{} {}", solidcraft_ui_text::format(what, &[("body", &part.body)]), solidcraft_ui_text::tr(why_key(part)))
+    format!("{} {}", solidcraft_ui_text::format(what, &[("body", &part.body)]), solidcraft_ui_text::tr_by_id(why_key(part)))
 }
 
 /// What is wrong with the part, as a sentence id.

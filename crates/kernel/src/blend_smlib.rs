@@ -544,7 +544,10 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                return Err(failed(what, &crate::validation::refuses([sb.check(CheckLevel::All)].into_iter()), detail));
+                let input = [sb.check(CheckLevel::All)];
+                if !crate::validation::inherited(&detail, &input) {
+                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
+                }
             }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {

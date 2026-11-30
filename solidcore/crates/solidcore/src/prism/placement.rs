@@ -46,6 +46,30 @@ impl Loop2 {
     /// positive and finite, or a hold [`Loop2::holds`] cannot decide.
     #[must_use]
     pub fn placement(&self, other: &Loop2, tol: f64) -> Option<LoopPlacement> {
+        let nearest = self.nearest(other, tol)?;
+        if nearest <= tol {
+            let along = self.segs.iter().all(|a| covered(a, &other.segs, tol));
+            return Some(if along {
+                LoopPlacement::Coincident
+            } else {
+                LoopPlacement::Crossing
+            });
+        }
+        let probe = self.segs.first()?.start();
+        Some(if other.holds(probe)? {
+            LoopPlacement::Inside
+        } else {
+            LoopPlacement::Outside
+        })
+    }
+}
+
+impl Loop2 {
+    /// How close this loop comes to `other` (both in one frame): zero where they cross within
+    /// `tol`, else the least distance between their segments, exact on lines and arcs (the rule
+    /// of [`Loop2::placement`]). `None` where [`Loop2::placement`] refuses before placing.
+    #[must_use]
+    pub fn nearest(&self, other: &Loop2, tol: f64) -> Option<f64> {
         if !(tol.is_finite() && tol > 0.0)
             || self.segs.is_empty()
             || other.segs.is_empty()
@@ -68,20 +92,7 @@ impl Loop2 {
                 nearest = nearest.min(d);
             }
         }
-        if nearest <= tol {
-            let along = self.segs.iter().all(|a| covered(a, &other.segs, tol));
-            return Some(if along {
-                LoopPlacement::Coincident
-            } else {
-                LoopPlacement::Crossing
-            });
-        }
-        let probe = self.segs.first()?.start();
-        Some(if other.holds(probe)? {
-            LoopPlacement::Inside
-        } else {
-            LoopPlacement::Outside
-        })
+        Some(nearest)
     }
 }
 
@@ -162,7 +173,7 @@ fn line_circle(p: Point2, q: Point2, c: Point2, r: f64) -> Vec<Point2> {
 }
 
 /// The points where the lines or circles carrying `a` and `b` cross.
-fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
+pub(crate) fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
     match (*a, *b) {
         (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: q0, b: q1 }) => {
             let (d1, d2) = (p1 - p0, q1 - q0);
