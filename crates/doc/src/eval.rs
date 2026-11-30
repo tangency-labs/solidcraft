@@ -2489,6 +2489,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
+        // Saved body copies predating cosmetic thread propagation must rebuild once.
+        "body-copy-threads".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -5393,7 +5397,7 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
     let names = |bodies: &[ModelBody]| bodies.iter().map(|b| b.name.clone()).collect::<std::collections::BTreeSet<_>>();
     let same = names(&before) == names(&after)
         && old.state.bodies.len() == state.bodies.len()
-        && old.state.threads.len() == state.threads.len()
+        && old.state.threads == state.threads
         && old.state.construct.len() == state.construct.len();
     same.then_some(after)
 }
@@ -9307,6 +9311,8 @@ fn join_pattern_copies(st: &mut ModelState, f: &Feature, features: &[FeatureId],
     let (joined, _) = join_union_batch(&kept.traced(), &others, true).map_err(|e| DocError::Invalid(format!("joining the pattern's copies: {e}")))?;
     let pieces = joined.body.lumps()?;
     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
+    let sources: Vec<String> = group.iter().filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
+    let mut outputs = vec![kept.name.clone()];
     // The joined bodies go; the first piece takes the first one's place and name.
     for i in rest.iter().rev() {
         if *i < st.bodies.len() {
@@ -9321,11 +9327,12 @@ fn join_pattern_copies(st: &mut ModelState, f: &Feature, features: &[FeatureId],
             }
         } else {
             let name = copy_body_name(st, f, output, &kept.name);
+            outputs.push(name.clone());
             st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
             output += 1;
         }
     }
-    Ok(())
+    joined_threads(st, &sources, &outputs)
 }
 
 fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
@@ -16457,6 +16464,82 @@ fn prepare_pattern_body(
     Ok(PreparedPatternBody { mb, component, locals })
 }
 
+/// Cosmetic records are outputs of the copying feature, just like its new bodies.
+fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &Mat, mirror: bool) -> Result<Vec<ThreadInfo>> {
+    st.threads
+        .iter()
+        .filter(|t| t.body == source)
+        .map(|t| {
+            let mut copy = t.moved(m).ok_or_else(|| DocError::Invalid("a copied thread's axis cannot be placed".into()))?;
+            copy.body = name.to_string();
+            copy.feature = feature;
+            if mirror {
+                use crate::thread_forms::ThreadHand;
+                copy.hand = match copy.hand {
+                    ThreadHand::Right => ThreadHand::Left,
+                    ThreadHand::Left => ThreadHand::Right,
+                    ThreadHand::Both => ThreadHand::Both,
+                };
+            }
+            Ok(copy)
+        })
+        .collect()
+}
+
+/// Repeated combined mirrors can reflect a marking back onto an existing site.
+/// Provenance is deliberately excluded: the original and copy describe the same thread.
+fn dedup_threads(st: &mut ModelState) {
+    let same = |a: &ThreadInfo, b: &ThreadInfo| {
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-8;
+        a.body == b.body
+            && a.designation == b.designation
+            && a.internal == b.internal
+            && a.form == b.form
+            && a.hand == b.hand
+            && a.starts == b.starts
+            && near(a.major_diameter, b.major_diameter)
+            && near(a.radius, b.radius)
+            && near(a.pitch, b.pitch)
+            && a.axis_point.dist(b.axis_point) <= 1e-8
+            && (*a.axis).dist(*b.axis) <= 1e-8
+            && near(a.start, b.start)
+            && near(a.end, b.end)
+    };
+    let mut kept: Vec<ThreadInfo> = Vec::with_capacity(st.threads.len());
+    for thread in std::mem::take(&mut st.threads) {
+        if !kept.iter().any(|old| same(old, &thread)) {
+            kept.push(thread);
+        }
+    }
+    st.threads = kept;
+}
+
+/// Assign cosmetic records to the exact output lumps after a union splits its result.
+fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -> Result<()> {
+    for t in &mut st.threads {
+        if !sources.contains(&t.body) {
+            continue;
+        }
+        if let [name] = outputs {
+            t.body.clone_from(name);
+            continue;
+        }
+        let mut closest: Option<(f64, &String)> = None;
+        let point = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
+        for name in outputs {
+            let Some(body) = st.bodies.iter().find(|b| b.name == *name) else { continue };
+            let faces: Vec<usize> = (0..body.body.face_count()).collect();
+            if let Some(hit) = kernel::point_closest(point, &body.body, kernel::Members::Faces(&faces))?
+                && closest.is_none_or(|(distance, _)| hit.distance < distance)
+            {
+                closest = Some((hit.distance, name));
+            }
+        }
+        t.body = closest.ok_or_else(|| DocError::Invalid("a joined thread has no output body".into()))?.1.clone();
+    }
+    Ok(())
+}
+
 /// Copy all `bodies` across every transform in `mats`, running independent `transform_matrix`
 /// calls in parallel while committing copies, names and skipped-body notes in exact source and
 /// instance order.
@@ -16597,6 +16680,8 @@ fn pattern_bodies(
             } else {
                 pattern_copy_name(&mut names, f, slot, &p.mb.name)
             };
+            let threads = copied_threads(st, &p.mb.name, &name, f.id, &local, false)?;
+            st.threads.extend(threads);
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
@@ -22292,6 +22377,9 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
+                            let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
+                            st.threads.extend(threads);
+                            let mut outputs = vec![p.mb.name.clone()];
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
                                 if k == 0 {
                                     if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -22299,13 +22387,17 @@ fn eval_feature_kind(
                                     }
                                 } else {
                                     let name = copy_body_name(st, f, output, &p.mb.name);
+                                    outputs.push(name.clone());
                                     st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
                                     output += 1;
                                 }
                             }
+                            joined_threads(st, std::slice::from_ref(&p.mb.name), &outputs)?;
                         }
                         MirrorOut::Copy(mirrored) => {
                             let name = copy_body_name(st, f, output, &p.mb.name);
+                            let threads = copied_threads(st, &p.mb.name, &name, f.id, &p.copy, true)?;
+                            st.threads.extend(threads);
                             copy_sheet(st, &p.mb.name, &name, &p.copy);
                             let mut body = ModelBody::traced_new(name, *mirrored, f.id);
                             if !placements.is_empty() {
@@ -22332,6 +22424,9 @@ fn eval_feature_kind(
                     let joined = Traced::step(joined, &[&mb.traced(), &mirrored]);
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
+                    let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
+                    st.threads.extend(threads);
+                    let mut outputs = vec![mb.name.clone()];
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {
                             if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -22339,10 +22434,14 @@ fn eval_feature_kind(
                             }
                         } else {
                             let name = copy_body_name(st, f, output, &mb.name);
+                            outputs.push(name.clone());
                             st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
                             output += 1;
                         }
                     }
+                    joined_threads(st, std::slice::from_ref(&mb.name), &outputs)?;
+                    // Only after the union names each record's output body can a reflected copy be matched to the record it lands on.
+                    dedup_threads(st);
                 }
             }
             if let Some(e) = prep_err {

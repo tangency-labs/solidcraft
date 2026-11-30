@@ -1510,6 +1510,9 @@ pub(super) fn sheet_eval(
             let order = doc.feature_index(f.id).unwrap_or(usize::MAX);
             let mut made = Vec::with_capacity(picks.len());
             let mut square = Vec::with_capacity(picks.len());
+            // The feature's own values are checked before any end drops them: a value no end uses
+            // now stays on the feature, for an edge a later edit frees.
+            ends.check()?;
             // At a corner where its edge meets another edge of the feature, a flange neither stops
             // short nor runs on: the feature closes that corner as it would without them. The
             // start of an edge is its `b`, its end its `a` (see `SurfaceSheet::flanges_on`).
@@ -1691,11 +1694,13 @@ pub(super) fn sheet_eval(
             let before = sk.clone();
             let mut found = Vec::with_capacity(edges.len());
             for (k, p) in edges.iter().enumerate() {
-                found.push(before.edge_left_by_cuts(surface_edge_pick(st, &before, f.edge_names.get(k), p.0)?, p.0)?);
+                let whole = surface_edge_pick(st, &before, f.edge_names.get(k), p.0)?;
+                let edge = before.edge_left_by_cuts(whole, p.0)?;
+                found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for edge in found {
-                sk.add_hem_on(edge, l, g, *flip)?;
+            for (edge, corners) in found {
+                sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
             if let Some(slot) = st.surface_sheets.get_mut(i) {

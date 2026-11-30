@@ -59,7 +59,49 @@
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
     if ("serviceWorker" in navigator) {
-      addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+      // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
+      // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
+      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
+      // that build's cache; on any error the worker downloads them itself.
+      const fetchFirst = window.fetch, keeping = [];
+      const keepForWorker = async (response) => {
+        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
+        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
+        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
+        await cache.put(response.url, new Response(body, { headers: response.headers }));
+      };
+      if (!navigator.serviceWorker.controller) {
+        window.fetch = (...args) => {
+          const response = fetchFirst(...args);
+          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
+          return response;
+        };
+      }
+      // The worker keeps the compute worker's files (over 100 MB unpacked) only once the app has
+      // started (its loading screen is done or gone), or a minute after the page loaded if it never
+      // does, at a moment the page is idle: on a first visit the browser is still compiling the app's
+      // wasm, and doing both at once runs small devices out of memory.
+      let askedToKeep = false;
+      const keepTheRest = () => {
+        if (askedToKeep) return;
+        askedToKeep = true;
+        const ask = () => navigator.serviceWorker.ready.then((r) => r.active && r.active.postMessage("keep-compute-worker")).catch(() => {});
+        if (window.requestIdleCallback) requestIdleCallback(ask, { timeout: 5000 });
+        else setTimeout(ask, 1000);
+      };
+      const loading = document.getElementById("solidcraft_loading");
+      const appStarted = () => !loading || !loading.isConnected || loading.classList.contains("done");
+      addEventListener("load", () => {
+        window.fetch = fetchFirst;
+        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
+        if (appStarted()) return keepTheRest();
+        const watch = new MutationObserver(() => appStarted() && (watch.disconnect(), keepTheRest()));
+        watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+        setTimeout(keepTheRest, 60000);
+      });
     }
     // Install as an app: the browser's offer can come before the app runs, so it is kept here for
     // the app's File ▸ Install app… item (src/install.rs). Installed, the browser makes no more offers.
