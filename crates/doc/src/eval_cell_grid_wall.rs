@@ -6,10 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use solidcore_record::cell_grid::CellGridSpec;
-use solidcore_record::cell_grid_wall::{SectorMaster, WallDepth};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::cell_grid_wall::{CellGridSpec, Loop2, Plane, Region2, SectorMaster, Vec2, Vec3, WallDepth};
 use solidcraft_kernel::{self as kernel, Body};
 
 use crate::eval::cell_grid::{MAX_CUT_CELLS, SLOW_CUT_CELLS};

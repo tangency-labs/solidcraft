@@ -852,7 +852,7 @@ fn square_cells_through_a_tubes_outside_wall_remove_exactly_their_sectors() {
     // at R = 28.5, inside the wall.
     let at = |deg: f64| {
         let a = seam + deg.to_radians();
-        solidcore_record::Vec3::new(28.5 * a.cos(), 28.5 * a.sin(), 20.0)
+        solidcraft_kernel::cell_grid_wall::Vec3::new(28.5 * a.cos(), 28.5 * a.sin(), 20.0)
     };
     assert_eq!(body.body.classify_point(at(10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "a cell centre is cut");
     assert_eq!(body.body.classify_point(at(0.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "the web at the seam stays");
