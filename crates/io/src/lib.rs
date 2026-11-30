@@ -59,6 +59,7 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
+pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;

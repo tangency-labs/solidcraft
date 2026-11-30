@@ -1536,7 +1536,7 @@ fn link_failure(e: EngineError) -> (String, Option<Vec<String>>) {
 /// Whether the check finished (`false`: it stopped at a limit, so no loop was ruled out).
 fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<bool> {
     // A source that can't be read gets its usual detailed error when it is imported.
-    match solidcraft_io::read_design_link_paths(bytes) {
+    match solidcraft_io::read_design_link_paths_bytes(bytes) {
         Ok(paths) => check_component_cycles(own, file, paths),
         Err(_) => Ok(true),
     }

@@ -1112,7 +1112,7 @@ fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) ->
 
 /// Read only the component links from an already read design. There is no evaluation or blob
 /// hydration.
-pub fn read_design_link_paths(bytes: &[u8]) -> Result<Vec<String>> {
+pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
     let links: ComponentLinks = if is_design_container(bytes) {
         read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
