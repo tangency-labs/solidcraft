@@ -2377,6 +2377,96 @@ fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
+/// The sections of tangency-labs/solidcore#3457 on the planes x = 0, 100, 200 and 300, each
+/// in the sketch frame (y, z): a circle of radius 40, an upright ellipse (half axes 25 across,
+/// 80 up), a flat slot (arc centres at y = -50 and 50, width 70) and a small upright ellipse
+/// (10 across, 30 up), each ellipse as four conic quarters. They are matched as SolidCraft
+/// matches them ([`match_loft_sections`]): every section in four segments, the slot's corners
+/// paired with the ellipses' quarter points, and lofted cubic across them. One interior row
+/// of the skin's control net, along the sections, turned back on itself, though no line
+/// across the sections did, so the net was not refined and SMLib's check refused it
+/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back. A
+/// closed skin over `n` side faces with a cap at each end has `n + 2` faces, `3n` edges (a
+/// seam between each two sides and a rim edge of each side at each cap) and `2n` vertices,
+/// and `n` is at least the four segments of each section.
+#[test]
+fn a_loft_from_a_circle_through_upright_ellipses_and_a_flat_slot_is_valid() {
+    use solidcore_ops::sweep::{match_loft_sections, LoftSection};
+    use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
+
+    rig_fixes();
+    let v = Vec2::new;
+    let plane = |x: f64| Plane {
+        origin: Vec3::new(x, 0.0, 0.0),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    // The ellipse of half axes `across` and `up` from its top, counter-clockwise, in four
+    // conic quarters (each with its corner as the apex, weight 1 / sqrt 2).
+    let ellipse = |up: f64, across: f64| {
+        let q = [v(0.0, up), v(-across, 0.0), v(0.0, -up), v(across, 0.0)];
+        (0..4)
+            .map(|i| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                Seg2::Conic {
+                    a,
+                    apex: v(a.x + b.x, a.y + b.y),
+                    b,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let slot = vec![
+        Seg2::Line {
+            a: v(-50.0, -35.0),
+            b: v(50.0, -35.0),
+        },
+        Seg2::Arc {
+            center: v(50.0, 0.0),
+            radius: 35.0,
+            start: -FRAC_PI_2,
+            sweep: PI,
+        },
+        Seg2::Line {
+            a: v(50.0, 35.0),
+            b: v(-50.0, 35.0),
+        },
+        Seg2::Arc {
+            center: v(-50.0, 0.0),
+            radius: 35.0,
+            start: FRAC_PI_2,
+            sweep: PI,
+        },
+    ];
+    let given = [
+        (plane(0.0), Loop2::circle(v(0.0, 0.0), 40.0).segs),
+        (plane(100.0), ellipse(80.0, 25.0)),
+        (plane(200.0), slot),
+        (plane(300.0), ellipse(30.0, 10.0)),
+    ]
+    .map(|(plane, segs)| LoftSection { plane, segs });
+    let matched = match_loft_sections(&given, 64).unwrap().unwrap();
+    let sections: Vec<Vec<Curve>> = matched
+        .iter()
+        .zip(&given)
+        .map(|(m, g)| {
+            m.segs
+                .iter()
+                .map(|s| Curve::from_seg2(s, &g.plane).unwrap())
+                .collect()
+        })
+        .collect();
+    assert!(sections.iter().all(|s| s.len() == 4));
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let [faces, edges, vertices] = b.counts().unwrap();
+    let sides = faces - 2;
+    assert!(sides >= 4, "{faces} faces");
+    assert_eq!([edges, vertices], [3 * sides, 2 * sides]);
+}
+
 /// The profile of #22184 placed by `p`: a cubic Bézier from (-30, -20) to (30, 15) through
 /// the controls (-10, 20) and its last 0.05 mm from its end at 225 degrees (`leg`; the
 /// issue's ordinary profile has (18, 12)), then two lines back.
