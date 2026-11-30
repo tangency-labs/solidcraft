@@ -237,16 +237,31 @@ fn up(axis: Vec3) -> Vec3 {
 /// at 90°, a minimal circle whose gap is within rounding of the largest that reaches), and a
 /// cylinder tangent to a face is no cut to send to the boolean.
 fn bites(centre: Vec3, d: Vec3, r: f64) -> bool {
+    wall_chord(centre, d, r).is_some_and(|(near, far)| far - near > (8.0 * r * EFF_ZERO).sqrt())
+}
+
+/// The stretch of the wall that leaves a corner along unit `d` lying inside the circle of radius
+/// `r` about `centre` (relative to the corner): `(near, far)`, distances from the corner along
+/// `d`, `near` clamped to the corner (0) and `0 <= near <= far`. `None` when the circle misses
+/// the wall's ray (its line, or the part of it behind the corner) or a number is not finite. A
+/// circle that only touches the wall gives a stretch of length 0 (or within rounding of it).
+///
+/// For a circle through the corner on the bisector of a 90° corner this is `(0, r√2)` on each
+/// wall; for a T-bone's at 90°, `(0, 2r)` on the wall it bites and `(0, 0)` on the other.
+#[must_use]
+pub fn wall_chord(centre: Vec3, d: Vec3, r: f64) -> Option<(f64, f64)> {
     // |s d - c|² = r²: s² - 2 s (c·d) + |c|² - r² = 0.
     let h = centre.dot(d);
     let disc = h * h - (centre.length_squared() - r * r);
-    if disc < 0.0 {
-        return false;
+    if !disc.is_finite() || disc < 0.0 {
+        return None;
     }
     let root = disc.sqrt();
     let far = h + root;
-    let near = (h - root).max(0.0);
-    far - near > (8.0 * r * EFF_ZERO).sqrt()
+    if far < 0.0 {
+        return None;
+    }
+    Some(((h - root).max(0.0), far))
 }
 
 /// A straight edge of a solid, by its two ends.

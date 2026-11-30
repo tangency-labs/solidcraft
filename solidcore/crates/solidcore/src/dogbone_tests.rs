@@ -359,6 +359,30 @@ fn corners_more_open_than_the_largest_angle_are_skipped() {
         .is_ok());
 }
 
+#[test]
+fn wall_chords_of_square_corner_reliefs() {
+    // A square corner, walls along +x and +y, a 3 mm bit (R = 1.5).
+    let chord = |c: Vec3, d: Vec3| wall_chord(c, d, R).unwrap();
+    let near =
+        |(n, f): (f64, f64), want: (f64, f64)| close(n, want.0, 1e-12) && close(f, want.1, 1e-12);
+    // Normal: the centre on the bisector through the corner, a chord r√2 on each wall.
+    let normal = (Vec3::X + Vec3::Y) * (R * FRAC_1_SQRT_2);
+    assert!(near(chord(normal, Vec3::X), (0.0, R * SQRT_2)));
+    assert!(near(chord(normal, Vec3::Y), (0.0, R * SQRT_2)));
+    // T-bone on the x wall: a chord 2r on it, and the y wall only touched.
+    let tbone = Vec3::X * R;
+    assert!(near(chord(tbone, Vec3::X), (0.0, 2.0 * R)));
+    assert!(near(chord(tbone, Vec3::Y), (0.0, 0.0)));
+    assert!(bites(tbone, Vec3::X, R));
+    assert!(!bites(tbone, Vec3::Y, R));
+    // A circle off the corner: the stretch starts past it.
+    assert!(near(chord(Vec3::new(5.0, 0.9, 0.0), Vec3::X), (3.8, 6.2)));
+    // A circle clear of the wall's line, or wholly behind the corner, misses the wall.
+    assert_eq!(wall_chord(Vec3::Y * (2.0 * R), Vec3::X, R), None);
+    assert_eq!(wall_chord(Vec3::X * (-3.0 * R), Vec3::X, R), None);
+    assert_eq!(wall_chord(Vec3::X * f64::NAN, Vec3::X, R), None);
+}
+
 /// A face along an edge for [`edge_corner`] and [`edge_relief`], with no sides.
 fn face(outward: Vec3, left: bool) -> Wall<'static> {
     Wall {
