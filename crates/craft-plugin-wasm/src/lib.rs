@@ -39,6 +39,13 @@ pub fn set_compile_cache_dir(dir: Option<PathBuf>) -> bool {
     }
 }
 
+/// Synchronously warm every execution configuration of a component. Returns true for an
+/// existing cache hit, false when code was written. Runs no guest code.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn precompile(manifest: &Manifest, component: &[u8], options: RuntimeOptions) -> Result<bool> {
+    native::precompile(manifest, component, options)
+}
+
 /// Runs with an owned host because Wasmtime store data must be `'static`.
 /// Returns the host on success and failure, after committing or rolling back.
 pub fn run<H: PluginHost + 'static>(host: H, manifest: &Manifest, component: &[u8], entry: &str, params: &Value) -> (H, Result<Value>) {
@@ -222,3 +229,8 @@ pub fn run_export<H: PluginHost + 'static>(host: H, manifest: &Manifest, compone
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires an x86-64 or AArch64 native build".into() }))
     }
 }
+
+/// Shared compile-time input: `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE: &str = include_str!("importer_storage_fixture.wat");
+/// Path for file-based readers of `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/importer_storage_fixture.wat");

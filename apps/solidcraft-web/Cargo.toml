@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "solidcraft-web"
 
 [lints]
 workspace = true
@@ -12,6 +13,9 @@ workspace = true
 [[bin]]
 name = "solidcraft-web"
 path = "src/main.rs"
+
+[lib]
+path = "src/compute_protocol.rs"
 
 [features]
 default = ["profile", "usage-stats"]
@@ -27,6 +31,8 @@ profile = ["solidcraft-engine/profile"]
 solidcraft-engine = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
+# The window device's request (`window_device_request`).
+solidcraft-viewport-gpu = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
@@ -50,4 +56,5 @@ web-sys = { version = "0.3", features = [
     "Headers", "ReadableStream", "RequestCredentials", "RequestRedirect", "ReadableStreamDefaultReader",
     "BeforeUnloadEvent", "Event", "EventTarget", "KeyboardEvent", "Response", "FormData", "RequestInit", "MediaQueryList", "Gamepad", "Performance",
     "PointerEvent", "Node", "VisibilityState", "WheelEvent", "MouseEvent", "AddEventListenerOptions", "Touch", "TouchEvent", "TouchList",
+    "DedicatedWorkerGlobalScope", "MessageEvent", "Worker", "WorkerGlobalScope", "WorkerOptions", "WorkerType",
 ] }

@@ -447,3 +447,248 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
     run(&mut s, "surface.sweep", json!({"sketch": "Sketch2", "curves": ["l1"], "path_sketch": "Sketch1", "path": ["w1"], "body_name": "New"}));
     assert_eq!(s.model.state().body("New").unwrap().body.face_count(), 1);
 }
+
+/// A sweep along each edge of a coil (centre line radius 20, a round section 4 across, 3
+/// turns of pitch 8) builds the solid its closed form gives, or is refused with the reason. The
+/// coil's edges are its seam, a helix of radius R = 22 from (22, 0, 0) to (22, 0, 24), and its
+/// two end sections, circles of radius 2 in the XZ plane round (20, 0, 0) and (20, 0, 24).
+///
+/// A circle of radius r = 0.5 centred on the path, its plane at the angle g to the path's normal
+/// plane, sweeps A L cos g (the volume swept by a moving plane region is its area times the
+/// normal component of its centroid's velocity when the centroid stays on the path; the tube does
+/// not overlap itself: r is far under the helix's radius of curvature, about 22.07, and under
+/// half the pitch). The helix is L = n sqrt((2 pi R)^2 + p^2) long. Square to it the circle is a
+/// pipe, pi r^2 L. Drawn on XZ it leans by g = atan(p / 2 pi R) = 3.3 deg (about
+/// -0.16%), giving pi r^2 L cos g = pi r^2 n 2 pi R. The bound 1e-4 tells the two apart: they
+/// differ by 1 - cos g = 1.7e-3.
+///
+/// Round an end section, a circle across it makes a torus, 2 pi^2 (2) r^2. A circle drawn on XZ
+/// lies along that section all the way round and sweeps no volume: a refusal naming that.
+#[test]
+fn a_sweep_along_each_edge_of_a_coil_is_its_closed_form_or_refused() {
+    let (r, big_r, p, n) = (0.5, 22.0, 8.0, 3.0);
+    let length = n * ((2.0 * PI * big_r).powi(2) + p * p).sqrt();
+    let mut s = Session::default();
+    run(&mut s, "solid.coil", json!({"diameter": 40, "section_size": 4, "revolutions": 3, "pitch": 8, "body_name": "Spring"}));
+    // A profile drawn on XZ.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OnXZ"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [22, 0], "radius": r}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Square to the helix where it starts: its direction there is (0, 2 pi R, p).
+    let t = (2.0 * PI * big_r).hypot(p);
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": {"origin": [22, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, p / t, -2.0 * PI * big_r / t]}, "name": "Square"}),
+    );
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Across the start section at (22, 0, 0), where it runs along Z.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [22, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Across"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    run(&mut s, "sketch.finish", json!({}));
+    let along = |s: &mut Session, sketch: &str, pick: [f64; 3], body: &str| {
+        s.execute("solid.sweep", &json!({"sketch": sketch, "path_body": "Spring", "path_edges": [pick], "operation": "new", "body_name": body}))
+            .map_err(|e| e.to_string())
+    };
+    let close = |got: f64, want: f64, what: &str| assert!((got - want).abs() < want * 1e-4, "{what}: {got} vs {want}");
+    along(&mut s, "Square", [22.0, 0.0, 0.0], "Pipe").unwrap();
+    close(measure(&s, "Pipe").volume, PI * r * r * length, "pipe");
+    along(&mut s, "OnXZ", [22.0, 0.0, 0.0], "Leaning").unwrap();
+    close(measure(&s, "Leaning").volume, PI * r * r * n * 2.0 * PI * big_r, "leaning");
+    along(&mut s, "Across", [18.0, 0.0, 0.0], "Ring").unwrap();
+    close(measure(&s, "Ring").volume, 2.0 * PI * PI * 2.0 * r * r, "ring");
+    // [20, 0, 0] is as near the seam as the section; the section is taken.
+    let before = s.doc.features.len();
+    for pick in [[18.0, 0.0, 0.0], [20.0, 0.0, 0.0], [22.0, 0.0, 4.0], [18.0, 0.0, 4.0]] {
+        let e = along(&mut s, "OnXZ", pick, "Flat").unwrap_err();
+        assert!(e.contains("the profile lies along the path") && !e.contains("SMLib"), "{pick:?}: {e}");
+        assert_eq!(s.doc.features.len(), before, "{pick:?}");
+    }
+}
+
+/// The path: a 40 x 20 rounded rectangle about the origin on XY, corner radius 2, as lines
+/// `l1`..`l4` and corner arcs `a1`..`a4` from (-18, -10); and a profile `Prof` across its bottom
+/// line at x = 0, `2 w` wide (`w` each side of the path) and 1 high.
+fn rounded_rectangle_and_profile(s: &mut Session, w: f64) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(s, "sketch.line", json!({"points": [[-18.0, -10.0], [18.0, -10.0]], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [18.0, -8.0], "start": [18.0, -10.0], "end": [20.0, -8.0]}));
+    run(s, "sketch.line", json!({"points": [[20.0, -8.0], [20.0, 8.0]], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [18.0, 8.0], "start": [20.0, 8.0], "end": [18.0, 10.0]}));
+    run(s, "sketch.line", json!({"points": [[18.0, 10.0], [-18.0, 10.0]], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [-18.0, 8.0], "start": [-18.0, 10.0], "end": [-20.0, 8.0]}));
+    run(s, "sketch.line", json!({"points": [[-20.0, 8.0], [-20.0, -8.0]], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [-18.0, -8.0], "start": [-20.0, -8.0], "end": [-18.0, -10.0]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sketch.create", json!({"plane": {"origin": [0, -10.0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(s, "sketch.line", json!({"points": [[-w, 0], [w, 0], [w, 1], [-w, 1]], "closed": true, "infer": false}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn sweep_along(s: &mut Session, path: &[&str], name: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "name": name}))
+        .map_err(|e| e.to_string())
+}
+
+/// The volume of the one body the session holds.
+fn only_volume(s: &Session) -> f64 {
+    let w = s.world_state().unwrap();
+    assert_eq!(w.bodies.len(), 1, "one body");
+    solidcraft_kernel::measure(&w.bodies[0].body).unwrap().volume
+}
+
+/// The 4 x 1 profile swept round the closed rounded rectangle with
+/// its inner edge on the corner arcs' centres, so each corner's inside wall closes to that edge.
+/// A solid of the profile's area times the path's length (its centroid on the path, Pappus):
+/// `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)` = 466.26548 mm³.
+#[test]
+fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
+    let mut s = Session::default();
+    rounded_rectangle_and_profile(&mut s, 2.0);
+    sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S").unwrap();
+    let want = 4.0 * (2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI);
+    assert!((want - 466.265_48).abs() < 1e-5);
+    let got = only_volume(&s);
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} vs {want}");
+}
+
+/// the same closed sweep with `w = 2 - 1e-6`, so the profile's inner edge lies `1e-6` mm
+/// inside the corner centres. Still a solid, and still the Pappus volume: profile area times the
+/// centreline, `(2 w) (104 + 4 pi)`.
+#[test]
+fn a_closed_sweep_whose_inner_edge_lies_1e_6_inside_the_corner_centres_builds() {
+    let mut s = Session::default();
+    let w = 2.0 - 1e-6;
+    rounded_rectangle_and_profile(&mut s, w);
+    let built = sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S");
+    assert!(built.is_ok(), "sweep refused: {built:?}");
+    let want = (2.0 * w) * (104.0 + 4.0 * PI);
+    let got = only_volume(&s);
+    assert!((got - want).abs() <= 1e-9 * want, "volume {got} vs {want}");
+}
+
+/// the same closed sweep with the inner edge `delta` mm inside the corner centres,
+/// `delta` from `6e-6` to `1.5e-5` (`w = 2 - delta`). Still a solid, and still the Pappus
+/// volume: profile area times the centreline, `(2 w) (104 + 4 pi)`.
+#[test]
+fn a_closed_sweep_whose_inner_edge_lies_8e_6_to_1_2e_5_inside_the_corner_centres_builds() {
+    let mut failed = String::new();
+    for delta in [6e-6, 8e-6, 9e-6, 1e-5, 1.2e-5, 1.5e-5] {
+        let mut s = Session::default();
+        let w = 2.0 - delta;
+        rounded_rectangle_and_profile(&mut s, w);
+        match sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S") {
+            Ok(_) => {
+                let want = (2.0 * w) * (104.0 + 4.0 * PI);
+                let got = only_volume(&s);
+                if !((got - want).abs() <= 1e-9 * want) {
+                    failed.push_str(&format!("delta={delta}: volume {got} vs {want}\n"));
+                }
+            }
+            Err(err) => failed.push_str(&format!("delta={delta}: {err}\n")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed}");
+}
+
+/// The same profile along the open run `l1`..`l3` (two corners, the inner edge on their centres
+/// too) is still the exact piecewise sweep: `4 (36 + 16 + 36 + 2 pi)`.
+#[test]
+fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
+    let mut s = Session::default();
+    rounded_rectangle_and_profile(&mut s, 2.0);
+    sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3"], "S").unwrap();
+    let want = 4.0 * (36.0 + 16.0 + 36.0 + 2.0 * PI);
+    let got = only_volume(&s);
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} vs {want}");
+}
+
+/// A round hole tangent to the floor of a swept round groove is cut from the block, one
+/// shell, at the closed-form volume. Saved and reopened, the volume and the area are unchanged.
+///
+/// The block is the rectangle (-20, 0)–(20, 40) extruded 20 the negative way: 40 × 40 × 20 = 32000.
+/// The profile is the lower semicircle of radius R = 4 centred at (0, 16.8) (clockwise from
+/// (4, 16.8) to (-4, 16.8), closed on the diameter). Its bottom point is the path's start. The
+/// path runs straight for L = 6 along -Z, then a quarter circle of radius R about the semicircle's
+/// centre, so the profile turns 90° about its diameter. One circular copy about the Z axis through
+/// that centre puts the other semicircle opposite the first.
+///
+/// On the straight run the two semicylinders are one cylinder, π R² L. On the quarter turn each
+/// semicircular disk spins 90° about its diameter: area π R² / 2, centroid 4R/(3π) from the
+/// diameter, so the centroid's quarter circle is 2R/3 long and the volume is π R³ / 3. The pair is
+/// the hemisphere (2/3) π R³. They meet on the diameter's plane and on z = -L, so the union removes
+/// each point once.
+///
+/// The hole is a cylinder of radius r = 3.1 and length H - L = 14, from the bottom face up to the
+/// hemisphere's equator. Its axis is d = R - r from the sphere's centre, so the cylinder sits
+/// inside the sphere and touches it at the groove's floor. The straight run is z ≥ -L and the hole
+/// is z ≤ -L, so they share no volume. The overlap is the half-ball inside the cylinder: the ball
+/// and the cylinder are symmetric in z, and the ball meets the cylinder only for |z| ≤ R, inside
+/// the hole's length, so the half is half of ∬_D 2 sqrt(R² - x² - y²) dA over the cylinder's
+/// section D (that disk lies inside the equator, tangent at one point). With b = asin(√(r/R)),
+/// so sin² b = r/R and cos² b = d/R, the half-integral is (32/3) R³ K,
+/// K = b/8 - sin(4b)/32 - sin³(2b)/24. It was subtracted with both solids, so it is added back:
+/// V = 32000 - π R² L - (2/3) π R³ - π r² (H - L) + (32/3) R³ K = 31236.592990994.
+///
+/// `measure` integrates at `solidcraft_smlib::MEASURE_ACCURACY` (1e-8 relative), about 3e-4 mm³
+/// on this volume, which is coarser than 1e-6 absolute, so the bound is 1e-3.
+#[test]
+fn hole_touches_the_floor_of_a_swept_groove() {
+    let (big_r, radius, straight, height) = (4.0_f64, 3.1_f64, 6.0_f64, 20.0_f64);
+    let b = (radius / big_r).sqrt().asin();
+    let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
+    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
+        + (32.0 / 3.0) * big_r.powi(3) * k;
+    // The expression above, not a measured volume.
+    assert!((want - 31_236.592_990_994).abs() < 1e-9, "closed form {want}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20.0, 0.0], "p1": [20.0, 40.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 20, "direction": "negative", "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 16.8], "start": [4.0, 16.8], "end": [-4.0, 16.8], "clockwise": true, "id": "cap"}));
+    run(&mut s, "sketch.line", json!({"points": [[-4.0, 16.8], [4.0, 16.8]], "infer": false, "ids": ["dia"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Sketch x is world -Z, sketch y is world Y: the path's (u, v) is world (0, v, -u).
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [0.0, 0.0, -1.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 12.8], [6.0, 12.8]], "infer": false, "ids": ["leg"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [6.0, 16.8], "start": [6.0, 12.8], "end": [10.0, 16.8], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({
+            "sketch": "Prof",
+            "path_sketch": "Path",
+            "path": ["leg", "bend"],
+            "operation": "cut",
+            "targets": ["B"],
+            "name": "Groove"
+        }),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Groove"], "axis": {"origin": [0.0, 16.8, 0.0], "dir": [0.0, 0.0, 1.0]}, "count": 2}));
+    let drilled = s.execute(
+        "solid.cylinder",
+        &json!({
+            "radius": radius,
+            "height": height - straight,
+            "base": [0.0, 15.9, -20.0],
+            "axis": "Z",
+            "operation": "cut",
+            "targets": ["B"]
+        }),
+    );
+    assert!(drilled.is_ok(), "hole tangent to the groove floor: {drilled:?}");
+    let m = measure(&s, "B");
+    assert!((m.volume - want).abs() < 1e-3, "volume {} vs {want}", m.volume);
+    assert_eq!(m.shells, 1, "shells {}", m.shells);
+    assert!(m.area.is_finite(), "area {}", m.area);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let again = measure(&reopened, "B");
+    assert!((again.volume - m.volume).abs() < 1e-9 * m.volume, "reopened volume {} vs {}", again.volume, m.volume);
+    assert!(again.area.is_finite(), "reopened area {}", again.area);
+    assert!((again.area - m.area).abs() < 1e-9 * m.area, "reopened area {} vs {}", again.area, m.area);
+}
