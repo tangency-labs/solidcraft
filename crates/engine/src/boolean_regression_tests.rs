@@ -3186,7 +3186,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
 fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     const MEASURED: f64 = 2e-7;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
-    let close = |got: f64, want: f64| (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
     let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
     let boxed = 178.0 * 50.0 * 25.0;
     let filled = boxed - 50.0 * segment;
@@ -3242,7 +3242,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
 fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_tool() {
     const MEASURED: f64 = 2e-7;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
-    let close = |got: f64, want: f64| (got - want).abs() <= MEASURED * got.abs().max(want.abs());
+    let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
     let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
     let boxed = 178.0 * 50.0 * 25.0;
     for operation in ["join", "cut", "intersect"] {

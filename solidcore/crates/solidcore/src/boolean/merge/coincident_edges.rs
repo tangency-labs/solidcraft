@@ -102,34 +102,27 @@ pub fn relate_coincident_edges(
         let mut found = None;
         let mut count = 0;
         for &oe in &other_edges {
+            if found == Some(oe) || !joins(ends(other, oe)?, (oa, oz)) {
+                continue;
+            }
+            // A related edge is a partner only as a second edge at this place, and only when
+            // its curve is certified on `pe`'s: one that bows away is no partner and leaves an
+            // unrelated partner unique, as it did before.
             if let Some(mate) = relations.edges.primary(oe) {
-                if edges.binary_search(&mate).is_ok() || !joins(ends(primary, mate)?, (a, z)) {
+                if edges.binary_search(&mate).is_ok()
+                    || !joins(ends(primary, mate)?, (a, z))
+                    || !within(primary, pe, other, oe, (oa, oz))?
+                {
                     continue;
                 }
             }
-            if found == Some(oe) {
-                continue;
-            }
-            if joins(ends(other, oe)?, (oa, oz)) {
-                count += 1;
-                found = Some(oe);
-            }
+            count += 1;
+            found = Some(oe);
         }
         let (1, Some(oe)) = (count, found) else {
             continue;
         };
-        let reversed = ends(other, oe)? == Some((oz, oa));
-        let (Some(pc), Some(oc)) = (edge::curve(primary, pe)?, edge::curve(other, oe)?) else {
-            continue;
-        };
-        let (p_rec, o_rec) = (primary.edge(pe)?, other.edge(oe)?);
-        let tol = p_rec.tolerance.max(o_rec.tolerance);
-        let Some(gap) = certified_line_gap(pc, &p_rec.interval, oc, &o_rec.interval, reversed)
-        else {
-            continue;
-        };
-        // a NaN tolerance relates nothing
-        if tol.is_nan() || gap > tol {
+        if !within(primary, pe, other, oe, (oa, oz))? {
             continue;
         }
         // A relation to a second edge at this place (a trough tangent to the bottom plane has
@@ -146,6 +139,29 @@ pub fn relate_coincident_edges(
         related += 1;
     }
     Ok(related)
+}
+
+/// Whether [`certified_line_gap`] proves the curves of `pe` and `oe`, whose ends meet the
+/// vertices `(oa, oz)` related to `pe`'s, within the larger of the two edge tolerances of each
+/// other. A pair without curves, without a bound or with a NaN tolerance is not.
+fn within(
+    primary: &Brep,
+    pe: EdgeId,
+    other: &Brep,
+    oe: EdgeId,
+    (oa, oz): (VertexId, VertexId),
+) -> Result<bool> {
+    let reversed = ends(other, oe)? == Some((oz, oa));
+    let (Some(pc), Some(oc)) = (edge::curve(primary, pe)?, edge::curve(other, oe)?) else {
+        return Ok(false);
+    };
+    let (p_rec, o_rec) = (primary.edge(pe)?, other.edge(oe)?);
+    let tol = p_rec.tolerance.max(o_rec.tolerance);
+    let Some(gap) = certified_line_gap(pc, &p_rec.interval, oc, &o_rec.interval, reversed) else {
+        return Ok(false);
+    };
+    // a NaN tolerance relates nothing
+    Ok(!tol.is_nan() && gap <= tol)
 }
 
 /// Whether an edge's end vertices `e` are `(a, z)` in either order.
