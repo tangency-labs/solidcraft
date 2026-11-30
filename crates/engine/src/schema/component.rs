@@ -2010,6 +2010,13 @@ pub struct MoveKeys {
     /// `true` moves a grounded occurrence, which stays grounded. Default: `false`, which refuses.
     #[serde(default)]
     pub move_grounded: Option<bool>,
+    /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
+    /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
+    /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
+    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// Default: `false` (the joints put it back, `reverted`).
+    #[serde(default)]
+    pub keep_joints: Option<bool>,
     /// The transform the move starts from, in place of the occurrence's current one (what a drag
     /// in the Browser passes).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
