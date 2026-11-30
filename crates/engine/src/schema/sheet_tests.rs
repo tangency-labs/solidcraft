@@ -79,7 +79,7 @@ fn schemas_and_the_key_check_agree() {
             "type",
         ]),
     );
-    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
+    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "cut", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
     assert_keys(
         input_schema_for::<HardwareParams>(),
         &keys(&["diameter", "direction", "flip", "kind", "length", "points", "position", "single", "sketch", "targets", "thread"]),
