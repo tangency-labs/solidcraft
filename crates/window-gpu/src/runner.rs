@@ -397,25 +397,38 @@ impl Shared {
                 return None;
             }
             let mut made = true;
+            // Pop-out windows the new device gave no surface: opened again on it (#24069).
+            let mut reopen = Vec::new();
             for (id, window) in &windows {
-                match pollster::block_on(self.painter.set_window(*id, Some(Arc::clone(window)))) {
-                    // A surface the new device can't configure (the old swap chain still holds the
-                    // window) is no device for it.
-                    Ok(()) if *id == ViewportId::ROOT && !self.painter.surface_ready(*id) => {
-                        log::error!("graphics: the main window's surface was refused on the new device");
+                let set = pollster::block_on(self.painter.set_window(*id, Some(Arc::clone(window))));
+                let main = *id == ViewportId::ROOT;
+                // A surface the new device can't configure (the old swap chain still holds the
+                // window) is no surface on it.
+                match new_surface(main, set.is_ok() && self.painter.surface_ready(*id)) {
+                    NewSurface::Drawn => {}
+                    NewSurface::NoDevice => {
+                        match set {
+                            Ok(()) => log::error!("graphics: the main window's surface was refused on the new device"),
+                            Err(error) => log::error!("graphics: no new device for the main window: {error}"),
+                        }
                         made = false;
                         break;
                     }
-                    Ok(()) => {}
-                    Err(error) if *id == ViewportId::ROOT => {
-                        log::error!("graphics: no new device for the main window: {error}");
-                        made = false;
-                        break;
+                    NewSurface::Reopen => {
+                        match set {
+                            Ok(()) => {
+                                log::warn!("graphics: the window of viewport {id:?} was refused a surface on the new device; it is opened again")
+                            }
+                            Err(error) => {
+                                log::warn!("graphics: the window of viewport {id:?} has no surface on the new device: {error}; it is opened again");
+                            }
+                        }
+                        reopen.push(*id);
                     }
-                    Err(error) => log::warn!("graphics: the window of viewport {id:?} has no surface on the new device: {error}"),
                 }
             }
             if made && let Some(render_state) = self.painter.render_state() {
+                self.reopen_windows(&reopen);
                 let side = self.painter.max_texture_side();
                 for viewport in self.viewports.values_mut() {
                     if let (Some(state), Some(side)) = (viewport.state.as_mut(), side) {
@@ -427,6 +440,24 @@ impl Shared {
             }
         }
         None
+    }
+
+    /// Close the windows of the `ids` viewports and forget their surfaces, so the loop's next
+    /// [`Self::open_pending`] opens them again on the current device. Only their surfaces go:
+    /// `Painter::set_window` with no window would forget every window's.
+    fn reopen_windows(&mut self, ids: &[ViewportId]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let Some(viewport) = self.viewports.get_mut(id) else { continue };
+            if let Some(window) = viewport.window.take() {
+                self.by_window.remove(&window.id());
+            }
+            viewport.state = None;
+        }
+        let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
+        self.painter.gc_viewports(&kept);
     }
 
     /// The input of `id`'s next pass, with every viewport's info, if it has a window.
@@ -958,13 +989,45 @@ fn due_repaint(repaint_at: Option<Instant>, now: Instant, paints_itself: bool) -
     }
 }
 
+/// What a window's surface on a replacement device means for the recovery.
+#[derive(Debug, PartialEq, Eq)]
+enum NewSurface {
+    /// The window can draw on the new device.
+    Drawn,
+    /// The main window has no surface: the new device is no device for the app.
+    NoDevice,
+    /// A pop-out window has no surface: it is closed and opened again on the new device, else
+    /// it could not draw until the user reopened it (#24069).
+    Reopen,
+}
+
+/// What the new device's surface for a window means: `main` for the main window, `ready` when
+/// its surface was made and configured.
+fn new_surface(main: bool, ready: bool) -> NewSurface {
+    match (main, ready) {
+        (_, true) => NewSurface::Drawn,
+        (true, false) => NewSurface::NoDevice,
+        (false, false) => NewSurface::Reopen,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use web_time::Instant;
 
-    use super::{DueRepaint, due_repaint, paints_without_redraw_request, throttled_repaint_at};
+    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// #24069: after a lost device is replaced, a pop-out window the new device gives no
+    /// surface is opened again; the main window without one means no new device.
+    #[test]
+    fn a_pop_out_without_a_surface_on_the_new_device_is_opened_again() {
+        assert_eq!(new_surface(false, false), NewSurface::Reopen, "a pop-out that can't draw is reopened, not left blank");
+        assert_eq!(new_surface(false, true), NewSurface::Drawn);
+        assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
+        assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
 
     #[test]
     fn a_repaint_asked_for_during_the_last_pass_still_paints() {
