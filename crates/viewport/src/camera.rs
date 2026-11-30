@@ -881,7 +881,7 @@ impl Camera {
         let level = |c: f64| 1.0 - c.abs() > 1e-9;
         let roll = self.roll.rem_euclid(std::f64::consts::TAU);
         let upright = roll < 1e-9 || std::f64::consts::TAU - roll < 1e-9;
-        if upright && level(self.pitch.sin()) && level(self.up.to_frame(back).z) {
+        if upright && level(self.pitch.sin()) && level(self.to_frame(back).z) {
             return self.looking_from(back);
         }
         let (right, up, old_back) = self.basis();
@@ -1612,6 +1612,13 @@ mod tests {
         use std::f64::consts::{FRAC_PI_2, PI};
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let frame = |c: &Camera| c.basis();
+        // With a design frame of its own, upright means along its top (here the world's X): the
+        // world's Z is a side there, and the view stays upright turning to it.
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let framed = Camera { frame: Some(own), yaw: 0.6, pitch: 0.5, roll: 0.0, ..Camera::default() };
+        let to = framed.turned_to(Vec3::Z, false);
+        let (_, up, back) = frame(&to);
+        assert!(near(back, Vec3::Z) && near(up, Vec3::X), "{up:?} {back:?}");
         // The issue's case: Top, then X. Y stays up the screen and Z points left.
         let front = Camera { yaw: 0.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
         let top = Camera { pitch: FRAC_PI_2, ..front };
