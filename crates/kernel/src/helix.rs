@@ -219,6 +219,15 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     crate::smlib_sweeps::loft_to_point(plane, &loft_to_point_plan(plane, lp, apex)?, apex)
 }
 
+/// [`loft_to_point`] with a tangent tip (#12195): the loft closes in a dome instead of a point.
+/// Each wall runs from its piece of the loop to the apex as a quarter ellipse, leaving the loop
+/// square to `plane` and reaching the apex tangent to the plane through it parallel to `plane`.
+/// Its volume is 2/3 of the loop's area times the apex's height over `plane`.
+pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_to_point_tangent");
+    crate::smlib_sweeps::loft_to_point_tangent(plane, &loft_to_point_plan(plane, lp, apex)?, apex)
+}
+
 /// [`loft_to_point`]'s section, checked and wound so its normal points away from the apex, as
 /// the pieces it lofts: what another kernel lofts, and what names its faces after.
 pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Vec<crate::smlib_sweeps::Piece>> {

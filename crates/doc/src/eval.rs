@@ -15148,7 +15148,13 @@ fn feature_tools_with_constructor(
             let id = pt.point.as_deref().unwrap_or_default();
             let q = ps.sketch.points.iter().find(|p| p.id == id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
-            let body = if rails.is_empty() {
+            let body = if pt.tip == crate::LoftTip::Tangent {
+                // A dome instead of a point (#12195).
+                if !rails.is_empty() {
+                    return Err(DocError::Invalid("not supported yet: a tangent tip on a loft that follows guide rails".into()));
+                }
+                kernel::loft_to_point_tangent(&ss.plane, &r.outer, apex)?
+            } else if rails.is_empty() {
                 kernel::loft_to_point(&ss.plane, &r.outer, apex)?
             } else {
                 // The rails run from the end at the section.

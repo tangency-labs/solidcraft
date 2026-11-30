@@ -27,9 +27,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
-    join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_through, planar_faces,
-    project_curves, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal,
-    Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_tangent,
+    loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep, sweep_placed,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
@@ -2318,6 +2319,33 @@ fn a_curved_section_lofts_to_a_point_as_a_cone() {
     let half = loft_to_point(&half_disc(), [0.0, 0.0, 10.0]).unwrap();
     assert_eq!(faces(&half), 4, "the base, two ruled walls and a triangle");
     assert!(rel(half.volume(1e-8).unwrap(), 125.0 * PI / 3.0) < 1e-7);
+}
+
+/// A loft to a point with a tangent tip is a dome: its sections are the base scaled about the
+/// apex's foot by sqrt(1 - (z / h)^2), so its volume is 2/3 of the base's area times the height.
+/// A circle of radius 5 to a point 5 above its centre is the hemisphere, 2/3 pi 5^3, a wall on
+/// each half; a half disc's line gets a curved wall too; a square of side 10 to a point 6 up is
+/// 2/3 x 100 x 6 = 400, over its centre, off it, and beside the square. An apex in the base's
+/// plane is refused, as the pointed loft refuses it.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    rig_fixes();
+    let dome = loft_to_point_tangent(&halves(), [0.0, 0.0, 5.0]).unwrap();
+    assert_eq!(faces(&dome), 3, "the base and two walls");
+    assert!(rel(dome.volume(1e-8).unwrap(), 2.0 / 3.0 * PI * 125.0) < 1e-7);
+    let half = loft_to_point_tangent(&half_disc(), [0.0, 0.0, 5.0]).unwrap();
+    assert_eq!(faces(&half), 4, "the base and three walls");
+    assert!(rel(half.volume(1e-8).unwrap(), PI * 125.0 / 3.0) < 1e-7);
+    let base = square(0.0, 0.0, 10.0, 0.0);
+    for apex in [[5.0, 5.0, 6.0], [8.0, 3.0, 6.0], [14.0, 5.0, -6.0]] {
+        let b = loft_to_point_tangent(&base, apex).unwrap();
+        assert_eq!(faces(&b), 5, "the base and four walls, to {apex:?}");
+        assert!(rel(b.volume(1e-8).unwrap(), 400.0) < 1e-7, "to {apex:?}");
+    }
+    assert_eq!(
+        loft_to_point_tangent(&base, [5.0, 5.0, 0.0]).err(),
+        Some(Error::Argument)
+    );
 }
 
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
