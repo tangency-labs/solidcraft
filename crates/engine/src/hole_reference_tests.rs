@@ -190,17 +190,29 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -20], "p1": [40, 20]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": 10}));
+        let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        let block = measure(&mut s);
         run(
             &mut s,
             "solid.hole",
             json!({"position": [20, 5, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"edge": [40, 0, 10], "distance": 15}, {"edge": [0, -20, 10], "distance": 12}]}),
         );
         bore_at(&s, 25.0, -8.0, 10.0);
+        let drilled = measure(&mut s);
         run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 2}));
+        let rounded = measure(&mut s);
         let r = s.execute(command, &params);
         assert!(r.is_ok(), "{command}: {r:?}");
         bore_at(&s, 25.0, -8.0, 10.0);
         bore_at(&s, copy.0, copy.1, 10.0);
+        // The copy is one more bore like the hole's, in the same one shell.
+        let copied = measure(&mut s);
+        let count = |m: &Value, what: &str| m[what].as_i64().unwrap_or(-1);
+        assert_eq!(copied["kernel"]["shells"].as_i64(), Some(1), "{command}: {copied}");
+        for what in ["faces", "edges", "vertices"] {
+            let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
+            assert_eq!(count(&copied, what), want, "{command}: {what}: block {block}, drilled {drilled}, rounded {rounded}, copied {copied}");
+        }
     }
 }
 
