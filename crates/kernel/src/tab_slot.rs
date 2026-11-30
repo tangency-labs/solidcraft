@@ -3,8 +3,8 @@
 //! [`guard`], with the bodies made back into this crate's [`Body`]. Computes nothing itself.
 
 pub use solidcore_ops::plate_contact::{
-    Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotSkip, StretchPlan, StretchSkip, TabPlan, TabSkip,
-    TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
+    Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotRelief, SlotSkip, StretchPlan, StretchSkip, TabPlan,
+    TabSkip, TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
 };
 
 use crate::body::Body;

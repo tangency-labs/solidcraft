@@ -55,6 +55,10 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = k
     else {
@@ -130,6 +134,7 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         Some(e) => length(e, "thickness clearance", 0.0)?,
         None => clearance,
     };
+    let relief = slot_relief(*relief, bit_diameter.as_deref(), *relief_side, *relief_tab_roots, |e| length(e, "bit diameter", f64::MIN_POSITIVE))?;
     Ok(TabSlotSpec {
         layout,
         width,
@@ -142,8 +147,32 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed: joint_seed(seed, joint_keys),
         width_jitter,
         tip_chamfer,
-        relief: None,
+        relief,
     })
+}
+
+/// The kernel's router relief for a record's `relief` (none: a laser joint, as before), its bit
+/// diameter read by `diameter`, its T-bone `side` and whether the tab roots are relieved (default
+/// on). Every corner relieved is square, so the largest angle is π/2. A bit diameter without a
+/// relief style changes nothing.
+fn slot_relief(
+    relief: Option<crate::TabSlotRelief>,
+    bit_diameter: Option<&str>,
+    side: Option<crate::dogbone::DogboneSide>,
+    tab_roots: Option<bool>,
+    diameter: impl Fn(&str) -> Result<f64>,
+) -> Result<Option<kernel_ts::SlotRelief>> {
+    use solidcraft_kernel::dogbone as db;
+    let Some(relief) = relief else { return Ok(None) };
+    let Some(d) = bit_diameter else {
+        return Err(DocError::Invalid("the router bit's diameter is needed for slot reliefs".into()));
+    };
+    let style = match relief {
+        crate::TabSlotRelief::Dogbone => db::Style::Normal,
+        crate::TabSlotRelief::TBone => db::Style::TBone { side: crate::dogbone::side_of(side.unwrap_or_default()) },
+    };
+    let options = db::Options { radius: diameter(d)? / 2.0, style, max_angle: std::f64::consts::FRAC_PI_2 };
+    Ok(Some(kernel_ts::SlotRelief { options, tab_roots: tab_roots.unwrap_or(true) }))
 }
 
 /// Why a plate with a body offset is refused (not supported yet): the joints are found and cut in
@@ -641,6 +670,31 @@ mod tests {
         }
     }
 
+    /// Relief design 3: no relief is the laser joint (a stray bit diameter changes nothing), a
+    /// relief without a bit diameter is refused, and the style, side and roots reach the spec.
+    #[test]
+    fn tab_slot_spec_of_takes_a_router_relief() {
+        use solidcraft_kernel::dogbone as db;
+        assert!(spec(serde_json::json!({"clearance": "0.1"})).unwrap().relief.is_none());
+        assert!(spec(serde_json::json!({"clearance": "0.1", "bit_diameter": "3"})).unwrap().relief.is_none());
+        let err = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone"})).unwrap_err().to_string();
+        assert!(err.contains("diameter"), "{err}");
+        assert!(spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "0"})).is_err());
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::Normal), "{:?}", r.options.style);
+        assert_eq!((r.options.radius, r.options.max_angle, r.tab_roots), (1.5, std::f64::consts::FRAC_PI_2, true));
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "tbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Longer }), "{:?}", r.options.style);
+        let r = spec(serde_json::json!({
+            "clearance": "0.1", "relief": "tbone", "bit_diameter": "3", "relief_side": "shorter", "relief_tab_roots": false
+        }))
+        .unwrap()
+        .relief
+        .unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Shorter }), "{:?}", r.options.style);
+        assert!(!r.tab_roots);
+    }
+
     fn pick(key: Option<u32>, body: &str) -> PlatePick {
         PlatePick { key, body: crate::names::BodyName(body.into()), near: None }
     }
@@ -653,10 +707,8 @@ mod tests {
         assert!(bad_plate_key(&[pick(None, "A")], &[]).unwrap().contains("no key"));
     }
 
-    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top;
-    /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
-    #[test]
-    fn tab_slot_apply_cuts_one_pair_on_fixture_f() {
+    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6) and Wall (20,30,6)-(140,36,66) on its top.
+    fn fixture_f() -> ModelState {
         use solidcore_record::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
@@ -664,6 +716,15 @@ mod tests {
         let wall = kernel::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
         st.bodies.push(super::super::ModelBody::new("Bottom".into(), bottom, 0));
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
+        st
+    }
+
+    /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top;
+    /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
+    #[test]
+    fn tab_slot_apply_cuts_one_pair_on_fixture_f() {
+        use solidcraft_kernel as kernel;
+        let mut st = fixture_f();
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
         apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
@@ -671,6 +732,25 @@ mod tests {
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
         assert!((volume("Wall") - 45_360.0).abs() < 1e-6, "{}", volume("Wall"));
         assert!((volume("Bottom") - 93_745.68).abs() < 1e-6, "{}", volume("Bottom"));
+    }
+
+    /// Fixture F with dogbone reliefs (relief design 8, bit 3 mm, r² = 2.25): each of the 3 slots
+    /// loses 4 corners of r²(π/2 − 1) through Bottom's 6 mm, each tab's 2 roots the same through
+    /// Wall's 6 mm: Bottom 93 745.68 − 162(π/2 − 1), Wall 45 360 − 81(π/2 − 1) mm³.
+    #[test]
+    fn tab_slot_apply_cuts_dogbone_reliefs_on_fixture_f() {
+        use solidcraft_kernel as kernel;
+        let mut st = fixture_f();
+        let k = kind(serde_json::json!({
+            "clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10", "relief": "dogbone", "bit_diameter": "3"
+        }));
+        let mut warning = None;
+        apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
+        let corner = std::f64::consts::FRAC_PI_2 - 1.0;
+        assert!((volume("Wall") - (45_360.0 - 81.0 * corner)).abs() < 1e-4, "{}", volume("Wall"));
+        assert!((volume("Bottom") - (93_745.68 - 162.0 * corner)).abs() < 1e-4, "{}", volume("Bottom"));
     }
 
     /// Design v2 6.4: past the most tool faces the feature is refused naming the plate, past the
@@ -694,13 +774,7 @@ mod tests {
     /// both plates, in pick order (tab plate first).
     #[test]
     fn tab_slot_apply_reports_the_joint_and_tool_faces_on_fixture_f() {
-        use solidcore_record::Vec3;
-        use solidcraft_kernel as kernel;
-        let mut st = ModelState::default();
-        let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
-        let wall = kernel::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
-        st.bodies.push(super::super::ModelBody::new("Bottom".into(), bottom, 0));
-        st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
+        let mut st = fixture_f();
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
         let report = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
