@@ -183,6 +183,8 @@ pub fn panel_host_control_label_opacity(
                 let glyph = if transport == "play" && chrome.selected { "pause" } else { transport };
                 crate::icons::glyphs::transport_glyph(&painter, icon_rect.center(), glyph, ink);
             } else {
+                // Coloured artwork ignores the ink's colour: only its alpha shows it disabled.
+                let ink = if chrome.enabled { ink } else { ink.gamma_multiply(0.5) };
                 crate::icons::paint_option(&painter, icon_rect, icon, ink);
             }
         } else {
