@@ -461,6 +461,54 @@ fn legacy_vertices(verts: &[(Vec2, f64)]) -> Result<Vec<DxfVertex>> {
     Ok(out)
 }
 
+/// Are the first `degree + 1` knots all the domain's start and the last `degree + 1` all its end?
+pub(crate) fn spline_is_clamped(degree: usize, knots: &[f64], controls: usize) -> bool {
+    match (knots.get(degree), knots.get(controls)) {
+        (Some(start), Some(end)) => knots.iter().take(degree + 1).all(|k| k == start) && knots.iter().skip(controls).all(|k| k == end),
+        _ => false,
+    }
+}
+
+/// The clamped knots, control points and (when given) weights of a B-spline on its domain
+/// `[knot[degree], knot[controls]]`: the same curve, exact up to rounding
+/// (`solidcraft_geom::bspline::segment`, Boehm insertion).
+pub(crate) fn clamped_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    use solidcore_record::Vec3;
+    use solidcraft_geom::bspline::{self, HPoint};
+    let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(ctrl.len())) else {
+        return Err(IoError::Invalid("invalid DXF spline knot count".into()));
+    };
+    if weights.is_some_and(|w| w.len() != ctrl.len()) {
+        return Err(IoError::Invalid("invalid DXF spline weight count".into()));
+    }
+    let homogeneous: Vec<HPoint> = ctrl
+        .iter()
+        .enumerate()
+        .map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), weights.and_then(|w| w.get(i)).copied().unwrap_or(1.0)))
+        .collect();
+    let (knots, points) =
+        bspline::segment(degree, knots, &homogeneous, lo, hi).map_err(|e| IoError::Invalid(format!("unclamped DXF spline: {e}")))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(points.len()).map_err(|_| IoError::Invalid("DXF spline control allocation failed".into()))?;
+    for h in &points {
+        let q = h
+            .project()
+            .filter(|q| q.x.is_finite() && q.y.is_finite())
+            .ok_or_else(|| IoError::Invalid("unclamped DXF spline has a control point at infinity".into()))?;
+        out.push(Vec2::new(q.x, q.y));
+    }
+    let weights = weights.map(|_| points.iter().map(|h| h.w).collect::<Vec<_>>());
+    if weights.as_ref().is_some_and(|w| w.iter().any(|w| !(w.is_finite() && *w > 0.0))) {
+        return Err(IoError::Invalid("DXF spline weights must be positive".into()));
+    }
+    Ok((knots, out, weights))
+}
+
 // Shared admission for the new owned/copy route. Geometry bounds have a
 // separate stricter interval domain and MUST NOT serve as total admission here.
 pub(super) fn admit_bulged(vertices: &[DxfVertex], closed: bool) -> Result<()> {
@@ -1018,14 +1066,14 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
             {
                 return Err(invalid());
             }
-            let first = knots.first().copied().ok_or_else(invalid)?;
-            let last = knots.last().copied().ok_or_else(invalid)?;
+            // An unclamped knot vector is written clamped (`clamped_spline`); its domain
+            // [knot[degree], knot[controls]] must be nonempty.
+            let start = knots.get(degree).copied().ok_or_else(invalid)?;
+            let end = knots.get(ctrl.len()).copied().ok_or_else(invalid)?;
             ctrl.iter().all(|p| p.is_finite())
                 && knots.iter().all(|k| k.is_finite())
                 && knots.windows(2).all(|pair| matches!(pair, [a, b] if a <= b))
-                && first < last
-                && knots.iter().take(degree + 1).all(|k| *k == first)
-                && knots.iter().rev().take(degree + 1).all(|k| *k == last)
+                && start < end
                 && weights.as_ref().is_none_or(|w| w.iter().all(|v| v.is_finite() && *v > 0.0))
         }
         DxfShape::Text { at, height, angle_deg, text } | DxfShape::AlignedText { at, height, angle_deg, text, .. } => {
@@ -1581,6 +1629,15 @@ where
                 o.num(42, *t1);
             }
             DxfShape::Spline { degree, knots, ctrl, weights } => {
+                // Unclamped splines are clamped first (the same curve); clamped ones are written
+                // exactly as before.
+                let clamped;
+                let (knots, ctrl, weights) = if spline_is_clamped(usize::from(*degree), knots, ctrl.len()) {
+                    (knots, ctrl, weights)
+                } else {
+                    clamped = clamped_spline(usize::from(*degree), knots, ctrl, weights.as_deref())?;
+                    (&clamped.0, &clamped.1, &clamped.2)
+                };
                 o.code(100, "AcDbSpline");
                 o.num(210, 0.0);
                 o.num(220, 0.0);
@@ -2462,6 +2519,39 @@ mod tests {
         let at = |code: i32| e.1.iter().position(|(c, _)| *c == code).unwrap();
         let last = |code: i32| e.1.iter().rposition(|(c, _)| *c == code).unwrap();
         assert!(last(40) < at(41) && last(41) < at(10), "{:?}", e.1);
+    }
+
+    #[test]
+    fn an_unclamped_spline_is_written_clamped_as_the_same_curve() {
+        // The uniform quadratic over (0,0), (2,2), (4,0), knots 0..5: on its domain [2, 3] the
+        // Bezier arc over (1,1), (2,2), (3,1) (see the reader's test of the same curve).
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        let dxf = write_dxf_drawing_units(&[], &[DxfEntity { layer: "0".into(), shape }], 4).unwrap();
+        // The file holds the clamped knots (the reader would clamp unclamped ones as well).
+        assert!(near(&values(&entities(&dxf)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{dxf}");
+        let file = crate::read_dxf_file(&dxf).unwrap();
+        let DxfShape::Spline { knots, ctrl, weights: None, .. } = file.entities()[0].geometry() else { panic!("{file:?}") };
+        assert!(near(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{knots:?}");
+        let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+        assert!(ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-9), "{ctrl:?}");
+        // A clamped spline is written as it is.
+        assert!(spline_is_clamped(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3) && !spline_is_clamped(2, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 3));
+        // The owned file writer took only clamped splines before; it writes this one clamped too.
+        let mut file = DxfFile::new().unwrap();
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        file.push(file.default_layer(), shape, None).unwrap();
+        let output = write_dxf_file(&file).unwrap();
+        assert!(near(&values(&entities(&output)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{output}");
     }
 
     fn field(record: &[(i32, String)], code: i32) -> &str {
