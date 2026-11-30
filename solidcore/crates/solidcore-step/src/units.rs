@@ -86,11 +86,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
     let Some(e) = ex.get(id) else { return c };
-    if let Some(units) = e
-        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
-        .and_then(|r| r.first())
-        .and_then(Param::as_list)
-    {
+    if let Some(units) = e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT").and_then(|r| r.first()).and_then(Param::as_list) {
         for uid in units.iter().filter_map(Param::as_ref_id) {
             match unit_factor(ex, uid) {
                 Some((UnitKind::Length, f)) if f.is_finite() && f > 0.0 => c.units.len = f,
@@ -99,21 +95,12 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             }
         }
     }
-    if let Some(unc) = e
-        .record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")
-        .and_then(|r| r.first())
-        .and_then(Param::as_list)
-    {
+    if let Some(unc) = e.record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT").and_then(|r| r.first()).and_then(Param::as_list) {
         for uid in unc.iter().filter_map(Param::as_ref_id) {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = match m
-                    .params()
-                    .get(1)
-                    .and_then(Param::as_ref_id)
-                    .and_then(|x| unit_factor(ex, x))
-                {
+                let f = match m.params().get(1).and_then(Param::as_ref_id).and_then(|x| unit_factor(ex, x)) {
                     Some((UnitKind::Length, factor)) => factor,
                     // Other dimensions cannot describe a distance tolerance.
                     Some(_) => continue,
