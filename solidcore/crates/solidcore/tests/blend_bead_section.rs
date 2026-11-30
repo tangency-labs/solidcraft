@@ -4584,13 +4584,14 @@ mod corners {
     /// 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
     /// floor's normal through the root, within the fit tolerance (0.01 mm), so the offset check
     /// passes; a flat bead's turned profile leaves the other's by about that too, and the
-    /// corner is built, the part unchanged. A convex arc there is refused before the corner is
-    /// looked at: the leaning wall's joint is not the planar bead's straight edge between two
-    /// planes, so the arc is gated ([`WeldGap::ConvexNotProved`]) as on any support where its
-    /// bound is not proved, at every sagitta from 0.5 to 2.5 and at a lean of 0.0015 too
-    /// (swept on the PC, 30 Nov). Between square walls a sagitta of 2.5 is built. A convex
-    /// corner whose profiles' gap alone passes the tolerance is therefore not reachable
-    /// through `bead_body` today; the gap's bound is tested on the profiles themselves
+    /// corner is built, the part unchanged. With a convex arc of 2.5 the corner's checks
+    /// (the offsets and the profiles' gap, `turned_gap`) pass too, and the beads are then
+    /// refused by the convex gate as they are built: the leaning wall's joint is not the
+    /// planar bead's straight edge between two planes, so the arc is gated
+    /// ([`WeldGap::ConvexNotProved`]) as on any support where its bound is not proved (at
+    /// every sagitta from 0.5 to 2.5 and at a lean of 0.0015 too, swept on the PC, 30 Nov).
+    /// Between square walls a sagitta of 2.5 is built. This test does not isolate a refusal
+    /// by the profiles' gap; the gap's bound is tested on the profiles themselves
     /// (`weld_bead`'s `a_wall_foot_off_the_axis_and_low_is_caught_by_the_gap`).
     #[test]
     fn a_wall_leaning_within_the_fit_tolerance_builds_flat_round_an_outside_corner() {
