@@ -51,6 +51,9 @@ pub(crate) struct Held {
     brep: Brep,
     outward: Option<Outward>,
     primitive: Option<Template>,
+    /// The body was built from a record its caller trusts (`Body::from_record(_, true)`), so
+    /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
+    trusted_record: bool,
 }
 
 /// What a body taken out of its lock brings for its proof ([`Body::take_held`]): the proof it
@@ -178,6 +181,18 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     }
 }
 
+impl BodyGuard<'_> {
+    /// Whether this body came from a record its caller trusts.
+    pub(crate) fn trusted_record(&self) -> bool {
+        self.0.trusted_record
+    }
+
+    /// Marks this body as one built from a record its caller trusts.
+    pub(crate) fn set_trusted_record(&mut self) {
+        self.0.trusted_record = true;
+    }
+}
+
 /// A temporary bridge for SolidCraft's kernel wrapper (`crates/smlib`), which still calls the
 /// kernel crate itself for the operation families not yet moved onto this crate: it makes a
 /// body from a kernel B-rep and locks a body for its B-rep. Not part of the API: no other
@@ -217,6 +232,7 @@ impl Body {
             brep,
             outward,
             primitive: None,
+            trusted_record: false,
         }))
     }
 
@@ -229,6 +245,7 @@ impl Body {
             brep,
             outward: None,
             primitive: Some(t),
+            trusted_record: false,
         }))
     }
 
@@ -272,6 +289,26 @@ impl Body {
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
+    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), under
+    /// one lock: for an operation whose result was built as another body.
+    pub(crate) fn take_from(&self, other: &Body) {
+        let (brep, proof) = other.take_held();
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.brep = brep;
+        held.outward = proof.outward;
+        held.primitive = proof.primitive;
+    }
+
+    /// Whether the body holds the proof that it is valid and faces out (tests only).
+    #[cfg(test)]
+    pub(crate) fn holds_proof(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outward
+            .is_some()
+    }
+
     /// Whether a panic interrupted an edit of this body.
     #[must_use]
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -297,18 +334,21 @@ impl Body {
     /// # Errors
     /// Those of the kernel's copy; [`Error::Internal`] for a body a panic left unfinished.
     pub fn copy(&self) -> Result<Body> {
-        let (brep, outward, primitive) = read_held("SmApiBrepCopy", self, |k, held| {
-            Ok(Some((
-                brep_copy(k, held)?,
-                held.0.outward.clone(),
-                held.0.primitive,
-            )))
-        })?
-        .ok_or(Error::Exception)?;
+        let (brep, outward, primitive, trusted_record) =
+            read_held("SmApiBrepCopy", self, |k, held| {
+                Ok(Some((
+                    brep_copy(k, held)?,
+                    held.0.outward.clone(),
+                    held.0.primitive,
+                    held.0.trusted_record,
+                )))
+            })?
+            .ok_or(Error::Exception)?;
         Ok(Body(Mutex::new(Held {
             brep,
             outward,
             primitive,
+            trusted_record,
         })))
     }
 
@@ -480,6 +520,15 @@ impl Body {
         })
     }
 
+    /// The body's own tolerance, the kernel's: how near two of its points must be to be one
+    /// point.
+    ///
+    /// # Errors
+    /// Those of [`with_body`].
+    pub fn tolerance(&self) -> Result<f64> {
+        read_body("tolerance", self, |_, b| Ok(b.tolerance()))
+    }
+
     /// The enclosed volume (`SmApiBrepComputeVolume`) at `relative_accuracy`, as the kernel's
     /// contract takes it (ops passes it on as given).
     ///
@@ -549,7 +598,7 @@ pub const REGULAR_RATIO: f64 = 1e-9;
 
 /// A conversion's refusal as the operation's: the kernel's error by its type ([`status`]), the
 /// record's by what it is.
-fn refused(e: Unsupported) -> Error {
+pub(crate) fn refused(e: Unsupported) -> Error {
     match e {
         Unsupported::Kernel(e) => status(e),
         Unsupported::Invalid(w) => Error::Record(w.to_owned()),
@@ -585,7 +634,13 @@ impl Body {
             return Err(e);
         }
         match (made?, out) {
-            (Some(b), Some(order)) => Ok((Body::new(b), order)),
+            (Some(b), Some(order)) => {
+                let body = Body::new(b);
+                if trusted {
+                    body.lock().set_trusted_record();
+                }
+                Ok((body, order))
+            }
             _ => Err(Error::Exception),
         }
     }
@@ -767,6 +822,21 @@ impl Expect {
 /// The kernel's error from the solid test.
 pub(crate) fn finish(k: &mut Kernel, b: Brep, expect: Expect) -> solidcore::Result<Result<Brep>> {
     Ok(finish_proved(k, b, expect)?.map(|(b, _)| b))
+}
+
+/// The result contract of an operation's plain call: [`finish_under`] under
+/// [`Contract::Closed`]. A result has faces ([`Error::Empty`] if not), and a solid input gives
+/// a closed manifold solid ([`Error::NotSolid`] if not), by the topology test alone. No proof is
+/// made, so the result holds none; a caller that wants one asks for it ([`Body::check_solid`]).
+///
+/// # Errors
+/// The kernel's error from the topology test.
+pub(crate) fn finish_closed(
+    k: &mut Kernel,
+    b: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<Brep>> {
+    Ok(finish_under(k, b, expect, Contract::Closed)?.map(|(b, _)| b))
 }
 
 /// As [`finish`], with the proof its solid test made on the result, if it made one (a solid

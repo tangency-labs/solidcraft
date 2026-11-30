@@ -145,15 +145,15 @@ pub struct LibraryState {
     listed: Option<(PathBuf, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
     listing: Option<std::sync::mpsc::Receiver<Listing>>,
-    thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    thumbs: HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
     queued: Vec<String>,
     /// The card grid drawn last frame, and the slide from the grid before it.
     grid: Option<Grid>,
     slide: Option<(Grid, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
-    pictures: Option<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
+    pictures: Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
     #[cfg(not(target_arch = "wasm32"))]
-    slow_pictures: Vec<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
+    slow_pictures: Vec<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
 }
 
 /// Read a folder: its subfolders, then its designs and parts, by name (hidden files left out).
@@ -208,7 +208,7 @@ pub fn set_folder(app: &mut SolveApp, folder: &str) {
 /// Ask for the folder with the host's dialog.
 pub fn choose_folder(app: &mut SolveApp) {
     if app.services.pick_folder.is_none() {
-        app.set_status(solidcraft_ui_text::tr("parts_library.no_picker").to_string(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id("parts_library.no_picker").to_string(), true);
         return;
     }
     let current = app.preferences.library_folder.clone();
@@ -387,7 +387,7 @@ fn start_pictures(l: &mut LibraryState) {
 const SLOW_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>> {
+fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
         for key in keys {
@@ -400,9 +400,9 @@ fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String
     spawned.is_ok().then_some(rx)
 }
 
-fn thumb(l: &mut LibraryState, key: &str) -> Option<egui::TextureHandle> {
+fn thumb(l: &mut LibraryState, key: &str) -> Option<crate::ui_kit::PreviewArt> {
     match l.thumbs.get(key) {
-        Some(t) => t.clone(),
+        Some(t) => t.as_ref().map(crate::ui_kit::PreviewTextures::art),
         None => {
             if !l.queued.iter().any(|k| k == key) {
                 l.queued.push(key.to_string());
@@ -448,7 +448,7 @@ fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) 
             app.insert_path_async(&p);
             Ok(())
         }
-        _ => Err(solidcraft_ui_text::format("parts_library.not_a_part", &[("path", &p)])),
+        _ => Err(tr!("parts_library.not_a_part", path = &p)),
     }
 }
 
@@ -468,14 +468,18 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
         match insert(app, &d.0, at) {
-            Ok(()) => {
-                let name = d.0.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
-                app.set_status(solidcraft_ui_text::format("parts_library.inserted", &[("name", &name)]), false);
-            }
+            Ok(()) => say_inserted(app, &d.0),
             Err(e) => app.set_status(e, true),
         }
     }
     proj.to_screen(at)
+}
+
+/// The status after a part is dropped on the view. The part's file name is shown as it is: the
+/// status translator would rewrite a name that holds an English engine sentence.
+fn say_inserted(app: &mut SolveApp, part: &Path) {
+    let name = part.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+    app.set_localized_status(tr!("parts_library.inserted", name = &name), false);
 }
 
 /// The mark where a dragged part will land.
@@ -542,7 +546,7 @@ pub(crate) fn toggle(app: &mut SolveApp) {
 
 /// The button's name, for its tooltip and the app bar's overflow menu.
 pub(crate) fn toggle_label(app: &SolveApp) -> &'static str {
-    solidcraft_ui_text::tr(if app.preferences.library_open { "parts_library.hide" } else { "parts_library.show" })
+    if app.preferences.library_open { tr!("parts_library.hide") } else { tr!("parts_library.show") }
 }
 
 /// The app bar's documents button (`|||`): shows and hides the parts library. Returns whether it is
@@ -630,7 +634,6 @@ fn filtered(app: &SolveApp) -> Vec<Entry> {
 /// shows.
 fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
     let t = Tokens::get();
-    let tr = solidcraft_ui_text::tr;
     let top = ui.cursor().top();
     let Some(root) = root(app) else {
         no_folder(app, ui, acts);
@@ -641,7 +644,7 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
     breadcrumb(app, ui, &root, &here, acts);
     search(app, ui, acts);
     let mut size = LibrarySize::ALL.iter().position(|s| *s == app.preferences.library_size).unwrap_or(1);
-    let labels: Vec<&str> = LibrarySize::ALL.iter().map(|s| tr(s.label_id())).collect();
+    let labels: Vec<&str> = LibrarySize::ALL.iter().map(|s| solidcraft_ui_text::tr_by_id(s.label_id())).collect();
     if crate::ui_kit::segmented(
         ui,
         &mut size,
@@ -663,15 +666,15 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
         let out = list.show(ui, |ui| placeholders(app, ui));
         hidden = (out.content_size.y - out.inner_rect.height()).max(0.0);
     } else if app.parts_library.entries.is_empty() {
-        state(ui, "folder", None, tr("parts_library.empty"));
-        if crate::ui_kit::button(ui, tr("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
+        state(ui, "folder", None, tr!("parts_library.empty"));
+        if crate::ui_kit::button(ui, tr!("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
             acts.choose = true;
         }
     } else {
         let entries = filtered(app);
         if entries.is_empty() {
-            state(ui, "folder", Some(t.form_dim), tr("parts_library.no_match"));
-            let clear = crate::ui_kit::button(ui, tr("parts_library.clear_search"), crate::ui_kit::Button::Normal);
+            state(ui, "folder", Some(t.form_dim), tr!("parts_library.no_match"));
+            let clear = crate::ui_kit::button(ui, tr!("parts_library.clear_search"), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle("library:clear_search", clear.rect.center());
             if clear.clicked() {
                 app.parts_library.filter.clear();
@@ -720,14 +723,13 @@ fn fade_out_below(ui: &egui::Ui, list: egui::Rect, panel: egui::Color32) {
 
 /// No folder chosen yet.
 fn no_folder(app: &SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
-    let tr = solidcraft_ui_text::tr;
-    state(ui, "folder", None, tr("parts_library.no_folder"));
-    let b = crate::ui_kit::button(ui, tr("parts_library.choose"), crate::ui_kit::Button::Primary);
+    state(ui, "folder", None, tr!("parts_library.no_folder"));
+    let b = crate::ui_kit::button(ui, tr!("parts_library.choose"), crate::ui_kit::Button::Primary);
     crate::scenario::publish_handle("library:choose", b.rect.center());
     if b.clicked() {
         acts.choose = true;
     }
-    if crate::ui_kit::button(ui, tr("parts_library.design_folder"), crate::ui_kit::Button::Enabled(app.session.path.is_some())).clicked() {
+    if crate::ui_kit::button(ui, tr!("parts_library.design_folder"), crate::ui_kit::Button::Enabled(app.session.path.is_some())).clicked() {
         acts.design_folder = true;
     }
 }
@@ -735,15 +737,14 @@ fn no_folder(app: &SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
 /// A folder that can't be read: its message, Try again and another folder. The breadcrumb keeps
 /// its path.
 fn unreadable(ui: &mut egui::Ui, error: &str, acts: &mut Acts) {
-    let tr = solidcraft_ui_text::tr;
     let t = Tokens::get();
-    state(ui, "folder", Some(t.error), tr("parts_library.unreadable"));
+    state(ui, "folder", Some(t.error), tr!("parts_library.unreadable"));
     ui.label(egui::RichText::new(error).size(t.font_small).color(t.text_dim));
     ui.horizontal(|ui| {
-        if crate::ui_kit::button(ui, tr("parts_library.try_again"), crate::ui_kit::Button::Primary).clicked() {
+        if crate::ui_kit::button(ui, tr!("parts_library.try_again"), crate::ui_kit::Button::Primary).clicked() {
             acts.refresh = true;
         }
-        if crate::ui_kit::button(ui, tr("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
+        if crate::ui_kit::button(ui, tr!("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
             acts.choose = true;
         }
     });
@@ -774,7 +775,6 @@ fn item_count(app: &SolveApp) -> String {
 /// an ellipsis stands for the levels between, named in its tooltip) and the item count on the right.
 fn breadcrumb(app: &SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts: &mut Acts) {
     let t = Tokens::get();
-    let tr = solidcraft_ui_text::tr;
     let name = |p: &Path| p.file_name().map_or_else(|| p.to_string_lossy().to_string(), |n| n.to_string_lossy().to_string());
     let count = item_count(app);
     let levels: Vec<String> =
@@ -783,8 +783,8 @@ fn breadcrumb(app: &SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts:
         ui.spacing_mut().item_spacing.x = t.space_4;
         let counted = ui.painter().layout_no_wrap(count.clone(), egui::FontId::proportional(t.font_small), t.text_dim).size().x;
         if here != root {
-            let up =
-                crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_UP, tr("parts_library.up"), true, false).on_hover_text(tr("parts_library.up"));
+            let up = crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_UP, tr!("parts_library.up"), true, false)
+                .on_hover_text(tr!("parts_library.up"));
             crate::scenario::publish_handle("library:up", up.rect.center());
             if up.clicked() {
                 acts.enter = here.parent().map(Path::to_path_buf).filter(|p| p.starts_with(root)).or_else(|| Some(root.to_path_buf()));
@@ -797,7 +797,7 @@ fn breadcrumb(app: &SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts:
             if levels.is_empty() { room } else { room * 0.5 },
             crate::workspace::tab_accent(&t, "MODEL"),
         )
-        .on_hover_text(format!("{}\n{}", tr("parts_library.choose_another"), root.to_string_lossy()));
+        .on_hover_text(format!("{}\n{}", tr!("parts_library.choose_another"), root.to_string_lossy()));
         crate::scenario::publish_handle("library:folder", folder.rect.center());
         if folder.clicked() {
             acts.choose = true;
@@ -825,7 +825,7 @@ fn breadcrumb(app: &SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts:
 /// F5 reads the folder again.
 fn search(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
     let id = egui::Id::unique("library_search");
-    let r = crate::ui_kit::search_field(ui, id, &mut app.parts_library.filter, solidcraft_ui_text::tr("parts_library.search"));
+    let r = crate::ui_kit::search_field(ui, id, &mut app.parts_library.filter, tr!("parts_library.search"));
     crate::scenario::publish_handle("library:search", r.rect.center());
     let over = app.parts_library.shown.is_some_and(|c| ui.ctx().pointer_hover_pos().is_some_and(|p| c.contains(p)));
     let nothing_focused = ui.ctx().memory(|m| m.focused().is_none());
@@ -887,7 +887,6 @@ fn placeholders(app: &SolveApp, ui: &mut egui::Ui) {
 /// The `rows` of `entries` in sight: cards in the size's columns, or names.
 fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[Entry], rows: std::ops::Range<usize>) {
     let t = Tokens::get();
-    let tr = solidcraft_ui_text::tr;
     let grid = app.parts_library.grid;
     let dragging = egui::DragAndDrop::payload::<Dragged>(ui.ctx()).map(|d| d.0.clone());
     let columns = grid.map_or(1, |g| g.columns);
@@ -929,7 +928,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                             PartFace::Folder { count: &parts }
                         } else {
                             let key = e.path.to_string_lossy().to_string();
-                            PartFace::Part { picture: thumb(&mut app.parts_library, &key).map(|tex| tex.id()), badge }
+                            PartFace::Part { picture: thumb(&mut app.parts_library, &key), badge }
                         };
                         let dragging = dragging.as_ref() == Some(&e.path);
                         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(&e.path));
@@ -970,21 +969,18 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 if r.double_clicked() {
                     acts.open = Some(e.path.clone());
                 }
-                crate::ui_kit::Menu::context(&r, |ui| {
-                    let insert = if e.kind == Kind::Design { tr("parts_library.insert") } else { tr("parts_library.import") };
-                    let i = crate::ui_kit::MenuItem::new("library:menu_insert", insert, "").show(ui);
-                    crate::scenario::publish_handle("library:menu_insert", i.rect.center());
-                    if i.clicked() {
-                        acts.insert = Some(e.path.clone());
-                        ui.close();
+                let insert = if e.kind == Kind::Design { tr!("parts_library.insert") } else { tr!("parts_library.import") };
+                let mut insert_item = crate::ui_kit::Item::action("library:menu_insert", insert, "");
+                insert_item.aliases.push("library:menu_insert".into());
+                let mut open_item = crate::ui_kit::Item::action("library:menu_open", tr!("parts_library.open"), "");
+                open_item.aliases.push("library:menu_open".into());
+                if let Some(picked) = crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item]) {
+                    match picked.id.as_str() {
+                        "library:menu_insert" => acts.insert = Some(e.path.clone()),
+                        "library:menu_open" => acts.open = Some(e.path.clone()),
+                        _ => {}
                     }
-                    let o = crate::ui_kit::MenuItem::new("library:menu_open", tr("parts_library.open"), "").show(ui);
-                    crate::scenario::publish_handle("library:menu_open", o.rect.center());
-                    if o.clicked() {
-                        acts.open = Some(e.path.clone());
-                        ui.close();
-                    }
-                });
+                }
             }
         }
     }
@@ -992,8 +988,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
 
 /// The kit's catalog footer: the hint's first sentence, the whole hint on hover.
 fn footer(ui: &mut egui::Ui) {
-    let tr = solidcraft_ui_text::tr;
-    crate::ui_kit::catalog_footer_with_tip(ui, tr("parts_library.hint_short"), tr("parts_library.hint"));
+    crate::ui_kit::catalog_footer_with_tip(ui, tr!("parts_library.hint_short"), tr!("parts_library.hint"));
 }
 
 /// Esc while the search has the focus is the search's own, whatever runs before the card this frame.
@@ -1129,6 +1124,24 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A part dropped on the view says which part went in. A file named like an English engine
+    /// sentence (the stem ends in its full stop) keeps its name in German.
+    #[cfg(unix)]
+    #[test]
+    fn german_insert_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        say_inserted(&mut h.app, &h.dir.join(format!("{sentence}.step")));
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(status, tr!("parts_library.inserted", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
     }
 
     /// Frames until a file being opened has opened (or a minute has passed).
@@ -1449,7 +1462,7 @@ mod tests {
         }
         assert!(h.app.parts_library.error.is_some(), "unreadable");
         h.frames(2);
-        assert!(h.widget(solidcraft_ui_text::tr("parts_library.try_again")).is_some(), "Try again");
+        assert!(h.widget(tr!("parts_library.try_again")).is_some(), "Try again");
         assert_eq!(h.app.preferences.library_folder, gone.to_string_lossy(), "the path is kept");
     }
 

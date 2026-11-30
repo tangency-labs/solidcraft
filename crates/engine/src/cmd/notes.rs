@@ -47,6 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST)
         .output(output_schema_for::<NotesList>)
         .noundo()
+        .read_only()
         .doc_only()
         .params("→ notes: [{id, anchor: [x,y,z], text, hidden, done, target?: {kind: body|face|edge|vertex, body, index?}}] in creation order"),
     CommandSpec::new("ui.notes", "Toggle Notes", crate::checked!("ui.notes", notes_panel))

@@ -26,30 +26,47 @@ pub fn squared_outline(regions: &[Region2]) -> Vec<Region2> {
     regions.iter().map(|r| Region2 { outer: squared(&r.outer), holes: Vec::new() }).collect()
 }
 
-/// `outline` with each arc between two lines replaced by the point where the lines meet, when that point lies within
-/// twice the arc's radius of both its ends: lines nearly parallel round an arc meet far out, and that corner would
-/// stand out of the section and cut ends nowhere near the tube, so the arc stays (claude_fusion `fill.squared` keeps
-/// the shape when a squared corner stands out of its radius).
+/// `outline` with each outside corner's arc between two lines replaced by the point where the lines meet ([`cornered`]).
+/// Only an outside corner's: squaring an inside corner's (an angle's or a channel's root fillet) would cut into the
+/// member's material.
 fn squared(outline: &Loop2) -> Loop2 {
+    cornered(outline, |inside, _| !inside)
+}
+
+/// `outline` with each inside corner's fillet of radius at most `gap` between two lines replaced by the point where the
+/// lines meet ([`cornered`]). Grown by `gap`, such a fillet would turn inside out; grown by `gap`, the sharp corner gives
+/// exactly the same outline: every point of the fillet's fill lies at least `gap` from where the grown lines meet once
+/// `gap` reaches its radius, so the fill adds nothing to the grown shape. A radius within the kernel's offset tolerance
+/// (1e-6) above the gap counts too: its grown arc would be no bigger than that, and the kernel refuses it.
+fn sharpened(outline: &Loop2, gap: f64) -> Loop2 {
+    cornered(outline, |inside, radius| inside && radius <= gap + 1e-6)
+}
+
+/// `outline` with each arc between two lines that `which` picks (from whether it is an inside corner's and its radius)
+/// replaced by the point where the lines meet. An outside corner's is replaced only when that point lies within twice
+/// the arc's radius of both its ends: lines nearly parallel round an arc meet far out, and that corner would stand out
+/// of the section and cut ends nowhere near the tube, so the arc stays (claude_fusion `fill.squared` keeps the shape
+/// when a squared corner stands out of its radius). An inside corner's point lies in the material the fillet fills, so
+/// it never stands out, however sharp the corner.
+fn cornered(outline: &Loop2, which: impl Fn(bool, f64) -> bool) -> Loop2 {
     let segs = &outline.segs;
     let n = segs.len();
     let line = |k: usize| match segs.get(k.checked_rem(n)?) {
         Some(Seg2::Line { a, b }) => Some((*a, *b)),
         _ => None,
     };
-    // Only an outside corner's arc is squared: squaring an inside corner's (an angle's or a channel's root fillet)
-    // would cut into the member's material.
-    let inside = solidcraft_kernel::services::section_corners::inside_corner_arcs(outline);
-    // The corner replacing segment k, when it is an outside corner's arc between two lines that meet near it.
+    let inside = solidcraft_kernel::planar::inside_corner_arcs(outline);
+    // The corner replacing segment k, when it is a picked arc between two lines that meet near it.
     let corner = |k: usize| {
         let at = k.checked_rem(n)?;
         let arc = segs.get(at)?;
         let Seg2::Arc { radius, .. } = *arc else { return None };
-        if inside.get(at).copied().unwrap_or(false) {
+        let inside = inside.get(at).copied().unwrap_or(false);
+        if !which(inside, radius.abs()) {
             return None;
         }
         let at = meet(line(k + n - 1)?, line(k + 1)?)?;
-        (at.dist(arc.start()).max(at.dist(arc.end())) <= 2.0 * radius.abs()).then_some(at)
+        (inside || at.dist(arc.start()).max(at.dist(arc.end())) <= 2.0 * radius.abs()).then_some(at)
     };
     let segs = segs
         .iter()
@@ -76,7 +93,7 @@ fn meet((a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)) -> Option<Vec2> {
 /// Whether the section is open, like an angle, a channel or a beam: some corner of an outer outline turns inward
 /// (a line meeting the next at an inside corner, or an inside corner's fillet). A tube's or a bar's never does.
 pub fn is_open(regions: &[Region2]) -> bool {
-    regions.iter().any(|r| solidcraft_kernel::services::section_corners::is_open(&r.outer))
+    regions.iter().any(|r| solidcraft_kernel::planar::is_open(&r.outer))
 }
 
 /// The corners of the rectangle round each of the section's outer outlines (an arc's whole circle's box, a curve's
@@ -132,13 +149,17 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
         let refuse = |_| {
             DocError::Invalid(format!(
                 "not supported yet: a weld gap of {gap} mm round this member profile, whose outline can't grow by it (an inside \
-                 corner's radius smaller than the gap, or an arc meeting a side at a sharp corner)"
+                 corner's rounding it can't grow round, an arc meeting a side at a sharp corner, or a side the gap \
+                 swallows)"
             ))
         };
         let grown = outline
             .iter()
             .map(|r| {
                 let ccw = if r.outer.is_ccw() { r.outer.clone() } else { r.outer.reversed() };
+                // An inside corner's fillet no bigger than the gap grows to the same shape as its sharp corner, which
+                // can grow: a beam's or a channel's root radius smaller than the gap.
+                let ccw = sharpened(&ccw, gap);
                 Ok(Region2 {
                     outer: Loop2 { segs: kernel::offset_loop(&ccw, gap).map_err(refuse)?.into_iter().flatten().collect() },
                     holes: Vec::new(),
@@ -198,19 +219,24 @@ fn gone(id: &str) -> DocError {
 fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tools: &[&Traced], id: &str, far: bool) -> Result<Option<Traced>> {
     let toward = toward.normalized().ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no direction")))?;
     let w = diagonal(&member.body, end_point, toward, middle);
+    // The zone runs `w` past the member's own end: an end built past its line's end (an open section fitted at an
+    // angle) is cut over the whole crossing it reaches, and every tool that far off is looked at.
+    let out = w + kernel::reach_past(&member.body, end_point, toward)?;
     let half = end_point.dist(middle);
     // The tools that reach the end zone, each with how deep its crossing may run: the section plus the tool's
     // own size.
     let mut reach = Vec::new();
     for &tool in tools {
         let b = tool.body.exact_bounds()?;
-        // A cheap first look at the tool's box; fails closed on a non-finite distance.
-        if !(end_point.dist(end_point.max(b.min).min(b.max)) <= w) {
+        // A tool reaches this end when its box comes within `out` of it. One farther off crosses the member
+        // somewhere else (where the crossings cut it), not at this end, though it may lie inside the deeper zone
+        // its crossing is cut over. Fails closed on a non-finite distance.
+        if !(end_point.dist(end_point.max(b.min).min(b.max)) <= out) {
             continue;
         }
         let size = b.max - b.min;
         let depth = w + size.x.min(size.y).min(size.z);
-        let gate = zone(end_point, toward, w, depth.min(half / 2.0))?;
+        let gate = zone(end_point, toward, (w, out), depth.min(half / 2.0))?;
         if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_some() {
             reach.push((tool, depth));
         }
@@ -220,7 +246,7 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     }
     // A tool that reaches the end is cut over its whole crossing, an oblique brace's included, and nowhere else.
     // Its faces are named for the zone, apart from the member's own `face:<k>`, where it leaves one on the member.
-    let clip = zone(end_point, toward, w, 2.0 * reach.iter().map(|r| r.1).fold(0.0, f64::max))?;
+    let clip = zone(end_point, toward, (w, out), 2.0 * reach.iter().map(|r| r.1).fold(0.0, f64::max))?;
     let roles = (0..clip.face_count()).map(|k| vec![format!("fit_zone:{k}")]).collect();
     let clip = Traced::made(clip, Some(roles));
     let mut fitted: Option<Traced> = None;
@@ -275,14 +301,14 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     Ok(rest.map(|_| piece))
 }
 
-/// The end zone: a box `w` out from the member's line each way, from `w` past `end` back `depth` into the
-/// member, `toward` pointing out of it.
-fn zone(end: Vec3, toward: Vec3, w: f64, depth: f64) -> Result<kernel::Body> {
+/// The end zone: a box `w` out from the member's line each way, from `out` past `end` (its line's end; `out` is `w`
+/// past as far as the member is built past it) back `depth` into the member, `toward` pointing out of it.
+fn zone(end: Vec3, toward: Vec3, (w, out): (f64, f64), depth: f64) -> Result<kernel::Body> {
     let u = toward.any_perp();
     // x × y = u × (-toward × u) = -toward: the box runs back into the member.
-    let plane = Plane::new(end + toward * w, u, (-toward).cross(u)).ok_or_else(|| DocError::Invalid("a tube end has no zone".into()))?;
+    let plane = Plane::new(end + toward * out, u, (-toward).cross(u)).ok_or_else(|| DocError::Invalid("a tube end has no zone".into()))?;
     let square = [Vec2::new(-w, -w), Vec2::new(w, -w), Vec2::new(w, w), Vec2::new(-w, w)];
-    let mut bodies = kernel::extrude(&plane, &[Region2 { outer: Loop2::polygon(&square), holes: Vec::new() }], 0.0, depth + w)?;
+    let mut bodies = kernel::extrude(&plane, &[Region2 { outer: Loop2::polygon(&square), holes: Vec::new() }], 0.0, depth + out)?;
     match (bodies.pop(), bodies.is_empty()) {
         (Some(body), true) => Ok(body),
         _ => Err(DocError::Invalid("a tube end's zone is not one solid".into())),

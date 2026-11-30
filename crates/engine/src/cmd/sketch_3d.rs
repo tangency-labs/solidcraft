@@ -8,6 +8,8 @@
 //! Coincident and Fix take 3D refs (`<curve>.start`, `.end`, `.through`, `.<n>`, or a 3D point's
 //! id), and Along Axis holds a 3D line parallel to an axis.
 
+pub(super) mod ink;
+
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
@@ -19,13 +21,15 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, vec3};
 use crate::schema::sketch::Constrained;
 use crate::schema::sketch_3d::{
-    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Curves3dResult, Line3dParams, Move3dParams, Move3dResult,
-    OnPlaneParams, OnPlaneResult, POINT3_MUST, Point3dParams, Point3dResult, Spline3dParams, point3_coordinates,
+    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Create3dParams, Create3dResult, Curves3dResult, Line3dParams,
+    Move3dParams, Move3dResult, OnPlaneParams, OnPlaneResult, POINT3_MUST, Point3dParams, Point3dResult, Spline3dParams, point3_coordinates,
 };
 use crate::schema::sketch_dimension::DimensionResult;
+use crate::schema::sketch_modify::FilletResult;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+const CREATE3D_CONTRACT: TypedContract<Create3dParams> = TypedContract::new();
 const LINE3D_CONTRACT: TypedContract<Line3dParams> = TypedContract::new();
 const SPLINE3D_CONTRACT: TypedContract<Spline3dParams> = TypedContract::new();
 const CONTROL_SPLINE3D_CONTRACT: TypedContract<ControlSpline3dParams> = TypedContract::new();
@@ -36,6 +40,12 @@ const ALONG_AXIS_CONTRACT: TypedContract<AlongAxisParams> = TypedContract::new()
 const ON_PLANE_CONTRACT: TypedContract<OnPlaneParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("sketch.create3d", "3D Sketch", crate::checked!("sketch.create3d", create3d))
+        .begins_edit()
+        .icon("sketch3d")
+        .contract(&CREATE3D_CONTRACT)
+        .output(output_schema_for::<Create3dResult>)
+        .params("name?; view?: open Model view id (defaults to focused or most recent Model). Starts a 3D sketch with no plane to choose: a new sketch with 3D Sketch on, opened for editing, so sketch.line3d, sketch.spline3d, sketch.arc3d and sketch.point3d draw in it at once. It rests on the active component's XY origin plane and its curves may leave that plane. One undo step"),
     CommandSpec::new("sketch.line3d", "3D Line", crate::checked!("sketch.line3d", line3d))
         .icon("line")
         .enabled(in_sketch_3d)
@@ -174,6 +184,12 @@ fn in_sketch_3d(s: &Session) -> std::result::Result<(), String> {
 /// active component when a script supplies an explicit sketch.
 fn inverse_owner_frame(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Mat> {
     let id = sketch_store::target(s, p, cmd)?;
+    let frame = owner_frame(s, id, cmd)?;
+    solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the sketch owner placement is not invertible"))
+}
+
+/// The world placement the command uses for a sketch's component coordinates.
+fn owner_frame(s: &Session, id: u64, cmd: &str) -> Result<solidcraft_doc::Mat> {
     let owner = s.doc.feature(id).map(|f| f.component).ok_or_else(|| bad(cmd, "target sketch is missing"))?;
     if owner != 0 && owner != s.active_component {
         if s.doc.occurrences.len() > 100_000 {
@@ -202,8 +218,29 @@ fn inverse_owner_frame(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_d
             }
         }
     }
-    let frame = if owner == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(owner) };
-    solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the sketch owner placement is not invertible"))
+    Ok(if owner == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(owner) })
+}
+
+/// `sketch.create3d`: a new sketch with 3D Sketch on, with no plane to choose. A sketch always
+/// has a plane, so this one rests on the XY origin plane of the active component: a click in
+/// empty space lands there, and nothing new is saved in the design.
+fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.create3d";
+    s.requested_sketch_view(p, cmd)?;
+    // Only the keys this command takes reach `sketch.create`'s builder: a stray `plane` or
+    // `project_edges` must not turn this into a sketch on a face.
+    let mut keys = serde_json::Map::new();
+    for key in ["name", "view"] {
+        if let Some(value) = p.get(key) {
+            keys.insert(key.into(), value.clone());
+        }
+    }
+    let made = super::sketch::sketch_on_plane(s, &Value::Object(keys), solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, None)?;
+    sketch_store::update(s, made.sketch, |_, _, sk| {
+        sk.view.three_d = true;
+        Ok(())
+    })?;
+    reply(cmd, Create3dResult { sketching_view: made.sketching_view, sketch: made.sketch, name: made.name, param_warnings: Vec::new() })
 }
 
 fn line3d(s: &mut Session, p: &Value) -> Result<Value> {
@@ -493,28 +530,37 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
-/// `sketch.constraint.coincident` on 3D refs: two drawn 3D points, or a 3D point and a drawn 3D
-/// line (the point on the line). `None` when neither operand is 3D, for the planar command.
+/// `sketch.constraint.coincident` on 3D refs, including model edges and projected vertices.
+/// `None` when neither operand is 3D, for the planar command.
 pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
-    let a = p.get("a").and_then(Value::as_str).map(str::to_string);
-    let b = p.get("b").and_then(Value::as_str).map(str::to_string);
-    let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+    let pick = |key| p.get(key).filter(|v| v.is_string() || v.get("edge").is_some() || v.get("vertex").is_some());
+    let (Some(a), Some(b)) = (pick("a"), pick("b")) else { return Ok(None) };
     let id = sketch_store::target(s, p, cmd)?;
     let sk = sketch_store::read(&s.doc, id)?;
-    if !is_3d(sk, &a) && !is_3d(sk, &b) {
+    if ![a, b].iter().any(|v| v.as_str().is_some_and(|r| is_3d(sk, r))) {
         return Ok(None);
     }
+    let projected;
+    let (a, b) = match (a.as_str(), b.as_str()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            projected = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
+            let operand = |key| projected.get(key).and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("`{key}` must be a point or curve")));
+            (operand("a")?, operand("b")?)
+        }
+    };
+    let sk = sketch_store::read(&s.doc, id)?;
     // Either side may be fixed geometry the drawn 3D one is held to (#10616): a model curve
     // included in the sketch (its ends, its line or its circle), or a 2D point or curve.
     let line = |r: &str| sk.is_line_operand(r).then(|| r.to_string());
     let curve = |r: &str| (!sk.is_line_operand(r) && sk.is_curve_operand(r)).then(|| r.to_string());
-    let kind = match (sk.point_operand(&a), sk.point_operand(&b)) {
+    let kind = match (sk.point_operand(a), sk.point_operand(b)) {
         (Some(x), Some(y)) => WireConstraintKind::Coincident { a: x, b: y },
         (Some(x), None) | (None, Some(x)) => {
-            let other = if sk.point_operand(&a).is_some() { &b } else { &a };
+            let other = if sk.point_operand(a).is_some() { b } else { a };
             match (line(other), curve(other)) {
                 (Some(l), _) => WireConstraintKind::PointOnLine { p: x, line: l },
                 (None, Some(c)) => WireConstraintKind::PointOnCurve { p: x, curve: c },
@@ -706,6 +752,97 @@ pub(super) fn join_in(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::
         .collect();
     sk.remove_wire_constraints(&on_traces);
     Ok(joints.into_iter().filter(|j| !on_traces.contains(j)).collect())
+}
+
+/// `sketch.fillet` on corners of drawn 3D lines (#21319), for the bends of a tube path: each
+/// corner `{a, b}` of two drawn 3D lines that share an end point is rounded with a 3D arc in
+/// the plane of the two lines ([`solidcraft_sketch::Sketch::fillet_drawn_lines`]). The first
+/// arc carries the radius dimension, with a parameter of its own, and the others are equal to
+/// it. `None` when no corner names two drawn 3D lines, for the planar command (which refuses
+/// every other 3D curve).
+pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value]) -> Result<Option<FilletResult>> {
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    // A sketch that cannot be found is the planar command's to report, in its own order.
+    let Ok(id) = sketch_store::target(s, p, cmd) else { return Ok(None) };
+    let Ok(sk) = sketch_store::read(&s.doc, id) else { return Ok(None) };
+    let line = |q: &Value, k: &str| q.get(k).and_then(Value::as_str).filter(|id| sk.is_drawn_line(id)).map(str::to_string);
+    let pairs: Vec<Option<(String, String)>> = corners.iter().map(|q| line(q, "a").zip(line(q, "b"))).collect();
+    // A 3D point names no corner: lines that meet there are told apart only by naming them.
+    fn text<'a>(q: &'a Value, k: &str) -> Option<&'a str> {
+        q.get(k).and_then(Value::as_str)
+    }
+    if corners.iter().filter_map(|q| text(q, "point")).any(|r| sk.resolve_point(r).is_none() && sk.wire_point(r).is_some()) {
+        return Err(bad(cmd, "a 3D corner is given as its two 3D lines, `a` and `b`, not as a point"));
+    }
+    if pairs.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    if let Some((other, _)) = corners.iter().zip(&pairs).find(|(_, pair)| pair.is_none()) {
+        let spatial = ["a", "b"].iter().any(|k| text(other, k).is_some_and(|id| sk.is_spatial_corner_curve(id)));
+        return Err(bad(
+            cmd,
+            if spatial {
+                "not supported yet: filleting 3D or linked sketch curves, other than two drawn 3D lines that share an end point"
+            } else {
+                "round 3D corners and corners on the sketch plane in separate steps"
+            },
+        ));
+    }
+    let pairs: Vec<(String, String)> = pairs.into_iter().flatten().collect();
+    let said = |e: solidcraft_sketch::SketchError| match e {
+        solidcraft_sketch::SketchError::Invalid(why) => bad(cmd, why),
+        e => e.into(),
+    };
+    let ((curves, constraints, param, virtual_corners, moved), info) = edit(s, p, cmd, true, |sk, doc| {
+        let r = doc.eval(radius, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+        if !(r > 1e-9 && r < 1e8) {
+            return Err(bad(cmd, "radius must be positive"));
+        }
+        off_traces(doc, id, pairs.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]), cmd)?;
+        join_all(sk, doc, id)?;
+        // Rounded as the design's parameters place the lines now: the stored sketch keeps the
+        // geometry of its last edit, from before a parameter changed.
+        doc.apply_wire_values(&doc.param_values().0, sk)?;
+        sk.solve_wires_with(None, false);
+        let param = doc.new_model_param(radius, "mm")?;
+        let (mut arcs, mut constraints, mut corners, mut moved): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
+        for (a, b) in &pairs {
+            let made = sk.fillet_drawn_lines(a, b, r).map_err(said)?;
+            constraints.extend(made.tangents);
+            // One radius for them all: the first carries the dimension, the rest are equal to it.
+            constraints.push(
+                match arcs.first() {
+                    None => sk.add_wire_dimension(WireConstraintKind::Radius { arc: made.arc.clone(), value: r }, Some(param.clone()), false),
+                    Some(first) => sk.add_wire_constraint(WireConstraintKind::Equal { a: first.clone(), b: made.arc.clone(), arcs: true }),
+                }
+                .map_err(said)?,
+            );
+            arcs.push(made.arc);
+            corners.extend(made.corner);
+            // A constraint that held two of the corners (the length of the line between them)
+            // is named once.
+            for id in made.moved {
+                if !moved.contains(&id) {
+                    moved.push(id);
+                }
+            }
+        }
+        Ok((arcs, constraints, param, corners, moved))
+    })?;
+    Ok(Some(FilletResult {
+        curves,
+        constraints,
+        param: Some(param),
+        expression: None,
+        virtual_corners,
+        moved_to_virtual_corner: moved,
+        offset_released: Vec::new(),
+        sketch: info,
+        created: None,
+        param_warnings: Vec::new(),
+    }))
 }
 
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
@@ -912,6 +1049,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let cur = sk.measure_wire_dimension(&kind).ok_or_else(|| bad(cmd, "that cannot be measured"))?;
     kind.set_value(cur);
     let driven = p.get("driven").and_then(Value::as_bool).unwrap_or(false);
+    let driven_name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let value = crate::params::expr(p, "value");
     let defines = match value.as_ref().and_then(|v| solidcraft_doc::expr::definition(v.as_str())) {
         Some((name, rhs)) => {
@@ -927,10 +1065,29 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     };
     let start = s.doc.clone();
     let measured = |v: f64| if is_angle { (round6(v.to_degrees()), "deg") } else { (round6(v), "mm") };
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((cid, param), info) = edit(s, p, cmd, true, |sk, doc| {
         if driven {
+            let dname = if let Some(n) = driven_name.as_deref() {
+                if let Some(why) = solidcraft_doc::Document::param_name_problem(n) {
+                    return Err(bad(cmd, format!("name: {why}")));
+                }
+                if doc.param(n).is_some()
+                    || doc.text_param(n).is_some()
+                    || doc.is_driven_param(n)
+                    || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
+                {
+                    return Err(bad(cmd, format!("name: there is already a parameter `{n}`")));
+                }
+                Some(n.to_string())
+            } else {
+                None
+            };
             let cid = sk.add_wire_dimension(kind, None, true).map_err(|e| bad(cmd, e.to_string()))?;
-            return Ok((cid, None));
+            if let Some(c) = sk.wire_constraints.iter_mut().find(|c| c.id == cid) {
+                c.driven_param = dname.clone();
+            }
+            return Ok((cid, dname));
         }
         let unit_kind = if is_angle { solidcraft_doc::expr::Kind::Angle } else { solidcraft_doc::expr::Kind::Length };
         // At full precision: a rounded angle is off by more than an angle on long lines holds to.
@@ -953,8 +1110,8 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             }
             None => value.as_ref().map(|e| doc.with_design_unit(e, unit_kind)).unwrap_or(default_expr),
         };
-        let pname = doc.new_model_param(&expression, &unit);
-        let (vals, errs) = doc.param_values();
+        let pname = doc.new_model_param(&expression, &unit)?;
+        let (vals, errs) = doc.param_values_with(live_driven.as_ref());
         if let Some(err) = errs.get(&pname) {
             return Err(bad(cmd, format!("value: {err}")));
         }
@@ -968,6 +1125,11 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         let cid = sk.add_wire_dimension(kind, Some(pname.clone()), false).map_err(|e| bad(cmd, e.to_string()))?;
         Ok((cid, Some(pname)))
     })?;
+    if !driven && let Err(err) = s.doc.check_driven_timeline() {
+        s.doc = start;
+        s.refresh();
+        return Err(bad(cmd, format!("value: {err}")));
+    }
     let sk = sketch_store::read(&s.doc, id)?;
     // A dimension the other 3D constraints already determine removes no freedom: refused, or
     // with `driven: true` placed as a reference dimension instead; with `if_redundant: "driven"`
@@ -1023,7 +1185,14 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
 /// `sketch.toggle_driven` on a 3D dimension: driven (a reference that measures) or driving
 /// again, with a parameter of the value it measures; one the other 3D constraints already
 /// determine stays driven. `None` when `cid` is not a 3D constraint, for the planar command.
-pub(super) fn toggle_driven_3d(s: &mut Session, p: &Value, cmd: &str, cid: &str, want: Option<bool>) -> Result<Option<Value>> {
+pub(super) fn toggle_driven_3d(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    cid: &str,
+    want: Option<bool>,
+    driven_name: Option<&str>,
+) -> Result<Option<Value>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
@@ -1040,32 +1209,93 @@ pub(super) fn toggle_driven_3d(s: &mut Session, p: &Value, cmd: &str, cid: &str,
         without.solve_wires(None).dof
     };
     let start = s.doc.clone();
-    let (_, info) = edit(s, p, cmd, true, |sk, doc| {
+    let (param_out, info) = edit(s, p, cmd, true, |sk, doc| {
         let current = sk.wire_constraints.iter().find(|c| c.id == cid).ok_or_else(|| bad(cmd, format!("no constraint `{cid}`")))?;
         let side = sk.wire_dimension_reversed(&current.kind).ok_or_else(|| bad(cmd, "that cannot be measured"))?;
         let v = sk.measure_wire_dimension(&current.kind).unwrap_or(v);
+        let was_driven = current.driven;
+        let old_driven_name = current.driven_param.clone();
+        let old_param_name = current.param.clone();
+        if driven == was_driven {
+            if driven && let Some(dname) = driven_name {
+                if old_driven_name.as_deref() == Some(dname) {
+                    return Ok(Some(dname.to_string()));
+                }
+                if let Some(old) = old_driven_name.as_deref() {
+                    doc.rename_param(old, dname)?;
+                    if let Some(slot) = sk.wire_constraints.iter_mut().find(|c| c.id == cid) {
+                        slot.driven_param = Some(dname.to_string());
+                    }
+                    return Ok(Some(dname.to_string()));
+                }
+                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                    return Err(bad(cmd, format!("name: {why}")));
+                }
+                if doc.param(dname).is_some()
+                    || doc.text_param(dname).is_some()
+                    || doc.is_driven_param(dname)
+                    || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname))
+                {
+                    return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
+                }
+                if let Some(slot) = sk.wire_constraints.iter_mut().find(|c| c.id == cid) {
+                    slot.driven_param = Some(dname.to_string());
+                }
+                return Ok(Some(dname.to_string()));
+            }
+            return Ok(None);
+        }
         let slot = sk.wire_constraints.iter_mut().find(|c| c.id == cid).ok_or_else(|| bad(cmd, format!("no constraint `{cid}`")))?;
         // Only as it turns driving: a driving dimension keeps its stored side.
         if let (false, true, WireConstraintKind::PlaneAngle { reversed, .. }) = (driven, slot.driven, &mut slot.kind) {
             *reversed = side;
         }
-        if driven != slot.driven {
-            slot.driven = driven;
-            slot.param = if driven {
-                None
-            } else {
-                let (unit, e) = if slot.kind.is_angle() { ("deg".into(), format!("{} deg", v.to_degrees())) } else { doc.design_length(v) };
-                Some(doc.new_model_param(&e, &unit))
-            };
+        slot.driven = driven;
+        if driven {
+            slot.param = None;
+            if let Some(dname) = driven_name {
+                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                    return Err(bad(cmd, format!("name: {why}")));
+                }
+                let reusing_own = old_param_name.as_deref() == Some(dname) && doc.param(dname).is_some_and(|p| p.model);
+                if !reusing_own
+                    && (doc.param(dname).is_some()
+                        || doc.text_param(dname).is_some()
+                        || doc.is_driven_param(dname)
+                        || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname)))
+                {
+                    return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
+                }
+                if reusing_own {
+                    doc.params.retain(|p| p.name != dname);
+                }
+                slot.driven_param = Some(dname.to_string());
+                return Ok(Some(dname.to_string()));
+            }
+            slot.driven_param = None;
+            return Ok(None);
         }
-        Ok(())
+        let (unit, e) = if slot.kind.is_angle() { ("deg".into(), format!("{} deg", v.to_degrees())) } else { doc.design_length(v) };
+        let old_driven = slot.driven_param.take();
+        slot.param = Some(match old_driven {
+            Some(old_name) => {
+                doc.params.push(solidcraft_doc::Param { name: old_name.clone(), expr: e, unit, comment: String::new(), model: true });
+                old_name
+            }
+            None => doc.new_model_param(&e, &unit)?,
+        });
+        Ok(None)
     })?;
     if !driven && c.driven && sketch_store::read(&s.doc, id)?.clone().solve_wires(None).dof >= freed {
         s.doc = start;
         return Err(bad(cmd, "that dimension is already determined by the sketch's other 3D constraints; it stays driven"));
     }
     s.doc_mut().prune_model_params();
-    Ok(Some(json!({"constraint": cid, "driven": driven, "sketch": info})))
+    let mut out = json!({"constraint": cid, "driven": driven, "sketch": info});
+    if let Some(param) = param_out {
+        out["param"] = json!(param);
+    }
+    Ok(Some(out))
 }
 
 fn round6(v: f64) -> f64 {
@@ -1177,6 +1407,20 @@ pub(super) fn move_drawn(
         x: solidcraft_doc::apply_vector(&inverse, world.x),
         y: solidcraft_doc::apply_vector(&inverse, world.y),
     };
+    edit_drawn(s, p, cmd, picks, 1.0, |space, q| {
+        let plane = if space == WireSpace::Component { component } else { world };
+        plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z)
+    })
+}
+
+fn edit_drawn(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    picks: &[(String, Option<usize>)],
+    factor: f64,
+    transform: impl Fn(WireSpace, Vec3) -> Vec3,
+) -> Result<(usize, Value)> {
     edit(s, p, cmd, false, |sk, _| {
         let mut moves = Vec::new();
         for (wire, index) in picks {
@@ -1185,17 +1429,13 @@ pub(super) fn move_drawn(
                 .and_then(|w| sk.wires.get(w))
                 .filter(|w| !w.fit.is_empty() && w.link.is_none())
                 .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
-            let plane = if drawn.space == WireSpace::Component { component } else { world };
             let which: Vec<usize> = match index {
                 Some(i) if *i < drawn.fit.len() => vec![*i],
                 Some(i) => return Err(bad(cmd, format!("`{wire}` has no drawn point {i}"))),
                 None => (0..drawn.fit.len()).collect(),
             };
-            let moved: Vec<(usize, Vec3)> = which
-                .into_iter()
-                .filter_map(|i| drawn.fit.get(i).map(|q| (i, *q)))
-                .map(|(i, q)| (i, plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z)))
-                .collect();
+            let moved: Vec<(usize, Vec3)> =
+                which.into_iter().filter_map(|i| drawn.fit.get(i).map(|q| (i, *q))).map(|(i, q)| (i, transform(drawn.space, q))).collect();
             moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
         }
         if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
@@ -1203,6 +1443,13 @@ pub(super) fn move_drawn(
         }
         let held_before = sk.wire_constraints_holding();
         sk.move_drawn_points(&moves)?;
+        if factor != 1.0 {
+            for (id, _) in picks {
+                if let Some(w) = sk.wires.iter_mut().find(|w| w.id == *id) {
+                    w.ink_diameter = w.ink_diameter.map(|d| (d * factor).clamp(1e-9, 1e9));
+                }
+            }
+        }
         if !held_before.is_empty() {
             let held_after = sk.wire_constraints_holding();
             if held_before.iter().any(|id| !held_after.contains(id)) {

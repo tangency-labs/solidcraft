@@ -7,7 +7,10 @@
 //! |-------------------------------------------------------|--------------------------------|
 //! | [`intersect_curves`], [`CurveIntersections`]          | `SmApiIntersectCurves`         |
 //! | [`curve_crossings`]                                   | (not upstream)                 |
+//! | [`curve_contacts`], [`CurveContacts`]                 | (not upstream)                 |
+//! | `crossings_with_kind` (private)                       | (not upstream)                 |
 //! | [`curve_plane_crossings`]                             | (not upstream)                 |
+//! | [`curve_plane_section`], [`PlaneSection`]             | (not upstream)                 |
 //! | [`intersect_surfaces`]                                | `SmApiIntersectSurfaces`       |
 //! | [`intersect_surfaces_within`]                         | (not upstream)                 |
 //! | `refuse_points_where_a_plane_crosses` (private)       | (not upstream)                 |
@@ -62,7 +65,7 @@ use crate::error::intersect::IntersectFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR};
 use crate::eval::Frame;
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::extent1d::Extent1d;
+use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{
@@ -74,6 +77,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::SurfaceIntersector;
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices};
 use crate::surface::plane::Plane;
@@ -90,7 +94,7 @@ use crate::topology::FaceId;
 const OP: &str = "intersect::api_intersectors::intersect_brep_with_plane";
 const OP_CURVES: &str = "intersect::api_intersectors::intersect_curves";
 const OP_CROSSINGS: &str = "intersect::api_intersectors::curve_crossings";
-const OP_PLANE_CROSSINGS: &str = "intersect::api_intersectors::curve_plane_crossings";
+const OP_PLANE_SECTION: &str = "intersect::api_intersectors::curve_plane_section";
 const OP_SURFACES: &str = "intersect::api_intersectors::intersect_surfaces";
 
 const OP_BREPS: &str = "intersect::api_intersectors::intersect_breps";
@@ -99,7 +103,7 @@ const OP_CURVE_FACE: &str = "intersect::api_intersectors::intersect_curve_face";
 const OP_CURVE_BREP: &str = "intersect::api_intersectors::intersect_curve_brep";
 
 /// `SmApiIntersectCurves`' fixed tolerance (`dTol`).
-const CURVE_TOLERANCE: f64 = 0.001;
+pub(crate) const CURVE_TOLERANCE: f64 = 0.001;
 
 /// `SmApiIntersectFaces`' and `SmApiIntersectBreps`' angle tolerance (`dAngTol`, degrees).
 const ANGLE_TOLERANCE_DEG: f64 = 20.0;
@@ -208,6 +212,86 @@ pub fn curve_crossings(
     along: Option<Vec3>,
     tolerance: f64,
 ) -> Result<Vec<(f64, f64)>> {
+    Ok(
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, along, tolerance)?
+            .into_iter()
+            .map(|(t1, t2, _)| (t1, t2))
+            .collect(),
+    )
+}
+
+/// Not upstream: where `curve1` over `interval1` and `curve2` over `interval2` meet within
+/// `tolerance`, as [`curve_crossings`] finds them, told apart: the points where they meet (a
+/// crossing, or a touch the curve intersection places where they are nearest and proves is
+/// their only contact there), each by its parameter on both curves, in their order along
+/// `curve1`; and the stretches the intersection keeps as ranges (an overlap, or a contact it
+/// cannot tell from one), each by its two ends' parameters on both curves. A point at either
+/// end of a stretch is the stretch's.
+///
+/// # Errors
+///
+/// Those of [`curve_crossings`].
+pub fn curve_contacts(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    tolerance: f64,
+) -> Result<CurveContacts> {
+    let mut contacts = CurveContacts::default();
+    let mut points = Vec::new();
+    for (t1, t2, end) in
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, None, tolerance)?
+    {
+        match end {
+            None => points.push((t1, t2)),
+            Some(end) => contacts.stretches.push([(t1, t2), end]),
+        }
+    }
+    // a point at either end of a stretch is the stretch's (at its start the crossings
+    // already merged it)
+    let mut ends = Vec::new();
+    for &[_, (e1, e2)] in &contacts.stretches {
+        ends.push((curve1.evaluate_point(k, e1)?, curve2.evaluate_point(k, e2)?));
+    }
+    for (t1, t2) in points {
+        let (p1, p2) = (curve1.evaluate_point(k, t1)?, curve2.evaluate_point(k, t2)?);
+        if !ends
+            .iter()
+            .any(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance)
+        {
+            contacts.points.push((t1, t2));
+        }
+    }
+    Ok(contacts)
+}
+
+/// [`curve_contacts`]'s answer: the points where two curves meet and the stretches where they
+/// run together, by their parameters on both curves (`(t1, t2)`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CurveContacts {
+    /// The points, in their order along the first curve.
+    pub points: Vec<(f64, f64)>,
+    /// Each stretch's start and end.
+    pub stretches: Vec<[(f64, f64); 2]>,
+}
+
+/// A crossing by its parameters on both curves, with the end of its range where it starts one.
+type Crossing = (f64, f64, Option<(f64, f64)>);
+
+/// [`curve_crossings`]'s crossings, each with the end of its range where the intersection
+/// found it as the start of one (also where a point and a range's start are one place), `None`
+/// for a point.
+fn crossings_with_kind(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    along: Option<Vec3>,
+    tolerance: f64,
+) -> Result<Vec<Crossing>> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(SolidError::invalid_input(
             OP_CROSSINGS,
@@ -244,20 +328,31 @@ pub fn curve_crossings(
     )?;
     let mut found = Vec::new();
     for sol in solutions.as_slice() {
-        found.push((sol.start.param(0)?, sol.start.param(1)?));
+        let end = if sol.solution_type == SolutionType::RangeOfValues {
+            Some((sol.end.param(0)?, sol.end.param(1)?))
+        } else {
+            None
+        };
+        found.push((sol.start.param(0)?, sol.start.param(1)?, end));
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // a closed curve's seam is met at both its ends: one crossing, at the first
-    let mut out: Vec<(f64, f64)> = Vec::new();
+    // a closed curve's seam is met at both its ends: one crossing, at the first. A place met
+    // as a point and as a range's start (within the tolerance on both curves) is the range's,
+    // whichever sorted first: an overlap's end is not a touch
+    let mut out: Vec<Crossing> = Vec::new();
     let mut kept: Vec<(Point3, Point3)> = Vec::new();
-    for (t1, t2) in found {
+    for (t1, t2, end) in found {
         let (p1, p2) = (c1.evaluate_point(k, t1)?, c2.evaluate_point(k, t2)?);
         let seen = kept
             .iter()
-            .any(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance);
-        if !seen {
+            .position(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance);
+        if let Some(first) = seen.and_then(|i| out.get_mut(i)) {
+            if first.2.is_none() {
+                first.2 = end;
+            }
+        } else {
             kept.push((p1, p2));
-            out.push((t1, t2));
+            out.push((t1, t2, end));
         }
     }
     Ok(out)
@@ -712,21 +807,111 @@ pub struct CurveHits {
 /// (`SM_ST_RANGE_OF_VALUES`), its start and its end (`[curve t, surface u, surface v]`).
 type CurveSurfaceSolution = (bool, SolutionEnd, SolutionEnd);
 
-/// Isolated intersections of `curve` over `interval` with the infinite plane of `frame`,
-/// in curve order and in the frame's local coordinates. The kernel's curve/surface solve
-/// uses the model's zone tolerance, including contacts at either interval endpoint.
-/// Overlapping intervals have no isolated intersection; a closed curve's seam is returned
-/// once. Points are evaluated on the curve's definition, never on display segments.
+/// Isolated intersections of `curve` over `interval` with the infinite plane of `frame`:
+/// the points of [`curve_plane_section`], none for a curve lying in the plane.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a nonfinite or reversed interval, or a frame that is
-/// not finite and orthonormal; those of the plane constructor and intersection solve.
+/// Those of [`curve_plane_section`].
 pub fn curve_plane_crossings(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     frame: &Frame,
 ) -> Result<Vec<Point2>> {
+    Ok(match curve_plane_section(k, curve, interval, frame)? {
+        PlaneSection::InPlane => Vec::new(),
+        PlaneSection::Meets { points, .. } => points,
+    })
+}
+
+/// The curve parameters, in curve order, at which `curve` over `interval` meets the plane
+/// through `point` square to `normal`: its isolated crossings and the ends of the parts of
+/// it that lie in the plane, from the same solve as [`curve_plane_section`] (the kernel's
+/// curve/surface solve at the model's zone tolerance). A closed curve's seam is returned
+/// once at each end of `interval` it is met at.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a nonfinite or reversed interval, or a nonfinite point
+/// or a zero normal; those of the plane constructor and intersection solve.
+pub fn curve_plane_parameters(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    point: Point3,
+    normal: Vec3,
+) -> Result<Vec<f64>> {
+    if !interval.min().is_finite()
+        || !interval.max().is_finite()
+        || interval.min() > interval.max()
+        || ![point.x, point.y, point.z].iter().all(|x| x.is_finite())
+    {
+        return Err(SolidError::invalid_input(
+            OP_PLANE_SECTION,
+            "the interval or plane point is invalid",
+        ));
+    }
+    let normal = normal.unitize()?;
+    let placement = Axis2Placement::from_plane(normal, -normal.dot(point));
+    let surface = Surface::from(Plane::create_canonical(&placement)?);
+    let tolerance = zone_tol3d(k, USE_DEFAULT);
+    let solutions = surface.global_curve_intersect(
+        k,
+        [Operand::Curve(curve), Operand::Surface(&surface)],
+        &surface.natural_uv_domain_with_nurb(k)?,
+        curve,
+        interval,
+        tolerance,
+    )?;
+    let mut parameters = Vec::new();
+    for solution in solutions.as_slice() {
+        match solution.solution_type {
+            SolutionType::SingleValue => parameters.push(solution.start.param(0)?),
+            SolutionType::RangeOfValues => {
+                parameters.push(solution.start.param(0)?);
+                parameters.push(solution.end.param(0)?);
+            }
+            _ => {}
+        }
+    }
+    parameters.sort_by(f64::total_cmp);
+    parameters.dedup_by(|a, b| (*a - *b).abs() <= EFF_ZERO);
+    Ok(parameters)
+}
+
+/// Where a curve meets a plane ([`curve_plane_section`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaneSection {
+    /// The curve lies in the plane over the whole interval.
+    InPlane,
+    /// The curve meets the plane at isolated points and over parts of its interval, or
+    /// misses it.
+    Meets {
+        /// The isolated intersections, in curve order and in the frame's local
+        /// coordinates. A point at the end of a range of `in_plane` is not among them.
+        points: Vec<Point2>,
+        /// The curve parameter ranges over which the curve lies in the plane, in curve
+        /// order. Together they never cover the whole interval.
+        in_plane: Vec<Extent1d>,
+    },
+}
+
+/// Where `curve` over `interval` meets the infinite plane of `frame`: the kernel's
+/// curve/surface solve at the model's zone tolerance. Its range solutions are the parts of
+/// the curve lying in the plane, and the curve lies in the plane when they cover the whole
+/// interval end to end, at the kernel's parameter tolerance (`EFF_ZERO`). Its point
+/// solutions are the isolated intersections, including contacts at either interval
+/// endpoint; a closed curve's seam is returned once. Points are evaluated on the curve's
+/// definition, never on display segments.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a nonfinite or reversed interval, or a frame that is
+/// not finite and orthonormal; those of the plane constructor and intersection solve.
+pub fn curve_plane_section(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    frame: &Frame,
+) -> Result<PlaneSection> {
     if !interval.min().is_finite()
         || !interval.max().is_finite()
         || interval.min() > interval.max()
@@ -734,7 +919,7 @@ pub fn curve_plane_crossings(
         || crate::eval::check::frame(frame).is_err()
     {
         return Err(SolidError::invalid_input(
-            OP_PLANE_CROSSINGS,
+            OP_PLANE_SECTION,
             "the interval or plane frame is invalid",
         ));
     }
@@ -752,23 +937,62 @@ pub fn curve_plane_crossings(
         tolerance,
     )?;
     let mut parameters = Vec::new();
+    let mut in_plane = Vec::new();
     for solution in solutions.as_slice() {
-        if solution.solution_type == SolutionType::SingleValue {
-            parameters.push(solution.start.param(0)?);
+        match solution.solution_type {
+            SolutionType::SingleValue => parameters.push(solution.start.param(0)?),
+            SolutionType::RangeOfValues => {
+                let (a, b) = (solution.start.param(0)?, solution.end.param(0)?);
+                in_plane.push(Extent1d::from_min_max(a.min(b), a.max(b)));
+            }
+            _ => {}
         }
+    }
+    in_plane.sort_by(|a, b| a.min().total_cmp(&b.min()));
+    if covers(&in_plane, interval) {
+        return Ok(PlaneSection::InPlane);
     }
     parameters.sort_by(f64::total_cmp);
     let mut kept: Vec<Point3> = Vec::new();
-    let mut out = Vec::new();
+    let mut points = Vec::new();
     for parameter in parameters {
         let point = curve.evaluate_point(k, parameter)?;
         if !kept.iter().any(|p| point.distance(*p) <= tolerance) {
             kept.push(point);
             let relative = point - origin;
-            out.push(Point2::new(relative.dot(x), relative.dot(y)));
+            points.push(Point2::new(relative.dot(x), relative.dot(y)));
         }
     }
-    Ok(out)
+    Ok(PlaneSection::Meets { points, in_plane })
+}
+
+/// Whether the parameter ranges `ranges` (sorted by their starts) cover `interval` end to
+/// end: the first starts at the interval's start, each next one starts where the ones
+/// before it reach, and they reach the interval's end, each at the kernel's parameter
+/// tolerance (`EFF_ZERO`). No ranges cover nothing. Each test accepts, so a range with a
+/// NaN end covers nothing.
+fn covers(ranges: &[Extent1d], interval: &Extent1d) -> bool {
+    let mut reach = interval.min();
+    for range in ranges {
+        let starts_within_reach = range.min() <= reach
+            || matches!(
+                range.classify_point(reach, EFF_ZERO),
+                ExtentPointType::Start
+                    | ExtentPointType::Inside
+                    | ExtentPointType::End
+                    | ExtentPointType::Both
+            );
+        if !starts_within_reach {
+            return false;
+        }
+        reach = reach.max(range.max());
+    }
+    !ranges.is_empty()
+        && (reach >= interval.max()
+            || matches!(
+                interval.classify_point(reach, EFF_ZERO),
+                ExtentPointType::End | ExtentPointType::Both
+            ))
 }
 
 /// The solutions `sm_AppendCurveSurfaceHits` walks: `pSurface->GlobalCurveIntersect` of
@@ -1158,6 +1382,93 @@ mod tests {
             .is_empty());
     }
 
+    /// A curve lying in the plane lies in it over its whole interval, and over part of
+    /// its range too: a line, a circle, an arc, a polyline (one range per segment, end to
+    /// end) and a cubic spline, all in Z = 0. Moved 1 off the plane, each misses it.
+    #[test]
+    fn a_curve_lying_in_a_plane_is_in_it_over_its_whole_interval() {
+        use crate::eval::Curve as Record;
+        use std::f64::consts::{PI, TAU};
+
+        let k = Kernel::default();
+        let at = |z: f64| Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let spline = Record::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [3.0, -1.0, 0.0],
+                [4.0, 3.0, 0.0],
+                [6.0, 0.0, 0.0],
+            ],
+        };
+        let line = Record::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 0.0],
+        };
+        let curves = [
+            (line.clone(), [0.0, 1.0]),
+            (line, [0.2, 0.7]),
+            (
+                Record::Circle {
+                    frame: at(0.0),
+                    radius: 10.0,
+                },
+                [0.0, TAU],
+            ),
+            (
+                Record::Circle {
+                    frame: at(0.0),
+                    radius: 500.0,
+                },
+                [0.3, PI],
+            ),
+            (
+                Record::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [5.0, 1.0, 0.0], [7.0, 9.0, 0.0]],
+                },
+                [0.0, 2.0],
+            ),
+            (spline.clone(), [0.0, 1.0]),
+            (spline, [0.1, 0.8]),
+        ];
+        for (record, range) in curves {
+            let made = crate::curve::from_parameters::from_parameters(&k, &record, range).unwrap();
+            let section = |z| curve_plane_section(&k, &made.curve, &made.interval, &at(z)).unwrap();
+            assert_eq!(section(0.0), PlaneSection::InPlane, "{record:?} {range:?}");
+            assert_eq!(
+                section(1.0),
+                PlaneSection::Meets {
+                    points: Vec::new(),
+                    in_plane: Vec::new(),
+                },
+                "{record:?} {range:?}"
+            );
+        }
+    }
+
+    /// Ranges cover an interval only end to end: a gap, a missing end, a range with a NaN
+    /// end or no range at all leaves part of it uncovered.
+    #[test]
+    fn ranges_cover_an_interval_only_end_to_end() {
+        let r = Extent1d::from_min_max;
+        let whole = r(0.0, 2.0);
+        assert!(covers(&[r(0.0, 2.0)], &whole));
+        assert!(covers(&[r(0.0, 1.0), r(1.0, 2.0)], &whole));
+        assert!(covers(&[r(0.0, 1.5), r(1.0, 2.0)], &whole));
+        assert!(!covers(&[r(0.0, 1.0), r(1.1, 2.0)], &whole));
+        assert!(!covers(&[r(0.1, 2.0)], &whole));
+        assert!(!covers(&[r(0.0, 1.9)], &whole));
+        assert!(!covers(&[], &whole));
+        assert!(!covers(&[r(f64::NAN, 2.0)], &whole));
+        assert!(!covers(&[r(0.0, f64::NAN)], &whole));
+        assert!(!covers(&[r(0.0, 1.0), r(f64::NAN, 2.0)], &whole));
+    }
+
     /// A cubic B-spline whose first four control points lie in Z = 0 lies in that
     /// plane over its first knot span (a span depends on four control points) and
     /// leaves it after (#19912). The solve gives that span as a range, without a point
@@ -1215,6 +1526,43 @@ mod tests {
             curve_plane_crossings(&k, &rises, &rises.natural_interval(), &xy)
                 .unwrap()
                 .is_empty()
+        );
+        // The first span lies in the plane, not the whole curve.
+        let (_, lo, hi) = first_span(&rises);
+        assert_eq!(
+            curve_plane_section(&k, &rises, &rises.natural_interval(), &xy).unwrap(),
+            PlaneSection::Meets {
+                points: Vec::new(),
+                in_plane: vec![Extent1d::from_min_max(lo, hi)],
+            }
+        );
+
+        // In the plane over its first and last spans, with a bump above it between: both
+        // ends lie in the plane and there is no crossing, but the curve does not lie in it.
+        let bump = curve(
+            &[
+                in_plane.as_slice(),
+                &[[4.0, 0.0, 1.0]],
+                &[
+                    [5.0, 0.0, 0.0],
+                    [6.0, 1.0, 0.0],
+                    [7.0, 0.0, 0.0],
+                    [8.0, 0.0, 0.0],
+                ],
+            ]
+            .concat(),
+        );
+        let knots = bump.knots(&k, None).unwrap().0;
+        let (first, last) = (knots[1], knots[knots.len() - 2]);
+        assert_eq!(
+            curve_plane_section(&k, &bump, &bump.natural_interval(), &xy).unwrap(),
+            PlaneSection::Meets {
+                points: Vec::new(),
+                in_plane: vec![
+                    Extent1d::from_min_max(0.0, first),
+                    Extent1d::from_min_max(last, 1.0),
+                ],
+            }
         );
 
         let wave = curve(
@@ -1281,6 +1629,39 @@ mod tests {
             .map(|p| Point3::new(p[0], p[1], p[2]))
             .collect();
         Curve::from(crate::primitive::api_curves::create_curve(&points).unwrap())
+    }
+
+    /// Two segments of one line that overlap from x = 4 to x = 10 meet in one stretch, by both
+    /// its ends, and in no point (the points at the stretch's ends are the stretch's); two
+    /// segments that cross at (5, 0, 0) meet in that one point and no stretch.
+    #[test]
+    fn curve_contacts_tell_points_from_stretches() {
+        let k = Kernel::default();
+        let a = curve(&[[0., 0., 0.], [3., 0., 0.], [7., 0., 0.], [10., 0., 0.]]);
+        let b = curve(&[[4., 0., 0.], [7., 0., 0.], [11., 0., 0.], [14., 0., 0.]]);
+        let (ia, ib) = (a.natural_interval(), b.natural_interval());
+        let met = curve_contacts(&k, &a, &ia, &b, &ib, 1e-6).unwrap();
+        assert!(met.points.is_empty(), "{met:?}");
+        assert_eq!(met.stretches.len(), 1, "{met:?}");
+        let [(s1, _), (e1, _)] = met.stretches[0];
+        let (s, e) = (
+            a.evaluate_point(&k, s1).unwrap(),
+            a.evaluate_point(&k, e1).unwrap(),
+        );
+        let mut xs = [s.x, e.x];
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            (xs[0] - 4.0).abs() < 1e-6 && (xs[1] - 10.0).abs() < 1e-6,
+            "{xs:?}"
+        );
+
+        let c = curve(&[[5., -5., 0.], [5., -2., 0.], [5., 2., 0.], [5., 5., 0.]]);
+        let ic = c.natural_interval();
+        let met = curve_contacts(&k, &a, &ia, &c, &ic, 1e-6).unwrap();
+        assert!(met.stretches.is_empty(), "{met:?}");
+        assert_eq!(met.points.len(), 1, "{met:?}");
+        let p = a.evaluate_point(&k, met.points[0].0).unwrap();
+        assert!(p.distance(Point3::new(5., 0., 0.)) < 1e-6, "{p:?}");
     }
 
     /// Two curves in planes 4 apart meet nowhere in space; seen along the planes' normal they
