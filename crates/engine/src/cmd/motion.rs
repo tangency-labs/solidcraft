@@ -36,7 +36,7 @@ const KEEP_TRACE_CONTRACT: TypedContract<KeepTraceParams> = TypedContract::new()
 const EDIT_TRACE_CONTRACT: TypedContract<EditTraceParams> = TypedContract::new();
 
 #[path = "motion_analysis.rs"]
-mod analysis;
+pub(in crate::cmd) mod analysis;
 pub(crate) use analysis::part_place;
 #[path = "motion_animation.rs"]
 mod animation;
