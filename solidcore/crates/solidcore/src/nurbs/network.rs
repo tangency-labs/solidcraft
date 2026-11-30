@@ -1088,9 +1088,17 @@ impl<'a> Track<'a> {
     /// read only from `[lo, hi]`, the part of the curve its placement keeps: one-sided near
     /// either end of it. A curve that runs on past its first or last crossing may turn there
     /// (a corner of a sketch), and a central difference would average the piece outside with
-    /// the piece the surface uses (#24163).
+    /// the piece the surface uses (#24163). The step is at most a fifth of `[lo, hi]`, so each
+    /// one-sided stencil (three steps from its end of the span, taken within two of it) stays
+    /// inside: from `s < lo + 2h` the forward one reaches `s + 3h < lo + 5h <= hi`, and the
+    /// backward one likewise.
     fn ders(&mut self, s: f64, [lo, hi]: [f64; 2]) -> Step<(Vec3, Vec3)> {
-        let h = self.step;
+        let span = hi - lo;
+        let h = if span > 0.0 {
+            self.step.min(span / 5.0)
+        } else {
+            self.step
+        };
         if s - 2.0 * h < lo {
             let (f0, f1, f2, f3) = (
                 self.point(s)?,
@@ -5012,6 +5020,32 @@ mod tests {
             gap < TOL.fit,
             "run on past the edge: {gap} from the arc on it"
         );
+        // A kept part shorter than the curve's step (#24482 review): 10 mm along +y, then on
+        // 10 m rising at atan(6/8) = 36.9°. The 10 mm are 1e-3 of the length, about one step
+        // (a quarter of a 256th), so a stencil of the full step from either end of them would
+        // read the rising piece; read within them, the tangent is +y at both ends.
+        let short = NetworkCurve {
+            curve: Box::new(TwoLines([
+                v(0.0, 0.0, 0.0),
+                v(0.0, 10.0, 0.0),
+                v(0.0, 8010.0, 6000.0),
+            ])),
+            condition: None,
+        };
+        let Ok(mut t) = Track::new(v_id(0), short) else {
+            panic!("the curve of two lines is measured");
+        };
+        let joint = 10.0 / 10010.0;
+        assert!(t.step > joint / 2.0, "step {} vs kept {joint}", t.step);
+        for s in [0.0, joint] {
+            let Ok((d1, _)) = t.ders(s, [0.0, joint]) else {
+                panic!("derivatives at {s}");
+            };
+            assert!(
+                d1.y > 0.0 && d1.z.abs() < 1e-9 * d1.length(),
+                "at {s}: {d1:?} leaves the kept piece"
+            );
+        }
     }
 
     /// `c` with its condition at the tangent strength `strength` (#24168).
