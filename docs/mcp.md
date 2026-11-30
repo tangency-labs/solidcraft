@@ -1131,6 +1131,27 @@ over MCP. With `--story v3` (the default) one standoff is patterned 2 × 2 in th
 Pattern dialog with spacings from the parameters, and width and wall are then changed in the
 Parameters dialog. `record_ui.sh` records it and draws the pointer and the captions.
 
+## Equal-sided rectangles
+
+The `execute` and `batch` tools accept `equal: true` on `sketch.rectangle.two_point`,
+`sketch.rectangle.center`, `sketch.rectangle.three_point` and `sketch.rectangle.rounded`.
+The option defaults to false. The command creates a square and keeps adjacent straight sides equal,
+so one side dimension can size the square later.
+
+For example, `sketch.rectangle.two_point` with
+`{"p0":[0,0],"p1":[20,10],"equal":true}` creates a 20 × 20 square.
+Two-point and rounded rectangles use the larger extent from the first point.
+Center rectangles use twice the larger center-to-corner offset for their side length.
+Three-point rectangles keep the first edge and use the third point to choose the side.
+Rounded rectangles square the outline before checking the radius. Referenced points and
+expression coordinates retain their constraints; incompatible constraints fail atomically.
+Two-point and center rectangles also accept `rotatable: true`. Combine this with `equal: true`
+to keep the sides equal while allowing the square to turn.
+
+The interactive tools use the existing Shift action when `sketch_square_rectangles` is enabled.
+For Two-Point, Center and Rounded Rectangles, typing one width or height while holding Shift
+keeps the square after release. Typing both sizes overrides the square action.
+
 ## A typical session
 
 ```text
