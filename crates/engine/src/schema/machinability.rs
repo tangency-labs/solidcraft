@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{Point3, StringList};
+use super::types::{Direction3, StringList};
 
 /// The kind of milling machine the check judges for: `3axis`, three axes from one side, the
 /// cutter coming down along +Z (the default setup is `[0, 0, 1]`); `3plus2`, three axes after
@@ -42,7 +42,7 @@ pub struct MachinabilityParams {
     /// for `3plus2` and `5axis`. Stage 1 approximates a five-axis machine's reach with those six
     /// directions.
     #[serde(default)]
-    pub setups: Option<Vec<Point3>>,
+    pub setups: Option<Vec<Direction3>>,
     /// The smallest inside radius a cutter leaves, in mm from 0 to 1e6 (default 1.5): a
     /// concave round under it, and a sharp inside corner (radius 0), are reported. Only
     /// corners whose axis runs along a setup count.

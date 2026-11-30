@@ -7,7 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::types::{IdOrName, Point3, StringList};
+use super::types::{Direction3, IdOrName, StringList};
 use crate::params;
 
 /// Most positions one sweep takes: each is a clearance check.
@@ -78,7 +78,7 @@ pub struct SweepClearanceParams {
     /// The direction of a pure translation, `[x, y, z]`: `from`, `to` and `step` are then
     /// distances along it, in mm, from where the occurrence is.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The joint to drive instead: its id or name. `from`, `to` and `step` are then values of
     /// its first coordinate, as `joint.drive` takes them (degrees for an angle, mm for a distance).
     #[serde(default)]

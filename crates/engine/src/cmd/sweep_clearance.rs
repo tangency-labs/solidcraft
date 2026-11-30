@@ -16,7 +16,7 @@ use solidcraft_geom::mesh_distance::box_gap;
 
 use super::CommandSpec;
 use super::clearance::PairCache;
-use crate::params::{bad, num, string_list, vec3};
+use crate::params::{bad, direction3, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
 use crate::schema::sweep_clearance::{MAX_IGNORED, MAX_STEPS, SweepClearance, SweepClearanceParams, SweepPair};
 use crate::schema::{TypedContract, output_schema_for};
@@ -275,7 +275,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| !p.get(k).is_none_or(Value::is_null);
     let motion = match (given("direction"), given("joint")) {
         (true, false) => {
-            let direction = p.get("direction").and_then(vec3).ok_or_else(|| bad(CMD, "`direction` must be a direction [x, y, z]"))?;
+            let direction = p.get("direction").and_then(direction3).ok_or_else(|| bad(CMD, "`direction` must be a direction [x, y, z]"))?;
             let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(CMD, "`direction` must not be zero"))?;
             Motion::Slide { occurrence, direction }
         }
