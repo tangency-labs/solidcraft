@@ -1116,7 +1116,7 @@ struct Made {
 /// refusals name entities by their places in that body: an entity only the turn made (a piece
 /// of an edge the turned seam split) is named by none, as any entity the body does not hold.
 /// `stopped` keeps what the turned pass noted: the chain's edges and vertices, which the turn
-/// keeps. Cones and spheres are not turned: see `chain_seams`.
+/// keeps. Only cylinders are turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,

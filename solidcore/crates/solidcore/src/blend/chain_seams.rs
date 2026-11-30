@@ -36,6 +36,13 @@
 //! A band that wraps the whole turn (a groove round a pin) leaves no gap: the face is left as
 //! it is.
 //!
+//! The turn is made wherever the seam is not already within the angular tolerance of the gap's
+//! middle, not only where it lies in the band: the band's width on the face is the session's to
+//! find (a round's contact runs off the edge by its radius over the tangent of half the faces'
+//! angle, which varies along the chain), so no test before the session tells which seams it
+//! reaches. A blend beside a turned seam that built before builds the same solid, its seam put
+//! back on the input's ruling; the seam edge and the vertices it ends at are made again.
+//!
 //! Deviations: none (not a port). No recursion.
 
 use crate::curve::curve::Curve;
