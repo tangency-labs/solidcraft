@@ -1949,7 +1949,7 @@ mod tests {
         let id = LoopId::from_index(0);
         let corner = VertexId::from_index(2);
         let mut b = square(3e-4);
-        let mut props = FaceProps::<crate::error::EntityRef>::for_face(face, 0);
+        let mut props = FaceProps::<EntityRef>::for_face(face, 0);
         props.prop_stage = PropStage::Stage3;
         let mut lp = LoopProps::for_loop(id);
         lp.closed_3d = Tri::from(loop_is_closed_3d(&k, &b, id, true).unwrap().unwrap().closed);

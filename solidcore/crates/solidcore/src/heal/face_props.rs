@@ -3055,8 +3055,16 @@ mod tests {
     #[test]
     fn stage3_reconciliation_copies_reclassified_trims_back() {
         let mut k = Kernel::default();
-        let mut b = crate::primitive::api_primitives::create_pyramid(&mut k, Vec3::ZERO, 5.0, 20.0)
-            .unwrap();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 20.0)
+                .unwrap();
+        // The planar pyramid no longer needs to materialize trims; the
+        // cylindrical face exercises lazy UV trim creation. Start with no
+        // cached trims, even if a future primitive constructor creates them.
+        let edgeuses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
+        for id in edgeuses {
+            b.edgeuse_mut(id).unwrap().uv_trim_curve = None;
+        }
         let faces: Vec<_> = b.faces().iter().map(|(id, _)| id).collect();
 
         // Find a genuine face classification that prepares a missing trim.
@@ -3064,7 +3072,10 @@ mod tests {
         // query does. Seed a stale wire verdict to exercise reconciliation
         // after a loop becomes eligible for classification.
         for face in faces {
-            let mut props: FaceProps<EntityRef> = FaceProps::for_face(face, 0);
+            // Use the real healer handle, which can represent temporary bisector
+            // and trim curves. EntityRef cannot name those curves.
+            let mut props: FaceProps<crate::topology::brep::p1::HealLoopHandle> =
+                FaceProps::for_face(face, 0);
             let mut cache = CurveOnClassifyCache::default();
             if props
                 .set_props_stage3_cached(&k, &b, face, 0, HealerOpType::All, &mut cache)
@@ -3110,7 +3121,7 @@ mod tests {
                 .all(|&eu| b.edgeuse(eu).unwrap().uv_trim_curve.is_some()));
             return;
         }
-        panic!("pyramid has no classifiable face that prepares a missing UV trim");
+        panic!("cylinder has no classifiable face that prepares a missing UV trim");
     }
 
     #[test]
