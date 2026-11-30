@@ -219,6 +219,7 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         && current.approval == after.approval
     {
         current.data.clone_from(&after.data);
+        current.pages.clone_from(&after.pages);
     }
     listener_panel_data(&mut candidate, plugin, entry, data)?;
     panels::check_retained_data(&candidate)?;
@@ -227,6 +228,7 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         && let Some(current) = session.plugin_state.panels.get_mut(plugin)
     {
         current.data.clone_from(&after.data);
+        current.pages.clone_from(&after.pages);
     }
     Ok(())
 }

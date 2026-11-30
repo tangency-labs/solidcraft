@@ -1907,6 +1907,9 @@ impl Session {
             for data in package.data.values_mut() {
                 *data = Default::default();
             }
+            for page in package.pages.values_mut() {
+                page.clear();
+            }
         }
         plugin_state.ui_caller = None;
         let param_check = self.param_check;
