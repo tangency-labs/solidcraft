@@ -1208,11 +1208,71 @@ pub fn chamfer_sides_facing_carrying_face(body: &Body, edges: &[Vec3], d1: f64, 
 /// [`chamfer_sides_facing_carrying_face`] takes for the same faces, on this body or on a moved or
 /// mirrored copy of it (moved with it). Where an edge's face cannot be told, up (down with
 /// `flip`): the direction the chamfer chooses that edge's face by anyway.
-pub fn chamfer_first_faces(body: &Body, edges: &[Vec3], flip: bool) -> Result<Vec<Vec3>> {
+///
+/// With `face` (a point on the picked first face): each edge's face on its side
+/// ([`carried_faces`]), the other one with `flip`. An edge nothing carries it to is refused.
+pub fn chamfer_first_faces(body: &Body, edges: &[Vec3], face: Option<Vec3>, flip: bool) -> Result<Vec<Vec3>> {
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
     let form = body.ops_body();
-    let told = |e: usize| form.as_deref().and_then(|(ops, order)| leaning_face_normal(ops, order, e, up(flip)));
-    Ok(picked.into_iter().map(|e| told(e).unwrap_or(up(flip))).collect())
+    let Some(at) = face else {
+        let told = |e: usize| form.as_deref().and_then(|(ops, order)| leaning_face_normal(ops, order, e, up(flip)));
+        return Ok(picked.into_iter().map(|e| told(e).unwrap_or(up(flip))).collect());
+    };
+    let Some((ops, order)) = form.as_deref() else { return Err(KernelError::Invalid("a mesh body has no face to pick as a chamfer's first".into())) };
+    let none_at = |p: Vec3| KernelError::Invalid(format!("no face at the chamfer's first-face pick ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+    let face = body.face_at_point(at)?.ok_or_else(|| none_at(at))?;
+    let rec = Faces::of(body)?;
+    let carried = carried_faces(&rec, &picked, face)?;
+    let side = |e: usize, f: usize| if flip { rec.faces_of(e).into_iter().map(|g| g as usize).find(|&g| g != f) } else { Some(f) };
+    let normal = |e: usize, f: usize| ops.face_normal_at_edge(order, e, f).ok().map(|n| v3(n.value));
+    let named = |e: usize, f: Option<usize>| leaning_face_normal(ops, order, e, normal(e, side(e, f?)?)?);
+    let not_carried = |p: &Vec3| {
+        KernelError::Invalid(format!(
+            "the edge at ({:.3}, {:.3}, {:.3}) neither borders the chamfer's first face nor runs on from an edge that does through faces meeting it smoothly: pick its first face in another chamfer",
+            p.x, p.y, p.z
+        ))
+    };
+    picked.iter().zip(carried).zip(edges).map(|((&e, f), p)| named(e, f).ok_or_else(|| not_carried(p))).collect()
+}
+
+/// Each of `edges`' faces on the side of `face` (record indices): `face` where the edge borders
+/// it, else, walking out from those edges, the one of its faces that is or smoothly meets
+/// ([`smooth_join`]) the face an edge it shares a vertex with already took (the side face a
+/// rounded outline's corner runs on into). `None` where the walk reaches no face, or two.
+fn carried_faces(rec: &Faces, edges: &[usize], face: usize) -> Result<Vec<Option<usize>>> {
+    let faces = |e: usize| rec.faces_of(e).into_iter().map(|f| f as usize);
+    let mut first: Vec<Option<usize>> = edges.iter().map(|&e| faces(e).any(|f| f == face).then_some(face)).collect();
+    // The pairs of the edges' faces that meet across a smooth edge, each edge of the body looked at once.
+    let used: BTreeSet<usize> = edges.iter().flat_map(|&e| faces(e)).collect();
+    let mut smooth = BTreeSet::new();
+    for (x, edge) in rec.rec.edges.iter().enumerate() {
+        if let [a, b] = edge.uses.as_slice() {
+            let (a, b) = (a.face as usize, b.face as usize);
+            if a != b && (used.contains(&a) || used.contains(&b)) && smooth_join(rec, x)? {
+                smooth.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    let meets = |c: usize, g: usize| c == g || smooth.contains(&(c.min(g), c.max(g)));
+    let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let shares_vertex = |a: usize, b: usize| matches!((ends(a), ends(b)), (Some(a), Some(b)) if a.iter().any(|v| b.contains(v)));
+    let mut walk: Vec<usize> = (0..edges.len()).filter(|&i| first.get(i).copied().flatten().is_some()).collect();
+    while let Some(j) = walk.pop() {
+        let (Some(&from), Some(Some(g))) = (edges.get(j), first.get(j).copied()) else { continue };
+        for (i, &e) in edges.iter().enumerate() {
+            let touches = shares_vertex(e, from);
+            if !touches || first.get(i).copied().flatten().is_some() {
+                continue;
+            }
+            if let [c] = faces(e).filter(|&c| meets(c, g)).collect::<Vec<_>>().as_slice()
+                && let Some(slot) = first.get_mut(i)
+            {
+                *slot = Some(*c);
+                walk.push(i);
+            }
+        }
+    }
+    Ok(first)
 }
 
 /// How far apart two leans (each a unit normal's component along a unit direction) must be for

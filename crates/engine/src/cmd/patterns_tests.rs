@@ -3065,6 +3065,64 @@ fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
     }
 }
 
+/// #15067: the mirror of a two-distance chamfer is its mirror image. A 40 x 30 x 20 box, one edge
+/// chamfered 2 along its first face and 4 along the other. The top front edge, unpicked, takes the
+/// top first (it faces up most); mirrored across z = 10, its copy at the bottom front edge takes
+/// the bottom first, where the up rule takes the wall. With the front wall picked and mirrored
+/// across y = 15, the copy at the top back edge takes the back wall first, where the up rule takes
+/// the top. An upright edge, whose faces face up alike, mirrored across x = 20: the copy takes the
+/// mirror of the face its original took. The top and bottom front edges in one chamfer, mirrored
+/// across y = 15: each copy takes the copy of its own edge's first face (the top, the back wall),
+/// never the other edge's.
+#[test]
+fn a_mirror_of_an_unequal_chamfer_is_its_mirror_image() {
+    use solidcore_record::Vec3;
+    let on = |s: &Session, p: [f64; 3]| s.model.state().bodies[0].body.face_at_point(Vec3::new(p[0], p[1], p[2])).unwrap().is_some();
+    // 2 along face `a` and 4 along face `b`: 3 from the edge, `a` is still there and `b` is cut away.
+    let first = |s: &Session, a: [f64; 3], b: [f64; 3]| on(s, a) && !on(s, b);
+    let chamfered = |edges: &[[f64; 3]], pick: Option<[f64; 3]>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 2, "distance2": 4, "name": "Cut"}));
+        let Some(p) = pick else { return s };
+        let mut doc = (*s.doc).clone();
+        let id = doc.features.last().unwrap().id;
+        let solidcraft_doc::FeatureKind::Chamfer { first_face, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!("not a chamfer") };
+        *first_face = Some(Vec3::new(p[0], p[1], p[2]).into());
+        Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap())
+    };
+    let mirror = |s: &mut Session, origin: [f64; 3], normal: [f64; 3]| {
+        let r = run(s, "solid.mirror", json!({"features": ["Cut"], "plane": {"origin": origin, "normal": normal}}));
+        assert!(r["error"].is_null(), "{r}");
+    };
+
+    let mut s = chamfered(&[[20.0, 0.0, 20.0]], None);
+    assert!(first(&s, [20.0, 3.0, 20.0], [20.0, 0.0, 17.0]), "the top first");
+    mirror(&mut s, [0.0, 0.0, 10.0], [0.0, 0.0, 1.0]);
+    assert!(first(&s, [20.0, 3.0, 0.0], [20.0, 0.0, 3.0]), "the copy takes the bottom first");
+
+    let mut s = chamfered(&[[20.0, 0.0, 20.0]], Some([20.0, 0.0, 10.0]));
+    assert!(first(&s, [20.0, 0.0, 17.0], [20.0, 3.0, 20.0]), "the picked front wall first");
+    mirror(&mut s, [0.0, 15.0, 0.0], [0.0, 1.0, 0.0]);
+    assert!(first(&s, [20.0, 30.0, 17.0], [20.0, 27.0, 20.0]), "the copy takes the back wall first");
+
+    let mut s = chamfered(&[[0.0, 0.0, 10.0]], None);
+    let left = first(&s, [0.0, 3.0, 10.0], [3.0, 0.0, 10.0]);
+    assert!(left || first(&s, [3.0, 0.0, 10.0], [0.0, 3.0, 10.0]), "one face first");
+    mirror(&mut s, [20.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let (side, front) = ([40.0, 3.0, 10.0], [37.0, 0.0, 10.0]);
+    assert!(if left { first(&s, side, front) } else { first(&s, front, side) }, "the copy takes the mirror of its original's first face");
+
+    // The two edges share the front wall: the top edge takes the top first, the bottom edge the
+    // wall, so one edge's face given to the other would pick the wrong face.
+    let mut s = chamfered(&[[20.0, 0.0, 20.0], [20.0, 0.0, 0.0]], None);
+    assert!(first(&s, [20.0, 3.0, 20.0], [20.0, 0.0, 17.0]), "the top edge takes the top first");
+    assert!(first(&s, [20.0, 0.0, 3.0], [20.0, 3.0, 0.0]), "the bottom edge takes the front wall first");
+    mirror(&mut s, [0.0, 15.0, 0.0], [0.0, 1.0, 0.0]);
+    assert!(first(&s, [20.0, 27.0, 20.0], [20.0, 30.0, 17.0]), "the top edge's copy takes the top first");
+    assert!(first(&s, [20.0, 30.0, 3.0], [20.0, 27.0, 0.0]), "the bottom edge's copy takes the back wall first");
+}
+
 /// #16934: a circular pattern of a groove and the fillet that rounds its edges. The fillet's pick
 /// on the groove's top rim sits at the vertex where the groove's seam splits the rim in two, as
 /// near to one half as to the other: copies made from the pick rounded one half or the other as

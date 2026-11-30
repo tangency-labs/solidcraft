@@ -5003,6 +5003,39 @@ fn unequal_chamfers() {
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
 }
 
+/// A picked first face (#15067): a two-distance chamfer of a box's two long bottom edges takes
+/// each edge's wall first by default (2 up the wall, 4 across the bottom). With the bottom picked,
+/// both take the bottom first; with Flip as well, each takes its other face, the wall, again. The
+/// pick saves and reads back. A face neither edge borders is refused, naming the edge.
+#[test]
+fn an_unequal_chamfer_takes_its_first_distance_along_the_picked_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 0], [20, 30, 0]], "distance": 2, "distance2": 4}));
+    let id = s.doc.features.last().unwrap().id;
+    let on = |s: &Session, x: f64, y: f64, z: f64| s.model.state().bodies[0].body.face_at_point(Vec3::new(x, y, z)).unwrap().is_some();
+    let walls_first = |s: &Session| !on(s, 20.0, 3.0, 0.0) && on(s, 20.0, 0.0, 3.0) && !on(s, 20.0, 27.0, 0.0) && on(s, 20.0, 30.0, 3.0);
+    assert!(walls_first(&s), "by default each edge takes its wall first");
+    let picked = |s: &Session, face: [f64; 3], flip: bool| {
+        let mut doc = (*s.doc).clone();
+        let solidcraft_doc::FeatureKind::Chamfer { first_face, flip: f, .. } = &mut doc.feature_mut(id).unwrap().kind else {
+            panic!("not a chamfer")
+        };
+        (*first_face, *f) = (Some(Vec3::new(face[0], face[1], face[2]).into()), flip);
+        // Through the saved file: the pick reads back.
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        assert_eq!(serde_json::to_value(&reopened.doc.feature(id).unwrap().kind).unwrap()["first_face"], json!(face));
+        reopened
+    };
+    let bottom = picked(&s, [20.0, 15.0, 0.0], false);
+    assert!(on(&bottom, 20.0, 3.0, 0.0) && !on(&bottom, 20.0, 0.0, 3.0), "front: the bottom first");
+    assert!(on(&bottom, 20.0, 27.0, 0.0) && !on(&bottom, 20.0, 30.0, 3.0), "back: the bottom first");
+    assert!(walls_first(&picked(&s, [20.0, 15.0, 0.0], true)), "Flip takes each edge's other face");
+    let top = picked(&s, [20.0, 15.0, 20.0], false);
+    let why = top.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(why.contains("(20.000, 0.000, 0.000)"), "{why}");
+}
+
 /// Unequal chamfers of a cylinder's circular rims: each cross-section is a right triangle
 /// revolved about the axis (Pappus: area × the path of its centroid).
 #[test]

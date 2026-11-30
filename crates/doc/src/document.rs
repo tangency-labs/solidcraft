@@ -996,9 +996,14 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
-        /// Swap which face is the first (by default the one facing up most).
+        /// Swap which face is the first (by default the one facing up most, or `first_face`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        /// A two-sided chamfer's first face, picked: each edge's first distance runs along it.
+        /// None: the face facing up most at each edge; a mirror or pattern copy then uses the
+        /// copies of the faces the original used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_face: Option<FacePick>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         /// Cut each picked edge's tangent chain with it (the default), or only the picked edges.

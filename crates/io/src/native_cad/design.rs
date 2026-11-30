@@ -660,6 +660,7 @@ impl Builder {
                     distance2,
                     angle,
                     flip: d.get("flip_direction").and_then(Value::as_bool).unwrap_or(false),
+                    first_face: None,
                     body: Some(body.into()),
                     tangent_chain: true,
                 }

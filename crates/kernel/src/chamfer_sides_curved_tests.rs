@@ -249,7 +249,7 @@ fn each_edge_takes_the_first_face_its_direction_names() {
     let base = volume(&b);
     let (left, right) = (Vec3::new(0.0, 15.0, 10.0), Vec3::new(40.0, 15.0, 10.0));
     for flip in [false, true] {
-        let first = crate::chamfer_first_faces(&b, &[left, right], flip).unwrap();
+        let first = crate::chamfer_first_faces(&b, &[left, right], None, flip).unwrap();
         let each = crate::chamfer_sides_facing_carrying_face(&b, &[left, right], 2.0, ChamferSide::Distance(3.0), &first).unwrap();
         let one = chamfer_sides(&b, &[left, right], 2.0, ChamferSide::Distance(3.0), flip).unwrap();
         assert!(rel(volume(&each), volume(&one)) < 1e-9, "flip {flip}: {} vs {}", volume(&each), volume(&one));
@@ -263,6 +263,53 @@ fn each_edge_takes_the_first_face_its_direction_names() {
     assert!(on(Vec3::new(2.5, 15.0, 10.0)) && !on(Vec3::new(0.0, 15.0, 7.5)), "left: the top first");
     // The right edge: 2 down the wall, 3 across the top.
     assert!(!on(Vec3::new(37.5, 15.0, 10.0)) && on(Vec3::new(40.0, 15.0, 7.5)), "right: the wall first");
+}
+
+/// A picked first face carried round a rounded outline: the top loop of a plate with rounded
+/// corners, its front wall picked. The front edge borders the wall; each arc takes its corner's
+/// cylinder, which meets the wall smoothly, and each next side its own wall, which meets that
+/// cylinder smoothly. So the wall is the first face all round, as with `flip`, and never the top.
+/// A face that no edge borders, or runs on to smoothly, is refused naming the edge.
+#[test]
+fn a_picked_first_face_runs_round_a_rounded_outline() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let corners = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(40.0, 0.0, 5.0), Vec3::new(40.0, 30.0, 5.0), Vec3::new(0.0, 30.0, 5.0)];
+    let b = crate::fillet(&b, &corners, 5.0).unwrap();
+    let k = 5.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = [
+        Vec3::new(20.0, 0.0, 10.0),
+        Vec3::new(40.0, 15.0, 10.0),
+        Vec3::new(20.0, 30.0, 10.0),
+        Vec3::new(0.0, 15.0, 10.0),
+        Vec3::new(k, k, 10.0),
+        Vec3::new(40.0 - k, k, 10.0),
+        Vec3::new(40.0 - k, 30.0 - k, 10.0),
+        Vec3::new(k, 30.0 - k, 10.0),
+    ];
+    let front = Vec3::new(20.0, 0.0, 5.0);
+    let first = crate::chamfer_first_faces(&b, &picks, Some(front), false).unwrap();
+    let out = crate::chamfer_sides_facing_carrying_face(&b, &picks, 2.0, ChamferSide::Distance(3.0), &first).unwrap();
+    sound(&out);
+    let walls = chamfer_sides(&b, &picks, 2.0, ChamferSide::Distance(3.0), true).unwrap();
+    assert!(rel(volume(&out), volume(&walls)) < 1e-9, "{} vs {}", volume(&out), volume(&walls));
+    // On every side, 2 down the wall and 3 across the top.
+    let on = |p: Vec3| out.face_at_point(p).unwrap().is_some();
+    for (top, wall) in [
+        (Vec3::new(20.0, 2.5, 10.0), Vec3::new(20.0, 0.0, 7.5)),
+        (Vec3::new(37.5, 15.0, 10.0), Vec3::new(40.0, 15.0, 7.5)),
+        (Vec3::new(20.0, 27.5, 10.0), Vec3::new(20.0, 30.0, 7.5)),
+        (Vec3::new(2.5, 15.0, 10.0), Vec3::new(0.0, 15.0, 7.5)),
+    ] {
+        assert!(!on(top) && on(wall), "the wall first beside {wall:?}");
+    }
+    // With flip, the other face of each edge: the top all round.
+    let first = crate::chamfer_first_faces(&b, &picks, Some(front), true).unwrap();
+    let out = crate::chamfer_sides_facing_carrying_face(&b, &picks, 2.0, ChamferSide::Distance(3.0), &first).unwrap();
+    let top = chamfer_sides(&b, &picks, 2.0, ChamferSide::Distance(3.0), false).unwrap();
+    assert!(rel(volume(&out), volume(&top)) < 1e-9, "flipped: {} vs {}", volume(&out), volume(&top));
+    // The bottom: no picked edge borders it or runs on to it.
+    let refused = crate::chamfer_first_faces(&b, &picks, Some(Vec3::new(20.0, 15.0, 0.0)), false).unwrap_err().to_string();
+    assert!(refused.contains("(20.000, 0.000, 10.000)"), "{refused}");
 }
 
 /// A smooth oval of four cubic Béziers (no lines or arcs) round the origin, 40 × 28, extruded 10.

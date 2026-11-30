@@ -2878,6 +2878,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             distance2,
             angle,
             flip,
+            first_face: None,
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
         },

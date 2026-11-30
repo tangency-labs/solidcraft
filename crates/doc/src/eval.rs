@@ -1135,6 +1135,10 @@ pub struct ModelState {
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
+    /// Each edge's first face a two-sided chamfer used, named by its outward normal at the edge's
+    /// middle (by feature id, in the order of its blended edges), so that a pattern's or a
+    /// mirror's copy uses the copies of those faces (#15067).
+    chamfer_first: BTreeMap<u64, Vec<Vec3>>,
     /// How the pieces a join split off into bodies of their own touched the others (by feature
     /// id), for its notice.
     kept_separate: BTreeMap<u64, KeptSeparate>,
@@ -1207,6 +1211,7 @@ impl ModelState {
             named_faces,
             fitted,
             tapered,
+            chamfer_first,
             kept_separate,
             pattern_left_out,
             legacy_picks,
@@ -1228,6 +1233,7 @@ impl ModelState {
             named_faces: named_faces.clone(),
             fitted: fitted.clone(),
             tapered: tapered.clone(),
+            chamfer_first: chamfer_first.clone(),
             kept_separate: kept_separate.clone(),
             pattern_left_out: pattern_left_out.clone(),
             legacy_picks: legacy_picks.clone(),
@@ -1295,6 +1301,12 @@ impl ModelState {
             feature.hash(&mut h);
             for r in radii {
                 r.to_bits().hash(&mut h);
+            }
+        }
+        for (feature, normals) in &self.chamfer_first {
+            feature.hash(&mut h);
+            for n in normals {
+                [n.x, n.y, n.z].map(f64::to_bits).hash(&mut h);
             }
         }
         for (feature, tapers) in &self.tapered {
@@ -3099,6 +3111,7 @@ struct Change {
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
+    chamfer_first: Option<Vec<Vec3>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
     /// A body Pattern's sources it left out.
@@ -3148,6 +3161,7 @@ impl ModelState {
             && self.construct == before.construct
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
+            && others_same(&self.chamfer_first, &before.chamfer_first, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
@@ -3181,6 +3195,7 @@ impl ModelState {
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
+            chamfer_first: self.chamfer_first.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
@@ -3215,6 +3230,10 @@ impl ModelState {
         }
         if let Some(t) = &change.tapered {
             next.tapered.insert(feature, t.clone());
+        }
+        next.chamfer_first.remove(&feature);
+        if let Some(n) = &change.chamfer_first {
+            next.chamfer_first.insert(feature, n.clone());
         }
         next.kept_separate.remove(&feature);
         if let Some(k) = change.kept_separate {
@@ -7341,8 +7360,10 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
     ))
 }
 
-/// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
-/// used (when it reduced any) and the edges it tapered.
+/// Body `mb` with blend `f` applied at `edges` (radius or distance `r`; a two-sided chamfer's
+/// first face per edge `first`), the radii a fitted fillet used (when it reduced any) and the
+/// edges it tapered.
+#[allow(clippy::too_many_arguments)]
 fn blend_body(
     vals: &BTreeMap<String, Value>,
     f: &Feature,
@@ -7350,6 +7371,7 @@ fn blend_body(
     edges: &[Vec3],
     r: f64,
     each: Option<&[f64]>,
+    first: &[Vec3],
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
@@ -7358,7 +7380,7 @@ fn blend_body(
         let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
-    let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
+    let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, first, warning)?;
     // Keeping the input's planar certificates may join faces; their history stays over the same
     // operand.
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
@@ -7367,13 +7389,15 @@ fn blend_body(
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
 /// or the body after the edges before the last for a blend made one edge at a time), the radii a
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
-/// built here, so a pattern's or a mirror's copy of a blend is the same blend (#16912).
+/// built here, so a pattern's or a mirror's copy of a blend is the same blend (#16912); a
+/// two-sided chamfer's copy takes the copies of the original's first faces in `first`.
 fn blend_raw(
     vals: &BTreeMap<String, Value>,
     f: &Feature,
     mb: &ModelBody,
     edges: &[Vec3],
     r: f64,
+    first: &[Vec3],
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
     let input = mb.traced();
@@ -7441,7 +7465,13 @@ fn blend_raw(
             used = u;
             (b, input)
         }
-        FeatureKind::Chamfer { distance2, angle, flip, .. } => (chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?, input),
+        FeatureKind::Chamfer { distance2, angle, .. } => {
+            // A copy with no record of its original's faces (a model cached before they were
+            // kept) finds its own, as the original did.
+            let found = if first.is_empty() { chamfer_first(&mb.body, edges, &f.kind)? } else { Vec::new() };
+            let first = if first.is_empty() { &found } else { first };
+            (chamfer_with(vals, &mb.body, edges, r, distance2, angle, first)?, input)
+        }
         _ => return Err(DocError::Invalid("blend".into())),
     };
     Ok((nb, from, used, tapered))
@@ -11898,6 +11928,9 @@ fn moved_blend(src: &Feature, m: &Mat) -> Feature {
             c.vertex.0 = crate::apply_point(m, c.vertex.0);
         }
     }
+    if let FeatureKind::Chamfer { first_face: Some(p), .. } = &mut copy.kind {
+        p.0 = crate::apply_point(m, p.0);
+    }
     copy
 }
 
@@ -11993,7 +12026,19 @@ fn replay(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None)?;
+                            // A two-sided chamfer's copy cuts along the copies of the faces its
+                            // original did, each turned with its edge: a mirror's is its mirror
+                            // image (#15067). With no record of them (or one that does not pair
+                            // with every edge), it finds its own.
+                            let first: Vec<Vec3> = match st.chamfer_first.get(&src.id) {
+                                Some(normals) if normals.len() == found.len() => idx
+                                    .iter()
+                                    .map(|i| Some(crate::apply_vector(&each.get(*i)?.0, *normals.get(*i)?)))
+                                    .collect::<Option<_>>()
+                                    .unwrap_or_default(),
+                                _ => Vec::new(),
+                            };
+                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &first, &mut None)?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -13477,7 +13522,20 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
     }
 }
 
-/// A chamfer, equal or by its second distance or angle.
+/// Each of `edges`' first face for chamfer `kind` on `body`, named by its outward normal at the
+/// edge's middle: the picked `first_face` where the edge borders it, else the face facing up
+/// most; Flip takes each edge's other face. None for an equal chamfer (it has no first face).
+fn chamfer_first(body: &kernel::Body, edges: &[Vec3], kind: &FeatureKind) -> Result<Vec<Vec3>> {
+    match kind {
+        FeatureKind::Chamfer { distance2, angle, flip, first_face, .. } if distance2.is_some() || angle.is_some() => {
+            Ok(kernel::chamfer_first_faces(body, edges, first_face.map(Vec3::from), *flip)?)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// A chamfer, equal or by its second distance or angle, a two-sided one with each edge's first
+/// face named by a direction ([`chamfer_first`]).
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
     b: &kernel::Body,
@@ -13485,7 +13543,7 @@ fn chamfer_with(
     d: f64,
     distance2: &Option<crate::Expr>,
     angle: &Option<crate::Expr>,
-    flip: bool,
+    first: &[Vec3],
 ) -> Result<kernel::Body> {
     let side = match (distance2, angle) {
         (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
@@ -13493,12 +13551,12 @@ fn chamfer_with(
         (None, None) => None,
     };
     Ok(match side {
-        Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
+        Some(s) => match kernel::chamfer_sides_facing_carrying_face(b, edges, d, s, first) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend (status 1001) instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale.
             Err(kernel::KernelError::Failed(why)) if why.contains("(status 1001)") && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                match kernel::chamfer_sides_max_why(b, edges, d, s, &kernel::chamfer_first_faces(b, edges, flip)?) {
+                match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
@@ -13515,7 +13573,7 @@ fn chamfer_with(
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
             Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, &kernel::chamfer_first_faces(b, edges, flip)?) {
+                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
@@ -14372,6 +14430,8 @@ fn eval_feature_kind(
             }
             let (mut found, mut notes, mut fitted, mut tapered_all) = (Vec::new(), on_several, Vec::new(), Vec::new());
             let mut reduced = false;
+            // A two-sided chamfer's first face per blended edge, in the order of `found`.
+            let mut first_all = Vec::new();
             // The kernel blends exactly the edges given: the feature adds each one's tangent
             // chain when it asks for it. A radius law runs along one edge, so a variable or
             // spline round takes its edge alone.
@@ -14419,8 +14479,10 @@ fn eval_feature_kind(
                 // This body's edges' own radii, found by their resolved points.
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note)
+                let first = chamfer_first(&mb.body, &edges, &f.kind)?;
+                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &first, &mut note)
                     .map_err(|e| if propagated { with_propagation_hint(e) } else { e })?;
+                first_all.extend(first);
                 if let Some(n) = note {
                     notes.push(n);
                 }
@@ -14457,6 +14519,9 @@ fn eval_feature_kind(
             }
             if !tapered_all.is_empty() {
                 st.tapered.insert(f.id, tapered_all);
+            }
+            if !first_all.is_empty() {
+                st.chamfer_first.insert(f.id, first_all);
             }
             for (ti, nb) in blended {
                 if let Some(slot) = st.bodies.get_mut(ti) {
@@ -16556,6 +16621,7 @@ mod chain_tests {
             distance2: None,
             angle: None,
             flip: false,
+            first_face: None,
             body: None,
             tangent_chain: false,
         };
