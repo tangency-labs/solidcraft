@@ -393,7 +393,9 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             super::divider(ui, "details_actions");
             let actions = ui.horizontal(|ui| {
                 for (id, label) in description.actions.iter().take(2) {
-                    let response = super::text_button(ui, label, true);
+                    // A framed button, so it reads as one beside the plain rows above it.
+                    let response = super::button(ui, label.as_str(), super::Button::Normal);
+                    solidcraft_ui_registry::publish_target(&format!("dialog:action:{label}"), response.rect);
                     remember_control(ui, response.id);
                     solidcraft_ui_registry::publish_target(&format!("details:action:{id}"), response.rect);
                     if response.clicked() {

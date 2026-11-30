@@ -3007,9 +3007,10 @@ fn summary_preferences_cancel_restores_layout_independently_of_all_effect_polici
 #[test]
 fn a_section_card_shows_every_row_and_reads_like_its_pill() {
     // #10708: the card was cut off below Hatch (and Flip for a tilted plane), and showed
-    // "15.000000 mm" and a normal with 16 digits.
+    // "15.000000 mm" and a normal with 16 digits. A tilted plane now reads as its origin plane
+    // turned by its angles: (1, 1, 0) is XZ (Y) turned 45° about its y.
     use crate::ui_kit::DetailValue as V;
-    for (plane, rows, normal) in [(json!("XZ"), 3, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 3, Some("(0.707, 0.707, 0)"))] {
+    for (plane, rows, turned) in [(json!("XZ"), 5, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 5, Some(("Y", 45.0)))] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("inspect.section", json!({"plane":plane,"offset":15})).unwrap();
@@ -3019,13 +3020,17 @@ fn a_section_card_shows_every_row_and_reads_like_its_pill() {
         h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
         h.frames(4);
         let card = crate::scenario::rect_of("viewport_status:card").expect("the card");
-        let fields: Vec<_> = ["offset", "flip", "hatch"].iter().filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}"))).collect();
+        let fields: Vec<_> = ["offset", "angle_x", "angle_y", "flip", "hatch"]
+            .iter()
+            .filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}")))
+            .collect();
         assert_eq!(fields.len(), rows);
         assert!(fields.iter().all(|f| card.contains_rect(*f)), "{plane}: card {card:?}, rows {fields:?}");
         let description = crate::viewport_details::description(&h.app, &effect);
         assert!(description.settings.iter().any(|s| matches!(&s.value, V::Length { decimals: 2, .. })));
-        if let Some(normal) = normal {
-            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == normal)), "{plane}");
+        if let Some((axis, angle)) = turned {
+            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == axis)), "{plane}");
+            assert!(description.settings.iter().any(|s| s.id == "angle_y" && matches!(s.value, V::Angle(a) if (a - angle).abs() < 1e-9)), "{plane}");
         }
     }
 }
