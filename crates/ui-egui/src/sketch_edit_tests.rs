@@ -923,6 +923,41 @@ mod remembered_sketch_views {
         assert!(h.app.sketch_last_views.finished.is_empty());
     }
 
+    /// A design replaced while its new sketch is still open: the next design's first sketch has
+    /// the same feature and view ids, and it still turns the view to face it.
+    #[test]
+    fn a_design_replaced_mid_sketch_leaves_the_next_designs_sketch_turning() {
+        use serde_json::json;
+        let sketch_on_xy = |h: &mut Harness, what: &str| {
+            h.call("ui.view", json!({"view": "iso"}));
+            h.settle();
+            h.step(&json!({"start": "sketch.create"})).unwrap();
+            h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+            h.settle();
+            crate::scenario::check(h, &json!({"sketching": true, "camera": {"yaw_deg": 0, "pitch_deg": 90}}))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            h.app.session.active_sketch.unwrap()
+        };
+        let replacements: [(&str, fn(&mut Harness)); 2] = [
+            ("closed without saving", |h| {
+                let active = h.app.docs.active;
+                crate::documents::close(&mut h.app, active, true);
+            }),
+            ("file.new", |h| {
+                h.app.run("file.new", json!({})).unwrap();
+            }),
+        ];
+        for (what, replace) in replacements {
+            let mut h = Harness::new();
+            crate::documents::new_design(&mut h.app);
+            let first = sketch_on_xy(&mut h, "the first design");
+            replace(&mut h);
+            assert_eq!(h.app.session.active_sketch, None, "{what}");
+            crate::documents::new_design(&mut h.app);
+            assert_eq!(sketch_on_xy(&mut h, what), first, "{what}: the same sketch id again");
+        }
+    }
+
     #[test]
     fn undo_removes_camera_history_for_deleted_sketch_ids() {
         use serde_json::json;
@@ -1521,7 +1556,7 @@ fn sheet_sketch_mode_owns_one_sheet_view_and_never_turns_its_camera() {
     assert_eq!(app.session.editing_view(), Some(view));
     assert_eq!(app.docs.views.get(view).unwrap().editing.unwrap().sketch, sketch);
     assert_eq!(app.ui.tab, "SKETCH");
-    assert_eq!(crate::sketch_view::owner_label(&app, view).as_deref(), Some(app.tr("sketch_sheet.on_sheet")));
+    assert_eq!(crate::sketch_view::owner_label(&app, view).as_deref(), Some(tr!(app, "sketch_sheet.on_sheet")));
     assert_eq!(app.cam, before);
     assert!(app.pre_sketch_cam.is_none());
     app.run("sketch.line", json!({"points":[[10,10],[20,10]]})).unwrap();
@@ -1668,8 +1703,8 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     let drawing = app.session.doc.drawing(drawing).unwrap();
     let record = drawing.view(view).unwrap();
     let name = crate::drawing_workspace::browser::view_name(&app, drawing, record, 1);
-    assert_eq!(name, app.tr("cmd.view_front"), "an unlabelled base view uses its canonical named projection");
-    assert_eq!(crate::sketch_view::owner_label(&app, tile).unwrap(), solidcraft_ui_text::format("sketch_sheet.on_view", &[("view", &name)]));
+    assert_eq!(name, tr!(app, "cmd.view_front"), "an unlabelled base view uses its canonical named projection");
+    assert_eq!(crate::sketch_view::owner_label(&app, tile).unwrap(), tr!("sketch_sheet.on_view", view = &name));
     let mut custom = record.clone();
     let mut label = solidcraft_engine::doc::drawing::view::ViewLabel::new("A".into());
     label.name = "View A".into();
@@ -1677,10 +1712,7 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 1), "View A");
     custom.label = None;
     custom.id = 0;
-    assert_eq!(
-        crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3),
-        solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", "3")])
-    );
+    assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
 }
 
 #[test]
@@ -1809,4 +1841,57 @@ fn ownerless_sheet_sketch_does_not_receive_hosted_tool_input() {
     assert!(!crate::workspace::tool_receives_input(&app));
     app.preferences.workspace_follows_view = false;
     assert!(crate::workspace::tool_receives_input(&app), "legacy independent workspace behavior remains available");
+}
+
+/// #23342: Extrude started while an earlier sketch is edited takes that sketch's profile, with
+/// it picked first or with nothing picked, not the later sketch's.
+#[test]
+fn extrude_from_an_edited_sketch_takes_its_profile_not_a_later_sketchs() {
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    for picked in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let mut ids = Vec::new();
+        for (name, x) in [("First", 0), ("Second", 40)] {
+            let created = h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            ids.push(created["sketch"].as_u64().unwrap());
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.settle();
+        h.app.edit_sketch(ids[0]);
+        h.settle();
+        assert_eq!(h.app.session.active_sketch, Some(ids[0]), "picked: {picked}");
+        if picked {
+            h.app.session.selection = vec![Sel::Profile { sketch: ids[0], index: 0 }];
+        }
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.settle();
+        let dialog = h.app.dialog.as_ref().expect("Extrude opens");
+        assert_eq!(dialog.inputs[0].items, vec![Sel::Profile { sketch: ids[0], index: 0 }], "picked: {picked}");
+    }
+}
+
+/// #23342: where the edited sketch has several profiles, Extrude waits for a pick instead of
+/// taking a later sketch's.
+#[test]
+fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let first = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    for x in [0, 40] {
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [20, 50]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    h.app.edit_sketch(first);
+    h.settle();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.dialog.as_ref().expect("Extrude opens").inputs[0].items, vec![]);
 }

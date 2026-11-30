@@ -754,13 +754,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(());
         }
 
+        let keep_wires: Option<std::collections::BTreeSet<O>> =
+            opt_keep_as_wires.map(|keep| keep.iter().copied().collect());
+
         // iter every edge of every deleted face looking for wire edges to delete
         for &e in &faces_edges {
             if !brep.edge_is_wire(e)? {
                 continue;
             }
             // save wires when asked
-            if opt_keep_as_wires.is_some_and(|keep| contains(keep, &e)) {
+            if keep_wires.as_ref().is_some_and(|keep| keep.contains(&e)) {
                 continue;
             }
 
@@ -1447,6 +1450,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             self.vertices_on_edges.push((nv, v));
         }
         let coincident_edges = coincident_line_edges(k, brep, this, other)?;
+        self.coincident_line_edges.clone_from(&coincident_edges);
 
         // A proto vertex's ball never reaches two distinct vertices of one operand. Two
         // vertices a distance d apart are never both closer than d / 2 to one point, so the
@@ -1472,7 +1476,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             capture_distance,
             0.0,
         )?;
-        mgr.set_coincident_edges(coincident_edges);
+        mgr.set_coincident_edges(
+            coincident_edges
+                .into_iter()
+                .map(|(e1, e2, _)| (e1, e2))
+                .collect(),
+        );
         self.proto_topo_mgr = Some(mgr);
 
         // Intersect Topology; if that didn't work, quit before we mess up the Breps.
@@ -1676,6 +1685,53 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .is_none()
             .then(|| SpatialIndex::new(boxes2.iter().copied().map(Some)));
 
+        // Not upstream: face pairs whose boundaries share a pre-mated coincident line edge
+        // pair (`coincident_line_edges`), mapped to the exact threshold that mated those edges.
+        // Parallel planar faces in this map check surface coincidence at that same threshold so
+        // `intersect_topology` agrees with the edge mates even under nonuniform tolerances.
+        let coincident_face_pairs: std::collections::BTreeMap<(O, O), f64> =
+            if self.coincident_line_edges.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                let mut left_faces: std::collections::BTreeMap<O, Vec<O>> =
+                    std::collections::BTreeMap::new();
+                let mut right_faces: std::collections::BTreeMap<O, Vec<O>> =
+                    std::collections::BTreeMap::new();
+                for &(e1, e2, _) in &self.coincident_line_edges {
+                    left_faces.entry(e1).or_default();
+                    right_faces.entry(e2).or_default();
+                }
+                for &f1 in &faces1 {
+                    for e in brep.face_edges(f1)? {
+                        if let Some(list) = left_faces.get_mut(&e) {
+                            list.push(f1);
+                        }
+                    }
+                }
+                for &f2 in &faces2 {
+                    for e in brep.face_edges(f2)? {
+                        if let Some(list) = right_faces.get_mut(&e) {
+                            list.push(f2);
+                        }
+                    }
+                }
+                let mut pairs: std::collections::BTreeMap<(O, O), f64> =
+                    std::collections::BTreeMap::new();
+                for &(e1, e2, edge_tol) in &self.coincident_line_edges {
+                    if let (Some(fs1), Some(fs2)) = (left_faces.get(&e1), right_faces.get(&e2)) {
+                        for &f1 in fs1 {
+                            for &f2 in fs2 {
+                                pairs
+                                    .entry((f1, f2))
+                                    .and_modify(|t| *t = max2(*t, edge_tol))
+                                    .or_insert(edge_tol);
+                            }
+                        }
+                    }
+                }
+                pairs
+            };
+
         // Finally, the Face-Face intersections: first every pair's curves and points (no
         // proto topology of theirs yet), so that the contacts a rule declares from them are
         // known before the first of their proto vertices is made.
@@ -1796,8 +1852,27 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         }
                     }
                 }
+                // Not upstream: two parallel planar faces that already share a pre-mated
+                // coincident line edge pair (`coincident_line_edges`) check plane coincidence at
+                // the same threshold that mated their edges, so parallel faces within
+                // `[tol, edge_tol]` imprint their remaining edges rather than disagreeing with
+                // their mated edges. Guarding on parallel normals keeps `Plane::coincidence_check`
+                // from widening its angular tolerance on tilted planar faces.
+                let coinc_tol = match (
+                    coincident_face_pairs.get(&(f1, f2)).copied(),
+                    brep.surface(surf1).and_then(plane_of),
+                    brep.surface(surf2).and_then(plane_of),
+                ) {
+                    (Some(edge_tol), Some(p1), Some(p2))
+                        if edge_tol.is_finite()
+                            && p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO =>
+                    {
+                        max2(tol, edge_tol)
+                    }
+                    _ => tol,
+                };
                 let (are_coincident, _coincident_distance) =
-                    surface_coincidence_check(k, brep, surf1, surf2, tol, false)?;
+                    surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,
@@ -2071,6 +2146,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// ([`TopologyIntersector::mate_stands_beside`]), so a refusal `Relate` passes on is a
     /// conflict between edges at different places only.
     ///
+    /// A pair is also left unrelated when its ends are not vertex
+    /// mates, no pairing of those ends lies within the intersection tolerance, and
+    /// neither edge already has a mate. Ends within that tolerance are one edge and are
+    /// related; an edge that already has a mate is still passed to `Relate`.
+    ///
     /// Not upstream (#17118): two definitions of one proto vertex that give one vertex
     /// of a B-rep two different vertices of the other make those two one vertex
     /// ([`TopologyIntersector::combine_images_of_one_vertex`]) instead of relating the
@@ -2140,9 +2220,80 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             if self.mate_stands_beside(k, &*brep, e1, e2)? {
                 continue;
             }
+            // Leave the pair unrelated only when the ends are not
+            // vertex mates, lie farther apart than the intersection tolerance, and neither
+            // edge already has a mate. A profile joint off by about 1e-9 mm meets the end
+            // face as two points about 4e-5 mm apart; relating those edges makes
+            // `make_faceuse` look up a vertex mate that is neither end. Ends within the
+            // tolerance are one edge. An edge that already has a mate is still related,
+            // so a refusal is passed on.
+            if self.ends_apart_and_unmated(k, brep, e1, e2)? {
+                continue;
+            }
             self.relate(k, brep, t1, t2)?;
         }
         Ok(())
+    }
+
+    /// Whether `e1` and `e2` must stay unrelated.
+    ///
+    /// True only when all three hold: the ends are not exact vertex mates (in either
+    /// order), no pairing of the ends lies within [`xsect_tol_3d_from_zones`] of the two
+    /// vertices (the same test as the coincident-edge endpoints), and neither edge
+    /// already has a mate. Vertex mates are recorded before edge mates in
+    /// [`TopologyIntersector::set_relationships`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the edge-end walks and of the vertex points and tolerances.
+    fn ends_apart_and_unmated(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrep<O>,
+        e1: O,
+        e2: O,
+    ) -> Result<bool> {
+        if self.other_mate(Some(e1)).is_some() || self.brep_mate(Some(e2)).is_some() {
+            return Ok(false);
+        }
+        let Some(a) = brep.edge_start_vertex(e1)? else {
+            return Ok(false);
+        };
+        let Some(b) = brep.edge_other_vertex(e1, Some(a))? else {
+            return Ok(false);
+        };
+        let Some(c) = brep.edge_start_vertex(e2)? else {
+            return Ok(false);
+        };
+        let Some(d) = brep.edge_other_vertex(e2, Some(c))? else {
+            return Ok(false);
+        };
+        let ma = self.other_mate(Some(a));
+        let mb = self.other_mate(Some(b));
+        if (ma == Some(c) && mb == Some(d)) || (ma == Some(d) && mb == Some(c)) {
+            return Ok(false);
+        }
+        let measured = |v, w| -> Result<(f64, f64)> {
+            let tolerance = xsect_tol_3d_from_zones(k, tol_of(brep, v)?, tol_of(brep, w)?);
+            let distance = brep.vertex_point(v)?.distance(brep.vertex_point(w)?);
+            Ok((distance, tolerance))
+        };
+        let (ac, bd, ad, bc) = (
+            measured(a, c)?,
+            measured(b, d)?,
+            measured(a, d)?,
+            measured(b, c)?,
+        );
+        // A non-finite distance or tolerance is not a reason to drop the relation.
+        let finite = |p: (f64, f64)| p.0.is_finite() && p.1.is_finite();
+        if !finite(ac) || !finite(bd) || !finite(ad) || !finite(bc) {
+            return Ok(false);
+        }
+        let within = |p: (f64, f64)| p.0 <= p.1;
+        if (within(ac) && within(bd)) || (within(ad) && within(bc)) {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the
@@ -3132,6 +3283,27 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                     && ivl.min() < dropped.parameter
                     && dropped.parameter < ivl.max()
                 {
+                    // The split takes a drop within an end vertex's own tolerance of that
+                    // end for the end itself and splits nothing (`make_vertex_split_edge`),
+                    // and an end vertex can be wider than the edge (a vertex grown to cover
+                    // others it absorbed): such a drop is that end's coincident vertex too.
+                    let foot = curve.evaluate_point(k, dropped.parameter)?;
+                    let start = brep.edge_start_vertex(e)?;
+                    let end = brep.edge_other_vertex(e, start)?;
+                    let mut on_end = false;
+                    for (at, v) in [(ends.0, start), (ends.1, end)] {
+                        let reach = match v {
+                            Some(v) => object_zone_tol_3d(k, &*brep, Some(v))?,
+                            None => 0.0,
+                        };
+                        // a NaN takes the drop for the end
+                        on_end |= (foot.distance(at) - rounding)
+                            .partial_cmp(&reach)
+                            .is_none_or(std::cmp::Ordering::is_lt);
+                    }
+                    if on_end {
+                        break 'lines;
+                    }
                     found = Some((ii, e, dropped.parameter));
                     break 'lines;
                 }
@@ -3169,7 +3341,7 @@ fn coincident_line_edges<O: ClassObject + SolutionObject + Ord>(
     brep: &impl IntersectorBrepP2<O>,
     this: O,
     other: O,
-) -> Result<Vec<(O, O)>> {
+) -> Result<Vec<(O, O, f64)>> {
     let segments = |b: O| -> Result<Vec<(O, [Point3; 2], f64)>> {
         let mut out = Vec::new();
         for e in brep.brep_edges(b)? {
@@ -3210,7 +3382,7 @@ fn coincident_line_edges<O: ClassObject + SolutionObject + Ord>(
                 continue;
             }
             if (within(a0, b0) && within(a1, b1)) || (within(a0, b1) && within(a1, b0)) {
-                pairs.push((e, f));
+                pairs.push((e, f, tol));
             }
         }
     }

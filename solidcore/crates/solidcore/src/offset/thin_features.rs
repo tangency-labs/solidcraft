@@ -15,14 +15,18 @@
 //! is left, and joins the feature back on, solid. A feature is a set of faces, at most half
 //! the body's, reached from a face across convex edges (a feature's own faces meet at convex
 //! edges; the face it stands on meets it at concave ones); the smallest are tried first, one
-//! at a time, until the shell of what is left builds. A single face is a feature only where
-//! its inset collapses and it meets the faces it stands on at creases (a dome, a sphere's cap
-//! on a face, inset by its radius or more): its offset has no surface at all, so the offset
-//! of the body is the offset of the body without it. One is taken off only where the room
-//! test finds no cavity in it ([`shell_wall_room`] shows no witness: the room test proves a
-//! cavity, it does not prove there is none), and the whole result stands only if every step
-//! builds; otherwise the caller's refusal stands. The features with a face whose inset
-//! collapses come off together, first, before one shell of what is left (solidcore#3353).
+//! at a time, until the shell of what is left builds. A set of more than half the faces (a
+//! lofted neck of five faces on a cylinder of three, solidcraft#22790) is a feature only by
+//! an exact certificate that it holds no cavity: it stands on a hole in one planar face and
+//! lies between two planes square to that face, at most twice the wall apart. A single face
+//! is a feature only where its inset collapses and it meets the faces it stands on at creases
+//! (a dome, a sphere's cap on a face, inset by its radius or more): its offset has no surface
+//! at all, so the offset of the body is the offset of the body without it. One is taken off
+//! only where the room test finds no cavity in it ([`shell_wall_room`] shows no witness: the
+//! room test proves a cavity, it does not prove there is none), and the whole result stands
+//! only if every step builds; otherwise the caller's refusal stands. The features with a face
+//! whose inset collapses come off together, first, before one shell of what is left
+//! (solidcore#3353).
 //!
 //! The cap lies on the plane of the face the feature stands on, so the body with the feature
 //! taken off is that face run on across the footprint: the cap's rim, an edge between two
@@ -38,14 +42,19 @@ use crate::boolean::api_brep::boolean_union;
 use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
+use crate::math::Vec3;
+use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
 use crate::offset::wall_room::{shell_wall_room, WallRoom};
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, Brep, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
 
 /// The most features one shell takes off.
 const MAX_FEATURES: usize = 16;
+
+/// The most directions [`thin_on_a_planar_foot`] tries a slab in.
+const MAX_DIRECTIONS: usize = 64;
 
 /// The angle within which two faces at an edge count as tangent (degrees): a tangent edge is
 /// not crossed, so a feature is never grown across a blend into the face it stands on.
@@ -127,10 +136,105 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
     }))
 }
 
-/// The features of `b`: each set of faces, at most half of them, reached from a face across
-/// convex edges ([`feature_from`]), smallest first, each once. A single face is one only
-/// where it stands on its neighbours at creases (a dome, not a round).
-fn features(k: &Kernel, b: &Brep) -> Result<Vec<Vec<FaceId>>> {
+/// The face `faces` stand on, and the edges between them: the one face of the rest of `b`
+/// that every edge between `faces` and the rest lies on, in an inner loop of it (the
+/// feature's foot is a hole in that face). `None` when the edges reach two faces of the
+/// rest, any outer loop, or none at all.
+fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
+    let mut on = None;
+    let mut edges = Vec::new();
+    for &f in faces {
+        for e in face_edges(b, f)? {
+            for u in edge::edgeuses(b, e, None, None)? {
+                let Some(g) = eu1::face(b, u)? else {
+                    continue;
+                };
+                if faces.contains(&g) {
+                    continue;
+                }
+                if on.is_some_and(|on| on != g) {
+                    return Ok(None);
+                }
+                on = Some(g);
+                let Some(l) = eu1::loopuse(b, u)?
+                    .map(|lu| loopuse::loop_(b, lu))
+                    .transpose()?
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                if loopuse::is_outer_loop(b, l)? {
+                    return Ok(None);
+                }
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+    }
+    Ok(on.map(|on| (on, edges)))
+}
+
+/// Whether `faces` (a set [`feature_from`] reached, more than half of `b`'s) provably hold no
+/// cavity of `wall`: their foot is a hole in one planar face of the rest ([`foot`]), each of
+/// their faces lies beyond that face's plane ([`beyond_shoulder`]), and all of them lie
+/// between two planes square to it at most twice the wall apart ([`within_width`]). From a
+/// point of the feature, the segment parallel to the foot's plane across the slab is no
+/// longer than the wall and stays off that plane, so it leaves the feature through one of the
+/// body's own faces, not the cap: every point of the feature is within the wall of the body's
+/// outside. The slab's directions tried are the axes and the chords of the foot's edges, each
+/// laid in the plane, and each square to those in the plane.
+fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    let Some((on, edges)) = foot(b, faces)? else {
+        return Ok(false);
+    };
+    let Some(stands_on) = plane(b, on)? else {
+        return Ok(false);
+    };
+    if !beyond_shoulder(k, b, faces, stands_on)? {
+        return Ok(false);
+    }
+    let n = stands_on.normal;
+    let mut chords = vec![
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    for e in edges {
+        if let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? {
+            chords.push(vertex::point(b, v1)? - vertex::point(b, v0)?);
+        }
+    }
+    let mut directions: Vec<Vec3> = Vec::new();
+    for chord in chords {
+        // the chord laid in the plane, and the direction square to it there
+        let Some((_, along)) = (chord - n * n.dot(chord)).length_and_unit() else {
+            continue;
+        };
+        for direction in [
+            Some(along),
+            n.cross(along).length_and_unit().map(|(_, u)| u),
+        ] {
+            let Some(direction) = direction else {
+                continue;
+            };
+            // a direction and its opposite bound the same slabs
+            let known = directions
+                .iter()
+                .any(|d| d.dot(direction).abs() >= 1.0 - 1e-12);
+            if !known && directions.len() < MAX_DIRECTIONS {
+                directions.push(direction);
+            }
+        }
+    }
+    within_width(k, b, faces, &directions, 2.0 * wall)
+}
+
+/// The features of `b`: each set of faces reached from a face across convex edges
+/// ([`feature_from`]), at most half of them or shown narrower than twice `wall` by an exact
+/// certificate ([`thin_on_a_planar_foot`]), smallest first, each once. A single face is one
+/// only where it stands on its neighbours at creases (a dome, not a round).
+fn features(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<FaceId>>> {
     // a measurement copy: it reads the topology and tangency of the body and its faces are
     // only grouped, never built from, so its surfaces' definitions are not needed
     let mut probe = b.clone_standing_for_self()?;
@@ -146,9 +250,16 @@ fn features(k: &Kernel, b: &Brep) -> Result<Vec<Vec<FaceId>>> {
         };
         let faces = reached.faces;
         seen.extend(faces.iter().copied());
-        // a feature is the smaller part: at most half the faces
-        if 2 * faces.len() <= b.faces().ids().count() && (faces.len() >= 2 || !reached.tangent_rim)
-        {
+        if faces.len() < 2 && reached.tangent_rim {
+            continue;
+        }
+        // a feature is the smaller part, at most half the faces, or one shown thin
+        let thin = || match thin_on_a_planar_foot(k, b, &faces, wall) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(false),
+            ok => ok,
+        };
+        if 2 * faces.len() <= b.faces().ids().count() || thin()? {
             found.push(faces);
         }
     }
@@ -169,7 +280,7 @@ fn features(k: &Kernel, b: &Brep) -> Result<Vec<Vec<FaceId>>> {
 fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     let mut collapsing: Vec<Vec<FaceId>> = Vec::new();
     let mut others: Vec<Vec<FaceId>> = Vec::new();
-    for faces in features(k, b)? {
+    for faces in features(k, b, wall)? {
         let mut collapses = false;
         for &f in &faces {
             match inset_face_collapses(k, b, f, wall) {
