@@ -1021,16 +1021,15 @@ fn closes_at(
         return Ok(None);
     }
     // Each vertex's height above `p`, and how far it may be from a plane at that height:
-    // its tolerance and a bound on the height's rounding (three products and their sum
-    // of the differences of the coordinates, each rounded once).
+    // its tolerance and a bound on the height's rounding: each difference of coordinates
+    // rounded once, then three products and their sum, so at most gamma(5) of the sum of
+    // the products' magnitudes (the size of the difference, not of the coordinates).
     let height = |v: VertexId| -> Result<(f64, f64)> {
         let x = vertex::point(b, v)?;
-        let (n, o) = (p.normal, p.origin);
-        let h = n.dot(x - o);
-        let magnitude = n.x.abs() * (x.x.abs() + o.x.abs())
-            + n.y.abs() * (x.y.abs() + o.y.abs())
-            + n.z.abs() * (x.z.abs() + o.z.abs());
-        Ok((h, vertex::tolerance(b, v)? + gamma(4) * magnitude))
+        let (n, d) = (p.normal, x - p.origin);
+        let h = n.dot(d);
+        let magnitude = n.x.abs() * d.x.abs() + n.y.abs() * d.y.abs() + n.z.abs() * d.z.abs();
+        Ok((h, vertex::tolerance(b, v)? + gamma(5) * magnitude))
     };
     let mut far = Vec::new();
     let mut tolerance = 0.0_f64;
