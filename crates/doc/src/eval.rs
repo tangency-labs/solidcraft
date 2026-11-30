@@ -4567,6 +4567,13 @@ impl Feature {
                 for plane in sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()) {
                     link_reads(st, &plane.source, &mut read)?;
                 }
+                // A Pierce constraint reads the sketch whose curve it pierces (the point follows
+                // that curve).
+                for c in &sketch.constraints {
+                    if let solidcraft_sketch::ConstraintKind::Pierce { sketch: pierced, .. } = c.kind {
+                        read.sketches.push(pierced);
+                    }
+                }
                 read.bodies.sort_unstable();
                 read.bodies.dedup();
                 read.sketches.sort_unstable();
