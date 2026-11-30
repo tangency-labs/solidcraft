@@ -371,6 +371,34 @@ mod tests {
     }
 
     #[test]
+    fn certified_unit_of_large_finite_vectors() {
+        let scale = 2.0_f64.powi(600);
+        let diagonal = 1.0 / 3.0_f64.sqrt();
+        for (v, expected) in [
+            (Vec3::new(1e155, 0.0, 0.0), Vec3::X),
+            (
+                Vec3::new(scale, scale, scale),
+                Vec3::new(diagonal, diagonal, diagonal),
+            ),
+            (
+                Vec3::new(3.0 * scale, -4.0 * scale, 0.0),
+                Vec3::new(0.6, -0.8, 0.0),
+            ),
+            (Vec3::new(f64::MAX, 0.0, 0.0), Vec3::X),
+            (
+                Vec3::new(f64::MAX, f64::from_bits(1), -f64::MIN_POSITIVE),
+                Vec3::X,
+            ),
+        ] {
+            assert!(v.length_squared().is_infinite());
+            let actual = unit(v).unwrap();
+            assert!((actual.x - expected.x).abs() <= unit_error());
+            assert!((actual.y - expected.y).abs() <= unit_error());
+            assert!((actual.z - expected.z).abs() <= unit_error());
+        }
+    }
+
+    #[test]
     fn unit_vectors_at_a_known_angle() {
         // 60 degrees: 1 - cos = 1/2, |sin| = sqrt(3)/2.
         let a = Vec3::X;
