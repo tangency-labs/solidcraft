@@ -272,9 +272,17 @@ impl FilletSession<'_> {
             } else {
                 None
             };
-            let rollovers = if let Some(rollovers) =
-                closed.filter(|r| !lone || r.iter().any(Option::is_some))
-            {
+            // a lone round main leaves unrolled (its closed form rolls no side, or a straight
+            // edge it does not decide) goes to its sections only by a sharp far edge
+            let sharp = lone
+                && !self.executive.classify_only
+                && match &closed {
+                    Some(r) => r.iter().all(Option::is_none),
+                    None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
+                }
+                && sharp_far_edge(k, &*self.objects.target, inputs)?;
+            let onto_edge_only = sharp && closed.is_some();
+            let rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
                 // (a lone round's as on main)
@@ -288,11 +296,17 @@ impl FilletSession<'_> {
                 rollovers
             } else if lone
                 && (self.executive.classify_only
-                    || (!edge_is_curved(k, &*self.objects.target, inputs.edge)?
-                        && !sharp_far_edge(k, &*self.objects.target, inputs)?))
+                    || (!sharp && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
             {
                 [None, None]
             } else {
+                // a round main leaves unrolled is probed on a copy: the probe's tests build edge
+                // uses' UV trims
+                let mut copy = if sharp {
+                    Some(self.objects.target.clone_standing_for_self()?)
+                } else {
+                    None
+                };
                 let Some(solver) = self
                     .objects
                     .solvers
@@ -305,7 +319,12 @@ impl FilletSession<'_> {
                         SM_ERR,
                     ));
                 };
-                rails_wholly_past(k, &mut *self.objects.target, solver, inputs)?
+                let on: &mut Brep = match copy.as_mut() {
+                    Some(copy) => copy,
+                    None => &mut *self.objects.target,
+                };
+                // where the closed form decided, it rolls onto an edge only
+                rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -773,15 +792,18 @@ fn rails_wholly_past(
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
+    onto_edge_only: bool,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
     // the section solves set the solver's trace state: it is put back after the probe
     let saved = solver.base().clone();
-    let probed = probe(sides_wholly_off(k, target, solver, inputs));
+    let probed = probe(sides_wholly_off(k, target, solver, inputs, onto_edge_only));
     *solver.base_mut() = saved;
     let Some(Some(sides)) = probed? else {
         return Ok(none);
     };
+    // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
+    let mut copy: Option<Brep> = None;
     let mut out = none;
     for (rail, (slot, found)) in out.iter_mut().zip(&sides.candidates).enumerate() {
         if sides.wholly_off.get(rail) != Some(&true) {
@@ -792,14 +814,26 @@ fn rails_wholly_past(
             if let Some(side) = trial.get_mut(rail) {
                 *side = Some(rollover);
             }
-            if carried(k, target, solver, inputs, &sides, trial)? {
+            let on: &mut Brep = if rollover.onto_edge {
+                copy_of(&mut copy, target)?
+            } else {
+                &mut *target
+            };
+            if carried(k, on, solver, inputs, &sides, trial)? {
                 *slot = Some(rollover);
                 break;
             }
         }
     }
-    if out.iter().all(Option::is_some) && !carried(k, target, solver, inputs, &sides, out)? {
-        return Ok(none);
+    if out.iter().all(Option::is_some) {
+        let on: &mut Brep = if out.iter().flatten().any(|r| r.onto_edge) {
+            copy_of(&mut copy, target)?
+        } else {
+            &mut *target
+        };
+        if !carried(k, on, solver, inputs, &sides, out)? {
+            return Ok(none);
+        }
     }
     Ok(out)
 }
@@ -892,6 +926,7 @@ fn sides_wholly_off(
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
+    onto_edge_only: bool,
 ) -> Result<Option<Sides>> {
     let Some(curve) = edge::evaluation_curve(target, inputs.edge)? else {
         return Ok(None);
@@ -950,7 +985,9 @@ fn sides_wholly_off(
     }
     // a face with a smooth far edge rolls over it; a sharp one is rolled onto only where it has none
     for found in &mut candidates {
-        if found.iter().any(|r| !r.onto_edge) {
+        if onto_edge_only {
+            found.retain(|r| r.onto_edge);
+        } else if found.iter().any(|r| !r.onto_edge) {
             found.retain(|r| !r.onto_edge);
         }
     }
