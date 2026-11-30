@@ -17,6 +17,21 @@ pub const MAX_REFERENCE_SHOWN_PERCENT: f64 = 100.0;
 /// on every redraw copies none of them.
 pub type OccurrencePaths = Arc<[Vec<u64>]>;
 
+/// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's
+/// root (`[]` for the design's own bodies), and its definition's body name, the pair a view's shown
+/// body carries. Matched by name, so a body rebuilt by its feature stays left out; a body renamed
+/// since matches nothing and is drawn again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenBody {
+    #[serde(default)]
+    pub path: Vec<u64>,
+    pub body: String,
+}
+
+/// The bodies a view leaves out, each on its own ([`HiddenBody`]). Shared, as [`OccurrencePaths`].
+pub type HiddenBodies = Arc<[HiddenBody]>;
+
 /// Which way a view looks: by name, or along any direction with an up.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -78,6 +93,88 @@ pub enum TangentEdges {
     Show,
 }
 
+/// Which of the bodies its design places a view draws (#22107): every one (the default, whatever the
+/// browser shows), or only those the design shows, as the browser's eyes leave them: a body's own,
+/// its placements', its folders' and groups'. Its own `source`, `hide` and `hide_bodies` apply on top
+/// of either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shows {
+    #[default]
+    All,
+    Design,
+}
+
+/// Which state of its assembly a view draws (#13048): as the design places its parts (the default),
+/// or one of the design's exploded views, by its id. The design is never changed: the view draws a
+/// copy. An id the design no longer has draws a placeholder, never refuses the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exploded {
+    #[default]
+    Assembled,
+    View(u64),
+}
+
+/// Which configuration of the design a view draws (#13048): the design's active one, as the design
+/// is now (the default), or a row of its configuration table by the row's id
+/// ([`crate::config::ConfigRow`]), which a rename keeps. The design is never changed: the view draws a
+/// copy. A row the design no longer has draws a placeholder, never refuses the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewConfiguration {
+    #[default]
+    Active,
+    Row(u64),
+}
+
+/// Most joints a view's position sets.
+pub const MAX_POSE_JOINTS: usize = 64;
+/// Most values one joint has in a position: at least as many as any joint kind has
+/// ([`crate::joints::JointKind::dofs`]).
+pub const MAX_JOINT_VALUES: usize = 6;
+/// The largest value a position saves, either way, in radians or millimetres.
+pub const MAX_POSE_VALUE: f64 = 1e9;
+
+/// One joint's values in a view's position, by the joint's id, in the units and order joints save them
+/// ([`crate::joints::JointKind::dofs`]: angles in radians, distances in mm).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointPose {
+    pub joint: u64,
+    pub values: Vec<f64>,
+}
+
+/// A step of one of the design's motion studies, by the study's id: a whole step, as studies count
+/// them ([`crate::motion::MotionStudy::steps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyStep {
+    pub id: u64,
+    pub step: u32,
+}
+
+impl StudyStep {
+    /// Its study among `studies` and the step a view draws of it: a step past the study's end draws
+    /// its last. None when the design no longer has the study.
+    pub fn drawn<'a>(&self, studies: &'a [crate::motion::MotionStudy]) -> Option<(&'a crate::motion::MotionStudy, u32)> {
+        studies.iter().find(|m| m.id == self.id).map(|m| (m, self.step.min(m.steps)))
+    }
+}
+
+/// The position of its assembly a view draws (#13048): as the design places its parts (the
+/// default), with some of its joints at values of its own, or at a step of one of its motion
+/// studies. The design is never changed: the view draws a copy. A joint or study the design no
+/// longer has is skipped, never refuses the file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pose {
+    #[default]
+    Designed,
+    Joints(Arc<[JointPose]>),
+    Study(StudyStep),
+}
+
 /// What a view shows and how. Every field has a default: the front view at the scale that fits
 /// its page, visible lines only, tangent edges hidden.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -121,10 +218,27 @@ pub struct ViewOverrides {
     /// The subtrees it leaves out: none when no view of its chain sets them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide: Option<OccurrencePaths>,
+    /// The bodies of its parts it leaves out, each on its own: none when no view of its chain sets
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_bodies: Option<HiddenBodies>,
+    /// Which bodies it draws, every one or only those the design shows: every one when no view of
+    /// its chain sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shows: Option<Shows>,
     /// The ISO 128 line group its lines are drawn in: its sheet's, then its drawing's, when no view
     /// of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_group: Option<LineGroup>,
+    /// The state of its assembly it draws: assembled when no view of its chain sets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exploded: Option<Exploded>,
+    /// The position of its assembly it draws: the design's when no view of its chain sets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<Pose>,
+    /// The configuration of the design it draws: the active one when no view of its chain sets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ViewConfiguration>,
 }
 
 impl ViewOverrides {

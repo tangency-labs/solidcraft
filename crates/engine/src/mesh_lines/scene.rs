@@ -20,8 +20,12 @@ use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, 
 const MAX_LINES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 4_000_000;
 const MAX_SHARED_TRIANGLES: usize = 2_000_000;
-const MAX_VIEW_NODES: usize = 256 * 1024 * 1024 / std::mem::size_of::<Aabb3>();
+const VIEW_NODES_MIB: usize = 256;
+const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
 const WORK: usize = 200_000_000;
+/// The cosine under which a surface normal (or a facet's) counts as square to the view: well above
+/// the rounding of an exactly side-on view and the lean a mesh's chord error gives a thin facet.
+const EDGE_ON: f64 = 1e-3;
 
 fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refused> + Sync) -> Result<Vec<R>, Refused> {
     solidcraft_kernel::map_on_threads(items, WORKERS, f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
@@ -181,18 +185,47 @@ fn triangle(view: &View, shared: &Shared, placed: &Placement, id: usize) -> Resu
     ])
 }
 
-/// Whether placed triangle `id`'s surface is seen edge on at each of its corners: the mesh's normal
-/// there at most 1e-3 (cosine) toward the view. A mesh without normals keeps its facets' facing.
-fn surface_edge_on(view: &View, shared: &Shared, placed: &Placement, id: usize) -> bool {
-    shared.mesh.triangles.get(id).is_some_and(|indices| {
-        indices.iter().all(|i| {
-            let (Some(p), Some(n)) = (shared.mesh.positions.get(*i as usize), shared.mesh.normals.get(*i as usize)) else {
-                return false;
-            };
+/// Which way a placed triangle faces the view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Facing {
+    Front,
+    Back,
+    /// On a surface seen exactly side on, where the sign of the projected area says nothing
+    /// about which side of the surface faces the eye.
+    EdgeOn,
+}
+impl Facing {
+    /// Triangle `id` of `placed`, `p` being its corners in the view (`View::project`).
+    fn of(view: &View, shared: &Shared, placed: &Placement, id: usize, p: [Vec3; 3]) -> Self {
+        // A positive projective scale preserves the projected winding. A facet seen edge on, its
+        // normal at most `EDGE_ON` (cosine) toward the view, faces neither way whatever sign the
+        // mesh's own error gives it. So does one whose surface is edge on at each corner: a thin
+        // triangle's facet leans by the mesh's chord error over its own width, which can be far
+        // past that.
+        let n = (p[1] - p[0]).cross(p[2] - p[0]);
+        if n.z.abs() <= EDGE_ON * n.len() || edge_on(view, shared, placed, id) {
+            Self::EdgeOn
+        } else if n.z > 0. {
+            Self::Front
+        } else {
+            Self::Back
+        }
+    }
+}
+
+/// Whether the surface under triangle `id` is seen exactly side on: the surface normal at each
+/// of its corners is square to the view. Such a triangle's facet can still tilt either way (a
+/// surface swept along the view, like a bend seen along its axis, is meshed with triangles whose
+/// corners lie at different points of its curve), so its winding is no guide to a silhouette.
+fn edge_on(view: &View, shared: &Shared, placed: &Placement, id: usize) -> bool {
+    let mesh = &shared.mesh;
+    mesh.triangles.get(id).is_some_and(|t| {
+        t.iter().all(|i| {
+            let (Some(p), Some(n)) = (mesh.positions.get(*i as usize), mesh.normals.get(*i as usize)) else { return false };
             let n = apply_vector(&placed.transform, *n);
             let toward = view.toward(apply_point(&placed.transform, *p));
-            let length = n.len() * toward.len();
-            length > 0. && n.dot(toward).abs() <= 1e-3 * length
+            let scale = n.len() * toward.len();
+            scale > 0. && n.dot(toward).abs() <= EDGE_ON * scale
         })
     })
 }
@@ -216,7 +249,7 @@ impl Projected {
         let mut nodes = vec![Aabb3::EMPTY; shared.tree.nodes.len()];
         // Exact projected leaf bounds avoid false near-eye errors from empty corners of a
         // rotated model-space box. Interior bounds are just unions of the child bounds.
-        let mut front = vec![false; shared.mesh.triangles.len()];
+        let mut facing = vec![Facing::EdgeOn; shared.mesh.triangles.len()];
         for (i, node) in shared.tree.nodes.iter().enumerate().rev() {
             if i.is_multiple_of(1024) {
                 progress.check()?;
@@ -228,14 +261,8 @@ impl Projected {
                 for id in shared.tree.ids.get(node.start..node.end).ok_or("invalid export tree")? {
                     let p = triangle(view, shared, placed, *id)?;
                     b = b.union(&bounds(p));
-                    if let Some(f) = front.get_mut(*id) {
-                        // A positive projective scale preserves the projected winding. A triangle seen
-                        // edge on, its normal at most 1e-3 (cosine) toward the view, faces away whatever
-                        // sign the mesh's own error gives it: no silhouette lies between two of them. So
-                        // does one whose surface is edge on at each corner: a thin triangle's facet leans
-                        // by the mesh's chord error over its own width, which can be far past 1e-3.
-                        let n = (p[1] - p[0]).cross(p[2] - p[0]);
-                        *f = n.z > 1e-3 * n.len() && !surface_edge_on(view, shared, placed, *id);
+                    if let Some(f) = facing.get_mut(*id) {
+                        *f = Facing::of(view, shared, placed, *id, p);
                     }
                 }
             }
@@ -266,29 +293,31 @@ impl Projected {
             }
         }
         for edge in &shared.edges {
-            let mut positive = false;
-            let mut negative = false;
+            let mut front = false;
+            let mut other = false;
             // The face of a triangle that faces the view names the silhouette (the first one's).
-            let mut facing = None;
+            let mut named = None;
             for id in shared.incident.get(edge.start..edge.end).ok_or("invalid export adjacency")? {
-                if front.get(*id).copied().ok_or("invalid export adjacency")? {
-                    positive = true;
-                    facing = facing.or(Some(*id));
+                if facing.get(*id).copied().ok_or("invalid export adjacency")? == Facing::Front {
+                    front = true;
+                    named = named.or(Some(*id));
                 } else {
-                    negative = true;
+                    other = true;
                 }
             }
-            // A side between two faces whose edges are all drawn lies on one of them: the line is that
+            // The outline of the front-facing surface: where a front triangle meets a back or an
+            // edge-on one. Edges inside a surface seen edge-on are not silhouettes; each one
+            // projects onto the outline its boundary edges already draw (#16814). A side between two faces whose edges are all drawn lies on one of them: the line is that
             // edge's, drawn from its own curve.
             let face = |t: &usize| shared.mesh.tri_face.get(*t).copied();
             let on_drawn_edge = match shared.incident.get(edge.start..edge.end) {
                 Some([s, t]) => face(s).zip(face(t)).is_some_and(|(f, g)| f != g && placed.joins.binary_search(&[f.min(g), f.max(g)]).is_ok()),
                 _ => false,
             };
-            if ((positive && negative) || edge.end - edge.start == 1) && !on_drawn_edge {
+            if ((front && other) || edge.end - edge.start == 1) && !on_drawn_edge {
                 let a = shared.mesh.positions.get(edge.vertices[0] as usize).ok_or("invalid silhouette")?;
                 let b = shared.mesh.positions.get(edge.vertices[1] as usize).ok_or("invalid silhouette")?;
-                let triangle = facing.or_else(|| shared.incident.get(edge.start).copied());
+                let triangle = named.or_else(|| shared.incident.get(edge.start).copied());
                 let face = triangle.and_then(|t| shared.mesh.tri_face.get(t)).copied().unwrap_or(0);
                 add(*a, *b, Origin::Silhouette(face))?;
             }
@@ -480,7 +509,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     // scratch space as well as the retained mesh bytes before starting parallel builders.
     let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangles.len()));
     if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
-        return Err(Refused::Memory);
+        return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
     let progress = Stage::new("dxf_index", scene.meshes.len());
     let shared = parallel(&scene.meshes, |m| {
@@ -491,7 +520,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     })?;
     let count = scene.placements.iter().try_fold(0usize, |n, p| n.checked_add(shared.get(p.mesh)?.tree.nodes.len()));
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
-        return Err(Refused::Memory);
+        return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
     let count = AtomicUsize::new(0);
     let progress = Stage::new("dxf_projection", scene.placements.len());
@@ -584,11 +613,13 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
         progress.check()?;
         let mut budget = Budget::new(&global, &progress);
         let mut paths: Vec<Path> = Vec::new();
+        let mut whole = part.closed;
         let mut previous: Option<Vec3> = None;
         for p in &part.points {
             let b = view.project(*p)?;
             let Some(a) = previous.replace(b) else { continue };
             if xy(a).dist(xy(b)) <= eps {
+                whole = false;
                 continue;
             }
             if !claim(&count, 1, MAX_SEGMENTS) {
@@ -614,10 +645,12 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                 query.instance_node(0)?;
                 covered = query.covered;
             }
+            whole &= covered.spans.is_empty();
             let mut cursor = 0.;
             let mut emit = |lo: f64, hi: f64, hidden: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
                 if p.dist(q) <= eps {
+                    whole = false;
                     return Ok(());
                 }
                 if let Some(path) = paths.last_mut().filter(|path| path.hidden == hidden && path.points.last().is_some_and(|e| e.dist(p) <= eps)) {
@@ -626,7 +659,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(Refused::Work);
                     }
-                    paths.push(Path { points: vec![p, q], hidden });
+                    paths.push(Path { points: vec![p, q], closed: false, hidden });
                 }
                 Ok(())
             };
@@ -636,6 +669,12 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                 cursor = hi;
             }
             emit(cursor, 1., false)?;
+        }
+        if whole
+            && paths.len() == 1
+            && let Some(path) = paths.first_mut()
+        {
+            path.closed = true;
         }
         progress.advance(1)?;
         Ok((paths, budget.spent))
@@ -657,7 +696,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_render::Camera;
+    use solidcraft_viewport::Camera;
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
         let mut c = Coverage::default();
@@ -668,6 +707,40 @@ mod tests {
         c.add(0.2, 0.9).unwrap();
         c.add(0.8, 1.).unwrap();
         assert_eq!(c.spans, vec![(0., 1.)]);
+    }
+
+    #[test]
+    fn projection_keeps_closure_only_for_a_whole_source_curve() {
+        let mut scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: false, reference_hides_model: true };
+        let points = vec![
+            Vec3::new(-1., 3., 0.),
+            Vec3::new(4., 3., 0.),
+            Vec3::new(9., 3., 0.),
+            Vec3::new(9., 8., 0.),
+            Vec3::new(-1., 8., 0.),
+            Vec3::new(-1., 3., 0.),
+        ];
+        let view = View::orthographic(&solidcore_record::Plane::XY);
+        for closed in [false, true] {
+            let parts = [Part { points: points.clone(), closed, on_top: false }];
+            let paths = drawing(&scene, &parts, &view).unwrap().sketch;
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].closed, closed, "endpoint equality does not invent source closure");
+        }
+        scene.meshes.push(Arc::new(box_mesh()));
+        scene.placements.push(Placement {
+            mesh: 0,
+            transform: solidcraft_doc::IDENTITY,
+            visibility: Vec::new(),
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        });
+        let parts = [Part { points, closed: true, on_top: false }];
+        let paths = drawing(&scene, &parts, &view).unwrap().sketch;
+        assert!(paths.iter().any(|p| p.hidden));
+        assert!(paths.iter().any(|p| !p.hidden));
+        assert!(paths.iter().all(|p| !p.closed));
     }
 
     fn box_mesh() -> Mesh {
@@ -737,8 +810,69 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_seen_side_on_draws_no_silhouettes_however_its_triangles_tilt() {
+        // #16814: half a cylinder about Y, seen from the front along its axis. Its middle row
+        // of points sits halfway between the end rows' angles, so every triangle has corners
+        // at three different angles and tilts toward the eye or away from it by turns.
+        use solidcraft_viewport::StandardView;
+        use std::sync::Arc;
+        const N: usize = 8;
+        let mut mesh = Mesh::default();
+        let mut rows = Vec::new();
+        for (y, half) in [(0., false), (5., true), (10., false)] {
+            let mut angles = (0..=N).map(|k| k as f64).collect::<Vec<_>>();
+            if half {
+                angles = std::iter::once(0.).chain((0..N).map(|k| k as f64 + 0.5)).chain([N as f64]).collect();
+            }
+            let mut row = Vec::new();
+            for a in angles {
+                let a = a * std::f64::consts::PI / N as f64;
+                row.push((a, mesh.positions.len() as u32));
+                mesh.positions.push(Vec3::new(5. * a.cos(), y, 5. * a.sin()));
+                mesh.normals.push(Vec3::new(a.cos(), 0., a.sin()));
+            }
+            rows.push(row);
+        }
+        for pair in rows.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let (mut i, mut j) = (0, 0);
+            while i + 1 < a.len() || j + 1 < b.len() {
+                if j + 1 >= b.len() || (i + 1 < a.len() && a[i + 1].0 <= b[j + 1].0) {
+                    mesh.triangles.push([a[i].1, a[i + 1].1, b[j].1]);
+                    i += 1;
+                } else {
+                    mesh.triangles.push([a[i].1, b[j + 1].1, b[j].1]);
+                    j += 1;
+                }
+            }
+        }
+        let scene = Scene {
+            meshes: vec![Arc::new(mesh)],
+            placements: vec![Placement {
+                mesh: 0,
+                transform: solidcraft_doc::IDENTITY,
+                visibility: Vec::new(),
+                tangent: Vec::new(),
+                joins: Vec::new(),
+                reference: false,
+            }],
+            triangles: 0,
+            bytes: 0,
+            sources: false,
+            reference_hides_model: true,
+        };
+        let mut cam = Camera { fov: 0., distance: 100., ..Default::default() };
+        cam.set_view(StandardView::Front);
+        let result = drawing(&scene, &[], &View::from_camera(&cam)).unwrap();
+        // Only the open strip's boundary is drawn: N chords at each end, which project onto
+        // each other. Its straight sides project to points.
+        assert_eq!(result.segments, 2 * N);
+        assert_eq!(result.lines.len(), N);
+    }
+
+    #[test]
     fn repeated_surface_over_one_million_triangles_keeps_one_mesh_and_exports_all_placements() {
-        use solidcraft_render::StandardView;
+        use solidcraft_viewport::StandardView;
         use std::sync::Arc;
         let mut mesh = Mesh::default();
         for y in 0..=100 {

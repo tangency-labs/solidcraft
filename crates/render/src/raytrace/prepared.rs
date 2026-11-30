@@ -1,14 +1,17 @@
 //! Borrowed prepared-scene contract shared by bounded transport consumers.
 use super::{Bvh, Hit, MAX_DISTANCE_MM, Ray, Result, TraceError};
-use crate::{ProductScene, surface::OpaqueSurface};
+use crate::ProductScene;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_viewport::surface::OpaqueSurface;
 
 #[derive(Clone, Copy)]
 pub struct PreparedPrimitive {
     pub body_index: usize,
     /// Authoritative captured mesh face tag; never inferred from a plane.
     pub face: Option<u32>,
+    /// Explicit scalar face appearance suppresses inherited body maps.
+    pub has_face_override: bool,
     pub vertices: [Vec3; 3],
     pub normals: [Vec3; 3],
     pub surface: OpaqueSurface,
@@ -81,6 +84,12 @@ impl<'a> PreparedScene<'a> {
     }
 }
 impl SharedHit<'_> {
+    /// This hit on the paint flake under it, once patterns, maps and aging have set its
+    /// surface. Without flakes, or between them, the hit is unchanged.
+    pub fn on_flake(mut self) -> Result<Self> {
+        self.surface = self.surface.at(self.position, self.shading_normal).map_err(|_| TraceError::InvalidInput("paint flake at a hit"))?;
+        Ok(self)
+    }
     pub fn oriented_geometric_normal(self) -> Vec3 {
         if self.front_face { self.geometric_normal } else { -self.geometric_normal }
     }

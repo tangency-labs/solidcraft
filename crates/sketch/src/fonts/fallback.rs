@@ -173,10 +173,39 @@ pub const HEBREW: Candidates = &[
         "Noto Sans Hebrew",
         &[
             "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
+        ],
+    ),
+    (
+        "DejaVu Sans",
+        &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"],
+    ),
+];
+
+/// Georgian: Mkhedruli, Asomtavruli and Mtavruli are not in egui's built-in faces. The interface
+/// uses a candidate only if it draws Georgian; drawings do not search this list yet.
+pub const GEORGIAN: Candidates = &[
+    // Windows
+    ("Sylfaen", &["C:\\Windows\\Fonts\\sylfaen.ttf"]),
+    ("Segoe UI", &["C:\\Windows\\Fonts\\segoeui.ttf"]),
+    // macOS
+    ("SF Georgian", &["/System/Library/Fonts/SFGeorgian.ttf"]),
+    // Linux
+    (
+        "Noto Sans Georgian",
+        &[
+            "/usr/share/fonts/noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGeorgian[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGeorgian-Regular.ttf",
         ],
     ),
     (
@@ -201,7 +230,10 @@ pub const ARABIC: Candidates = &[
         "Noto Sans Arabic",
         &[
             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
@@ -213,6 +245,40 @@ pub const ARABIC: Candidates = &[
         "DejaVu Sans",
         &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"],
     ),
+];
+
+/// Lao: Noto Sans Lao when installed, then system Lao faces (Leelawadee UI on Windows
+/// also covers Lao). The interface uses a candidate only if it draws Lao.
+pub const LAO: Candidates = &[
+    // Windows
+    (
+        "Noto Sans Lao",
+        &[
+            "C:\\Windows\\Fonts\\NotoSansLao-Regular.ttf",
+            "C:\\Windows\\Fonts\\NotoSansLao[wdth,wght].ttf",
+            "C:\\Windows\\Fonts\\NotoSansLao-VariableFont_wdth,wght.ttf",
+        ],
+    ),
+    ("Noto Sans Lao UI", &["C:\\Windows\\Fonts\\NotoSansLaoUI-Regular.ttf"]),
+    ("Lao UI", &["C:\\Windows\\Fonts\\LaoUI.ttf"]),
+    ("Leelawadee UI", &["C:\\Windows\\Fonts\\LeelawUI.ttf"]),
+    ("Leelawadee", &["C:\\Windows\\Fonts\\leelawad.ttf"]),
+    // macOS
+    ("Noto Sans Lao", &["/Library/Fonts/NotoSansLao-Regular.ttf"]),
+    ("Lao Sangam MN", &["/System/Library/Fonts/Supplemental/Lao Sangam MN.ttf", "/System/Library/Fonts/Lao Sangam MN.ttf"]),
+    ("Lao MN", &["/System/Library/Fonts/Supplemental/Lao MN.ttc", "/System/Library/Fonts/Lao MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Lao",
+        &[
+            "/usr/share/fonts/noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansLao[wdth,wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansLao-Regular.ttf",
+        ],
+    ),
+    ("Phetsarath OT", &["/usr/share/fonts/truetype/phetsarath/Phetsarath_OT.ttf", "/usr/share/fonts/opentype/phetsarath/Phetsarath_OT.otf"]),
 ];
 
 /// Largest character map read: a full CJK font's is about a megabyte.
@@ -325,6 +391,18 @@ struct Search {
     answers: HashMap<Query, Answer>,
     asked: HashSet<Query>,
     running: bool,
+    #[cfg(any(test, feature = "test-font-gate"))]
+    held: HashSet<char>,
+}
+
+impl Search {
+    fn answer(&self, query: &Query, _wait: bool) -> Option<&Answer> {
+        #[cfg(any(test, feature = "test-font-gate"))]
+        if !_wait && self.held.contains(&query.ch) {
+            return None;
+        }
+        self.answers.get(query)
+    }
 }
 
 fn state() -> std::sync::MutexGuard<'static, Search> {
@@ -464,12 +542,16 @@ pub(crate) fn answered(query: &Query) -> Answer {
         }
         return web_answers(std::slice::from_ref(query)).into_iter().flatten().next().flatten();
     }
-    state().answers.get(query).cloned().flatten()
+    state().answer(query, false).cloned().flatten()
 }
 
 /// The answers to `queries`, in order. With `wait` the search runs here; else the ones not known
 /// yet go to a thread, and this is None until they are in (a system with no threads waits).
 pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
+    answers_with_worker(queries, wait, || std::thread::Builder::new().name("font-search".into()).spawn(run_asked).map(drop))
+}
+
+pub(crate) fn answers_with_worker(queries: &[Query], wait: bool, start_worker: impl FnOnce() -> std::io::Result<()>) -> Option<Vec<Answer>> {
     if queries.iter().all(|query| query.dirs.is_empty()) {
         return web_answers(queries);
     }
@@ -481,9 +563,9 @@ pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
             if !search.running {
                 search.running = true;
                 drop(search);
-                if std::thread::Builder::new().name("font-search".into()).spawn(run_asked).is_err() {
+                if start_worker().is_err() {
                     run_asked();
-                    return known(queries);
+                    return known(queries, false);
                 }
             }
             return None;
@@ -493,39 +575,77 @@ pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
     if !unknown.is_empty() {
         store(search(&unknown));
     }
-    known(queries)
+    known(queries, wait)
 }
 
-fn known(queries: &[Query]) -> Option<Vec<Answer>> {
+fn known(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
     let search = state();
-    queries.iter().map(|query| search.answers.get(query).cloned()).collect()
+    queries.iter().map(|query| search.answer(query, wait).cloned()).collect()
 }
 
 fn store(found: Vec<(Query, Answer)>) {
-    let mut search = state();
+    store_in(&mut state(), found);
+}
+
+/// [`store`] under a lock already held.
+fn store_in(search: &mut Search, found: Vec<(Query, Answer)>) {
     if search.answers.len() + found.len() > MAX_ANSWERS {
         search.answers.clear();
     }
     search.answers.extend(found);
 }
 
+/// The search thread's mark while it runs, with the queries it is searching for. The thread clears
+/// the mark itself when nothing is left to ask. Dropped before that, as when a search stops part-way
+/// (a panic), it clears the mark too, and what it held is answered as a miss: text waiting for it is
+/// set as text no font has, instead of waiting for the rest of the session. What was asked meanwhile
+/// was never searched, so it stays asked, and the next request for it starts a search.
+pub(crate) struct Running {
+    pub(crate) held: Vec<Query>,
+    done: bool,
+}
+
+impl Running {
+    pub(crate) fn start() -> Running {
+        state().running = true;
+        Running { held: Vec::new(), done: false }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Under one lock, so no request sees the mark cleared before the held queries are answered
+        // and starts a search for them again.
+        let mut search = state();
+        search.running = false;
+        store_in(&mut search, self.held.drain(..).map(|query| (query, None)).collect());
+    }
+}
+
 /// The thread's work: what has been asked, until nothing is left.
 fn run_asked() {
+    let mut running = Running::start();
     loop {
-        let asked: Vec<Query> = {
+        {
             let mut search = state();
             if search.asked.is_empty() {
+                // Cleared under the same lock as the look, so a query asked just after starts a thread.
                 search.running = false;
+                running.done = true;
                 return;
             }
-            search.asked.drain().collect()
-        };
-        let found = search(&asked);
+            running.held = search.asked.drain().collect();
+        }
+        let found = search(&running.held);
         // Admitted here, so the window doesn't read and hash them when it asks again.
         for (path, index) in found.iter().filter_map(|(_, answer)| answer.as_ref()) {
             crate::paper_text::warm(path, *index);
         }
         store(found);
+        running.held.clear();
     }
 }
 
@@ -591,7 +711,7 @@ fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> 
         if left.is_empty() {
             break;
         }
-        if std::fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_FONT_BYTES) {
+        if placeholder(&path) || std::fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_FONT_BYTES) {
             continue;
         }
         for face in face_tables(&path, b"cmap", MAX_CMAP) {
@@ -608,8 +728,37 @@ fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> 
     out
 }
 
+/// A font whose glyphs stand in for characters rather than set them: the Last Resort font
+/// (macOS's `/System/Library/Fonts/LastResort.otf`, Unicode's `LastResort-Regular.ttf` and
+/// `LastResortHE-Regular.ttf`) maps every code point, unassigned ones too, to a box naming its
+/// block. Text "set" in it would be boxes, so it is never a fallback.
+pub(super) fn placeholder(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| normalize(&stem.to_string_lossy()).contains("lastresort"))
+}
+
 /// Whether a face has outlines and a glyph for `ch`, by its character map.
 fn sets(face: &FaceTable, ch: char) -> bool {
     let Some(cmap) = face.table.as_deref().filter(|_| face.outlines).and_then(ttf_parser::cmap::Table::parse) else { return false };
     cmap.subtables.into_iter().filter(|table| table.is_unicode()).any(|table| table.glyph_index(u32::from(ch)).is_some_and(|glyph| glyph.0 != 0))
+}
+
+/// A held character stays pending for nonblocking reads even if its answer is already cached.
+/// The search can finish on the caller's thread when the OS cannot start a worker.
+#[cfg(any(test, feature = "test-font-gate"))]
+pub mod gate {
+    use super::state;
+
+    /// Holds back the answer for `ch` until the returned hold is dropped.
+    pub fn hold(ch: char) -> Hold {
+        state().held.insert(ch);
+        Hold(ch)
+    }
+
+    pub struct Hold(char);
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            state().held.remove(&self.0);
+        }
+    }
 }

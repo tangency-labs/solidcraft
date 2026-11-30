@@ -86,7 +86,7 @@ impl Drop for Folder {
 }
 
 fn gothic() -> Vec<u8> {
-    std::fs::read(repo_fonts()[0].join("biz-udp-gothic/BIZUDPGothic-Regular.ttf")).unwrap()
+    std::fs::read(repo_font("biz-udp-gothic/BIZUDPGothic-Regular.ttf")).unwrap()
 }
 
 /// The runs on an A3 sheet as one group, with their font: what `Scene::validate` holds them to.
@@ -105,10 +105,16 @@ fn err(text: &str, family: Option<&str>, style: &TextStyle) -> String {
     paper_text_in(&repo_fonts(), text, family, "", AT, 5.0, 0.0, style).unwrap_err().to_string()
 }
 
-/// The repository's fonts as the only installed ones: Liberation Sans, IBM Plex Mono, BIZ
-/// UDPGothic and IBM Plex Sans (a variable face).
+/// The repository's fonts as the only installed ones: Liberation Sans (this crate's), IBM Plex
+/// Mono and IBM Plex Sans (a variable face; the shared look crate's), and BIZ UDPGothic.
 fn repo_fonts() -> Vec<PathBuf> {
-    vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    vec![root.join("../../assets/fonts"), root.join("../look/fonts"), root.join("assets/fonts")]
+}
+
+/// A repository font file, `family-dir/file`, from whichever folder of [`repo_fonts`] holds it.
+fn repo_font(file: &str) -> PathBuf {
+    repo_fonts().into_iter().map(|dir| dir.join(file)).find(|p| p.exists()).unwrap_or_else(|| panic!("no repository font {file}"))
 }
 
 fn set_in(text: &str, family: &str) -> (Vec<TextRun>, Font) {
@@ -408,6 +414,89 @@ fn a_miss_is_kept() {
     assert_eq!(folder.found(Han::Japanese, '\u{30b9}').as_deref(), Some("a.ttf"), "another character is another search");
 }
 
+/// What the window's way in `now` gives once the search has answered, failing the test if it hasn't
+/// in 120 s.
+fn answered<T>(now: impl Fn() -> std::result::Result<T, SketchError>) -> std::result::Result<T, SketchError> {
+    let started = std::time::Instant::now();
+    loop {
+        match now() {
+            Err(SketchError::FontPending) => assert!(started.elapsed().as_secs() < 120, "the search never answered"),
+            other => return other,
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Measuring lines for the window searches no more than setting text does: pending until the search
+/// answers, then the lines the waiting way in measures.
+#[test]
+fn the_windows_lines_wait_for_no_search() {
+    let folder = Folder::new("lines-now", &["a.ttf"]);
+    let dirs = folder.dirs();
+    let plain = TextStyle::default();
+    let now = || paper_lines_now(&dirs, "A \u{30c6}", None, "", 5.0, Some(4.0), &plain);
+    assert!(matches!(now(), Err(SketchError::FontPending)));
+    assert!(paper_lines_now(&dirs, "A", None, "", 5.0, None, &plain).is_ok(), "nothing to fall back to is never pending");
+    let answer = answered(now);
+    let waited = paper_lines_in(&dirs, "A \u{30c6}", None, "", 5.0, Some(4.0), &plain).unwrap();
+    assert_eq!(answer.unwrap().lines, waited.lines);
+}
+
+/// When a font worker cannot start, the caller searches the batch itself while it still owns the hold.
+#[test]
+fn an_inline_font_search_returns_while_its_answer_is_held() {
+    use crate::fonts::fallback::{answered, answers, answers_with_worker, gate};
+
+    let folder = Folder::new("held-inline", &["a.ttf"]);
+    let query = |ch| Query::new(&folder.dirs(), Han::Japanese, false, false, ch);
+    let held = '\u{30f9}';
+    let queries = [query(held), query('A')];
+    let face = Some((folder.0.join("a.ttf"), 0));
+    let hold = gate::hold(held);
+
+    let pending = answers_with_worker(&queries, false, || Err(std::io::ErrorKind::WouldBlock.into()));
+    assert_eq!(pending, None);
+    assert_eq!(answers(&queries, false), None);
+    assert_eq!(answers(&queries, true), Some(vec![face.clone(), face.clone()]));
+    assert_eq!(answers(&queries[1..], false), Some(vec![face.clone()]));
+    assert_eq!(answered(&queries[0]), None);
+    drop(hold);
+    assert_eq!(answers(&queries, false), Some(vec![face.clone(), face]));
+}
+
+/// A search that stops part-way (a panic on its thread) leaves nothing waiting: what it held is
+/// answered as a miss, and a character asked for while it ran is searched next, not missed.
+#[test]
+fn a_search_that_stops_part_way_leaves_nothing_waiting() {
+    use crate::fonts::fallback::{Running, answers};
+    let folder = Folder::new("stopped", &["a.ttf"]);
+    let dirs = folder.dirs();
+    let held = Query::new(&dirs, Han::Japanese, false, false, '\u{30c6}');
+    let next = Query::new(&dirs, Han::Japanese, false, false, '\u{30b9}');
+    let stopped = std::thread::spawn({
+        let (held, next) = (held.clone(), next.clone());
+        move || {
+            let mut running = Running::start();
+            running.held = vec![held];
+            // Asked while the search runs, so it waits for it (the stop below is this thread's end, so
+            // nothing here is asserted).
+            let _ = answers(std::slice::from_ref(&next), false);
+            std::panic::panic_any("a search stopped part-way")
+        }
+    });
+    assert!(stopped.join().is_err());
+    assert_eq!(answers(std::slice::from_ref(&held), false), Some(vec![None]), "a miss, not waiting");
+    let started = std::time::Instant::now();
+    let found = loop {
+        match answers(std::slice::from_ref(&next), false) {
+            Some(found) => break found,
+            None => assert!(started.elapsed().as_secs() < 120, "nothing searched again"),
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(found[0].as_ref().and_then(|(path, _)| path.file_name()).map(|name| name.to_string_lossy().into_owned()).as_deref(), Some("a.ttf"));
+}
+
 /// The window's way in never searches: it says the fonts are being looked for until they are found.
 #[test]
 fn the_windows_way_in_waits_for_no_search() {
@@ -418,14 +507,35 @@ fn the_windows_way_in_waits_for_no_search() {
     assert!(matches!(now(), Err(SketchError::FontPending)));
     // Nothing to fall back to is never pending.
     assert!(paper_text_now(&dirs, "A", None, "", AT, 5.0, 0.0, &plain).unwrap().is_some());
-    let answer = loop {
-        match now() {
-            Err(SketchError::FontPending) => std::thread::yield_now(),
-            other => break other,
-        }
-    };
+    let answer = answered(now);
     let (runs, fonts) = mixed(answer.unwrap().unwrap());
     assert_eq!((runs.len(), fonts.len()), (2, 2));
+}
+
+/// A sheet's texts take one of three outcomes, the same rule whichever way in: asking is pending
+/// until the search answers, then sets what waiting sets; waiting is never pending; a character no
+/// font has is refused with why.
+#[test]
+fn a_sheets_text_is_set_pending_or_refused() {
+    let folder = Folder::new("outcomes", &["a.ttf"]);
+    let (asking, waiting) = (PaperFonts::in_dirs(folder.dirs(), "", "", false), PaperFonts::in_dirs(folder.dirs(), "", "", true));
+    let plain = TextStyle::default();
+    assert!(matches!(Outcome::from(asking.lines("A \u{30c6}", 5.0, None, &plain)), Outcome::Pending));
+    let Outcome::Set(asked) = Outcome::from(answered(|| asking.lines("A \u{30c6}", 5.0, None, &plain))) else { panic!("not set") };
+    let Outcome::Set(waited) = Outcome::from(waiting.lines("A \u{30c6}", 5.0, None, &plain)) else { panic!("not set") };
+    assert_eq!(asked.lines, waited.lines);
+    let set = |text: std::result::Result<Option<(Vec<TextRun>, Vec<Font>)>, SketchError>| match Outcome::from(text) {
+        Outcome::Set(Some((runs, _))) => runs.len(),
+        _ => 0,
+    };
+    assert_eq!(set(answered(|| asking.text("A\u{30c6}", AT, 5.0, 0.0, &plain))), 2);
+    assert_eq!(set(waiting.text("A\u{30c6}", AT, 5.0, 0.0, &plain)), 2);
+    let refused = |text: std::result::Result<Option<(Vec<TextRun>, Vec<Font>)>, SketchError>| match Outcome::from(text) {
+        Outcome::Refused(why) => why,
+        _ => String::new(),
+    };
+    assert!(refused(answered(|| asking.text("Size \u{1200}", AT, 5.0, 0.0, &plain))).contains("no glyph for '\u{1200}'"));
+    assert!(refused(waiting.text("Size \u{1200}", AT, 5.0, 0.0, &plain)).contains("no glyph for '\u{1200}'"));
 }
 
 #[test]
@@ -436,7 +546,7 @@ fn a_font_fallen_back_to_takes_its_nearest_style() {
     assert!(runs.iter().all(|r| r.slant > 0.0), "{runs:?}");
     // Each font's own: a chosen face that is italic doesn't lean, the one fallen back to does.
     let leaning = Folder::new("italic", &["a.ttf"]);
-    let mut mono = std::fs::read(repo_fonts()[0].join("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
+    let mut mono = std::fs::read(repo_font("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
     os2(&mut mono, 62, 0x01);
     std::fs::write(leaning.0.join("mono.ttf"), mono).unwrap();
     let (runs, _) = mixed(paper_text_in(&leaning.dirs(), "A\u{30c6}", Some("IBM Plex Mono"), "", AT, 5.0, 0.0, &style).unwrap().unwrap());
@@ -445,7 +555,7 @@ fn a_font_fallen_back_to_takes_its_nearest_style() {
     let bold = TextStyle { bold: true, ..TextStyle::default() };
     // A bold face to choose: IBM Plex Mono, marked bold in its OS/2 fsSelection.
     let folder = Folder::new("bold", &["a.ttf"]);
-    let mut mono = std::fs::read(repo_fonts()[0].join("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
+    let mut mono = std::fs::read(repo_font("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
     os2(&mut mono, 62, 0x20);
     std::fs::write(folder.0.join("mono.ttf"), mono).unwrap();
     let (runs, fonts) = mixed(paper_text_in(&folder.dirs(), "A\u{30c6}", Some("IBM Plex Mono"), "", AT, 5.0, 0.0, &bold).unwrap().unwrap());
@@ -466,6 +576,20 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
     );
 }
 
+#[test]
+fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
+    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let style = TextStyle::default();
+    let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    assert_eq!(symbols.embed, Embed::Subset);
+    assert_eq!(symbols.glyphs.len(), 3);
+    assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌴↧⌵");
+    assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
+}
+
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by
 /// it once it comes, and is refused by name while its fetch has failed. Han takes the font of whose
 /// Han the text wants, as on the desktop. A text in two scripts waits for both. The one test, as the
@@ -484,7 +608,7 @@ fn on_the_web_each_script_waits_for_its_own_font() {
     };
     let provide = |font: WebFont| {
         let asset = if font == WebFont::Japanese { "biz-udp-gothic/BIZUDPGothic-Regular.ttf" } else { font.file() };
-        provide_web_font(font, std::fs::read(repo_fonts()[0].join(asset)).unwrap());
+        provide_web_font(font, std::fs::read(repo_font(asset)).unwrap());
     };
     // A script the web has no font for asks for nothing, and text its own font sets neither.
     let e = refused("\u{e01}", "");
@@ -594,7 +718,7 @@ fn fuzz_fallback_is_a_scene_or_a_refusal() {
 #[test]
 fn a_family_is_found_by_name_among_the_installed_fonts() {
     let (runs, font) = set_in("Title 12", "ibm plex mono");
-    let file = std::fs::read(repo_fonts()[0].join("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
+    let file = std::fs::read(repo_font("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
     let id: [u8; 32] = Sha256::new().chain_update(&file).chain_update(0u32.to_le_bytes()).finalize().into();
     assert_eq!((font.postscript_name.as_str(), font.id), ("IBMPlexMono-Regular", id));
     assert!(*font.bytes == *file, "the file's own bytes");
@@ -653,7 +777,7 @@ fn collection(files: &[Vec<u8>]) -> Vec<u8> {
 /// none.
 #[test]
 fn a_fonts_family_is_its_own_faces() {
-    let read = |file: &str| std::fs::read(repo_fonts()[0].join(file)).unwrap();
+    let read = |file: &str| std::fs::read(repo_font(file)).unwrap();
     let mono = read("ibm-plex-mono/IBMPlexMono-Regular.ttf");
     // The collection alone in its folder: a family is looked for there.
     let folder = Patched::new("collection", |_| {});
@@ -691,7 +815,7 @@ struct Patched(PathBuf);
 
 impl Patched {
     fn new(name: &str, patch: impl FnOnce(&mut Vec<u8>)) -> Patched {
-        let mut bytes = std::fs::read(repo_fonts()[0].join("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
+        let mut bytes = std::fs::read(repo_font("ibm-plex-mono/IBMPlexMono-Regular.ttf")).unwrap();
         patch(&mut bytes);
         let dir = std::env::temp_dir().join(format!("solidcraft-paper-fonts-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1072,4 +1196,220 @@ fn fuzz_whatever_is_set_is_a_scene() {
             Err(e) => panic!("{text:?}: {e}"),
         }
     }
+}
+
+#[test]
+fn source_flow_retains_logical_ranges_beside_unchanged_bidi_paint_records() {
+    let source = "M \u{05e9}\u{05c1}\u{05b8}\u{05dd} 27";
+    let style = TextStyle { italic: true, ..TextStyle::default() };
+    let produced = paper_text_with_flow(source, None, "he", AT, 5.0, std::f64::consts::FRAC_PI_2, &style).unwrap();
+    let original = paper_text(source, None, "he", AT, 5.0, std::f64::consts::FRAC_PI_2, &style).unwrap().unwrap();
+    assert_eq!(produced.runs(), original.0);
+    assert_eq!(produced.fonts(), original.1);
+    assert_eq!(produced.runs().iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["M ", "27", "\u{05e9}\u{05c1}\u{05b8}\u{05dd} "]);
+    assert_eq!(produced.flow().text(), source);
+    assert_eq!(produced.flow().run_ranges(), [0..2, 11..13, 2..11]);
+    produced.flow().check_runs(produced.runs()).unwrap();
+    let (runs, fonts, flow) = produced.into_parts();
+    flow.check_runs(&runs).unwrap();
+    mixed((runs, fonts));
+}
+
+#[test]
+fn source_flow_retains_lf_empty_lines_and_all_empty_source_without_changing_the_old_api() {
+    let source = "\nAV\n\nQ\n";
+    let produced = paper_text_with_flow(source, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap();
+    assert_eq!(produced.flow().text(), source);
+    assert_eq!(produced.flow().run_ranges(), [1..3, 5..6]);
+    produced.flow().check_runs(produced.runs()).unwrap();
+    assert_eq!(produced.runs(), paper_text(source, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap().0);
+    for source in ["", "\n", "\n\n"] {
+        let produced = paper_text_with_flow(source, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap();
+        assert_eq!(produced.flow().text(), source);
+        assert!(produced.runs().is_empty() && produced.fonts().is_empty() && produced.flow().run_ranges().is_empty());
+        produced.flow().check_runs(produced.runs()).unwrap();
+        assert!(paper_text(source, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn source_flow_keeps_actual_fallback_font_runs_and_source_ranges() {
+    let source = "A\u{30c6}B";
+    let dirs = repo_fonts();
+    let produced = paper_text_with_flow_in(&dirs, source, Some("IBM Plex Mono"), "ja", AT, 5.0, 0.0, &TextStyle::default()).unwrap();
+    let original = paper_text_in(&dirs, source, Some("IBM Plex Mono"), "ja", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap();
+    assert_eq!(produced.runs(), original.0);
+    assert_eq!(produced.fonts(), original.1);
+    assert_eq!(produced.flow().text(), source);
+    assert_eq!(produced.flow().run_ranges(), [0..1, 1..4, 4..5]);
+    produced.flow().check_runs(produced.runs()).unwrap();
+    assert_eq!(produced.fonts().len(), 2);
+}
+
+#[test]
+fn source_flow_refuses_changed_glyph_cluster_font_placement_text_or_run_order() {
+    let produced = paper_text_with_flow("AV", None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap();
+    for field in 0..15 {
+        let mut runs = produced.runs().to_vec();
+        let run = &mut runs[0];
+        match field {
+            0 => run.font[0] ^= 1,
+            1 => run.scale += 0.001,
+            2 => run.origin.x += 1.0,
+            3 => run.origin.y += 1.0,
+            4 => run.angle += 0.25,
+            5 => run.slant += 0.1,
+            6 => run.rtl = !run.rtl,
+            7 => run.text = "VA".into(),
+            8 => run.glyphs[0].id ^= 1,
+            9 => run.glyphs[0].x += 0.1,
+            10 => run.glyphs[0].rise += 0.1,
+            11 => run.glyphs[0].advance += 0.1,
+            12 => run.clusters[0].glyphs.end += 1,
+            13 => run.clusters[0].text.end += 1,
+            _ => run.clusters.reverse(),
+        }
+        let error = produced.flow().check_runs(&runs).unwrap_err().to_string();
+        assert!(error.contains("paper text source flow"), "{field}: {error}");
+    }
+    assert!(produced.flow().check_runs(std::iter::empty::<&TextRun>()).is_err());
+    assert!(produced.flow().check_runs(produced.runs().iter().chain(produced.runs())).is_err());
+    // Equal run strings do not make two different baseline records interchangeable.
+    let produced = paper_text_with_flow("AA\nAA", None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap();
+    let mut changed = produced.runs().to_vec();
+    changed.swap(0, 1);
+    assert!(produced.flow().check_runs(&changed).is_err());
+    produced.flow().check_runs(produced.runs()).unwrap();
+}
+
+#[test]
+fn source_flow_factory_refuses_non_utf8_overlapping_incomplete_or_mismatched_ranges() {
+    let (runs, _) = set("AA", &TextStyle::default());
+    for (text, ranges) in [
+        ("AA", vec![]),
+        ("AA", std::iter::once(0..0).collect()),
+        ("AA", std::iter::once(0..1).collect()),
+        ("AA", std::iter::once(0..3).collect()),
+        ("AAA", std::iter::once(0..2).collect()),
+        ("XAA", std::iter::once(1..3).collect()),
+        ("AA\nX", std::iter::once(0..2).collect()),
+    ] {
+        let error = super::PaperTextFlow::issue(text, &runs, ranges).unwrap_err().to_string();
+        assert!(error.contains("paper text source flow"), "{text:?}: {error}");
+    }
+    let repeated = [runs[0].clone(), runs[0].clone()];
+    assert!(super::PaperTextFlow::issue("AAAA", &repeated, vec![0..2, 1..3]).is_err());
+    let (runs, _) = set("\u{05d0}", &TextStyle::default());
+    assert!(super::PaperTextFlow::issue("\u{05d0}", &runs, std::iter::once(0..1).collect()).is_err());
+}
+
+#[test]
+fn source_flow_bounds_text_runs_and_cumulative_fingerprint_work() {
+    let plain = TextStyle::default();
+    let produced = paper_text_with_flow(&"A".repeat(MAX_TEXT_CHARS), None, "", AT, 5.0, 0.0, &plain).unwrap();
+    produced.flow().check_runs(produced.runs()).unwrap();
+    assert!(matches!(paper_text_with_flow(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain), Err(SketchError::TooLarge)));
+    let (mut runs, _) = set("A", &plain);
+    let glyph = runs[0].glyphs[0];
+    runs[0].glyphs.resize(solidcraft_geom::paper::text::MAX_RUN_GLYPHS + 1, glyph);
+    assert!(super::PaperTextFlow::issue("A", &runs, std::iter::once(0..1).collect()).is_err());
+    runs[0].glyphs.pop();
+    let many = vec![runs[0].clone(); 26];
+    let ranges = (0..26).map(|i| i..i + 1).collect();
+    let error = super::PaperTextFlow::issue(&"A".repeat(26), &many, ranges).unwrap_err().to_string();
+    assert!(error.contains("aggregate source-flow records"), "{error}");
+}
+
+#[test]
+fn source_flow_nonblocking_builtin_path_matches_the_original_ready_producer() {
+    let plain = TextStyle::default();
+    let produced = paper_text_with_flow_now(&[], "AV", None, "", AT, 5.0, 0.0, &plain).unwrap();
+    let original = paper_text_now(&[], "AV", None, "", AT, 5.0, 0.0, &plain).unwrap().unwrap();
+    assert_eq!(produced.runs(), original.0);
+    assert_eq!(produced.fonts(), original.1);
+    produced.flow().check_runs(produced.runs()).unwrap();
+}
+
+#[test]
+fn measured_wrapped_flow_keeps_original_spaces_and_exact_word_spans() {
+    let source = "  AV   Q \n\n A  B  ";
+    let fonts = PaperFonts::in_dirs(Vec::new(), "", "", true);
+    let style = TextStyle::default();
+    for (width, expected) in [
+        (
+            0.0,
+            vec![
+                std::iter::once(2..4).collect::<Vec<_>>(),
+                std::iter::once(7..8).collect::<Vec<_>>(),
+                std::iter::once(12..13).collect::<Vec<_>>(),
+                std::iter::once(15..16).collect::<Vec<_>>(),
+            ],
+        ),
+        (1000.0, vec![vec![2..5, 7..8], vec![12..14, 15..16]]),
+    ] {
+        let measured = fonts.lines(source, 5.0, Some(width), &style).unwrap();
+        let produced = measured.set_with_flow(AT, 0.25).unwrap();
+        let plain = measured.set(AT, 0.25).unwrap().unwrap();
+        assert_eq!(produced.runs(), plain.0);
+        assert_eq!(produced.fonts(), plain.1);
+        assert_eq!(produced.flow().text(), source);
+        assert_eq!(produced.flow().run_spans(), expected);
+        produced.flow().check_runs(produced.runs()).unwrap();
+        let mut moved = produced.runs().to_vec();
+        moved[0].origin.x += 1.0;
+        assert!(produced.flow().check_runs(&moved).is_err());
+    }
+    let measured = fonts.lines("  \n \n", 5.0, Some(0.0), &style).unwrap();
+    let empty = measured.set_with_flow(AT, 0.0).unwrap();
+    assert_eq!(empty.flow().text(), "  \n \n");
+    assert!(empty.runs().is_empty() && empty.flow().run_spans().is_empty());
+    empty.flow().check_runs(empty.runs()).unwrap();
+}
+
+#[test]
+fn measured_wrapped_flow_preserves_utf8_and_bidi_paint_order() {
+    let source = "  M   \u{05e9}\u{05c1}\u{05b8}\u{05dd}  27 ";
+    let fonts = PaperFonts::in_dirs(Vec::new(), "", "he", true);
+    let measured = fonts.lines(source, 5.0, Some(1000.0), &TextStyle::default()).unwrap();
+    let produced = measured.set_with_flow(AT, 0.0).unwrap();
+    assert_eq!(produced.flow().text(), source);
+    assert_eq!(produced.runs(), measured.set(AT, 0.0).unwrap().unwrap().0);
+    for (run, spans) in produced.runs().iter().zip(produced.flow().run_spans()) {
+        let logical: String = spans.iter().map(|span| &source[span.start as usize..span.end as usize]).collect();
+        assert_eq!(logical, run.text);
+    }
+    produced.flow().check_runs(produced.runs()).unwrap();
+    assert!(produced.runs().iter().any(|run| run.rtl));
+}
+
+#[test]
+fn wrapped_source_factory_refuses_lost_letters_overlaps_and_non_utf8_spans() {
+    let (runs, _) = set("AA", &TextStyle::default());
+    for (source, spans) in [
+        ("AAA", vec![std::iter::once(0..2).collect::<Vec<_>>()]),
+        ("XAA", vec![std::iter::once(1..3).collect::<Vec<_>>()]),
+        ("AA", vec![vec![0..1, 0..1]]),
+        ("AA", vec![std::iter::once(0..1).collect::<Vec<_>>()]),
+        ("AA", vec![std::iter::once(0..3).collect::<Vec<_>>()]),
+        ("AA", vec![Vec::new()]),
+    ] {
+        assert!(super::PaperSourceFlow::issue(source, &runs, spans, true).is_err());
+    }
+    let (runs, _) = set("A A", &TextStyle::default());
+    assert!(super::PaperSourceFlow::issue("A  A", &runs, vec![vec![0..2, 3..4]], false).is_err());
+    super::PaperSourceFlow::issue("A  A", &runs, vec![vec![0..2, 3..4]], true).unwrap();
+    let (runs, _) = set("\u{05d0}", &TextStyle::default());
+    assert!(super::PaperSourceFlow::issue("\u{05d0}", &runs, vec![std::iter::once(0..1).collect::<Vec<_>>()], true).is_err());
+}
+
+#[test]
+fn paper_fonts_flow_uses_the_same_font_waiting_rule_as_text() {
+    let fonts = PaperFonts::in_dirs(Vec::new(), "", "", false);
+    let style = TextStyle::default();
+    let produced = fonts.text_with_flow("AV", AT, 5.0, 0.0, &style).unwrap();
+    let plain = fonts.text("AV", AT, 5.0, 0.0, &style).unwrap().unwrap();
+    assert_eq!(produced.runs(), plain.0);
+    assert_eq!(produced.fonts(), plain.1);
+    assert_eq!(produced.flow().run_ranges(), std::slice::from_ref(&(0..2)));
+    produced.flow().check_runs(produced.runs()).unwrap();
 }

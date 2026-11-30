@@ -1,24 +1,55 @@
 # A tour of the window
 
-![The SolidCraft window](../generated/sample-plate.png)
+<img class="dark-ui" src="../media/ui-tour/window.png" alt="The SolidCraft window with the sample plate open, its parts numbered 1 to 8">
+<img class="light-ui" src="../media/ui-tour/window.light.png" alt="The SolidCraft window with the sample plate open, its parts numbered 1 to 8">
+
+**1** Title bar · **2** Toolbar · **3** Browser · **4** Viewport · **5** Axis view ·
+**6** Navigation bar · **7** Timeline · **8** Command search
+
+To get around the view, drag with the right button to orbit, drag with the middle button to pan
+and turn the wheel to zoom at the pointer. The house above the axis view goes back to the Home
+view.
+
+<video src="../media/ui-tour/navigate.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Orbiting the sample plate with a right drag, panning with a middle drag, zooming with the wheel, then clicking Home"></video>
 
 - **Title bar.** On Windows and Linux the application bar is the window's title bar. On the left:
   the File menu (New, Open, Save, Save As, Export…), undo and redo, the Home tab (the start page)
   and one tab per open design (each with its own undo history, selection and camera; a dot marks
-  unsaved changes). On the right: Report a bug, Help (?), Preferences (which hold the theme) and the
-  window's buttons. On Linux, to have your desktop's own title bar and window buttons instead, set
+  unsaved changes). Files dragged from a file manager onto the tabs open there, each as a design
+  in a new tab: a mark shows the place between the tabs. A CAD, mesh, drawing or point cloud file
+  dropped there becomes a design of its own; dropped on the view instead, it is inserted into a
+  design that has features. Double-click a design's tab, or right-click it and choose **Rename**, to
+  rename the design: type the name, then press Enter or click elsewhere to keep it, or Esc to leave
+  the old one (Preferences › Interface turns the double-click off, for a double-click that maximizes
+  the window instead; **Rename** stays in the menu). Double-click a view's sub-tab (Model, Sketch 1…)
+  to rename that view the same way; the same preference turns that off, and the view's **Rename
+  view** row and F2 still work. **Duplicate** in a design tab's right-click menu
+  opens a copy of the design in a new tab next to it, named "… copy" and not saved yet. **Save**
+  and **Save As…** in the same menu save that tab's design (it is shown first), as the File menu's
+  do. With a design's views shown as tabs inside its tab, the chevron right after its + folds them
+  away to save room, leaving the design's name and how many views it has; the chevron brings them
+  back. On the right: Report a bug,
+  Help (?), Preferences (which hold the theme) and the window's buttons. On Linux, to have your
+  desktop's own title bar and window buttons instead, set
   `SOLIDCRAFT_TITLEBAR=system` or put `"titlebar": "system"` in `graphics.json` in the settings
   folder (see [Troubleshooting](troubleshooting.md#reset-the-settings)) and restart; `app` (the
   default) puts the application bar back.
+  The operating system's window title automatically shows the active design, such as
+  `Bracket — SolidCraft`. Unsaved changes add an asterisk: `Bracket * — SolidCraft`.
+  Taskbars and window switchers use this title; the application bar itself is unchanged.
+  With no design open, the title is `SolidCraft`.
 - **Toolbar.** The workspace switcher (DESIGN) sits on the left. The tabs (MODEL, SURFACE,
   ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW and SHEET METAL) hold sections of commands. SKETCH appears while
   editing a sketch; SHEET METAL is always there and is highlighted for the active sheet body. Both select automatically
   when entered, and the other tabs remain available. Click a
-  panel's name for all its commands. Drag a command from the dropdown onto a panel's label
+  panel's name for all its commands. With **Switch panel menus on hover** enabled in
+  **Preferences > Layout > Toolbar tabs**, click once to open a menu, then hover another
+  panel's name to switch. Move outside the ribbon and open menu to close it.
+  Drag a command from the dropdown onto a panel's label
   or empty space to append it; the insertion line shows its destination. Drop onto an existing
   button to insert before it. Buttons can also move between panels, and the layout is saved.
   Click the **+** after the tabs, right-click a tab or empty toolbar space, or use
-  **Preferences > Interface > Toolbar tabs** to hide or restore tabs. Every existing tab,
+  **Preferences > Layout > Toolbar tabs** to hide or restore tabs. Every existing tab,
   including Sheet Metal and Weldments, stays visible by default. Tabs you hide stay hidden in every
   design until you show them again. Hidden tabs keep
   their customised buttons, commands in search and shortcuts; with all tabs hidden, **+** remains.
@@ -26,12 +57,18 @@
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
   puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step), a component's radio button makes it the active component,
-  and right-clicking any row gives that item's menu. Right-click the design or a component and choose **Expand All** or
-  **Collapse All** to open or close every folder under that row (the design row stays visible
-  when the whole tree is collapsed). Components start closed, so a large assembly opens as a
+  and right-clicking any row gives that item's menu. Right-click the design or a component and choose
+  **Organize → Collapse All** to close every component, folder and group in the whole tree, at
+  every level (the design row stays open, so its first level stays listed). On the design,
+  **Organize → Expand All** opens everything; on a component, **Expand Below** and **Collapse
+  Below** open or close only the rows under it. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
-  start, as before). Rows drag into groups and other components. **Preferences ›
+  start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
+  folders closed too, and components whatever **Components start open** says: they open with
+  their arrow, **Expand All**, or **Find in Browser** on a body, face or edge in the view, which
+  opens just the rows down to that body, and a pick in the view leaves the Browser as it is. Rows
+  drag into groups and other components. **Preferences ›
   Interface › Bodies folders** sets when a component's bodies sit in a Bodies folder of their own:
   **Several bodies only** (the default) lists a component's body straight under it when it has
   only one and no groups, **Never** lists every component's bodies and groups straight under it
@@ -47,25 +84,38 @@
   with Select Other** in Preferences › Sketch & selection to restore the original visible-only
   list under the pointer. Picking a hidden object leaves its
   visibility unchanged, so an Extrude profile can be chosen through a covering body.
+  Hold over a closed cavity to list the faces the pointer crosses inside the solid, nearest first
+  within that body. Hover a face row to see its shape through the wall. With Extrude open, click
+  the row for a flat end of the cavity to use it as the profile.
   The sketch being edited comes first. Hovering a row lights it up; clicking it
   selects it (Shift or Ctrl adds), and in a command's dialog it goes to the active selection box.
   Esc or a click elsewhere closes the list. Clicking again on the same spot, with nothing changed
   in between, cycles through visible candidates at that point. The
-  wheel zooms at the cursor, the middle button pans and right-drag orbits freely (the mouse
-  preset in Preferences switches to SolidWorks, Inventor, Alias, Maya, Blender, Tinkercad, OpenSCAD, HFSS or Touchpad style). On a
+  wheel zooms at the cursor, the middle button pans, and right-drag orbits freely. Choose another
+  preset in **Preferences › Navigation › Mouse mapping** to change the gestures. On a
   trackpad, pinch zooms and two-finger scroll pans (Navigation › Two-finger scroll pans;
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
+  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
+  Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
+  double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
+  the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
+  starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
-  With the **Fusion** preset and two-finger pan enabled, hold **Shift** while scrolling with
-  two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
+  With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
+  while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
   to panning, even during the same gesture. Shift does not snap this gesture to standard views;
   orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
-  Shift+middle orbits freely
-  in the default and Inventor presets. In every preset, Ctrl+left drag (Cmd on macOS) that starts
-  on empty space orbits; a Ctrl+click still adds to the selection. Shift+right-drag snaps to the nearest standard or
+  Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
+  In every preset, Ctrl+left drag (Cmd on macOS) that starts on empty space orbits. A Ctrl+click still
+  adds to the selection. Shift+right-drag snaps to the nearest standard or
   diagonal view; Shift does not request snapping when the preset already requires it to orbit.
+  (In the web app in Firefox, Shift+right-click opens Firefox's menu instead; see
+  [Shift+right-click in Firefox](getting-started.md#shiftright-click-in-firefox).)
+  An orbit drag that reaches the edge of the view carries on: the cursor reappears at the opposite
+  edge, so you can keep turning round the model without letting go (not on Wayland or in the browser).
+  **Preferences › Navigation › Wrap the cursor while orbiting** turns this off.
 
   Enable **Preferences → Navigation → Free orbit** to rotate the mouse and 3D mouse continuously
   through both poles, preserving roll. During an orbit drag, Shift snaps the view direction and
@@ -73,15 +123,19 @@
   Under it, **Turn around the vertical axis** makes sideways mouse drags spin the model around the
   world's vertical axis instead of the screen's, while up and down drags still tilt over the top
   without a limit. Both default to off for every mouse
-  preset. With SolidWorks navigation, right-click a planar face and choose **Normal to Selection**
-  to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
+  preset. With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face and choose
+  **Normal to Selection** to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
 
   **Right drag orbits** (Preferences › Navigation, on by default) is shown where the mouse
-  preset orbits on a right drag. Off, a right drag leaves the camera alone and the right button
-  only opens the context menu. Picking the SolidWorks preset turns it off and sets Middle
-  double-click to Fit; both can be changed back afterwards.
+  preset orbits on a right drag. Turning it off skips that orbit gesture. Right-click can still
+  open the context menu. Picking **SolidWorks (Middle orbit, Shift zoom)** turns it off and sets
+  Middle double-click to Fit. Both can be changed back afterwards.
+  Picking **Onshape (Right-drag orbit)** turns **Right drag orbits** on, including after another
+  preset turned it off.
+  With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
+  pans, and the wheel zooms. **Free orbit** remains a separate preference.
 
-  **Mouse gestures** (Preferences › Navigation, off by default) work with the SolidWorks mouse preset
+  **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer
   orbits: hold it and move the pointer 4 pt to open a ring of tools (280 pt inside, 350 pt outside), even
   while a tool is active, and touch a tool's zone to take it. A right-click that does not move still
@@ -103,7 +157,7 @@
   home, framing what is shown now (Navigation › **Middle double-click** can make it Fit, which
   keeps the orientation, or turn it off).
   Interface › **OK and Cancel in the view's corner** puts a large check and cross at the view's
-  top right while a dialog or a sketch is open, and moves the axis view or cube down below them.
+  top right while a dialog or a sketch is open, and moves the axis view down below them.
   With a dialog open they do what its OK and Cancel do (the check is grey whenever OK is); in a
   sketch without a dialog they are Finish Sketch and Cancel Sketch.
   **View angles** in the navigation bar's View menu (or Preferences › Graphics, or the
@@ -125,6 +179,10 @@
   value box in the viewport. Preferences › Interface › **Dialogs** › *In the left column* opens
   them in the browser's place instead (and the History's, when it is at the left), at least as
   wide as that column; the column comes back as it was when the dialog closes.
+  While a dialog
+  holds the column, the view's top-left corner shows the design's name: click it to open the
+  Origin, Bodies and (with the History at the left) the features over the view, and click a row
+  to pick it for the dialog's active box.
   Interface › **Dialog buttons** › **Top** puts OK, Cancel and Apply in
   the dialog's title row, right of the title, where they stay while sections open and close;
   Cancel then also takes the place of the close button. Enter and Esc work as before. The Sketch
@@ -154,6 +212,11 @@
   different folders, the sketch keeps a row of its own. The timeline along the bottom always lists
   features in creation order.
   Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
+  Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
+  component matrix view that maps features across their owning components, visualizes cross-component actions
+  with vertical connectors, highlights topological dependency corridors `[ ... ]` for safe reordering,
+  and supports folder grouping and cascading suppression (the 2D Timeline applies only to bottom placement;
+  placing History at the left or in the browser activates the 1D view). See [2D Timeline](timeline-2d.md).
 - **Status bar** (off by default: Preferences › Interface › **Status bar**). A thin bar along
   the window's bottom edge, below the timeline. From the right: the design's units (click them
   to change the design's units, one undo step), the open sketch's state in its colour (under
@@ -191,11 +254,27 @@ compass. Tool sheets remain draggable: their four corners round away from the ri
 edge, and their two right corners square when docked there. Browser keeps only the height its contents need. Assistant remains on the
 outside edge, and History keeps its chosen bottom, left or shared Browser column.
 The choice is saved between launches. Switching preserves the current tool,
-camera, selection and design; Cancel and Restore Defaults work like other preferences.
+camera, selection and design; Cancel and Restore page defaults work like other preferences.
 
 General › **Show text under ribbon icons** is a separate, saved option for either
 layout. Turn it off for shorter icon-only command buttons; tooltips, section names
 and command menus remain available.
+
+**Quick-access bar.** Right-click any ribbon button, a row of a section's drop-down or a command
+search result and choose **Add to Quick Access**: the command's icon joins the application bar,
+after Save, Undo and Redo. A click starts the command as its ribbon button does; drag a button
+along the bar to reorder it; right-click it and choose **Remove from Quick Access** to take it off.
+The bar is empty, and so not shown, until a command is added, and holds up to 24 commands. Narrow
+windows hide it with Undo and Redo. It is saved with the toolbar's customisations, so it is
+exported with the keyboard shortcuts and carried by settings profiles.
+
+Layout › **Show only the ribbon's tabs** (off by default) folds the ribbon to its tab
+row, so the view gets the room its panels took. Click a tab to show its panels over the view; they
+close again when a command starts, when the pointer leaves them, when Escape is pressed or when the
+open tab is clicked again. The command **Ribbon Tabs Only** (VIEW tab, the toolbar's right-click
+menu and command search) switches the option, so it can be given a key in Keyboard Shortcuts:
+choose it again to keep the whole ribbon shown. Scripts run `view.ribbon_tabs_only` with
+`{"on": true}` or `{"on": false}`, or with no parameters to switch.
 
 Interface › Layout › **Show origin and bodies at the top** (off by default) puts the active
 component's Bodies folder and the Origin (planes, axes and point) at the top of the History when
@@ -209,6 +288,11 @@ shortcut and help; the arrow keys move across and between rows. Rest the pointer
 two seconds and a pin in its corner can be clicked to pin it to the ribbon or remove it (a
 quicker click anywhere on the icon starts the command). Right-clicking the icon, or dragging it
 onto the ribbon, also pins it; a pinned command always shows its pin.
+
+To change the order of a section's menu, drag a command to another place in it (list or large
+icons): a line shows where it will go. A command stays within its group (Edges, Faces, …). The
+order is kept with the toolbar, and **Reset Toolbar** restores it. Two menus keep their built-in
+order and can't be rearranged: Sketch › **Create** and the **»** overflow menu.
 
 Interface › **Leave pinned commands out of the drop-down menus** (off by default) lists in a
 section's menu only the commands that are not already buttons on the ribbon. When the window is
@@ -260,7 +344,7 @@ colours and corner radii by name:
 Colours are `#rrggbb`, or `#rrggbbaa` for translucent ones. A few colours, such as the four
 Continuity Analysis seams (`continuity`), take a list. Any colour the file leaves out keeps the
 base palette's value. `axis_x`, `axis_y` and `axis_z` colour every X, Y and Z axis: the origin,
-the view triad, the navigation cube and the Move gizmo. A file from an earlier version may set
+the view triad, the axes navigator and the Move gizmo. A file from an earlier version may set
 `triad` or `gizmo` instead; it still reads, and those colours now go to every axis.
 
 `radii` is optional. Its six keys above accept integers from 0 to 32 in logical UI points;
@@ -385,7 +469,7 @@ Four ids are reserved for definitions owned by the app:
 | Id | Type | Bounds | Unit | Parent |
 |---|---|---|---|---|
 | `opacity` | range | 40–100 | `%` | — |
-| `blur` | range | 0–40 | `px` | — |
+| `blur` | range | 0–60 | `px` | — |
 | `tab_colours` | bool | — | — | — |
 | `tab_fade_ms` | range | 0–600 | `ms` | `tab_colours` |
 
@@ -399,8 +483,8 @@ absent from the list until its behaviour is registered.
 The resolver exposes declared standard options in the order `opacity`, `blur`, `tab_colours`,
 each immediately followed by its child, then custom options in declared order.
 
-Opacity scales only these floating surface fill tokens: `panel`, `panel_header`, `dialog_bg`,
-`dialog_body`, `dialog_footer`, `overlay` and `nav_tip`. Scaling is applied after matching
+Opacity scales only these floating surface fill tokens: `panel`, `panel_header`, `toolbar`,
+`timeline`, `dialog_bg`, `dialog_body`, `dialog_footer`, `overlay` and `nav_tip`. Scaling is applied after matching
 overlays. All other tokens, including text, icons, borders, controls, viewport and document
 colours, retain their resolved values. At 100%, with the implicit 100% default, or without
 offered opacity, every token is exactly the original resolved value. The supported range is
@@ -453,6 +537,21 @@ Saved selections and settings profiles using the former `-soft` and `-hard` ids
 select the corresponding family and contrast. Selecting a family again restores its
 last contrast; Reset returns it to Standard.
 
+**Onyx** is an original dark stone-grey theme with quiet surface layers, fine etched edges
+and a restrained blue-grey accent. Its defaults pair **80% Opacity** (adjustable from 60–100%) with a broad **60 px Blur**:
+Opacity sets how much of the scene shows through; Blur sets how widely its detail softens.
+Its custom controls are **Accent** (Slate blue, Silver or Sage), **Contrast** (Soft or Defined),
+**Brightness** (60–120%, default 100%), then **Foreground colours** (Vibrant or Muted),
+with optional **Tab colours** and a Fade control in the standard controls above.
+Edges always use the fine Etched finish. Brightness smoothly adjusts stone surfaces,
+viewport backgrounds and grid tones while preserving text and semantic foreground colours.
+Vibrant is the default, giving the axes, icons and modelling guides stronger colour.
+Muted preserves the original quiet palette. Accent independently controls selection and highlights; foreground modes
+keep the stone-grey backgrounds and red/green/blue axis meanings.
+Tab colours gently tint panels and the viewport while preserving the selected accent.
+Accent changes selection and control accents; Foreground colours sets semantic glyphs,
+workspace colours and status colours while retaining their meaning. As with other themes, the existing blur availability and readability limits apply.
+
 Up to 32 overlays apply in file order, after the base palette and the theme's own value tables.
 Later matching entries win by key. Every overlay has one `when`: `{"opt":"id","eq":value}`
 for an exact, correctly typed comparison, or `gte`, `lte`, or both for inclusive range bounds.
@@ -461,13 +560,33 @@ malformed values are refused with the overlay's one-based position. An overlay m
 `colors`, `radii`, `borders` and `icon_palette`; all their existing key and value checks apply.
 Overlays only select literal tables: there are no scripts, expressions or interpolation.
 
-The optional integer `requires` defaults to 1, this app's supported level. A larger level
+The optional boolean `accepts_accent` (default `false`) lets the Accent preference apply over the
+theme. Under the themes, **Accent** then puts another accent colour over it: the theme's own (the
+default), one of eight presets, or any colour from the colour picker. It recolours the accent, the
+selected row, the primary buttons, the selection in the view and the File view's primary action;
+the Sketch, Surface and other tabs keep their own colours. A theme without the field shows the
+row disabled, with the reason "This theme keeps its own accent", and ignores a saved accent, which
+is kept for a theme that accepts one. The built-in Light and Dark accept an accent, as do the
+built-in themes Akari, Blueprint, Catppuccin Mocha, Clay, Clay Dark, Cupertino, Graphite, Gruvbox
+Dark and Light, Nord, Nosferatu, Okibi, One Dark, Onyx and Tokyo Night. The others keep their own
+accent: the 1-bit themes, CGA, High Contrast, the green and amber phosphor themes, Platinum 9,
+SolidCraft 95 and the Solarized themes, whose colours are the theme's identity or a fixed standard.
+
+The optional integer `requires` defaults to 1; this app supports levels through 2. A larger level
 loads the authored base value tables, disables options and overlays, and exposes a
 `needs_newer` flag through the theme API for future UI. The theme-definition API can export
 options and overlays intact; the existing token snapshot export keeps its previous shape.
 The value resolver reports notices for unknown saved ids, wrong types, unknown choices,
 non-finite numbers and clamped values. Invalid saved values for declared options fall back to defaults;
 unknown saved ids are omitted because they have no definition or default.
+
+A custom percent range may declare `"effect":"surface_brightness"` with `requires: 2`.
+Its bounds must stay within 60–120%, include 100%, and use default 100 and step 1.
+This continuously scales neutral surface, viewport, grid and border RGB after overlays
+and tab tables, before opacity readability protection. Alpha, text, semantic colours
+and selection colours stay authored. At 100% the transform is exactly unchanged.
+Only one such effect is allowed per theme; other effects and non-range bindings are rejected.
+The custom option keeps its authored label and order, after the standard controls.
 
 #### Follow a theme file
 

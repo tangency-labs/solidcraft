@@ -2,7 +2,7 @@
 
 The test assembly for #11773 (part of #4894): a small assembly from plain shapes whose parts list,
 balloons and revision table are checked against values counted by hand. Parts lists and balloons
-are planned on #3874, the revision table with the title block on #3875.
+were tracked in #3874, the revision table with the title block in #3875.
 
 `assembly.json` builds it by commands (`Session::run_script`). A step's `as` names the occurrence
 its reply returns, so a test can find the holders without counting steps.
@@ -49,6 +49,9 @@ In `crates/engine/src/cmd/drawing_balloon_tests.rs`:
   occurrence and isn't removed; undone, both read item 2 again; with HL-300 a phantom, both read
   BL-200's row.
 
+- `the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder`: refuses a hidden holder,
+  preserves the drawing and accepts distinct balloons when both holders are visible.
+
 In `crates/engine/src/cmd/drawing_table_tests.rs`:
 
 - `the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model` (recipes 3, 5 and
@@ -70,23 +73,21 @@ In `crates/engine/src/cmd/drawing_table_tests.rs`:
 
 `cases.json` holds recipes 3 to 6 of #11773 as the full checks on the sheet. Every model edit in
 them is made with the drawing closed, then the drawing is opened again. The commands they use are
-all on `drawings` now, and each recipe names the native tests that run its engine part. What they
-still wait for is the sheet drawing what they check.
+on `main` now, and each recipe names the native tests that cover its engine part. The sheet
+rendering and export features are available, but the complete on-sheet recipes have not been run.
 
-- **W23-AS-03, the parts list on the sheet** (waits for the list drawn on paper, #3874): the first
+- **W23-AS-03, the parts list on the sheet** (on-sheet acceptance pending): the first
   level numbered 1, 2, 3 with the script's descriptions; the second holder deleted, HL-300 reads 1
   and the numbers stay.
-- **W23-AS-04, balloons** (waits for the balloons and the list drawn on paper, #3874): a balloon
+- **W23-AS-04, balloons** (on-sheet acceptance pending): a balloon
   picks the row its placement is counted in, as `row_of` does, and shows that row's number. One
   balloon through each holder to its block, both on HL-300's row, item 2; the second holder
   deleted, its balloon is lost (pink) and its row not found, never moved to the first holder or
   removed; undone, both are ok again; with HL-300 a phantom, both read BL-200's row.
-- **W23-AS-05, the revision table** (waits for the table drawn on the sheet, #3875): revisions 1,
+- **W23-AS-05, the revision table** (on-sheet acceptance pending): revisions 1,
   2, 3; 2 deleted leaves 1 and 3 with 4 next; a tag on 3; unchanged by a model edit and through
   save and reopen.
-- **W23-AS-06, the sheet export** (waits for the three above drawn on paper and text on the sheet,
-  #4890): the same SVG bytes before saving and after opening again; DXF and PDF as each writer
-  lands.
+- **W23-AS-06, the sheet export** (on-sheet acceptance pending): the same SVG bytes before saving and after opening again; DXF and PDF writers are available but not covered by this recipe.
 
 `validate.py` checks the recipes without running SolidCraft: it works the hand counts out again
 from `assembly.json`, checks every model edit is made with the drawing closed, that each recipe's

@@ -2,6 +2,7 @@
 //! the origin (length along X, width along Y, height along Z), every value worked by hand.
 
 use std::collections::BTreeSet;
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -9,14 +10,14 @@ use solidcore_record::Vec3;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::appearance::face_index_at;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, Dimension, DimensionKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status, TextPlace,
+    Candidate, Dimension, DimensionKind, LabelKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status, TextPlace,
 };
+use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, Source, Units};
-use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
+use solidcraft_doc::drawing_view::{Looking, ViewDirection, ViewOverrides};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_doc::naming::{edge_names, face_names};
-use solidcraft_geom::drawing_measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::prelude::*;
@@ -51,14 +52,23 @@ fn boxed() -> Fixture {
     let a3 = Sheet::standard(PaperSize::A3, Orientation::Landscape);
     let mut d = Drawing::new("Box", "en", "Sheet 1", a3, None, &BTreeSet::new(), &mut ids).unwrap();
     let source = d.allocate_id(&mut ids).unwrap();
-    d.sources.push(Source { id: source });
+    d.sources.push(Source { id: source, path: None });
     let sheet = d.sheets[0].id;
     let (front, right) = (d.allocate_id(&mut ids).unwrap(), d.allocate_id(&mut ids).unwrap());
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
     let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) };
     let side = ViewKind::Projected { parent: front, side: ProjectedSide::Right };
     d.add_views([
-        Arc::new(View { id: front, sheet, kind: base, place: ViewPlace::At([150.0, 150.0]), settings: half, reference_shown_percent: 0.0 }),
+        Arc::new(View {
+            id: front,
+            sheet,
+            kind: base,
+            place: ViewPlace::At([150.0, 150.0]),
+            settings: half,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+        }),
         Arc::new(View {
             id: right,
             sheet,
@@ -66,6 +76,8 @@ fn boxed() -> Fixture {
             place: ViewPlace::Aligned(300.0),
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
         }),
     ]);
     d.validate().unwrap();
@@ -134,6 +146,7 @@ impl Fixture {
             decimals: 2,
             override_text,
             last_good: None,
+            from_model: None,
         })]);
         self.d.validate().unwrap();
         id
@@ -632,6 +645,91 @@ fn a_cylinders_diameter_is_found_through_all_its_faces() {
     assert!(matches!(&r.status, Status::Suppressed), "{r:?}");
 }
 
+/// The point `degrees` from the top of the sphere at `centre` of `radius`, off its seams.
+fn on_sphere(centre: [f64; 3], radius: f64, degrees: f64) -> [f64; 3] {
+    let (up, out) = (degrees.to_radians().cos(), degrees.to_radians().sin() * FRAC_1_SQRT_2);
+    [centre[0] + radius * out, centre[1] - radius * out, centre[2] + radius * up]
+}
+
+/// A sphere's size reads SR on the arc of its contour that lies on its faces, unless they are the
+/// whole sphere. A ball of radius 6 on the end of a Ø10 boss along X ends where it meets the boss,
+/// x = 100 - √11: the front view reads SR6.00 on the contour past that, its arc's middle at x = 106;
+/// the right view, which looks along the boss, on its whole contour. A notch whose rims' planes
+/// cross the front contour on the ball leaves it rim to rim, and a new radius of 7 reads SR7.00.
+/// A cap of radius 12 standing 4 above the box's top reads SR12.00 in the front view on the arc
+/// above the top (its middle at z = 34) and is refused in a top view, which sees its rim, not its
+/// radius. With the cap suppressed it says so.
+#[test]
+fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
+    let mut f = boxed();
+    run(&mut f.s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [80, 20, 15], "axis": "X", "operation": "join", "targets": ["Box"]}));
+    run(&mut f.s, "solid.sphere", json!({"radius": 6, "center": [100, 20, 15], "operation": "join", "targets": ["Box"]}));
+    let ball = f.s.doc.features.last().unwrap().id;
+    run(&mut f.s, "solid.sphere", json!({"radius": 12, "center": [40, 20, 22], "operation": "join", "targets": ["Box"]}));
+    let cap_feature = f.s.doc.features.last().unwrap().id;
+    let (end, cap) = (f.face(on_sphere([100.0, 20.0, 15.0], 6.0, 60.0)), f.face(on_sphere([40.0, 20.0, 22.0], 12.0, 30.0)));
+    let sphere = |face: &ModelFace| DimensionKind::Sphere { face: face.clone() };
+    let (front, right) = (f.add(f.front, sphere(&end), None), f.add(f.right, sphere(&end), None));
+    let r = f.resolve(front);
+    assert_reads(&r, 6.0, false);
+    assert_eq!((r.text.as_deref(), r.label), (Some("SR6.00"), Some(LabelKind::SphericalRadius)), "{r:?}");
+    let rim = 100.0 - 11f64.sqrt();
+    let [centre, start, mid, stop] = r.points.as_slice() else { panic!("{r:?}") };
+    assert!(centre.dist(Vec3::new(100.0, 20.0, 15.0)) < 1e-9 && mid.dist(Vec3::new(106.0, 20.0, 15.0)) < 1e-6, "{:?}", r.points);
+    assert!((start.x - rim).abs() < 1e-6 && (stop.x - rim).abs() < 1e-6 && (start.z - stop.z).abs() > 9.0, "rim to rim: {:?}", r.points);
+    let r = f.resolve(right);
+    assert_reads(&r, 6.0, false);
+    assert!(r.points[1].dist(r.points[3]) < 1e-9, "the whole contour: {:?}", r.points);
+    // A notch behind the ball (y 22 to 30) has rims on x = 104 and z = 11 and 19, whose planes also
+    // cross the front contour where the ball goes on: it still reads rim to rim.
+    run(&mut f.s, "solid.box", json!({"length": 6, "width": 8, "height": 8, "corner": [104, 22, 11], "operation": "cut", "targets": ["Box"]}));
+    let r = f.resolve(front);
+    assert_eq!(r.text.as_deref(), Some("SR6.00"), "{r:?}");
+    let [_, start, mid, stop] = r.points.as_slice() else { panic!("{r:?}") };
+    assert!(mid.dist(Vec3::new(106.0, 20.0, 15.0)) < 1e-6, "{:?}", r.points);
+    assert!((start.x - rim).abs() < 1e-6 && (stop.x - rim).abs() < 1e-6, "rim to rim past the notch's planes: {:?}", r.points);
+    run(&mut f.s, "timeline.edit", json!({"feature": ball.to_string(), "set": {"radius": 7}}));
+    let r = f.resolve(front);
+    assert_eq!(r.text.as_deref(), Some("SR7.00"), "the ball's new radius: {r:?}");
+    assert!(r.points[2].dist(Vec3::new(107.0, 20.0, 15.0)) < 1e-6, "{:?}", r.points);
+    let on_top = f.add(f.front, sphere(&cap), None);
+    let r = f.resolve(on_top);
+    assert_eq!(r.text.as_deref(), Some("SR12.00"), "{r:?}");
+    let [_, start, mid, stop] = r.points.as_slice() else { panic!("{r:?}") };
+    assert!(mid.dist(Vec3::new(40.0, 20.0, 34.0)) < 1e-6 && (start.z - 30.0).abs() < 1e-6 && (stop.z - 30.0).abs() < 1e-6, "{:?}", r.points);
+    let top = f.d.allocate_id(&mut f.ids).unwrap();
+    let (sheet, source) = (f.d.sheets[0].id, f.d.sources[0].id);
+    let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
+    let place = ViewPlace::At([300.0, 230.0]);
+    let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
+    f.d.add_views([Arc::new(View { id: top, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+    let from_above = f.add(top, sphere(&cap), None);
+    let r = f.resolve(from_above);
+    assert!(matches!(&r.status, Status::Unmeasurable(why) if why.contains("contour in this view isn't on it")), "{r:?}");
+    run(&mut f.s, "timeline.suppress", json!({"feature": cap_feature, "suppressed": true}));
+    assert!(matches!(f.resolve(on_top).status, Status::Suppressed), "{:?}", f.resolve(on_top));
+}
+
+/// Caps of radius 12 on the box's top whose contour arcs in the front view span 11° and 12°, either
+/// side of one step of 32 round a circle, read SR12.00 on arcs that wide: their rims are circles, so
+/// the contour is cut exactly where it leaves them.
+#[test]
+fn a_spheres_narrow_cap_reads_on_an_arc_as_wide_as_it() {
+    for degrees in [11.0f64, 12.0] {
+        let mut f = boxed();
+        let half = (degrees / 2.0).to_radians();
+        let centre = [40.0, 20.0, 30.0 - 12.0 * half.cos()];
+        run(&mut f.s, "solid.sphere", json!({"radius": 12, "center": centre, "operation": "join", "targets": ["Box"]}));
+        let cap = f.face(on_sphere(centre, 12.0, degrees / 4.0));
+        let id = f.add(f.front, DimensionKind::Sphere { face: cap }, None);
+        let r = f.resolve(id);
+        assert_eq!(r.text.as_deref(), Some("SR12.00"), "{degrees}°: {r:?}");
+        let [c, start, _, stop] = r.points.as_slice() else { panic!("{r:?}") };
+        let spans = (*start - *c).normalized().unwrap().dot((*stop - *c).normalized().unwrap()).acos();
+        assert!((spans - degrees.to_radians()).abs() < 1e-6, "{degrees}°: spans {}°", spans.to_degrees());
+    }
+}
+
 /// Two bosses along X on the box's right face, radius 5 at z = 15 and radius 3 at z = 25: in the
 /// front view the big one's near silhouette (z = 20) is 8 from the small one's far one (z = 28),
 /// exactly, each silhouette from x = 80 to 100. The right view looks along their axes. A flat cut
@@ -711,4 +809,268 @@ fn an_override_shows_its_text_and_still_reads_the_model() {
     let r = f.resolve(id);
     assert_eq!((&r.status, r.text.as_deref()), (&Status::Overridden, Some("≈80")));
     assert_reads(&r, 100.0, false);
+}
+
+/// A cone on the box's top, its base Ø20 at z = 30 and its apex 20 above, reads its included angle
+/// 2·atan(1/2) in the front view and the right one, whose planes hold its axis: between its
+/// silhouettes from the apex to its base's rim, 10 either side of the axis. An iso view reads the
+/// same angle, foreshortened; a top view, along its axis, is refused. Made 10 tall, it reads 90°.
+/// Half a cone, cut along its axis, is refused in the front view, where one silhouette is gone. With
+/// the cone suppressed it says so.
+#[test]
+fn a_cones_angle_reads_between_its_silhouettes_where_its_faces_are() {
+    let mut f = boxed();
+    run(&mut f.s, "solid.cone", json!({"radius": 10, "height": 20, "base": [40, 20, 30], "operation": "join", "targets": ["Box"]}));
+    let cone_feature = f.s.doc.features.last().unwrap().id;
+    // 10 below the apex, the cone's radius is 5: an eighth of a turn round from the front.
+    let on_cone = [40.0 + 5.0 * FRAC_1_SQRT_2, 20.0 - 5.0 * FRAC_1_SQRT_2, 40.0];
+    let face = f.face(on_cone);
+    let kind = || DimensionKind::Cone { face: face.clone() };
+    let angle = 2.0 * 0.5f64.atan();
+    // A new dimension of `kind` in `view`, read.
+    let added = |f: &mut Fixture, view: u64, kind: DimensionKind| {
+        let id = f.add(view, kind, None);
+        f.resolve(id)
+    };
+    let front = f.add(f.front, kind(), None);
+    let r = f.resolve(front);
+    assert_reads(&r, angle, false);
+    let apex = Vec3::new(40.0, 20.0, 50.0);
+    let [a0, a1, b0, b1] = r.points.as_slice() else { panic!("{r:?}") };
+    assert!(a0.dist(apex) < 1e-6 && b0.dist(apex) < 1e-6, "from the apex: {:?}", r.points);
+    for rim in [a1, b1] {
+        assert!((rim.z - 30.0).abs() < 1e-6 && (rim.y - 20.0).abs() < 1e-6 && ((rim.x - 40.0).abs() - 10.0).abs() < 1e-6, "{:?}", r.points);
+    }
+    assert!((a1.x - b1.x).abs() > 19.0, "either side of the axis: {:?}", r.points);
+    let right = f.right;
+    assert_reads(&added(&mut f, right, kind()), angle, false);
+    let iso = base_view(&mut f, ViewDirection::Named(NamedView::IsoFrontRight), [320.0, 230.0]);
+    let top = base_view(&mut f, ViewDirection::Named(NamedView::Top), [150.0, 250.0]);
+    assert_reads(&added(&mut f, iso, kind()), angle, true);
+    let r = added(&mut f, top, kind());
+    assert!(matches!(&r.status, Status::Unmeasurable(why) if why.contains("end-on")), "{r:?}");
+    run(&mut f.s, "timeline.edit", json!({"feature": cone_feature.to_string(), "set": {"height": 10}}));
+    assert_reads(&f.resolve(front), std::f64::consts::FRAC_PI_2, false);
+    run(&mut f.s, "timeline.suppress", json!({"feature": cone_feature, "suppressed": true}));
+    assert!(matches!(f.resolve(front).status, Status::Suppressed), "{:?}", f.resolve(front));
+    // Half a cone of its own: the half past x = 140 cut away.
+    run(&mut f.s, "solid.cone", json!({"radius": 10, "height": 20, "base": [140, 20, 0], "operation": "new", "body_name": "Half"}));
+    let half_feature = f.s.doc.features.last().unwrap().id;
+    run(&mut f.s, "solid.box", json!({"length": 15, "width": 30, "height": 25, "corner": [140, 5, -1], "operation": "cut", "targets": ["Half"]}));
+    let half = f.s.model.state().bodies.iter().find(|b| b.name == "Half").unwrap().clone();
+    let index = face_index_at(&half, Vec3::new(140.0 - 5.0 * FRAC_1_SQRT_2, 20.0 - 5.0 * FRAC_1_SQRT_2, 10.0)).unwrap();
+    let face = ModelFace { body: "Half".into(), origin_feature: half_feature, name: face_names(&half)[index].clone(), path: Vec::new() };
+    let not_whole = |r: &Resolved| matches!(&r.status, Status::Unmeasurable(why) if why.contains("isn't a whole cone in this view"));
+    let front_view = f.front;
+    let r = added(&mut f, front_view, DimensionKind::Cone { face: face.clone() });
+    assert!(not_whole(&r), "{r:?}");
+    // Seen tilted off its axis's plane, its silhouettes aren't opposite: looking along (2, 0, 1), they
+    // are 104.5° either way round the axis from +X, both on the kept half, so it reads, foreshortened;
+    // along (0, 2, 1), one is at 194.5° on it and the other at -14.5°, cut away.
+    let looking = |direction: [f64; 3]| ViewDirection::Looking(Looking { direction, up: [0.0, 0.0, 1.0], origin: [0.0; 3] });
+    let both = base_view(&mut f, looking([2.0, 0.0, 1.0]), [100.0, 250.0]);
+    assert_reads(&added(&mut f, both, DimensionKind::Cone { face: face.clone() }), angle, true);
+    let one = base_view(&mut f, looking([0.0, 2.0, 1.0]), [300.0, 80.0]);
+    let r = added(&mut f, one, DimensionKind::Cone { face });
+    assert!(not_whole(&r), "{r:?}");
+}
+
+/// A base view of `f`'s model along `direction` at 1:2, centred `at` on the sheet: its id.
+fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
+    let id = f.d.allocate_id(&mut f.ids).unwrap();
+    let (sheet, source) = (f.d.sheets[0].id, f.d.sources[0].id);
+    let kind = ViewKind::Base { source, view: direction };
+    let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
+    f.d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At(at),
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+    })]);
+    id
+}
+
+#[test]
+fn auto_mark_exclusions_follow_the_existing_reference_statuses() {
+    use solidcraft_doc::drawing::auto_marks::resolve_exclusions;
+    let mut f = boxed();
+    let edge = f.edge([0.0, 0.0, 0.0], [80.0, 0.0, 0.0]);
+    let mut missing = edge.clone();
+    missing.body = "Missing".into();
+    let read = |f: &Fixture| resolve_exclusions(&f.s.doc, &f.s.model, &[edge.clone(), missing.clone()]).unwrap();
+    let first = read(&f);
+    assert_eq!(first[0].status, Status::Ok);
+    assert!(first[0].edge_index.is_some());
+    assert!(matches!(first[1].status, Status::Lost(..)));
+    assert!(first[1].edge_index.is_none());
+    let name = f.s.doc.features.last().unwrap().name.clone();
+    run(&mut f.s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    assert_eq!(read(&f)[0].status, Status::Suppressed);
+    run(&mut f.s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
+    assert_eq!(read(&f)[0].status, Status::Ok);
+    let bad = ModelEdge { body: String::new(), ..edge.clone() };
+    assert!(resolve_exclusions(&f.s.doc, &f.s.model, &[bad]).is_err());
+}
+
+#[test]
+fn auto_mark_candidates_include_both_hole_rims_without_view_line_visibility() {
+    use solidcore_record::Plane;
+    use solidcraft_doc::drawing::auto_marks::{circular_edges, group_candidates};
+    let mut f = boxed();
+    run(
+        &mut f.s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"}),
+    );
+    let body = f.body();
+    let arcs = circular_edges(&body, &[], &Plane::XZ).unwrap();
+    let hole: Vec<_> = arcs.iter().filter(|a| (a.radius - 6.0).abs() < 1e-6 && (a.center.x - 40.0).abs() < 1e-6).collect();
+    assert!(hole.iter().any(|a| a.depth.abs() < 1e-6));
+    assert!(hole.iter().any(|a| (a.depth - 40.0).abs() < 1e-6));
+    assert!(hole.iter().all(|a| a.edge.body == "Box" && a.edge.path.is_empty()));
+    let marks = group_candidates(&arcs).unwrap();
+    let hole_marks: Vec<_> = marks.iter().filter(|m| (m.radius - 6.0).abs() < 1e-6 && (m.center.x - 40.0).abs() < 1e-6).collect();
+    assert_eq!(hole_marks.len(), 1);
+    assert!(hole_marks[0].sources.len() >= 2);
+    let end_on = circular_edges(&body, &[], &Plane::YZ).unwrap();
+    assert!(!end_on.iter().any(|a| (a.radius - 6.0).abs() < 1e-6));
+}
+
+#[test]
+fn auto_mark_exclusion_split_is_reported_and_recovers_after_undo() {
+    use solidcraft_doc::drawing::auto_marks::resolve_exclusions;
+    let mut f = boxed();
+    let edge = f.edge([0.0, 0.0, 30.0], [80.0, 0.0, 30.0]);
+    run(&mut f.s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
+    let read = |f: &Fixture| resolve_exclusions(&f.s.doc, &f.s.model, std::slice::from_ref(&edge)).unwrap().remove(0);
+    let split = read(&f);
+    assert!(matches!(&split.status, Status::Ambiguous(candidates) if candidates.len() == 2));
+    assert!(split.edge_index.is_none());
+    run(&mut f.s, "edit.undo", json!({}));
+    assert_eq!(read(&f).status, Status::Ok);
+}
+
+#[test]
+fn auto_mark_candidate_scan_rejects_invalid_paths_and_view_basis() {
+    use solidcore_record::Plane;
+    use solidcraft_doc::drawing::auto_marks::circular_edges;
+    let f = boxed();
+    let body = f.body();
+    assert!(circular_edges(&body, &[0], &Plane::XZ).is_err());
+    let invalid = Plane { x: Vec3::ZERO, ..Plane::XZ };
+    assert!(circular_edges(&body, &[], &invalid).is_err());
+    let skewed = Plane { y: Plane::XZ.x, ..Plane::XZ };
+    assert!(circular_edges(&body, &[], &skewed).is_err());
+}
+
+#[test]
+fn auto_mark_rule_commands_preserve_exclusions_and_undo() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":52,"base":[40,-1,10],"axis":"Y","operation":"cut","targets":["Block"],"name":"Hole"}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":sheet,"view":"front","scale":"1:1"}))["view"].clone();
+    let set = "drawing.auto_center_mark.set";
+    let inspect = "drawing.auto_center_mark.inspect";
+    let exclude = "drawing.auto_center_mark.exclude";
+    let include = "drawing.auto_center_mark.include";
+    assert_eq!(run(&mut s, set, json!({"view":view,"enabled":true}))["changed"], true);
+    assert_eq!(run(&mut s, set, json!({"view":view,"enabled":true}))["changed"], false);
+    let unchanged = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(s.execute(exclude, &json!({"view":view,"edge":[5,0,0]})).is_err());
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), unchanged);
+    let result = run(&mut s, exclude, json!({"view":view,"edge":[46,0,10]}));
+    assert_eq!(result["exclusions"][0]["status"], "ok");
+    let reference = result["exclusions"][0]["reference"].clone();
+    assert_eq!(run(&mut s, exclude, json!({"view":view,"edge":[46,0,10]}))["changed"], false);
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    let reopened = Drawing::from_json(&saved).unwrap();
+    assert_eq!(reopened.views.iter().filter_map(|v| v.centre_marks.as_ref()).next().unwrap().exclude.len(), 1);
+    assert_eq!(run(&mut s, include, json!({"view":view,"reference":reference}))["changed"], true);
+    assert!(run(&mut s, inspect, json!({"view":view}))["exclusions"].as_array().unwrap().is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["exclusions"].as_array().unwrap().len(), 1);
+    run(&mut s, set, json!({"view":view,"enabled":false}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["enabled"], false);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["exclusions"].as_array().unwrap().len(), 1);
+    let drawing_id = solidcraft_doc::ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature":"Hole"}));
+    run(&mut s, "drawing.open", json!({"drawing":drawing_id}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["exclusions"][0]["status"], "lost");
+    assert_eq!(run(&mut s, include, json!({"view":view,"reference":reference}))["changed"], true);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["exclusions"][0]["status"], "lost");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing":drawing_id}));
+    assert_eq!(run(&mut s, inspect, json!({"view":view}))["exclusions"][0]["status"], "ok");
+}
+
+#[test]
+fn auto_mark_candidates_group_a_real_counterbore_by_connected_faces() {
+    use solidcore_record::Plane;
+    use solidcraft_doc::drawing::auto_marks::{circular_edges, group_candidates};
+    let mut f = boxed();
+    run(&mut f.s, "solid.cylinder", json!({"radius":6,"height":42,"base":[40,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Hole"}));
+    run(
+        &mut f.s,
+        "solid.cylinder",
+        json!({"radius":10,"height":7,"base":[40,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Counterbore"}),
+    );
+    let arcs = circular_edges(&f.body(), &[], &Plane::XZ).unwrap();
+    let marks = group_candidates(&arcs).unwrap();
+    let centre = Plane::XZ.to_local(Vec3::new(40.0, 0.0, 15.0));
+    let at_hole: Vec<_> = marks.iter().filter(|mark| mark.center.dist(centre) < 1e-6).collect();
+    assert_eq!(at_hole.len(), 1, "{marks:?}");
+    assert!((at_hole[0].radius - 10.0).abs() < 1e-6);
+    assert!(at_hole[0].sources.len() >= 3);
+}
+
+#[test]
+fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
+    let mut s = Session::default();
+    let pin_reply = run(&mut s, "component.create", json!({"name": "Pin"}));
+    let comp = pin_reply["component"].as_u64().unwrap();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": "Y", "operation": "new"}));
+
+    let mut doc = (*s.doc).clone();
+    for i in 1..1025 {
+        doc.add_occurrence(
+            comp,
+            0,
+            solidcraft_doc::rigid(
+                solidcore_record::Vec3::new(i as f64 * 20.0, 0.0, 0.0),
+                solidcore_record::Vec3::ZERO,
+                solidcore_record::Vec3::Z,
+                0.0,
+            ),
+        )
+        .unwrap();
+    }
+    let mut s = Session::new(doc);
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+
+    // Enabling automatic marks reports the limit in reason
+    let set_result = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    assert_eq!(set_result["enabled"], true);
+    assert!(set_result["reason"].as_str().unwrap().contains("more than 2048 automatic-mark edges to group"));
+
+    // Inspect exposes the reason
+    let inspect_result = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": view}));
+    assert_eq!(inspect_result["enabled"], true);
+    assert!(inspect_result["reason"].as_str().unwrap().contains("more than 2048 automatic-mark edges to group"));
+
+    // Disabling clears the reason
+    let unset_result = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": false}));
+    assert_eq!(unset_result["enabled"], false);
+    assert!(unset_result.get("reason").is_none());
 }

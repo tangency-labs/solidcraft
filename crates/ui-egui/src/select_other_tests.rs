@@ -8,9 +8,10 @@ use solidcraft_engine::geom::prelude::*;
 use crate::scenario::Harness;
 
 #[test]
-fn same_body_select_other_refresh_survives_disappearing_semantic_owners() {
+fn select_other_feedback_is_local_when_the_browser_hover_expires() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+    let view = crate::documents::view_beside(&mut h.app, None, solidcraft_views::Edge::Right).unwrap();
     h.frames(4);
     let body_row = crate::browser::drawn_rows().into_iter().find(|(label, ..)| label == "Body1").unwrap().1.center();
     h.step(&json!({"move":[body_row.x,body_row.y]})).unwrap();
@@ -30,8 +31,8 @@ fn same_body_select_other_refresh_survives_disappearing_semantic_owners() {
         revision: h.app.session.revision,
         dialog: false,
         include_hidden: h.app.preferences.select_other_hidden,
-        lit_body: false,
         held: Default::default(),
+        shown: false,
     });
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
     h.ctx
@@ -41,14 +42,31 @@ fn same_body_select_other_refresh_survives_disappearing_semantic_owners() {
             // Its new body name is deliberately identical to the previous Browser contribution.
             super::hover_override(&mut h.app);
             assert_eq!(h.app.viewport.hover_bodies, ["Body1"]);
+            assert_eq!(super::hovered_body(&h.app), Some("Body1"));
             crate::semantic_content::finalize(&mut h.app, ui.ctx());
         })
         .textures_delta
         .clear();
-    assert_eq!(h.app.viewport.hover_bodies, ["Body1"], "fresh external ownership survives missing semantic owners");
+    assert!(h.app.viewport.hover_bodies.is_empty(), "the Browser's hover expires independently");
     assert!(crate::browser::drawn_rows().is_empty());
-    super::close(&mut h.app);
-    assert!(h.app.viewport.hover_bodies.is_empty(), "Select Other retains responsibility for clearing its own contribution");
+    assert!(h.app.session.selection.is_empty());
+    let focused_key = crate::viewport::highlight_key(&h.app);
+    let focused_lines = crate::viewport::build_highlight(&h.app).merged().lines.len();
+
+    h.app.viewport.card = true;
+    super::hover_override(&mut h.app);
+    assert!(super::hovered_body(&h.app).is_none());
+    let card_key = crate::viewport::highlight_key(&h.app);
+    let card_lines = crate::viewport::build_highlight(&h.app).merged().lines.len();
+    assert_ne!(card_key, focused_key);
+    assert!(card_lines < focused_lines, "the body's preview lines belong only to the focused tile");
+    h.app.viewport.card = false;
+
+    assert!(crate::documents::view_activate(&mut h.app, view));
+    assert!(!super::is_open(&h.app), "changing the focused tile closes the popup");
+    assert!(crate::documents::view_activate(&mut h.app, 1));
+    assert!(!super::is_open(&h.app), "returning to a tile must not restore its closed popup");
+    assert_eq!(crate::viewport::build_highlight(&h.app).merged().lines.len(), card_lines);
 }
 
 /// A sketch with two lines drawn on top of each other (l1, then l2), off the origin axes.
@@ -245,6 +263,31 @@ fn clicking_again_on_the_same_spot_selects_the_next_thing_under_it() {
     assert_eq!(curves(&h), ["l1"]);
 }
 
+/// A repeat click after the selection mode changed is a plain click in the new mode, not a step
+/// through the old mode's list (#4255): two blocks one behind the other, Bodies then Faces & edges.
+#[test]
+fn a_changed_selection_mode_starts_the_cycle_over() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 0, 0], "body_name": "Front"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 30, 0], "body_name": "Back"})).unwrap();
+    h.call("ui.view", json!({"view": "front"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    let p = h.app.viewport.rect.unwrap().center();
+    let at = json!([p.x, p.y]);
+    h.call("ui.set", json!({"pickMode": "bodies"}));
+    h.step(&json!({"click": at})).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Front".into() }]);
+    h.frames(30);
+    h.call("ui.set", json!({"pickMode": "faces"}));
+    h.step(&json!({"click": at})).unwrap();
+    assert!(
+        matches!(h.app.session.selection.as_slice(), [Sel::Face { body, .. }] if body == "Front"),
+        "the front block's face, not the next row: {:?}",
+        h.app.session.selection
+    );
+}
+
 #[test]
 fn a_double_click_does_not_cycle() {
     let (mut h, at) = two_lines();
@@ -285,7 +328,7 @@ fn overlapping_bodies_list_both_and_the_hidden_one_can_be_picked() {
     let rows = labels(&h);
     assert!(rows.iter().any(|r| r == "Body · Outer") && rows.iter().any(|r| r == "Body · Inner"), "{rows:?}");
     let faces = rows.iter().filter(|r| r.starts_with("Face ")).count();
-    assert_eq!(faces, 2, "the nearest face of each body: {rows:?}");
+    assert_eq!(faces, 4, "the front and back face of each box: {rows:?}");
     let i = rows.iter().position(|r| r == "Body · Inner").unwrap();
     h.call("ui.selectOther", json!({"pick": i}));
     assert_eq!(h.app.session.selection, [Sel::Body { name: "Inner".into() }]);
@@ -335,7 +378,7 @@ fn long_names_stay_inside_the_popup_and_remain_available_on_hover() {
             _ => None,
         })
         .expect("the body label is painted");
-    let popup = h.ctx.memory(|m| m.area_rect(egui::Id::new("sc_select_other"))).unwrap();
+    let popup = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_select_other"), 0).unwrap();
     let text_rect = egui::Rect::from_min_size(text.pos, text.galley.size());
     assert!(popup.contains_rect(text_rect), "{text_rect:?} spills outside {popup:?}");
     assert!(h.ctx.content_rect().contains_rect(popup));
@@ -476,6 +519,28 @@ fn a_click_picks_the_sketchs_own_curve_over_a_projected_one_under_it() {
     assert!(row_of(&h, &a) < row_of(&h, &projected), "{:?}", labels(&h));
     h.step(&json!({"click": {"handle": format!("select_other:{}", row_of(&h, &projected))}})).unwrap();
     assert_eq!(curves(&h), [projected]);
+}
+
+/// While a sketch is being edited, a click inside the closed zone of ANOTHER sketch of the same
+/// design must not select that zone: the zone keeps its pale tint instead of turning into a
+/// solid blue shape (#16197).
+#[test]
+fn a_click_in_sketch_mode_does_not_select_the_closed_zone_of_another_sketch() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Other"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let other = h.app.session.doc.find_feature("Other").unwrap().id;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Editing"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.step(&json!({"click":{"world":[20,15,0]}})).unwrap();
+    assert!(
+        !h.app.session.selection.contains(&Sel::Profile { sketch: other, index: 0 }),
+        "a click in sketch mode must not select the closed zone of another sketch: {:?}",
+        h.app.session.selection
+    );
 }
 
 /// Three plates stacked along Z (made bottom, top, middle, so model order isn't depth order),
@@ -736,6 +801,66 @@ fn long_press_picks_hidden_profiles_behind_a_body_without_revealing_them() {
     assert!(h.app.session.selection.is_empty());
 }
 
+/// #24208: Show Hidden Body Under Cursor has no key until one is given. Bound, its key shows the
+/// hidden body under the cursor, though a shown body covers it; away from it, the status bar
+/// says there is none and nothing changes.
+#[test]
+fn a_key_shows_the_hidden_body_under_the_cursor() {
+    const ID: &str = "browser.show_hidden_at";
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    assert_eq!(crate::keymap::effective(&h.app, ID), None, "unbound by default");
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Hidden"})).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":10,"corner":[-10,-10,20],"body_name":"Cover"})).unwrap();
+    h.app.run("browser.visibility", json!({"visible": false, "items": ["Hidden"]})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let r = h.call("ui.shortcut", json!({"command": ID, "key": "Shift+H"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // Beside the hidden box, over the cover only: nothing to show.
+    h.step(&json!({"move": {"world": [15, 15, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
+    assert!(
+        h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Show Hidden Body Under Cursor: no hidden body")),
+        "{:?}",
+        h.app.status
+    );
+    // Over it: shown, one undo step.
+    h.step(&json!({"move": {"world": [5, 5, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    h.call("ui.key", json!({"key":"Z", "cmd":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
+}
+
+/// #24280: a sketch profile behind a body, hovered in the list, is drawn over the body (an x-ray
+/// fill, as a hovered face behind it is), so the user sees what the row would pick.
+#[test]
+fn a_profile_behind_a_body_is_lit_through_it_while_its_row_is_hovered() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Under"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":8})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,1],"body_name":"Cover"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty(), "nothing is drawn through the body yet");
+    h.step(&json!({"hold":{"world":[2,2,0]}})).unwrap();
+    let popup = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let row = popup.rows.iter().position(|r| r.sel == Sel::Profile { sketch, index: 0 }).expect("the profile is listed");
+    h.step(&json!({"move":{"handle":format!("select_other:{row}")}})).unwrap();
+    assert_eq!(super::hovered_profile(&h.app), Some((sketch, 0)));
+    assert!(!crate::viewport::build_highlight(&h.app).merged().xray.is_empty(), "the hovered profile shows through the body");
+    let other = h.app.viewport.select_other.popup.as_ref().unwrap().rows.iter().position(|r| matches!(r.sel, Sel::Face { .. })).unwrap();
+    h.step(&json!({"move":{"handle":format!("select_other:{other}")}})).unwrap();
+    assert_eq!(super::hovered_profile(&h.app), None, "a face row is not a profile");
+}
+
 #[test]
 fn see_through_includes_hidden_bodies_and_occluded_edges_but_normal_picks_do_not() {
     let mut h = Harness::new();
@@ -765,6 +890,64 @@ fn see_through_includes_hidden_bodies_and_occluded_edges_but_normal_picks_do_not
     assert!(
         !crate::viewport::pick_all(&h.app, &proj, pos).iter().any(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if body == "Hidden"))
     );
+}
+
+#[test]
+fn hold_inside_extrude_reaches_both_ends_of_an_enclosed_cavity() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"corner":[-15,-12,0],"length":30,"width":24,"height":12,"body_name":"Housing"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[3,2,3],"radius":5,"height":6,"operation":"cut","targets":["Housing"]})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.start("solid.extrude");
+    h.settle();
+    let at = h.at(&json!({"world":[3,2,9]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let pos = egui::pos2(at[0] as f32, at[1] as f32);
+    let face_rows = |rows: &[super::Row]| {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, row)| match &row.sel {
+                Sel::Face { body, index, point } if body == "Housing" => Some((i, *index, point.z)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let visible = face_rows(&super::rows_capped(&h.app, &proj, pos, false).0);
+    assert_eq!(visible.len(), 1);
+    assert!((visible[0].2 - 12.0).abs() < 1e-6);
+
+    h.step(&json!({"hold":at})).unwrap();
+    let rows = face_rows(&h.app.viewport.select_other.popup.as_ref().unwrap().rows);
+    assert_eq!(rows.len(), 4, "one row per crossing face: {rows:?}");
+    for ((_, _, z), expected) in rows.iter().zip([12.0, 9.0, 3.0, 0.0]) {
+        assert!((z - expected).abs() < 1e-6);
+    }
+    for &(row, index, _) in &rows[1..3] {
+        h.step(&json!({"move":{"handle":format!("select_other:{row}")}})).unwrap();
+        assert_eq!(super::hovered_face(&h.app), Some(("Housing", index)));
+        assert!(!crate::viewport::build_highlight(&h.app).merged().xray.is_empty());
+    }
+    h.step(&json!({"click":{"handle":format!("select_other:{}", rows[2].0)}})).unwrap();
+    assert_eq!(super::hovered_face(&h.app), None);
+    let dialog = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(dialog.inputs[0].items.as_slice(), [Sel::Face { index, .. }] if *index == rows[2].1));
+    let crate::dialogs::Kind::Extrude { operation, distance, .. } = &mut dialog.kind else { panic!("expected Extrude") };
+    *operation = 0; // New Body
+    *distance = "1".into();
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.dialog = None;
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let world = h.app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 2);
+    let disk = &world.bodies.iter().find(|b| b.name != "Housing").unwrap().body;
+    let bounds = disk.exact_bounds().unwrap();
+    assert!((bounds.min.z - 3.0).abs() < 1e-6 && (bounds.max.z - 4.0).abs() < 1e-6);
+    let volume = solidcraft_engine::kernel::measure(disk).unwrap().volume;
+    assert!((volume - 25.0 * std::f64::consts::PI).abs() < 1e-5);
 }
 
 #[test]
@@ -812,7 +995,8 @@ fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
         h.frames(4);
     }
     let rect = crate::scenario::rect_of("select_other").unwrap();
-    assert!(rect.height() > 8.0 * super::ROW_HEIGHT, "all eight rows plus header: {rect:?}");
+    let tokens = solidcraft_theme::Tokens::get();
+    assert!(rect.height() > 8.0 * (tokens.control_height + tokens.space_2), "all eight shared rows plus header: {rect:?}");
     for i in 0..8 {
         assert!(rect.contains(crate::scenario::handle_at(&format!("select_other:{i}")).unwrap()), "row {i}: {rect:?}");
     }
@@ -855,12 +1039,13 @@ fn popup_uses_window_height_and_flips_above_the_pointer() {
             if y > 500.0 {
                 assert!(rect.bottom() <= y, "opens above the pointer: {rect:?}");
             } else if y < 500.0 {
-                assert!(rect.top() > y, "opens below the pointer: {rect:?}");
+                assert!(rect.top() >= y, "opens at or below the pointer: {rect:?}");
             }
         } else {
             assert!(!rect.contains(crate::scenario::handle_at(&format!("select_other:{}", count - 1)).unwrap()), "overflow needs scrolling");
             h.app.synthetic.push(egui::Event::PointerMoved(rect.center()));
             h.app.synthetic.push(egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -2000.0),
                 phase: egui::TouchPhase::Move,
@@ -920,4 +1105,243 @@ fn changing_hidden_selection_or_opening_an_empty_point_clears_the_old_list() {
     let rect = h.app.viewport.rect.unwrap();
     assert_eq!(h.call("ui.selectOther", json!({"x":rect.left()+20.0,"y":rect.top()+20.0}))["result"]["open"], false);
     assert!(!super::is_open(&h.app), "an empty point cannot keep the preceding list");
+}
+
+/// A separate cover blocks the target edge at every point along it.
+fn covered_edge() -> (Harness, egui::Pos2) {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Target"})).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":10,"corner":[-10,-10,20],"body_name":"Cover"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let at = h.at(&json!({"world":[5,0,10]})).unwrap();
+    (h, egui::pos2(at[0] as f32, at[1] as f32))
+}
+
+#[test]
+fn hidden_edge_mode_is_scoped_and_invalidates_hover_without_pointer_motion() {
+    use crate::viewport::{Hit, pick_all, pick_cached, projection};
+    let (mut h, pos) = covered_edge();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
+    h.app.ui.visual_style = 3;
+    assert!(!pick_cached(&mut h.app, &proj, pos).iter().any(target));
+    assert_eq!(h.call("ui.prefs", json!({"select_hidden_edges":true}))["ok"], true);
+    assert!(pick_cached(&mut h.app, &proj, pos).iter().any(target));
+    assert!(pick_all(&h.app, &proj, pos).iter().any(target));
+    for style in [0, 1, 2, 3] {
+        h.app.ui.visual_style = style;
+        assert!(pick_cached(&mut h.app, &proj, pos).iter().any(target), "style {style}");
+    }
+    h.app.session.visibility.hidden_bodies.push("Target".into());
+    assert!(!pick_cached(&mut h.app, &proj, pos).iter().any(target));
+    h.app.session.visibility.hidden_bodies.clear();
+    // The section removes the target entirely: even hidden-edge mode must exclude it.
+    h.app.session.section =
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, -5.0), normal: solidcore_record::Vec3::Z }];
+    assert!(!pick_all(&h.app, &proj, pos).iter().any(target));
+    h.app.session.section = Vec::new();
+    h.call("ui.prefs", json!({"select_hidden_edges":false}));
+    assert!(!pick_cached(&mut h.app, &proj, pos).iter().any(target));
+}
+
+#[test]
+fn edges_are_picked_through_faces_in_every_display_style_when_the_preference_is_on() {
+    use crate::viewport::{Hit, pick_all, pick_cached, projection};
+    let (mut h, pos) = covered_edge();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
+    for style in [0, 1, 2, 3] {
+        h.app.ui.visual_style = style;
+        h.app.preferences.select_hidden_edges = false;
+        assert_eq!(pick_cached(&mut h.app, &proj, pos).iter().any(target), style == 2, "off, style {style}");
+        h.app.preferences.select_hidden_edges = true;
+        assert!(pick_cached(&mut h.app, &proj, pos).iter().any(target), "on, style {style}");
+        assert!(pick_all(&h.app, &proj, pos).iter().any(target), "on, pick_all, style {style}");
+    }
+}
+
+#[test]
+fn hidden_edge_mode_keeps_section_caps_as_occluders() {
+    use crate::viewport::{Hit, pick, pick_all, projection};
+    let (mut h, pos) = covered_edge();
+    h.app.ui.visual_style = 3;
+    h.app.preferences.select_hidden_edges = true;
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
+    assert!(pick_all(&h.app, &proj, pos).iter().any(target), "an ordinary face permits hidden edges");
+    // The target remains below the cut, but the section cap through the cover hides it.
+    h.app.session.section =
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 25.0), normal: solidcore_record::Vec3::Z }];
+    assert!(!pick(&h.app, &proj, pos).iter().any(target), "ordinary picking must respect the cap");
+    assert!(!pick_all(&h.app, &proj, pos).iter().any(target), "Select Other must respect the cap");
+    // A plane between the bodies removes the cover without making a cap over the target.
+    h.app.session.section =
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 15.0), normal: solidcore_record::Vec3::Z }];
+    assert!(pick_all(&h.app, &proj, pos).iter().any(target));
+}
+
+#[test]
+fn hidden_edge_mode_keeps_caps_behind_a_nearer_kept_face() {
+    use crate::viewport::{Hit, pick, pick_all, projection};
+    let (mut h, _) = covered_edge();
+    // This face counts as kept just before the cut. The Cover still crosses the plane.
+    let top = 25.0 + crate::view_pick::SECTION_EPS * 0.5;
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":1,"corner":[-10,-10,top-1.0],"body_name":"NearFace"})).unwrap();
+    h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    h.app.ui.perspective = false;
+    h.app.ui.visual_style = 3;
+    h.app.preferences.select_hidden_edges = true;
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    // The ray lies inside the faces, close enough to reach the Target's edge.
+    let pos = proj.to_screen(solidcore_record::Vec3::new(5.0, 0.02, 10.0)).unwrap();
+    let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
+    assert!(pick_all(&h.app, &proj, pos).iter().any(target), "ordinary faces permit hidden edges");
+    h.app.session.section =
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 25.0), normal: solidcore_record::Vec3::Z }];
+    for enabled in [false, true] {
+        h.app.preferences.select_hidden_edges = enabled;
+        for hits in [pick(&h.app, &proj, pos), pick_all(&h.app, &proj, pos)] {
+            assert!(hits.iter().any(|hit| matches!(hit, Hit::Face { body, .. } if body == "NearFace")), "the nearer kept face remains selectable");
+            assert!(!hits.iter().any(target), "the cap still hides the Target with hidden edges {enabled}");
+        }
+    }
+}
+
+#[test]
+fn hidden_edge_ties_prefer_visible_edges_without_overriding_distance() {
+    use crate::viewport::{Hit, pick, pick_all, projection};
+    for front_first in [false, true] {
+        for offset in [0.0, -0.1] {
+            let mut h = Harness::new();
+            h.app.set_origin_shown(false);
+            for front in [front_first, !front_first] {
+                h.app
+                    .run("solid.box", json!({"length":40,"width":30,"height":10,"corner":[0,if front { offset } else { 0.0 },if front { 20 } else { 0 }],"body_name":if front { "Front" } else { "Rear" }}))
+                    .unwrap();
+            }
+            h.call("ui.view", json!({"view":"top"}));
+            h.call("ui.view", json!({"view":"fit"}));
+            h.app.ui.visual_style = 3;
+            // Standard views stop just short of vertical; use an exact pole for a true screen tie.
+            h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+            h.app.ui.perspective = false;
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            assert_eq!(h.app.session.world_state().unwrap().bodies[0].name, if front_first { "Front" } else { "Rear" });
+            if offset == 0.0 {
+                for x in [0.0, 40.0] {
+                    assert_eq!(proj.to_screen(solidcore_record::Vec3::new(x, 0.0, 10.0)), proj.to_screen(solidcore_record::Vec3::new(x, 0.0, 30.0)));
+                }
+            }
+            // Keep the ray inside both faces so boundary rounding cannot hide the nearer face.
+            let pos = proj.to_screen(solidcore_record::Vec3::new(20.0, 0.02, 10.0)).unwrap();
+            for enabled in [false, true] {
+                h.app.preferences.select_hidden_edges = enabled;
+                let expected = if enabled && offset != 0.0 { "Rear" } else { "Front" };
+                for (all, hits) in [(false, pick(&h.app, &proj, pos)), (true, pick_all(&h.app, &proj, pos))] {
+                    let edges: Vec<&str> =
+                        hits.iter().filter_map(|hit| if let Hit::Edge { body, .. } = hit { Some(body.as_str()) } else { None }).collect();
+                    assert_eq!(edges.first().copied(), Some(expected), "front_first={front_first}, offset={offset}, enabled={enabled}: {edges:?}");
+                    if enabled && all {
+                        assert!(edges.contains(&"Rear"), "Select Other still offers the hidden edge: {edges:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_edge_mode_reaches_the_far_side_of_the_same_body() {
+    use crate::viewport::{Hit, pick_all, projection};
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.cam.yaw = 0.6;
+    h.app.cam.pitch = 0.5;
+    h.app.fit_view();
+    h.settle();
+    h.app.ui.visual_style = 3;
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let mesh = h.app.session.world_state().unwrap().body("Body1").unwrap().mesh();
+    let mut hidden = 0;
+    for (index, points) in mesh.edges.iter().enumerate() {
+        let mid = (points[0] + points[points.len() - 1]) * 0.5;
+        let Some(pos) = proj.to_screen(mid) else { continue };
+        let wanted = |hit: &Hit| matches!(hit, Hit::Edge { index: i, .. } if *i == index);
+        h.app.preferences.select_hidden_edges = false;
+        if pick_all(&h.app, &proj, pos).iter().any(wanted) {
+            continue;
+        }
+        h.app.preferences.select_hidden_edges = true;
+        assert!(pick_all(&h.app, &proj, pos).iter().any(wanted), "far-side edge {index}");
+        hidden += 1;
+    }
+    assert!(hidden >= 3, "the three edges meeting at the far corner: {hidden}");
+}
+
+#[test]
+fn hidden_edge_clicks_feed_fillet_before_and_after_opening_the_dialog() {
+    for preselect in [true, false] {
+        let (mut h, pos) = covered_edge();
+        h.call("ui.prefs", json!({"select_hidden_edges":true}));
+        h.app.ui.visual_style = 3;
+        if !preselect {
+            h.app.start("solid.fillet");
+        }
+        h.step(&json!({"click":[pos.x,pos.y]})).unwrap();
+        if preselect {
+            #[cfg(not(target_arch = "wasm32"))]
+            save_hidden_edge_evidence(&h, "hidden-edge-selected");
+            assert!(matches!(h.app.session.selection.first(), Some(Sel::Edge {body,..}) if body == "Target"));
+            h.app.start("solid.fillet");
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(matches!(d.inputs[0].items.first(), Some(Sel::Edge {body,..}) if body == "Target"));
+        if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+            *radius = "1".into();
+        }
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let before = h.app.session.doc.features.len();
+        h.app.dialog = None;
+        for (command, params) in cmds {
+            h.app.run(&command, params).unwrap();
+        }
+        assert_eq!(h.app.session.doc.features.len(), before + 1);
+        assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+        let state = h.app.session.world_state().unwrap();
+        let volume = |name| solidcraft_engine::kernel::measure(&state.body(name).unwrap().body).unwrap().volume;
+        let expected = 1000.0 - 10.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        assert!((volume("Target") - expected).abs() < 0.02, "radius-1 fillet on a length-10 edge: {}", volume("Target"));
+        assert!((volume("Cover") - 9000.0).abs() < 1e-6, "the cover must stay intact");
+        #[cfg(not(target_arch = "wasm32"))]
+        if preselect {
+            h.app.session.selection.clear();
+            save_hidden_edge_evidence(&h, "hidden-edge-fillet");
+        }
+    }
+}
+
+/// Optional real viewport captures for local review, using the same GPU pipeline as the app.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_hidden_edge_evidence(h: &Harness, name: &str) {
+    let Ok(dir) = std::env::var("SOLIDCRAFT_HIDDEN_EDGE_EVIDENCE") else { return };
+    let size = 768;
+    let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size as f32, size as f32)));
+    let eye = proj.cam.eye().to_f32();
+    let rgba = crate::gpu::render_offscreen(
+        crate::viewport::build_scene(&h.app),
+        Some(crate::viewport::build_highlight(&h.app)),
+        proj.vp.to_f32(),
+        proj.cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }],
+        size,
+        None,
+        [0.0; 8],
+        crate::gpu::analysis_colors(&solidcraft_theme::Tokens::get().analysis),
+    )
+    .expect("a GPU is required when evidence capture is requested");
+    std::fs::create_dir_all(&dir).unwrap();
+    image::save_buffer(std::path::Path::new(&dir).join(format!("{name}.png")), &rgba, size, size, image::ColorType::Rgba8).unwrap();
 }

@@ -103,7 +103,8 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
     if !at.is_finite() || edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
-    let b = body_at(st, at).ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
+    let points: Vec<Vec3> = edges.iter().map(|(p, _)| *p).collect();
+    let b = body_for(st, at, &points).ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let m = b.mesh();
     let size = b.body.size().max(1e-9);
     let mut found = Vec::with_capacity(edges.len());
@@ -148,7 +149,7 @@ pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bo
 /// The persistent names of the edges at `edges`, on the body the hole at `at` is drilled into
 /// (empty where an edge has none).
 pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<String> {
-    match body_at(st, at) {
+    match body_for(st, at, edges) {
         Some(b) => crate::naming::edge_names_at(b, edges),
         None => Vec::new(),
     }
@@ -162,14 +163,19 @@ pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references:
     reference_edge_names(st, Vec3::new(x, y, z), &edges)
 }
 
-/// The (non-mesh) body whose surface is nearest `p`.
-fn body_at(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
-    st.bodies
-        .iter()
-        .filter(|b| !b.body.is_mesh())
-        .filter_map(|b| crate::appearance::nearest_face(b, p).map(|(d, _)| (d, b)))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, b)| b)
+/// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
+/// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
+/// for on the part beside it.
+fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Option<&'a ModelBody> {
+    let near: Vec<(f64, &ModelBody)> =
+        st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(|b| crate::appearance::nearest_face(b, p).map(|(d, _)| (d, b))).collect();
+    let nearest = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp)?;
+    let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
+    let has_edges = |b: &ModelBody| {
+        let reach = (b.body.size() * 1e-2).max(1e-3);
+        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, reach), Ok(Some((_, d))) if d <= reach))
+    };
+    tied.iter().find(|b| has_edges(b)).or(tied.first()).copied()
 }
 
 /// How far `p` is from an edge's polyline.
@@ -221,9 +227,14 @@ fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exa
 }
 
 /// The flat face a referenced hole goes into (its index, a point on it and its outward normal):
-/// the one under `at` when it faces the drill, else the one the edges border that faces it most.
+/// the one under `at` when it faces the drill, preferring a face the reference edges border when
+/// `at` lies in its plane (so a replayed hole whose opening sits over a shallow blind bore bottom
+/// still picks the outer wall, #23221), else, for a centre in a drilled opening, the flat face in
+/// its plane most square to the drill, then nearest (#23504), else the one the edges border that
+/// faces it most.
 fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) -> Option<(usize, Vec3, Vec3)> {
     let size = b.body.size().max(1e-9);
+    let tol = (size * 1e-4).max(1e-6);
     let plane = |f: usize| match crate::kernel::face_surface(&b.body, f) {
         // Outward, so against the drill.
         Some(crate::kernel::FaceSurface::Plane { normal, point }) => {
@@ -233,12 +244,6 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
         }
         _ => None,
     };
-    if let Some((d, f)) = crate::appearance::nearest_face(b, at)
-        && d <= (size * 1e-4).max(1e-6)
-        && let Some(hit) = plane(f)
-    {
-        return Some(hit);
-    }
     // The faces every edge borders.
     let mut faces: Vec<usize> =
         edges.first().and_then(|(_, _, i)| m.edge_faces.get(*i)).map(|fs| fs.iter().map(|f| *f as usize).collect()).unwrap_or_default();
@@ -246,7 +251,37 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
         let theirs = m.edge_faces.get(*i).map(Vec::as_slice).unwrap_or(&[]);
         faces.retain(|f| theirs.iter().any(|g| *g as usize == *f));
     }
-    faces.into_iter().filter_map(plane).min_by(|x, y| x.2.dot(dir).total_cmp(&y.2.dot(dir)))
+    let at_face = crate::appearance::nearest_face(b, at).filter(|(d, _)| *d <= tol).and_then(|(_, f)| plane(f));
+    if let Some(hit) = at_face
+        && faces.contains(&hit.0)
+    {
+        return Some(hit);
+    }
+    let shared: Vec<(usize, Vec3, Vec3)> = faces.into_iter().filter_map(plane).collect();
+    let by_drill = |x: &(usize, Vec3, Vec3), y: &(usize, Vec3, Vec3)| x.2.dot(dir).total_cmp(&y.2.dot(dir));
+    let coplanar = shared.iter().copied().filter(|hit| b.body.planar_face(hit.0).is_some_and(|pl| pl.height(at).abs() <= tol)).min_by(by_drill);
+    if let Some(hit) = coplanar {
+        return Some(hit);
+    }
+    // A hole already drilled (a mirror or pattern replaying it) has its centre in the opening,
+    // with no face under it: the face it was drilled into is a flat face in the centre's plane
+    // that faces the drill, whether or not the reference edges border it (#23504). The drill
+    // removed everything within its radius of the centre, so the faces left all lie that far or
+    // farther; of those, the one square to the drill wins over one at an angle that meets it
+    // along a line through the centre (a chamfer's hinge), then the nearest, by exact distance.
+    let drilled_into = || {
+        let near = b.body.faces_within(at, size).ok()?;
+        let square = |x: &(f64, (usize, Vec3, Vec3))| x.1.2.dot(dir);
+        near.into_iter()
+            .filter(|(f, _)| b.body.planar_face(*f).is_some_and(|pl| pl.height(at).abs() <= tol))
+            .filter_map(|(f, d)| plane(f).map(|hit| (d, hit)))
+            .min_by(|x, y| {
+                let (sx, sy) = (square(x), square(y));
+                if (sx - sy).abs() > 1e-9 { sx.total_cmp(&sy) } else { x.0.total_cmp(&y.0) }
+            })
+            .map(|(_, hit)| hit)
+    };
+    at_face.or_else(drilled_into).or_else(|| shared.into_iter().min_by(by_drill))
 }
 
 /// Which side of an edge (through `mid`, square to it in the plane along `across`) face `face`

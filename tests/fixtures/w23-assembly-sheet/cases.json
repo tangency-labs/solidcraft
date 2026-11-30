@@ -27,7 +27,8 @@
   ],
   "crates/engine/src/cmd/drawing_balloon_tests.rs": [
    "balloons_on_the_assembly_sheet_follow_the_model_and_its_revision_rows_stay",
-   "balloons_on_the_assembly_sheet_read_their_holders_row"
+   "balloons_on_the_assembly_sheet_read_their_holders_row",
+   "the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder"
   ],
   "crates/engine/src/cmd/drawing_table_tests.rs": [
    "the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"
@@ -58,7 +59,7 @@
    "id": "W23-AS-03",
    "title": "The parts list on the sheet shows the hand counts and follows a model edit",
    "runtime_status": "NOT_RUN",
-   "waits_for": ["#3874: the parts list drawn on paper (text on the sheet)"],
+   "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"],
    "steps": [
     {"do": "assembly.bom.renumber", "params": {"levels": "top"}, "drawing": "closed"},
@@ -92,7 +93,7 @@
    "id": "W23-AS-04",
    "title": "A balloon per holder shows its row's item number; the deleted holder's balloon is lost, never moved or removed",
    "runtime_status": "NOT_RUN",
-   "waits_for": ["the balloons and W23-AS-03's parts list drawn on paper (#3874)"],
+   "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["balloons_on_the_assembly_sheet_read_their_holders_row", "balloons_on_the_assembly_sheet_follow_the_model_and_its_revision_rows_stay"],
    "confirmed": "https://github.com/tangency-labs/solidcraft/pull/11881#issuecomment-6626379382",
    "steps": [
@@ -130,7 +131,7 @@
    "id": "W23-AS-05",
    "title": "The revision table numbers 1, 2, 3, keeps 4 as next after row 2 is deleted, and never changes with the model",
    "runtime_status": "NOT_RUN",
-   "waits_for": ["#3875: the revision table drawn on the sheet"],
+   "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model", "balloons_on_the_assembly_sheet_follow_the_model_and_its_revision_rows_stay"],
    "steps": [
     {"do": "drawing.create", "drawing": "open"},
@@ -157,7 +158,7 @@
    "id": "W23-AS-06",
    "title": "The sheet exports the same after save and reopen",
    "runtime_status": "NOT_RUN",
-   "waits_for": ["the parts list, the balloons and the revision table drawn on the sheet (#3874, #3875)", "text on the sheet (B1, #4890)", "DXF and PDF writers as each lands (#4890)"],
+   "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"],
    "steps": [
     {"from": "W23-AS-05", "until": "end", "with": ["W23-AS-03's parts list", "W23-AS-04's balloons"]},
@@ -168,7 +169,7 @@
     {"do": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}, "as": "after", "check": "same_export"}
    ],
    "expect": {
-    "same_export": {"bytes_equal": ["before", "after"], "formats_now": ["svg"], "formats_later": ["dxf", "pdf"], "png": "written since #4890, not part of this recipe yet"},
+    "same_export": {"bytes_equal": ["before", "after"], "formats_now": ["svg"], "formats_later": ["dxf", "pdf"], "png": "available, but not part of this recipe; DXF and PDF are also available but not checked here"},
     "on_the_sheet": ["the parts list rows of W23-AS-03", "two balloons showing item 2", "revision rows 1 and 3, tag 3"]
    }
   }

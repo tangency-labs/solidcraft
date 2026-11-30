@@ -4,10 +4,17 @@
 //! failing on any failed test. It fails on a test that failed
 //! and is not listed, and on a listed test that passed (fixed: its line comes off in the same
 //! pull request); a listed test that did not run (a pull request tests only the packages it
-//! touches) is neither. The list has the kernel rig's format (`kernel_cases::known_failing`):
+//! touches) is neither. A process that fails to start or aborts on any attempt is a regression
+//! regardless of the list. The list has the kernel rig's format (`kernel_cases::known_failing`):
 //! one test a line, `<test> <why it fails today>`, sorted, with `<test>` nextest's
 //! `<binary id>::<test name>` (`solidcraft-kernel::tests::...`, or
 //! `solidcraft-cli::action_matrix::action_matrix_sample` for an integration test binary).
+//!
+//! A flaky test goes on `tests/QUARANTINED_TESTS` (`--quarantine FILE`) instead:
+//! `<test> <issue> <date added> [why]`. It still runs and is reported (in the log and the job
+//! summary), but an ordinary test failure does not fail the gate. One
+//! that passes is reported too, so it can be released. `cargo xtask lists` requires the issue
+//! and fails an entry older than 14 days.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,23 +23,36 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 pub const LIST: &str = "tests/KNOWN_FAILING_TESTS";
+pub const QUARANTINE: &str = "tests/QUARANTINED_TESTS";
+/// A test may stay quarantined this many days (`cargo xtask lists` fails after that).
+const QUARANTINE_DAYS: i64 = 14;
 
 pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
     let mut reports = Vec::new();
     let mut list = root.join(LIST);
+    let mut quarantine = root.join(QUARANTINE);
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match *arg {
             "--junit" => reports.push(PathBuf::from(args.next().ok_or("--junit needs a junit file or a directory of them")?)),
             "--list" => list = PathBuf::from(args.next().ok_or("--list needs a file")?),
+            "--quarantine" => quarantine = PathBuf::from(args.next().ok_or("--quarantine needs a file")?),
             other => return Err(format!("known-failing: unknown argument `{other}`")),
         }
     }
     if reports.is_empty() {
         return Err("known-failing: give the nextest junit report with --junit FILE or DIR".into());
     }
+    grade_reports(&reports, &list, &quarantine)
+}
+
+pub(crate) fn grade_report(root: &Path, report: &Path) -> Result<(), String> {
+    grade_reports(&[report.to_path_buf()], &root.join(LIST), &root.join(QUARANTINE))
+}
+
+fn grade_reports(reports: &[PathBuf], list: &Path, quarantine: &Path) -> Result<(), String> {
     let mut files = Vec::new();
-    for path in &reports {
+    for path in reports {
         xml_files(path, &mut files)?;
     }
     if files.is_empty() {
@@ -46,7 +66,20 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         add(&mut outcomes, &text).map_err(|e| format!("{}: {e}", file.display()))?;
     }
-    let text = std::fs::read_to_string(&list).map_err(|e| format!("{}: {e}", list.display()))?;
+    let qtext = std::fs::read_to_string(quarantine).map_err(|e| format!("{}: {e}", quarantine.display()))?;
+    let quarantined = parse_quarantine(&qtext).map_err(|e| format!("{}: {e}", quarantine.display()))?;
+    let report = quarantine_report(&quarantined, &outcomes);
+    if !report.is_empty() {
+        println!("{}", report.join("\n"));
+        if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
+                let _ = writeln!(f, "### Quarantined tests\n\n{}\n", report.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"));
+            }
+        }
+    }
+    outcomes.retain(|test, _| !quarantined.iter().any(|q| q.test == *test));
+    let text = std::fs::read_to_string(list).map_err(|e| format!("{}: {e}", list.display()))?;
     println!("{}", grade(&text, &outcomes).map_err(|e| format!("{}: {e}", list.display()))?);
     Ok(())
 }
@@ -63,8 +96,81 @@ fn add(all: &mut BTreeMap<String, bool>, xml: &str) -> Result<(), String> {
 pub fn check_list(root: &Path) -> Result<(), String> {
     let file = root.join(LIST);
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::kernel_cases::known_failing(&text).map_err(|e| format!("{LIST}: {e}"))?;
-    Ok(())
+    let known = crate::kernel_cases::known_failing(&text).map_err(|e| format!("{LIST}: {e}"))?;
+    let file = root.join(QUARANTINE);
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    check_quarantine(&text, &known, today).map_err(|e| format!("{QUARANTINE}: {e}"))
+}
+
+/// The quarantine list parses, none of its tests is also known failing, and none is older than 14 days at `today`.
+fn check_quarantine(text: &str, known: &[(&str, &str)], today: i64) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for q in parse_quarantine(text)? {
+        if known.iter().any(|(t, _)| *t == q.test) {
+            problems.push(format!("{} is on both lists: a flaky test is quarantined, a test that always fails is known failing", q.test));
+        }
+        if today - q.added > QUARANTINE_DAYS {
+            problems.push(format!(
+                "{} has been quarantined {} days (limit {QUARANTINE_DAYS}): fix the test ({}) and remove the line, or take it off the list",
+                q.test,
+                today - q.added,
+                q.issue
+            ));
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n  ")) }
+}
+
+/// One line of the quarantine list.
+#[derive(Debug)]
+struct Quarantined<'a> {
+    test: &'a str,
+    issue: &'a str,
+    /// Days since 1970-01-01 of the day it was added.
+    added: i64,
+}
+
+/// The quarantine list: the known-failing format (sorted, each test once) with
+/// `<issue> <YYYY-MM-DD> [why]` as the cause. The issue is `#N` or an issue URL.
+fn parse_quarantine(text: &str) -> Result<Vec<Quarantined<'_>>, String> {
+    let mut out = Vec::new();
+    for (test, rest) in crate::kernel_cases::known_failing(text)? {
+        let mut words = rest.split_whitespace();
+        let issue = words.next().unwrap_or("");
+        let number = issue.strip_prefix('#').or_else(|| issue.strip_prefix("https://github.com/tangency-labs/solidcraft/issues/"));
+        if !number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(format!("{test}: needs its issue first, `#N` or an issue URL, then the date added (`<test> #N YYYY-MM-DD [why]`)"));
+        }
+        let added = words.next().and_then(parse_date).ok_or_else(|| format!("{test}: needs the date it was added, YYYY-MM-DD, after the issue"))?;
+        out.push(Quarantined { test, issue, added });
+    }
+    Ok(out)
+}
+
+/// `YYYY-MM-DD` as days since 1970-01-01 (proleptic Gregorian).
+fn parse_date(s: &str) -> Option<i64> {
+    let mut p = s.split('-');
+    let (y, m, d): (i64, i64, i64) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    if p.next().is_some() || s.len() != 10 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+/// What each quarantined test did in this run, one line each; a test that did not run is left out.
+fn quarantine_report(list: &[Quarantined], outcomes: &BTreeMap<String, bool>) -> Vec<String> {
+    list.iter()
+        .filter_map(|q| match outcomes.get(q.test)? {
+            true => Some(format!("quarantined, failed: {}; see {}", q.test, q.issue)),
+            false => Some(format!("quarantined, passed: {}; see {}, release it from tests/QUARANTINED_TESTS if it keeps passing", q.test, q.issue)),
+        })
+        .collect()
 }
 
 /// `path` itself, or every `.xml` file under it (sorted), into `out`.
@@ -86,14 +192,21 @@ fn xml_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+struct TestCase {
+    id: String,
+    failed: bool,
+    skipped: bool,
+    exit_70: bool,
+    retry_exit_70: Option<bool>,
+}
+
 /// Every test a junit report ran, as `<suite>::<test case>` with whether it failed (a `failure`
 /// or `error` in its case). A skipped case did not run and is left out; a case that passed on a
-/// retry (nextest's `flakyFailure`) passed.
+/// retry passed. Reject failed launches and aborts on every attempt before allowlisting.
 fn junit_outcomes(xml: &str) -> Result<Vec<(String, bool)>, String> {
     let mut reader = Reader::from_str(xml);
     let mut suite: Option<String> = None;
-    // The open test case: its id, whether it failed, whether it was skipped.
-    let mut case: Option<(String, bool, bool)> = None;
+    let mut case: Option<TestCase> = None;
     let mut out = Vec::new();
     loop {
         let event = reader.read_event().map_err(|e| format!("not a junit report: {e}"))?;
@@ -108,27 +221,52 @@ fn junit_outcomes(xml: &str) -> Result<Vec<(String, bool)>, String> {
                     if empty {
                         out.push((id, false));
                     } else {
-                        case = Some((id, false, false));
+                        case = Some(TestCase { id, failed: false, skipped: false, exit_70: false, retry_exit_70: None });
                     }
                 }
                 b"failure" | b"error" => {
-                    if let Some(c) = case.as_mut() {
-                        c.1 = true;
+                    if let Some(case) = case.as_mut() {
+                        case.failed = true;
+                        case.exit_70 = check_process_failure(&e, &case.id)?;
+                    }
+                }
+                b"rerunFailure" | b"rerunError" | b"flakyFailure" | b"flakyError" => {
+                    if let Some(case) = case.as_mut() {
+                        let exit_70 = check_process_failure(&e, &case.id)?;
+                        case.retry_exit_70 = (!empty).then_some(exit_70);
+                    }
+                }
+                b"system-err" if !empty => {
+                    if let Some(case) = &case
+                        && case.retry_exit_70.unwrap_or(case.exit_70)
+                    {
+                        // Nextest's Unix double-spawn helper reports an exec failure as a
+                        // normal nonzero exit. Check its diagnostic to distinguish that
+                        // result from a test that exits with the same code.
+                        let stderr = reader.read_text(e.name()).map_err(|e| format!("not a junit report: {e}"))?;
+                        if stderr.trim_ascii_start().starts_with(b"error: [double-spawn] failed to exec ") {
+                            return Err(format!("REGRESSION, nextest could not launch the test process: {}", case.id));
+                        }
                     }
                 }
                 b"skipped" => {
-                    if let Some(c) = case.as_mut() {
-                        c.2 = true;
+                    if let Some(case) = case.as_mut() {
+                        case.skipped = true;
                     }
                 }
                 _ => {}
             },
             Event::End(e) => match e.name().as_ref() {
                 b"testcase" => {
-                    if let Some((id, failed, skipped)) = case.take()
-                        && !skipped
+                    if let Some(case) = case.take()
+                        && !case.skipped
                     {
-                        out.push((id, failed));
+                        out.push((case.id, case.failed));
+                    }
+                }
+                b"rerunFailure" | b"rerunError" | b"flakyFailure" | b"flakyError" => {
+                    if let Some(case) = case.as_mut() {
+                        case.retry_exit_70 = None;
                     }
                 }
                 b"testsuite" => suite = None,
@@ -139,6 +277,18 @@ fn junit_outcomes(xml: &str) -> Result<Vec<(String, bool)>, String> {
         }
     }
     Ok(out)
+}
+
+/// A launch failure or process abort is independent of the expected result of the named test.
+/// Return whether the exit status needs the double-spawn diagnostic check.
+fn check_process_failure(e: &BytesStart, test: &str) -> Result<bool, String> {
+    let kind = e.try_get_attribute("type").map_err(|err| format!("{test}: invalid junit failure type: {err}"))?;
+    match kind.as_ref().map(|a| a.value.as_ref()) {
+        Some(b"execution failure") => Err(format!("REGRESSION, nextest could not launch the test process: {test}")),
+        Some(b"test abort" | b"test abort (leaked handles)") => Err(format!("REGRESSION, test process aborted: {test}")),
+        Some(b"test failure with exit code 70" | b"test failure with exit code 70 (leaked handles)") => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 fn attribute(e: &BytesStart, name: &str) -> Result<String, String> {
@@ -176,7 +326,7 @@ fn grade(list: &str, outcomes: &BTreeMap<String, bool>) -> Result<String, String
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{add, grade, junit_outcomes};
+    use super::{add, check_quarantine, grade, junit_outcomes, parse_date, parse_quarantine, quarantine_report};
 
     /// A nextest report in miniature: a library and an integration test binary, a pass, a
     /// failure, an error, a skipped case and a pass on a retry.
@@ -242,6 +392,154 @@ mod tests {
         assert!(!err.contains("FIXED"), "{err}");
     }
 
+    // Nextest attributes a start failure to the selected test even when its
+    // binary never ran that test. A normal failure can be listed in the same run.
+    fn grade_startup_report(outcome: &str, errors: u32, failures: u32) -> Result<String, String> {
+        let list = "probe::known_failure synthetic assertion failure\nprobe::startup::selected synthetic known failure\n";
+        let report = format!(
+            r#"<testsuites name="nextest-run" tests="2" failures="{total_failures}" errors="{errors}">
+                <testsuite name="probe" tests="1" failures="1" errors="0">
+                    <testcase name="known_failure"><failure type="test failure with exit code 101"/></testcase>
+                </testsuite>
+                <testsuite name="probe::startup" tests="1" failures="{failures}" errors="{errors}">
+                    <testcase name="selected">{outcome}</testcase>
+                </testsuite>
+            </testsuites>"#,
+            total_failures = failures + 1,
+        );
+        let mut all = BTreeMap::new();
+        add(&mut all, &report)?;
+        grade(list, &all)
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_binary_execution_failure() {
+        let error = grade_startup_report(
+            r#"<error message="error spawning child process" type="execution failure"/>
+                <system-out>(process failed to start)</system-out>
+                <system-err>(process failed to start)</system-err>"#,
+            1,
+            0,
+        )
+        .expect_err("failure to start a test binary must fail the gate");
+        assert!(error.contains("probe::startup"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_binary_abort() {
+        let error = grade_startup_report(r#"<failure message="process aborted with signal 6 (SIGABRT)" type="test abort"/>"#, 0, 1)
+            .expect_err("a test binary abort must fail the gate");
+        assert!(error.contains("probe::startup"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_binary_abort_with_leaked_handles() {
+        let error = grade_startup_report(r#"<failure type="test abort (leaked handles)"/>"#, 0, 1)
+            .expect_err("a test binary abort with leaked handles must fail the gate");
+        assert!(error.contains("test process aborted: probe::startup::selected"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_double_spawn_failure() {
+        let error = grade_startup_report(
+            r#"<failure type="test failure with exit code 70"/>
+                <system-err>error: [double-spawn] failed to exec `&quot;startup&quot; &quot;--exact&quot; &quot;selected&quot; &quot;--nocapture&quot;`, current_dir: `/probe`
+
+Caused by:
+  No such file or directory (os error 2)
+</system-err>"#,
+            0,
+            1,
+        )
+        .expect_err("double-spawn failing to start a test binary must fail the gate");
+        assert!(error.contains("probe::startup"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_double_spawn_failure_with_leaked_handles() {
+        let error = grade_startup_report(
+            r#"<failure type="test failure with exit code 70 (leaked handles)"/>
+                <system-err>error: [double-spawn] failed to exec `&quot;startup&quot;`, current_dir: `/probe`</system-err>"#,
+            0,
+            1,
+        )
+        .expect_err("double-spawn failing to start a test binary must fail the gate even with leaked handles");
+        assert!(error.contains("could not launch the test process: probe::startup::selected"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_binary_abort_before_a_passing_retry() {
+        let error =
+            grade_startup_report(r#"<flakyFailure type="test abort"/>"#, 0, 0).expect_err("a binary abort before a passing retry must fail the gate");
+        assert!(error.contains("test process aborted: probe::startup::selected"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_binary_execution_failure_before_a_passing_retry() {
+        let error = grade_startup_report(r#"<flakyError type="execution failure"/>"#, 0, 0)
+            .expect_err("failure to start a test binary before a passing retry must fail the gate");
+        assert!(error.contains("could not launch the test process: probe::startup::selected"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_double_spawn_failure_before_a_passing_retry() {
+        let error = grade_startup_report(
+            r#"<flakyFailure type="test failure with exit code 70">
+                <system-err>error: [double-spawn] failed to exec `&quot;startup&quot;`, current_dir: `/probe`</system-err>
+            </flakyFailure>"#,
+            0,
+            0,
+        )
+        .expect_err("double-spawn failing to start a test binary before a passing retry must fail the gate");
+        assert!(error.contains("could not launch the test process: probe::startup::selected"), "{error}");
+    }
+
+    #[test]
+    fn the_gate_rejects_a_listed_test_that_fails_to_start_on_retry() {
+        let initial_failure = r#"<failure type="test failure with exit code 101"/>"#;
+        for retry in [
+            r#"<rerunError message="error spawning child process" type="execution failure"/>"#,
+            r#"<rerunFailure type="test failure with exit code 70">
+                <system-err>error: [double-spawn] failed to exec `&quot;startup&quot;`, current_dir: `/probe`
+
+Caused by:
+  No such file or directory (os error 2)
+</system-err>
+            </rerunFailure>"#,
+        ] {
+            let outcome = format!("{initial_failure}{retry}");
+            let error = grade_startup_report(&outcome, 0, 1).expect_err("failure to start a test binary on retry must fail the gate");
+            assert!(error.contains("probe::startup"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_gate_accepts_a_listed_test_that_exits_with_code_70() {
+        assert!(
+            grade_startup_report(
+                r#"<failure type="test failure with exit code 70"/>
+                    <system-out>running 1 test
+</system-out>"#,
+                0,
+                1,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_gate_accepts_a_listed_test_that_exits_with_code_70_and_leaks_handles() {
+        assert!(
+            grade_startup_report(
+                r#"<failure type="test failure with exit code 70 (leaked handles)"/>
+                    <system-err>the test itself reported a failure</system-err>"#,
+                0,
+                1,
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn a_test_failing_in_any_report_failed() {
         let passed = REPORT.replace(
@@ -265,5 +563,29 @@ mod tests {
         assert!(grade("b x\na y\n", &none).unwrap_err().contains("out of order"));
         assert!(grade("a x\na y\n", &none).unwrap_err().contains("a repeat of"));
         assert!(grade("a\n", &none).unwrap_err().contains("gives no cause"));
+    }
+
+    #[test]
+    fn a_quarantined_test_is_reported_and_needs_an_issue_a_date_and_to_be_under_14_days_old() {
+        assert_eq!(parse_date("1970-01-02"), Some(1));
+        assert_eq!(parse_date("2026-11-11"), Some(20_768));
+        assert_eq!(parse_date("2026-13-01"), None);
+        let list = "# flaky\n\
+            solidcraft-kernel::tests::fails #12 2026-11-01 times out under load\n\
+            solidcraft-kernel::tests::passes https://github.com/tangency-labs/solidcraft/issues/13 2026-11-10\n";
+        let q = parse_quarantine(list).unwrap();
+        let report = quarantine_report(&q, &outcomes(REPORT));
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert!(report[0].starts_with("quarantined, failed: solidcraft-kernel::tests::fails; see #12"), "{report:?}");
+        assert!(report[1].starts_with("quarantined, passed: solidcraft-kernel::tests::passes"), "{report:?}");
+        let day = |s| parse_date(s).unwrap();
+        check_quarantine(list, &[], day("2026-11-15")).unwrap();
+        let old = check_quarantine(list, &[], day("2026-11-16")).unwrap_err();
+        assert!(old.contains("fails has been quarantined 15 days") && !old.contains("passes"), "{old}");
+        assert!(parse_quarantine("a why 2026-11-01\n").unwrap_err().contains("needs its issue"));
+        assert!(parse_quarantine("a #5\n").unwrap_err().contains("needs the date"));
+        assert!(parse_quarantine("a #5 2026-11-01x\n").unwrap_err().contains("needs the date"));
+        let both = check_quarantine(list, &[("solidcraft-kernel::tests::fails", "x")], day("2026-11-11")).unwrap_err();
+        assert!(both.contains("on both lists"), "{both}");
     }
 }

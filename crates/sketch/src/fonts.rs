@@ -10,7 +10,8 @@ use crate::model::{Result, SketchError};
 
 pub mod fallback;
 
-static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
+static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
+static DRAWING_SYMBOL_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
 
 /// Family name of the built-in font (also what an empty or absent font name means).
 pub const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
@@ -23,8 +24,16 @@ const MAX_DIR_DEPTH: usize = 6;
 /// Font files kept in memory once read, and the most bytes they may add up to.
 const MAX_CACHED_FONTS: usize = 16;
 const MAX_CACHED_BYTES: usize = 128 << 20;
-/// Longest font name or path accepted.
+/// Longest font name accepted.
 const MAX_FONT_NAME: usize = 1024;
+/// Longest font file path accepted: a design's fonts are kept whole against its folder, which
+/// can itself be long.
+const MAX_FONT_PATH: usize = 4096;
+
+/// Whether `name` is longer than a font name, or for a file, a font file path, may be.
+fn too_long(name: &str) -> bool {
+    name.len() > if is_path(name) { MAX_FONT_PATH } else { MAX_FONT_NAME }
+}
 
 /// Asked before a font file named by its path is read. A design names such files, and an
 /// agent's folders (`vfs::PathScope`) live above this crate; the first check set stays.
@@ -46,7 +55,7 @@ pub struct FontData {
 
 #[derive(Clone)]
 enum FontBytes {
-    Builtin,
+    Builtin(&'static [u8]),
     /// The file read, and its bytes.
     File(PathBuf, Arc<Vec<u8>>),
 }
@@ -54,7 +63,7 @@ enum FontBytes {
 impl FontData {
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
-            FontBytes::Builtin => DEFAULT_FONT,
+            FontBytes::Builtin(bytes) => bytes,
             FontBytes::File(_, b) => b.as_slice(),
         }
     }
@@ -62,10 +71,15 @@ impl FontData {
     /// The file the face was read from; None for the built-in font.
     pub fn path(&self) -> Option<&Path> {
         match &self.bytes {
-            FontBytes::Builtin => None,
+            FontBytes::Builtin(_) => None,
             FontBytes::File(path, _) => Some(path),
         }
     }
+}
+
+/// The bundled paper fallback for depth, counterbore and countersink symbols.
+pub(crate) fn drawing_symbols() -> FontData {
+    FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
 }
 
 /// The font a text names: `None`, an empty name or the built-in family give the built-in
@@ -74,9 +88,9 @@ impl FontData {
 pub fn font_data(name: Option<&str>) -> Result<FontData> {
     let name = name.map(str::trim).unwrap_or("");
     if name.is_empty() || normalize(name) == normalize(DEFAULT_FONT_FAMILY) {
-        return Ok(FontData { bytes: FontBytes::Builtin, index: 0, weight: None });
+        return Ok(FontData { bytes: FontBytes::Builtin(DEFAULT_FONT), index: 0, weight: None });
     }
-    if name.len() > MAX_FONT_NAME {
+    if too_long(name) {
         return Err(SketchError::Invalid("the font name is too long".into()));
     }
     if is_path(name) {
@@ -93,6 +107,12 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
     }
     find_family_in(&font_dirs(), name)?
         .ok_or_else(|| SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path")))
+}
+
+/// The file a font name means (`~` and `%VAR%` expanded), or `None` for a family name.
+pub fn font_file_path(name: &str) -> Option<PathBuf> {
+    let name = name.trim();
+    (!too_long(name) && is_path(name)).then(|| expand(name))
 }
 
 /// The face of a font for a style: the bold and/or italic face of an installed family (or the
@@ -131,6 +151,25 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
         data.weight = Some(variable_bold(&data).ok_or_else(|| SketchError::Invalid(format!("the font `{trimmed}` has no bold face")))?);
     }
     Ok((data, italic && !face_italic))
+}
+
+/// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
+/// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
+/// (the regular face of its font, else the built-in font in the text's slant) and the note says
+/// so. The text keeps the font it names, so it is set in it again where that font is installed.
+pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<String>)> {
+    let first = match font_data_styled(name, bold, italic) {
+        Ok(found) => return Ok((found, None)),
+        Err(e) => e,
+    };
+    let trimmed = name.map(str::trim).unwrap_or("");
+    let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
+    let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
+    if bold && let Ok(regular) = font_data_styled(name, false, italic) {
+        return Ok((regular, Some(format!("{which} has no bold face here: the text is set in its regular face"))));
+    }
+    let fallback = font_data_styled(None, false, italic)?;
+    Ok((fallback, Some(format!("{first}; the text is set in the built-in font until {which} is installed"))))
 }
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
@@ -195,7 +234,7 @@ pub fn families_in(dirs: &[PathBuf]) -> Vec<String> {
         for family in file_families(&path) {
             let key = normalize(&family);
             // Names starting with a dot are a system's private fonts.
-            if !key.is_empty() && !family.starts_with('.') && seen.insert(key) {
+            if !key.is_empty() && !family.starts_with('.') && check_family(&family).is_ok() && seen.insert(key) {
                 out.push(family);
             }
         }
@@ -210,7 +249,11 @@ const MAX_NAME_TABLE: u32 = 1 << 20;
 /// The family names of each face of a font file, from its name tables alone.
 fn file_families(path: &Path) -> Vec<String> {
     let names = face_tables(path, b"name", MAX_NAME_TABLE);
-    names.iter().filter_map(|face| ttf_parser::name::Table::parse(face.table.as_deref()?).and_then(|table| family_name(&table))).collect()
+    names
+        .iter()
+        .filter(|face| face.outlines)
+        .filter_map(|face| ttf_parser::name::Table::parse(face.table.as_deref()?).and_then(|table| family_name(&table)))
+        .collect()
 }
 
 /// One table of one face of a font file, and what its table directory says of the face.
@@ -448,7 +491,7 @@ fn override_dirs(dirs: Option<std::ffi::OsString>, pack: Option<std::ffi::OsStri
     }
 }
 
-/// The folders searched for installed fonts, in order: none in the browser, which has only the
+/// The folders and system-registered files searched for installed fonts, in order: none in the browser, which has only the
 /// font the web app fetches ([`fallback::provide_web_font`]).
 pub fn font_dirs() -> Vec<PathBuf> {
     if cfg!(target_arch = "wasm32") {
@@ -481,17 +524,166 @@ pub fn font_dirs() -> Vec<PathBuf> {
         {
             dirs.push(PathBuf::from("/run/host/fonts"));
             dirs.push(PathBuf::from("/run/host/user-fonts"));
+            dirs.push(fontconfig_source());
         }
     }
+    #[cfg(windows)]
+    dirs.extend(registry_font_files().iter().cloned());
     dirs
 }
 
-/// TrueType/OpenType files under `dirs` (bounded in depth and count): in `dirs`' order, and sorted
+/// Expand the system registration only when enumerating files. The search locations also
+/// form the cache key for each missing character on a drawing.
+#[cfg(target_os = "linux")]
+fn fontconfig_source() -> PathBuf {
+    std::env::var_os("FONTCONFIG_FILE").filter(|file| !file.is_empty()).map_or_else(|| PathBuf::from("/etc/fonts/fonts.conf"), PathBuf::from)
+}
+
+/// Fontconfig can register individual files outside the usual folders, including Nix store packages.
+#[cfg(target_os = "linux")]
+fn fontconfig_files() -> &'static [PathBuf] {
+    use std::collections::BTreeSet;
+    use std::io::{BufReader, Read};
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::{Command, Stdio};
+
+    static FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let Ok(mut child) = Command::new("fc-list")
+            .args(["--format", r#"%{file|cescape}""#, ":", "file"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let mut files = BTreeSet::new();
+        let mut truncated = false;
+        if let Some(stdout) = child.stdout.take() {
+            // Fontconfig escapes quotes and backslashes in each path. Only the unescaped
+            // quote ends a record, so a Linux file name can contain a newline.
+            let mut bytes = BufReader::new(stdout).bytes();
+            let mut path = Vec::new();
+            let mut records = 0;
+            while let Some(Ok(byte)) = bytes.next() {
+                match byte {
+                    b'"' => {
+                        let file = PathBuf::from(std::ffi::OsString::from_vec(std::mem::take(&mut path)));
+                        if file.is_absolute() && has_font_extension(&file.to_string_lossy()) {
+                            files.insert(file);
+                        }
+                        records += 1;
+                    }
+                    b'\\' => match bytes.next() {
+                        Some(Ok(escaped)) => path.push(escaped),
+                        _ => break,
+                    },
+                    _ => path.push(byte),
+                }
+                if records == MAX_FONT_FILES || path.len() > MAX_FONT_PATH {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if truncated {
+            let _ = child.kill();
+        }
+        if !child.wait().is_ok_and(|status| status.success() || truncated) {
+            return Vec::new();
+        }
+        files.into_iter().collect()
+    })
+}
+
+/// Interpret Windows registry text without relying on the host platform's path syntax, so the
+/// mapping is testable on every platform. Relative values are file names in Windows' Fonts
+/// folder; rooted drive paths and UNC files keep their location. Never traverse a relative path.
+#[cfg(any(windows, test))]
+fn registry_font_path(value: &str, fonts: &Path) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_FONT_NAME || value.chars().any(char::is_control) || !has_font_extension(value) {
+        return None;
+    }
+    let drive = value.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && value.as_bytes().get(1) == Some(&b':')
+        && value.as_bytes().get(2).is_some_and(|b| matches!(b, b'/' | b'\\'));
+    if drive || value.starts_with(r"\\") || value.starts_with("//") {
+        Some(PathBuf::from(value))
+    } else if !value.contains(['/', '\\', ':']) {
+        Some(fonts.join(value))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn registry_font_files() -> &'static [PathBuf] {
+    static FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    FILES.get_or_init(read_registry_font_files)
+}
+
+#[cfg(windows)]
+fn read_registry_font_files() -> Vec<PathBuf> {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        types::FromRegValue,
+    };
+    let fonts = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let mut files = Vec::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let Ok(key) = RegKey::predef(root).open_subkey(r"Software\Microsoft\Windows NT\CurrentVersion\Fonts") else { continue };
+        for (_, value) in key.enum_values().take(MAX_FONT_FILES).flatten() {
+            let Ok(value) = String::from_reg_value(&value) else { continue };
+            if let Some(path) = registry_font_path(&value, &fonts) {
+                files.push(path);
+                if files.len() >= MAX_FONT_FILES {
+                    break;
+                }
+            }
+        }
+        if files.len() >= MAX_FONT_FILES {
+            break;
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// TrueType/OpenType files under `dirs`, including explicitly named registry files (bounded in depth and count): in `dirs`' order, and sorted
 /// within each folder, so the result doesn't depend on how the system lists a folder.
 fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut todo: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
+    #[cfg(target_os = "linux")]
+    let config = fontconfig_source();
     while let Some((dir, depth)) = todo.pop() {
+        #[cfg(target_os = "linux")]
+        if depth == 0 && dir == config {
+            let remaining = MAX_FONT_FILES - out.len();
+            out.extend(fontconfig_files().iter().filter(|p| seen.insert((*p).clone())).take(remaining).cloned());
+            if out.len() == MAX_FONT_FILES {
+                return out;
+            }
+            continue;
+        }
+        if dir.is_file() {
+            if has_font_extension(&dir.to_string_lossy()) && seen.insert(dir.clone()) {
+                out.push(dir);
+                if out.len() >= MAX_FONT_FILES {
+                    return out;
+                }
+            }
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let (mut files, mut sub) = (Vec::new(), Vec::new());
         for e in entries.flatten() {
@@ -507,6 +699,9 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
         files.sort();
         for path in files {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             out.push(path);
             if out.len() >= MAX_FONT_FILES {
                 return out;
@@ -563,6 +758,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn registry_font_values_map_to_absolute_files_or_the_fonts_folder() {
+        let folder = Path::new("C:/Windows/Fonts");
+        for (value, expected) in [
+            ("celtic.ttf", "C:/Windows/Fonts/celtic.ttf"),
+            ("D:/My Fonts/Celtic.otf", "D:/My Fonts/Celtic.otf"),
+            (r"D:\My Fonts\Celtic.otf", r"D:\My Fonts\Celtic.otf"),
+            (r"\\server\fonts\Celtic.ttc", r"\\server\fonts\Celtic.ttc"),
+        ] {
+            assert_eq!(registry_font_path(value, folder), Some(PathBuf::from(expected)), "{value}");
+        }
+        for value in ["", "not-a-font.txt", "../escape.ttf", r"relative\font.ttf", "C:relative.ttf", "bad\0.ttf"] {
+            assert_eq!(registry_font_path(value, folder), None, "{value:?}");
+        }
+    }
+
     /// `SOLIDCRAFT_FONT_DIRS` wins and may list several folders; `CRAFT_FONTS_DIR` is the fallback.
     #[test]
     fn font_folders_from_the_environment() -> std::result::Result<(), std::env::JoinPathsError> {
@@ -576,6 +787,18 @@ mod tests {
     /// Files sort by their bytes within a folder, whatever order the system lists them in; a
     /// folder's files come before its subfolders', and `dirs`' order stands.
     /// A list's known files come row by row, each row's in its order: the order they are tried in.
+    /// The Last Resort font maps every code point to a box naming its block, so the search for a
+    /// font that has a character never takes it: on macOS it would "set" unassigned characters.
+    #[test]
+    fn the_last_resort_font_is_never_a_fallback() {
+        for path in ["/System/Library/Fonts/LastResort.otf", "/usr/share/fonts/LastResort-Regular.ttf", "C:\\Fonts\\LastResortHE-Regular.ttf"] {
+            assert!(fallback::placeholder(Path::new(path)), "{path}");
+        }
+        for path in ["/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/usr/share/fonts/NotoSans-Regular.ttf", "/fonts/Resort.ttf"] {
+            assert!(!fallback::placeholder(Path::new(path)), "{path}");
+        }
+    }
+
     #[test]
     fn candidate_files_keep_their_rows_and_their_order() {
         const ROWS: fallback::Candidates = &[("A", &["a1", "a2"]), ("B", &["b1"]), ("A", &["a3"])];
@@ -601,6 +824,20 @@ mod tests {
     /// A face of family "Arial" whose full name is `full`.
     fn face(full: &str, bold: bool, italic: bool) -> FaceNames {
         FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
+    }
+
+    #[test]
+    fn a_font_file_path_is_expanded_and_a_family_name_is_none() {
+        assert_eq!(font_file_path(" /fonts/Foo-Bold.ttf "), Some(PathBuf::from("/fonts/Foo-Bold.ttf")));
+        assert_eq!(font_file_path("Foo.otf"), Some(PathBuf::from("Foo.otf")));
+        if let Some(home) = home() {
+            assert_eq!(font_file_path("~/Foo.ttf"), Some(PathBuf::from(format!("{}/Foo.ttf", home.display()))));
+        }
+        assert_eq!(font_file_path("DejaVu Sans"), None);
+        // A font file path may be longer than a font name, up to MAX_FONT_PATH.
+        assert!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_NAME))).is_some());
+        assert_eq!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_PATH))), None);
+        assert_eq!(font_file_path(&"a".repeat(MAX_FONT_NAME + 1)), None);
     }
 
     #[test]

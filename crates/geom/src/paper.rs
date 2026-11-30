@@ -13,12 +13,13 @@
 //!   angles are radians, anticlockwise. A line's width is its width on paper, centred on its path.
 //! - Paint goes on in order: the groups in turn, then the items of each group in turn, each over
 //!   what is already there.
-//! - A stroke has butt caps and miter joins with a miter limit of 4 (a join sharper than about 29°
-//!   is bevelled). A closed stroke joins at its start instead of having two caps. A fill is
-//!   painted even-odd, so a hole is a hole whichever way its loop runs.
+//! - A stroke has round caps and round joins, so lines that meet at a corner close it whatever
+//!   their angle, and a sharp turn has no spike. A closed stroke joins at its start instead of
+//!   having two caps. A fill is painted even-odd, so a hole is a hole whichever way its loop runs.
 //! - A dashed stroke's pattern ([`Dashes`]) runs along its whole path, round a closed one, in
 //!   paper millimetres: a dashed line looks the same at any view scale. Each dash has the
-//!   stroke's caps and joins.
+//!   stroke's caps and joins, and its length includes its caps: a writer strokes the pattern
+//!   [`Dashes::under_round_caps`] gives.
 //! - Each group says which object on the sheet drew it, by an id, and what kind of object that is.
 //!   The id is opaque here: it names one object within the sheet, and several groups may come from
 //!   the same object. DXF and PDF put a group on the layer its kind names ([`ObjectKind::layer`]).
@@ -69,12 +70,10 @@ use solidcore_record::{Region2, Seg2, Vec2};
 pub mod annotate;
 pub mod clip;
 pub mod cubic_pieces;
-pub mod flatten;
 pub mod grid;
 pub mod line;
 pub mod text;
 
-pub use flatten::flatten;
 pub use grid::{FillRule, Grid, GridDashes, GridGroup, GridItem, GridPath, GridPoint, GridReport, OnGrid, Piece};
 use text::{Font, TextRun};
 
@@ -154,6 +153,22 @@ pub enum ObjectKind {
     View,
     /// A dimension's lines and arrowheads.
     Dimension,
+    /// A note's text, with its leader when it points at the model.
+    Note,
+    /// A centre mark attached to a circular feature.
+    CentreMark,
+    /// A centre line joining two named model points.
+    CentreLine,
+    /// A view's label: its letter, name and scale, above the view unless moved (#13044).
+    ViewLabel,
+    /// A balloon's circle and number, with its leader to the part it numbers.
+    Balloon,
+    /// A revision tag's triangle and the revision in it, on the sheet.
+    RevisionTag,
+    /// A sheet-owned sketch's printable curves.
+    Sketch,
+    /// A drawing-owned sketch fill, solid or expanded hatch marks.
+    Fill,
 }
 
 impl ObjectKind {
@@ -169,8 +184,46 @@ impl ObjectKind {
             ObjectKind::SheetImage => "SHEET_IMAGE",
             ObjectKind::View => "VIEW",
             ObjectKind::Dimension => "DIMENSION",
+            ObjectKind::Note => "NOTE",
+            ObjectKind::CentreMark => "CENTRE_MARK",
+            ObjectKind::CentreLine => "CENTRE_LINE",
+            ObjectKind::ViewLabel => "VIEW_LABEL",
+            ObjectKind::Balloon => "BALLOON",
+            ObjectKind::RevisionTag => "REVISION_TAG",
+            ObjectKind::Sketch => "SKETCH",
+            ObjectKind::Fill => "FILL",
         }
     }
+
+    /// The band this kind's groups paint in on a sheet, drawn `of` a view or the sheet itself: the
+    /// sheet paints its groups band by band from 0, each band over the ones below it. Borders,
+    /// images, views, the views' annotations, tables, the sheet's own annotations, then the title
+    /// block over them all, so a note on the sheet stays readable over a table. Only a note is drawn
+    /// for either.
+    pub fn band(self, of: DrawnFor) -> u8 {
+        match self {
+            ObjectKind::SheetBorder | ObjectKind::DrawingBorder => 0,
+            ObjectKind::SheetImage => 1,
+            ObjectKind::View => 2,
+            ObjectKind::Dimension | ObjectKind::CentreMark | ObjectKind::CentreLine | ObjectKind::ViewLabel | ObjectKind::Balloon => 3,
+            ObjectKind::Note => match of {
+                DrawnFor::View => 3,
+                DrawnFor::Sheet => 5,
+            },
+            ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
+            ObjectKind::Fill => 4,
+            ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
+            ObjectKind::TitleBlock => 6,
+        }
+    }
+}
+
+/// What a group on a sheet is drawn for: one of its views (the view's lines and their annotations)
+/// or the sheet itself. It picks a note's paint band ([`ObjectKind::band`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawnFor {
+    View,
+    Sheet,
 }
 
 /// One mark on the paper.
@@ -276,6 +329,29 @@ impl Dashes {
         let length: f64 = path.iter().map(Seg2::length).sum();
         require(length / period * (n / 2) as f64 <= MAX_DASHES, "a dashed line needs at most 1,000,000 dashes")
     }
+
+    /// The pattern to stroke with round caps `width_mm` wide so that each dash, caps included,
+    /// covers the length this pattern gives it. Each dash is a width shorter and keeps its middle;
+    /// a dash no longer than the width becomes 0 long, a dot one width across. The gaps grow by
+    /// what their dashes lose, so the pattern's length stays the same.
+    pub fn under_round_caps(&self, width_mm: f64) -> Dashes {
+        let n = self.lengths_mm.len();
+        if n < 2 || !n.is_multiple_of(2) {
+            return self.clone();
+        }
+        let width = if width_mm.is_finite() { width_mm.max(0.0) } else { 0.0 };
+        // What each dash (an even index) loses; a gap loses nothing.
+        let cut = |i: usize| if i.is_multiple_of(2) { self.lengths_mm.get(i).map_or(0.0, |l| l.min(width).max(0.0)) } else { 0.0 };
+        let lengths_mm: Vec<f64> = (0..n)
+            .zip(&self.lengths_mm)
+            .map(|(i, l)| if i.is_multiple_of(2) { l - cut(i) } else { l + (cut(i - 1) + cut((i + 1) % n)) / 2.0 })
+            .collect();
+        let period: f64 = lengths_mm.iter().sum();
+        // The first dash now starts half its cut later along the line.
+        let phase_mm = if period > 0.0 { (self.phase_mm - cut(0) / 2.0).rem_euclid(period) } else { 0.0 };
+        // rem_euclid can round up to the period itself, which a pattern's phase never reaches.
+        Dashes { lengths_mm, phase_mm: if phase_mm < period { phase_mm } else { 0.0 } }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -295,6 +371,16 @@ impl Budget {
         self.0 = self.0.checked_add(n).ok_or(Invalid(MESSAGE))?;
         require(self.0 <= MAX_RECORDS, MESSAGE)
     }
+}
+
+/// A stroke's path by the module's notes: at least one piece, each piece's numbers checked, each
+/// starting where the one before ends, and the last ending where the first starts when `closed`.
+/// A record that keeps a path to draw later checks it here, so the scene it makes then is valid.
+pub fn check_path(path: &[Seg2], closed: bool) -> Result<()> {
+    require(!path.is_empty(), "a stroke has at least one piece")?;
+    pieces(path)?;
+    require(path.iter().zip(path.iter().skip(1)).all(|(a, b)| meet(a, b)), "a stroke's pieces meet end to start")?;
+    require(!closed || path.last().zip(path.first()).is_some_and(|(a, b)| meet(a, b)), "a closed stroke ends where it starts")
 }
 
 fn pieces(segs: &[Seg2]) -> Result<()> {
@@ -327,8 +413,7 @@ impl Prepared<'_> {
 
     /// The font a run names: there, as the scene was checked.
     pub fn font(&self, run: &TextRun) -> Option<&Font> {
-        let fonts = &self.scene.fonts;
-        fonts.binary_search_by_key(&run.font, |f| f.id).ok().and_then(|at| fonts.get(at))
+        text::font_in(&self.scene.fonts, &run.font)
     }
 }
 
@@ -395,12 +480,7 @@ impl Scene {
             match item {
                 Item::Stroke { path, closed, width_mm, pattern } => {
                     require(*width_mm > 0.0 && *width_mm <= MAX_LINE_MM, "a line is above 0 and at most 10 mm wide")?;
-                    require(!path.is_empty(), "a stroke has at least one piece")?;
-                    pieces(path)?;
-                    require(path.iter().zip(path.iter().skip(1)).all(|(a, b)| meet(a, b)), "a stroke's pieces meet end to start")?;
-                    if *closed {
-                        require(path.last().zip(path.first()).is_some_and(|(a, b)| meet(a, b)), "a closed stroke ends where it starts")?;
-                    }
+                    check_path(path, *closed)?;
                     if let Some(dashes) = pattern {
                         dashes.check(path)?;
                     }

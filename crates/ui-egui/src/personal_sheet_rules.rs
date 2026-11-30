@@ -4,14 +4,14 @@
 //! design keeps its own copy, so it builds the same where the profile has no such rule.
 
 use serde::{Deserialize, Serialize, de};
-use solidcraft_engine::doc::sheet::{AngleDisplay, ReliefShape, SheetRule};
+use solidcraft_engine::doc::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_sheet::{ANGLE_DISPLAYS, RELIEF_SHAPES, RULE_FIELDS, Sm, design_rules};
-use crate::i18n::tr;
+use crate::dialogs_sheet::{ANGLE_DISPLAYS, BEND_RELIEF_SHAPES, RELIEF_SHAPES, RULE_FIELDS, Sm, UNFOLD_METHODS, design_rules, unfold_index};
 use crate::ui_kit::{self, Text};
+use solidcraft_ui_text::tr_by_id;
 
 const MAX_RULES: usize = 64;
 /// The longest rule name `sheet.manage_rules` takes.
@@ -34,13 +34,44 @@ struct Rule {
     relief_depth: String,
     corner_relief: String,
     corner_relief_shape: String,
+    /// Rules saved before bend relief shapes existed read as rectangular, the shape they cut;
+    /// a rectangular one is saved as they were, without the field.
+    #[serde(default = "rectangular", skip_serializing_if = "is_rectangular")]
+    bend_relief_shape: String,
     hem_gap: String,
     gap: String,
     angle_display: String,
+    /// The material the rule is for (#18304); empty when none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    material: String,
+    /// Where the rule's K-factor comes from (`k_factor`, `deduction` or `allowance`). Rules saved
+    /// before it existed unfold from their K-factor, and a K-factor rule is saved without it, so
+    /// an older version still recalls it.
+    #[serde(default = "k_factor_unfold", skip_serializing_if = "is_k_factor_unfold")]
+    unfold_method: String,
+    /// The 90° bend deduction or allowance, with its unit; empty for a K-factor rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    unfold_value: String,
     /// Values a newer version saved. They survive renaming and are never dropped silently: a rule
     /// that has them can't be recalled or overwritten here.
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
+}
+
+fn k_factor_unfold() -> String {
+    UnfoldMethod::KFactor.name().into()
+}
+
+fn is_k_factor_unfold(method: &str) -> bool {
+    UnfoldMethod::parse(method) == Some(UnfoldMethod::KFactor)
+}
+
+fn rectangular() -> String {
+    BendReliefShape::Rectangular.name().into()
+}
+
+fn is_rectangular(shape: &str) -> bool {
+    BendReliefShape::parse(shape) == Some(BendReliefShape::Rectangular)
 }
 
 fn valid_text(text: &str, max: usize) -> bool {
@@ -83,6 +114,7 @@ impl Rule {
             "corner_relief" => &self.corner_relief,
             "hem_gap" => &self.hem_gap,
             "gap" => &self.gap,
+            "unfold_value" => &self.unfold_value,
             _ => return None,
         })
     }
@@ -101,10 +133,38 @@ impl Rule {
             relief_depth: self.relief_depth.clone(),
             corner_relief: self.corner_relief.clone(),
             corner_relief_shape: self.corner_relief_shape.clone(),
+            bend_relief_shape: self.bend_relief_shape.clone(),
             hem_gap: self.hem_gap.clone(),
             gap: self.gap.clone(),
             angle_display: self.angle_display.clone(),
+            material: self.material.clone(),
+            unfold_method: self.unfold_method.clone(),
+            unfold_value: self.unfold_value.clone(),
         }
+    }
+
+    /// A design's or a pack's rule as a personal rule, checked as a stored row is.
+    fn from_sheet_rule(rule: &SheetRule) -> Result<Self, &'static str> {
+        let row = Self {
+            name: rule.name.trim().into(),
+            thickness: rule.thickness.clone(),
+            k_factor: rule.k_factor.clone(),
+            bend_radius: rule.bend_radius.clone(),
+            relief_width: rule.relief_width.clone(),
+            relief_depth: rule.relief_depth.clone(),
+            corner_relief: rule.corner_relief.clone(),
+            corner_relief_shape: rule.corner_relief_shape.clone(),
+            bend_relief_shape: rule.bend_relief_shape.clone(),
+            hem_gap: rule.hem_gap.clone(),
+            gap: rule.gap.clone(),
+            angle_display: rule.angle_display.clone(),
+            material: rule.material.clone(),
+            unfold_method: rule.unfold_method.clone(),
+            unfold_value: rule.unfold_value.clone(),
+            unknown: BTreeMap::new(),
+        };
+        row.validate()?;
+        Ok(row)
     }
 
     /// The shape of a stored row. Values are evaluated only in a design (capture and the manager's
@@ -113,9 +173,15 @@ impl Rule {
         if !valid_name(&self.name) {
             return Err(INVALID_NAME);
         }
+        if self.material.chars().count() > MAX_NAME || self.material.chars().any(char::is_control) {
+            return Err(INVALID_VALUES);
+        }
         if self.expressions().into_iter().any(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || ReliefShape::parse(&self.corner_relief_shape).is_none()
+            || BendReliefShape::parse(&self.bend_relief_shape).is_none()
             || AngleDisplay::parse(&self.angle_display).is_none()
+            || UnfoldMethod::parse(&self.unfold_method).is_none()
+            || !valid_text(&self.unfold_value, MAX_EXPRESSION)
             || self.unknown.len() > 8
             || self.unknown.iter().any(|(key, value)| {
                 key.is_empty()
@@ -135,9 +201,10 @@ impl Rule {
     /// The rule the manager shows, under `name`. The design must accept it as the manager's OK
     /// would: a positive thickness and a K factor from 0 to 1.
     fn capture(sm: &Sm, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Sm::Rules { values, relief, angles, .. } = sm else {
+        let Sm::Rules { values, relief, bend_relief, angles, unfold, material, .. } = sm else {
             return Err(INVALID_VALUES);
         };
+        let unfold_method = UNFOLD_METHODS.get(*unfold).copied().unwrap_or("k_factor");
         let (vals, _) = doc.param_values();
         let unit = expr::length_unit_or_mm(&doc.units);
         let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
@@ -159,9 +226,14 @@ impl Rule {
             relief_depth: length("relief_depth")?,
             corner_relief: length("corner_relief")?,
             corner_relief_shape: RELIEF_SHAPES.get(*relief).copied().unwrap_or("notch").into(),
+            bend_relief_shape: BEND_RELIEF_SHAPES.get(*bend_relief).copied().unwrap_or("rectangular").into(),
             hem_gap: length("hem_gap")?,
             gap: length("gap")?,
             angle_display: ANGLE_DISPLAYS.get(*angles).copied().unwrap_or("bend").into(),
+            material: material.trim().into(),
+            unfold_method: unfold_method.into(),
+            // Only a deduction or allowance rule keeps its 90° value, with its unit.
+            unfold_value: if is_k_factor_unfold(unfold_method) { String::new() } else { length("unfold_value")? },
             unknown: BTreeMap::new(),
         };
         rule.validate()?;
@@ -186,7 +258,7 @@ impl Rule {
         if !self.unknown.is_empty() {
             return Err("sheet.personal_rules.unsupported");
         }
-        let Sm::Rules { pick, name, values, relief, angles, active, loaded } = sm else {
+        let Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } = sm else {
             return Err(INVALID_VALUES);
         };
         let rules = design_rules(doc);
@@ -194,7 +266,10 @@ impl Rule {
         name.clone_from(&self.name);
         *values = RULE_FIELDS.iter().map(|(key, _)| self.value(key).cloned().unwrap_or_default()).collect();
         *relief = RELIEF_SHAPES.iter().position(|s| s.eq_ignore_ascii_case(self.corner_relief_shape.trim())).unwrap_or(0);
+        *bend_relief = BEND_RELIEF_SHAPES.iter().position(|b| b.eq_ignore_ascii_case(self.bend_relief_shape.trim())).unwrap_or(0);
         *angles = ANGLE_DISPLAYS.iter().position(|d| d.eq_ignore_ascii_case(self.angle_display.trim())).unwrap_or(0);
+        material.clone_from(&self.material);
+        *unfold = unfold_index(&self.unfold_method);
         *active = doc.sheet_rule(None).name == self.name || *pick >= rules.len();
         // The manager loads a rule's values only when its Rule box changes: these are now its own.
         *loaded = Some(*pick);
@@ -272,6 +347,35 @@ impl Library {
         Ok(())
     }
 
+    /// Add a pack's rules (#18304). A rule whose name the library has already is left out, so
+    /// imports never change a personal rule; so is every rule past the library's 64. Returns how
+    /// many were added and the names left out.
+    pub(crate) fn import(&mut self, rules: &[SheetRule]) -> (usize, Vec<String>) {
+        let mut added = 0;
+        let mut left_out = Vec::new();
+        for rule in rules {
+            match Rule::from_sheet_rule(rule) {
+                Ok(row) if self.find(&row.name).is_none() && self.0.len() < MAX_RULES => {
+                    self.0.push(row);
+                    added += 1;
+                }
+                _ => left_out.push(rule.name.clone()),
+            }
+        }
+        (added, left_out)
+    }
+
+    /// The rules as a design keeps them, for a pack (#18304), and the names of the rules left out:
+    /// those with values a newer version saved, which this version can't write.
+    pub(crate) fn sheet_rules(&self) -> (Vec<SheetRule>, Vec<String>) {
+        let (known, newer): (Vec<&Rule>, Vec<&Rule>) = self.0.iter().partition(|rule| rule.unknown.is_empty());
+        (known.into_iter().map(Rule::sheet_rule).collect(), newer.into_iter().map(|rule| rule.name.clone()).collect())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
         let new = new.trim();
         if !valid_name(new) {
@@ -308,7 +412,7 @@ struct PanelState {
 }
 
 fn panel_id() -> egui::Id {
-    egui::Id::new("personal_sheet_rules_panel")
+    egui::Id::unique("personal_sheet_rules_panel")
 }
 
 fn rule_manager(d: &mut Dialog) -> Option<&mut Sm> {
@@ -325,13 +429,13 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
     let id = panel_id();
     let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
     ui_kit::section(ui, "personal_sheet_rules", "sheet.personal_rules.title", false, |ui| {
-        ui.label(tr("sheet.personal_rules.scope"));
+        ui.label(tr!("sheet.personal_rules.scope"));
         crate::dialogs::form_row(ui, "sheet.personal_rules.rule", |ui| {
             let before = library.find(&state.selected).map_or(0, |index| index + 1);
             let mut selected = before;
             let dirty = library.modified(&state.selected, sm, doc);
             let display = library.find(&state.selected).and_then(|index| library.0.get(index)).map_or_else(
-                || tr("sheet.personal_rules.select").to_string(),
+                || tr!("sheet.personal_rules.select").to_string(),
                 |rule| {
                     if dirty { format!("* {}", rule.name) } else { rule.name.clone() }
                 },
@@ -340,12 +444,12 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
             let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
             ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let response = ui_kit::dropdown_menu(ui, "personal_sheet_rule_choice", &display, |ui| {
-                    let placeholder = ui_kit::list_picker(ui, "personal_sheet_rules_select", tr("sheet.personal_rules.select"), selected == 0);
+                    let placeholder = ui_kit::list_picker(ui, "personal_sheet_rules_select", tr!("sheet.personal_rules.select"), selected == 0);
                     if placeholder.clicked() {
                         selected = 0;
                     }
                     crate::scenario::publish_handle(
-                        &format!("dialog:sheet.personal_rules.rule:{}", tr("sheet.personal_rules.select")),
+                        &format!("dialog:sheet.personal_rules.rule:{}", tr!("sheet.personal_rules.select")),
                         placeholder.rect.center(),
                     );
                     for (index, rule) in library.0.iter().enumerate() {
@@ -357,7 +461,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
                     }
                 });
                 response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), tr("sheet.personal_rules.rule"));
+                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr!("sheet.personal_rules.rule"));
                     info.current_text_value = Some(display.clone());
                     info
                 });
@@ -372,7 +476,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
             let modified = library.modified(&state.selected, sm, doc);
             ui.add_enabled_ui(modified, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
-                let save = ui_kit::icon_button_at(ui, rect, "save", tr("sheet.personal_rules.overwrite"));
+                let save = ui_kit::icon_button_at(ui, rect, "save", tr!("sheet.personal_rules.overwrite"));
                 crate::scenario::publish_target("dialog:sheet.personal_rules:overwrite", save.rect);
                 if save.clicked() {
                     state.error = library.overwrite(&state.selected, sm, doc).err();
@@ -389,31 +493,31 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
             response.clicked()
         };
         ui.horizontal_wrapped(|ui| {
-            if button(ui, "save", tr("sheet.personal_rules.save"), true) {
+            if button(ui, "save", tr!("sheet.personal_rules.save"), true) {
                 state.prompt = Some(NamePrompt { name: shown_name(sm, doc), renaming: false });
                 state.error = None;
                 state.confirming_delete = false;
             }
-            if button(ui, "rename", tr("sheet.personal_rules.rename"), chosen.is_some()) {
+            if button(ui, "rename", tr!("sheet.personal_rules.rename"), chosen.is_some()) {
                 state.prompt = Some(NamePrompt { name: state.selected.clone(), renaming: true });
                 state.error = None;
                 state.confirming_delete = false;
             }
-            if button(ui, "delete", tr("sheet.personal_rules.delete"), chosen.is_some()) {
+            if button(ui, "delete", tr!("sheet.personal_rules.delete"), chosen.is_some()) {
                 state.confirming_delete = true;
                 state.error = None;
             }
         });
         if state.confirming_delete {
-            ui.label(tr("sheet.personal_rules.delete_prompt"));
+            ui.label(tr!("sheet.personal_rules.delete_prompt"));
             ui.horizontal_wrapped(|ui| {
-                if button(ui, "confirm_delete", tr("sheet.personal_rules.confirm_delete"), true) {
+                if button(ui, "confirm_delete", tr!("sheet.personal_rules.confirm_delete"), true) {
                     if let Some(index) = library.find(&state.selected) {
                         library.0.remove(index);
                     }
                     state = PanelState::default();
                 }
-                if ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
                     state.confirming_delete = false;
                 }
             });
@@ -421,7 +525,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
         if state.prompt.is_none()
             && let Some(error) = state.error
         {
-            ui_kit::text(ui, tr(error), Text::Report("personal_sheet_rules_error", true));
+            ui_kit::text(ui, tr_by_id(error), Text::Report("personal_sheet_rules_error", true));
         }
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
@@ -441,18 +545,20 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     let id = panel_id();
     let mut state = ctx.data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
     let Some(mut prompt) = state.prompt.take() else { return false };
-    let title = tr(if prompt.renaming { "sheet.personal_rules.rename" } else { "sheet.personal_rules.save" });
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::new("personal_sheet_rule_name"), "save", title)
-        .actions(if prompt.renaming { tr("sheet.personal_rules.rename") } else { crate::i18n::tr_label("Save") }, "Cancel", None)
+    let title = tr_by_id(if prompt.renaming { "sheet.personal_rules.rename" } else { "sheet.personal_rules.save" });
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("personal_sheet_rule_name"), "save", title)
+        .actions(if prompt.renaming { tr!("sheet.personal_rules.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
         .show(ctx, true, |ui| {
-            ui_kit::row(ui, "sheet.personal_rules.name", |ui| ui_kit::focused_text_field(ui, &mut prompt.name, tr("sheet.personal_rules.name_hint")));
+            ui_kit::row(ui, "sheet.personal_rules.name", |ui| {
+                ui_kit::focused_text_field(ui, &mut prompt.name, tr!("sheet.personal_rules.name_hint"))
+            });
             // Keep an over-long name for a clear error, but bound what the prompt holds.
             if prompt.name.len() > MAX_EXPRESSION {
                 let end = prompt.name.char_indices().map(|(index, _)| index).take_while(|index| *index <= MAX_EXPRESSION).last().unwrap_or(0);
                 prompt.name.truncate(end);
             }
             if let Some(error) = state.error {
-                ui_kit::text(ui, tr(error), Text::Report("personal_sheet_rules_name_error", true));
+                ui_kit::text(ui, tr_by_id(error), Text::Report("personal_sheet_rules_name_error", true));
             }
         });
     ctx.input_mut(|input| {
