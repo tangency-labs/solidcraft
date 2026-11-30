@@ -3988,6 +3988,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3995,6 +3997,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -4017,6 +4021,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);

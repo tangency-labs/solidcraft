@@ -158,9 +158,9 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
 
 /// The record vertices, sorted, where one piece of an edge runs on into the next as
 /// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
-/// ball's seam ends on a slot's arc (#18508). Picks and vertex markers leave them out
-/// ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads the record only; each
-/// vertex is asked about the edges that end on it.
+/// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
+/// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads the
+/// record only; each vertex is asked about the edges that end on it.
 pub fn running_on_vertices(b: &Body) -> Vec<u32> {
     let record = b.record();
     let faces = Faces::new(record, surface_tol(b));
