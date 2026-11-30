@@ -1042,6 +1042,130 @@ impl Body {
         }
     }
 
+    /// What its kernel answers about face `face` (canonical index) with `ask`, when another kernel
+    /// holds the body and answers; `past` for a face past the body's faces (no record is read to
+    /// say there is none). `None` when no other kernel holds it, its kernel gives no topology to
+    /// find the face's id by or gives no answer, or the answer is an error or a panic (logged):
+    /// the caller reads the record then.
+    fn held_face_answer<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<T> {
+        self.held_item_answer(what, face, crate::topology::Numbering::face_id, ask).unwrap_or(Some(past))
+    }
+
+    /// Where vertex `vertex` (canonical index) is; `None` past the body's vertices. A body
+    /// another kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::vertex_point`]),
+    /// finding the vertex's id through its topology, and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer (an error or a panic is logged).
+    #[track_caller]
+    pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
+        match self.held_item_answer("vertex point", vertex, crate::topology::Numbering::vertex_id, |b, id| b.vertex_point(id)) {
+            Err(()) => None,
+            Ok(Some(p)) => Some(Vec3::from(p)),
+            Ok(None) => self.record().vertices.get(vertex).map(|v| Vec3::from(v.point)),
+        }
+    }
+
+    /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
+    /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
+    /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
+    /// answer is an error or a panic, logged), `Err(())` past the body's items (no record is read
+    /// to say there is none).
+    fn held_item_answer<T>(
+        &self,
+        what: &str,
+        index: usize,
+        id_of: impl FnOnce(&crate::topology::Numbering, usize) -> Option<u64>,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> std::result::Result<Option<T>, ()> {
+        let RecordCell::Held(cell) = &self.record else { return Ok(None) };
+        let Some(numbering) = cell.numbering() else { return Ok(None) };
+        let id = id_of(numbering, index).ok_or(())?;
+        match crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)) {
+            Ok(given) => Ok(given),
+            Err(e) => {
+                log::warn!("the body {} holds gives no {what} for {index} ({e}); its record answers", cell.body.backend());
+                Ok(None)
+            }
+        }
+    }
+
+    /// The curve edge `edge` (canonical index) runs on, over the edge ([`EdgeCurve`]); `None`
+    /// past the body's edges, or for a curve that does not evaluate. A body another kernel holds
+    /// asks its kernel ([`solidcraft_kernel_api::HeldBody::edge_curve`]), finding the edge's id
+    /// through its topology, and reads its record (counted here) only when its kernel gives no
+    /// topology or no answer (an error or a panic is logged).
+    #[track_caller]
+    pub fn edge_curve(&self, edge: usize) -> Option<EdgeCurve> {
+        match self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)) {
+            Err(()) => return None,
+            Ok(Some(curve)) => return Some(EdgeCurve(EdgeCurveForm::Held(curve))),
+            Ok(None) => {}
+        }
+        let e = self.record().edges.get(edge)?;
+        let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval }))
+    }
+
+    /// Edge `edge`'s tolerance (mm, canonical index); `None` past the body's edges. A body
+    /// another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::edge_tolerance`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn edge_tolerance(&self, edge: usize) -> Option<f64> {
+        match self.held_item_answer("edge tolerance", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_tolerance(id)) {
+            Err(()) => None,
+            Ok(Some(t)) => Some(t),
+            Ok(None) => self.record().edges.get(edge).map(|e| e.tolerance),
+        }
+    }
+
+    /// Vertex `vertex`'s tolerance (mm, canonical index); `None` past the body's vertices. A body
+    /// another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::vertex_tolerance`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn vertex_tolerance(&self, vertex: usize) -> Option<f64> {
+        match self.held_item_answer("vertex tolerance", vertex, crate::topology::Numbering::vertex_id, |b, id| b.vertex_tolerance(id)) {
+            Err(()) => None,
+            Ok(Some(t)) => Some(t),
+            Ok(None) => self.record().vertices.get(vertex).map(|v| v.tolerance),
+        }
+    }
+
+    /// What its kernel says face `face` (canonical index) lies on, when another kernel holds the
+    /// body and answers ([`solidcraft_kernel_api::HeldBody::face_surface`]); `None`: the caller
+    /// reads the record ([`Body::held_face_answer`]).
+    pub(crate) fn held_face_surface(&self, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+        self.held_face_answer("face surface", face, solidcraft_kernel_api::HeldSurface::Other, |b, id| b.face_surface(id))
+    }
+
+    /// The body's tolerance (mm): how far apart two of its points may be and still be one. A
+    /// body another kernel holds gives its own ([`solidcraft_kernel_api::HeldBody::tolerance`])
+    /// and reads its record (counted here) only when its kernel gives none.
+    #[track_caller]
+    pub fn tolerance(&self) -> f64 {
+        match &self.record {
+            RecordCell::Held(h) => match h.body.tolerance() {
+                Some(t) => t,
+                None => h.record(std::panic::Location::caller()).tolerance,
+            },
+            RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
+        }
+    }
+
+    /// How many bounded material regions (lumps) the body has, from its topology
+    /// ([`Body::topology`]): no record read for a body another kernel holds that gives its
+    /// topology.
+    #[track_caller]
+    pub fn material_region_count(&self) -> usize {
+        self.topology().material_region_count()
+    }
+
     /// The body's topology, no geometry: faces, edges, vertices and how they bound each other,
     /// in the body's own order. A body solidcore holds borrows its record's (a lazily placed
     /// copy its part's, unmoved); a body another kernel holds gives its own, numbered into the
@@ -1398,6 +1522,9 @@ impl Body {
     /// face's plane as the face faces (out of the material in a closed shell). A plane surface,
     /// or a B-spline face the kernel finds flat ([`Body::flat_spline_face`], #14346).
     pub fn planar_face(&self, index: usize) -> Option<solidcore_record::Plane> {
+        if let Some(given) = self.held_face_answer("face plane", index, None, |b, id| b.face_plane(id)) {
+            return given.map(|p| solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) });
+        }
         let face = self.record.faces.get(index)?;
         let (o, u, v) = match &face.surface {
             Surface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
@@ -1857,6 +1984,24 @@ impl Body {
             if let Some(why) = h.failure() {
                 return Err(KernelError::Failed(format!("{what}: {why}")));
             }
+        }
+        if self.is_mesh() {
+            Err(KernelError::Invalid(format!("{what} needs a solid body; mesh bodies can only be moved, measured and exported")))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Error for queries that need a B-rep and that a body another kernel holds answers itself
+    /// (an edge's curve, say): as [`Body::require_brep`], but its record is not made to check
+    /// that it can be. A held body whose record was made and failed is refused with why; one
+    /// whose record was never made answers from its kernel, and a query its kernel does not
+    /// answer reads the record then (an empty one, should it fail), finding nothing.
+    pub(crate) fn require_brep_query(&self, what: &str) -> Result<()> {
+        if let RecordCell::Held(h) = &self.record
+            && let Some(why) = h.failure()
+        {
+            return Err(KernelError::Failed(format!("{what}: {why}")));
         }
         if self.is_mesh() {
             Err(KernelError::Invalid(format!("{what} needs a solid body; mesh bodies can only be moved, measured and exported")))
@@ -3510,7 +3655,7 @@ impl Body {
 /// cannot meet within `gap` without meshing either. Checks cheap inner boxes first so overlapping
 /// bodies skip measuring `exact_bounds`.
 fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
-    let margin = gap + 2.0 * tol + a.record().tolerance + b.record().tolerance;
+    let margin = gap + 2.0 * tol + a.tolerance() + b.tolerance();
     if !margin.is_finite() {
         return false;
     }
@@ -3559,6 +3704,58 @@ impl EdgeLines {
             .map(|(i, pts)| (pts.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), *i))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, i)| i)
+    }
+}
+
+/// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
+/// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The
+/// parameter is the holding kernel's own; compare points, not parameters, across bodies.
+#[derive(Debug)]
+pub struct EdgeCurve(EdgeCurveForm);
+
+#[derive(Debug)]
+enum EdgeCurveForm {
+    /// The record's curve, evaluated here.
+    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2] },
+    /// The curve the holding kernel gives.
+    Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
+}
+
+impl EdgeCurve {
+    /// The edge's parameter range, from its start vertex to its end vertex.
+    pub fn interval(&self) -> [f64; 2] {
+        match &self.0 {
+            EdgeCurveForm::Record { interval, .. } => *interval,
+            EdgeCurveForm::Held(c) => c.interval(),
+        }
+    }
+
+    /// The curve's point at `t`; `None` where it has none, or the holding kernel panics (logged).
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve.point(t),
+            EdgeCurveForm::Held(c) => Self::held("edge point", || c.point(t)),
+        }
+    }
+
+    /// The curve's unit tangent at `t`; `None` where it has none (it stops there, or a value is
+    /// not finite), or the holding kernel panics (logged).
+    pub fn tangent(&self, t: f64) -> Option<Vec3> {
+        match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve.jet(t).map(|j| j.tangent),
+            EdgeCurveForm::Held(c) => Self::held("edge tangent", || c.tangent(t)),
+        }
+    }
+
+    /// A held curve's answer, guarded; a panic is logged and gives none.
+    fn held(what: &str, ask: impl FnOnce() -> Option<[f64; 3]>) -> Option<Vec3> {
+        match guard(what, || Ok(ask())) {
+            Ok(p) => p.map(Vec3::from),
+            Err(e) => {
+                log::warn!("a held edge curve gives no {what} ({e})");
+                None
+            }
+        }
     }
 }
 

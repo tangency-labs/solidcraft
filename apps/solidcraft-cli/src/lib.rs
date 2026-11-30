@@ -1531,10 +1531,31 @@ fn cmd_gpu(args: &[String]) -> Result<(), String> {
 /// picture; under `auto` with no qualifying adapter (or `cpu`), the CPU rasterizer, and the
 /// picture says so. Under `hardware` or `software` with no such adapter a picture fails with an
 /// error that names the policy.
+struct CliSequence(solidcraft_viewport_gpu::capture::CaptureSequence);
+
+impl solidcraft_engine::capture::Sequence for CliSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.0.renderer();
+        let rgba = self.0.render(cam, motions).map_err(|e| e.to_string())?;
+        if !self.0.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
+            return Err("GPU picture was fully transparent".into());
+        }
+        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }
+}
+
 fn install_renderer() {
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(|scene, w, h| {
+        Ok(solidcraft_gpu::env::headless_sequence(scene, w, h)?
+            .map(|seq| Box::new(CliSequence(seq)) as Box<dyn solidcraft_engine::capture::Sequence>))
     }));
 }
 

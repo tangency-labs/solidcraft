@@ -608,6 +608,12 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
+    /// A To, From or To2 Object pick on a face named by the design moves clear of the face's edges (by a few
+    /// pick tolerances, a share of the body's size) when the face is found again, so it ends where the
+    /// pick was moved to, not where it was made. Designs saved before the pick was kept exactly open with
+    /// it set, so they keep the bodies they were built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pick_clamped: bool,
     /// Keep the level start used before From Object followed curved faces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_curved_level: bool,
@@ -5198,6 +5204,14 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// A Frame Member's tube faces are named by the section segment or cap each was built from
+    /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
+    /// kernel's face order. That order can change with a tube's length, and every tube had the
+    /// same names, so a reference found its tube only by its stored point: resizing the frame lost
+    /// it. Set on a Frame Member when it is made; one without it (saved before then, or given as a
+    /// feature with face names stored by an older build) keeps the names older builds gave.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub section_face_order: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -6981,6 +6995,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            section_face_order: false,
             pattern_names_in_order: false,
             inserted: false,
             link_faces: Vec::new(),

@@ -742,7 +742,7 @@ fn inside_box(body: &solidcraft_kernel::Body) -> Option<solidcraft_geom::Aabb3> 
     if body.is_mesh() || body.held_body().is_some() {
         return None;
     }
-    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.record().tolerance);
+    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.tolerance());
     // A box with a coordinate that is not a number would hold no point: classify every one instead.
     [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z].iter().all(|c| !c.is_nan()).then_some(bx)
 }
@@ -1341,8 +1341,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         check_plane_name(n, "construct.plane")?;
     }
     let profile_frame = cross_component_profile_frame(s, &kind);
+    // A Frame Member made now names its tube faces by what each was built from (#23812).
+    let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     let id = s.doc_mut().add_feature(kind, name)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.section_face_order = section_face_order;
         f.participants = participants;
         f.touching = touching;
         f.edge_refs = refs;
@@ -2063,6 +2066,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2: to2.and_then(vec3).map(FacePick),
         to_offset2,
         from_level: false,
+        pick_clamped: false,
         from_curved_level: false,
         picked_placements: Vec::new(),
         one_sided_direction: None,
@@ -2874,9 +2878,8 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let e = body.record().edges.get(index)?;
-    let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = body.edge_curve(index)?;
+    let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
     }
@@ -4470,7 +4473,7 @@ impl Session {
                     (bb.min.z, bb.max.z)
                 }
             };
-            let tol = 2.0 * b.body.record().tolerance;
+            let tol = 2.0 * b.body.tolerance();
             if low <= level + tol && high >= level - tol {
                 return Ok(Some(true));
             }

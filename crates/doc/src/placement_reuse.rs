@@ -138,6 +138,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 picked_placements: _,
                 one_sided_direction: _,
@@ -387,6 +388,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to2,
                 to_offset2: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 to_body_apart: _,
                 picked_placements,
@@ -882,6 +884,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        section_face_order,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -905,6 +908,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

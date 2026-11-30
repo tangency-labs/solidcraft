@@ -1129,7 +1129,7 @@ fn numbered_piece_in(body: &Body, n: u32) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let regions = body.record().material_regions().len();
+    let regions = body.material_region_count();
     let Ok(n) = usize::try_from(n) else { return false };
     (1..regions).contains(&n)
 }
@@ -9904,7 +9904,7 @@ fn tools_clearly_apart(bodies: &[Body]) -> bool {
     match kernel::union_all(&group) {
         // One union of all of them: it comes out with a piece for each of them when no two of
         // them meet or touch.
-        Ok(one) => one.record().material_regions().len() == group.len() && one.region_contacts().is_ok_and(|c| c.is_empty()),
+        Ok(one) => one.material_region_count() == group.len() && one.region_contacts().is_ok_and(|c| c.is_empty()),
         // The union of all of them failed: each pair is tried on its own, as before.
         Err(_) => close.iter().all(|&(i, j)| matches!((bodies.get(i), bodies.get(j)), (Some(a), Some(b)) if apart_by_union(a, b))),
     }
@@ -9918,7 +9918,7 @@ fn apart_by_union(a: &Body, b: &Body) -> bool {
     #[cfg(test)]
     cost_tests::count(|c| c.apart_unions += 1);
     match kernel::boolean(a, b, BoolOp::Union) {
-        Ok(Some(u)) => u.record().material_regions().len() == 2 && u.region_contacts().is_ok_and(|c| c.is_empty()),
+        Ok(Some(u)) => u.material_region_count() == 2 && u.region_contacts().is_ok_and(|c| c.is_empty()),
         _ => false,
     }
 }
@@ -10346,7 +10346,7 @@ fn apply_traced_with(
                 match outcome? {
                     CutOutcome::Replace(b) => {
                         if let Some(mb) = state.bodies.get_mut(ti) {
-                            let had = if mb.body.is_mesh() { 1 } else { mb.body.record().material_regions().len().max(1) };
+                            let had = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
                             affected.insert(mb.name.clone(), had);
                             *mb = mb.remade(*b);
                         }
@@ -10388,7 +10388,7 @@ fn apply_traced_with(
                     split.push(mb);
                     continue;
                 };
-                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.record().material_regions().len().max(1) };
+                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
                 if region_count <= had {
                     split.push(mb);
                     continue;
@@ -10447,7 +10447,7 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
             if try_apart && let Some(acc) = union_all_apart(&operands) {
                 // When every operand is a single material region and their grown exact boxes are
                 // mutually disjoint, no two lumps in the result can touch.
-                let all_apart = operands.iter().all(|o| o.body.record().material_regions().len() <= 1);
+                let all_apart = operands.iter().all(|o| o.body.material_region_count() <= 1);
                 return Ok((acc, all_apart));
             }
             // The kernel's union pairs the tools with each other before the target. Fins whose
@@ -10479,11 +10479,11 @@ struct PendingJoin {
 fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Option<solidcraft_geom::Aabb3>>, batch: &PendingJoin) -> Result<bool> {
     let tb = *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body));
     let tool_size = tool.body.size();
-    let tool_tol = tool.body.record().tolerance;
+    let tool_tol = tool.body.tolerance();
     for (queued, qb) in &batch.tools {
         if let (Some(tb), Some(qb)) = (tb, *qb) {
             let reach = target_size.max(tool_size).max(queued.body.size());
-            let margin = (reach * 1e-3).max(1e-4) + 2.0 * (tool_tol + queued.body.record().tolerance);
+            let margin = (reach * 1e-3).max(1e-4) + 2.0 * (tool_tol + queued.body.tolerance());
             if margin.is_finite() && !tb.inflated(margin).meets(&qb) {
                 continue;
             }
@@ -10596,7 +10596,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             let apart = match (placed_box, mb_box) {
                 (Some(tb), Some(bb)) => {
                     let reach = mb.body.size().max(placed_body.size());
-                    let margin = (reach * 1e-3).max(1e-4) + 2.0 * (mb.body.record().tolerance + placed_body.record().tolerance);
+                    let margin = (reach * 1e-3).max(1e-4) + 2.0 * (mb.body.tolerance() + placed_body.tolerance());
                     margin.is_finite() && !tb.inflated(margin).meets(&bb)
                 }
                 _ => false,
@@ -10699,7 +10699,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
-    let n = mb.body.record().material_regions().len();
+    let n = mb.body.material_region_count();
     if n < 2 {
         return Ok(None);
     }
@@ -10831,7 +10831,7 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
         if !sa.bounds().meets(&sb.bounds()) {
             continue;
         }
-        let tol = pa.record().tolerance.max(pb.record().tolerance);
+        let tol = pa.tolerance().max(pb.tolerance());
         if kernel::body_distance(sa, sb, tol)?.is_some_and(|d| d.exact && d.distance <= tol) {
             out.push([a, b]);
         }
@@ -11042,7 +11042,7 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         // The ray runs along the line through `p`: a body whose exact box that line misses has
         // nothing for it to meet (in an assembly of hundreds of parts, most of them).
-        let pad = (eps * 8.0).max(b.body.record().tolerance * 4.0);
+        let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
         if b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad))) {
             continue;
         }
@@ -11080,7 +11080,7 @@ fn snap_on_boundary(b: &ModelBody, p: Vec3, dir: Vec3) -> Vec3 {
     if b.body.is_mesh() {
         return p;
     }
-    let tol = b.body.record().tolerance * 2.0;
+    let tol = b.body.tolerance() * 2.0;
     if !(tol.is_finite() && tol > 0.0) {
         return p;
     }
@@ -13120,7 +13120,7 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
     let mut lowest = f64::INFINITY;
     let mut near = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        let slack = 2.0 * b.body.record().tolerance + 1e-6;
+        let slack = 2.0 * b.body.tolerance() + 1e-6;
         // The body's exact box (grown by its tolerance), when the kernel gives one: clear of the
         // column, or wholly at or below the face, it has nothing in the run-on's way.
         let bb = more::exact_box(&b.body);
@@ -14172,6 +14172,24 @@ fn feature_tools_with_constructor(
                 },
                 _ => (to_face, to_end_face),
             };
+            // The plain To does as well: a pick on the edge between a wall the extrusion runs along and a
+            // face that can end it takes that face, by the pick's own reach ([`pick_reach`]), unless the
+            // design was built when the pick was moved off the edge, or saved when an extended pick kept the
+            // face it snapped to (`to_snapped_face`).
+            // The face is then the one the edge stands for, not one the pick lies on: where the profile does
+            // not lie wholly over it, the cut is refused in words (`edge_end`), never ended on some other face
+            // of the target the tool meets first.
+            let mut to_end_face = to_end_face;
+            let mut edge_end = false;
+            if let (Some(face), Some(p)) = (to_end_face, extent.to)
+                && !extent.pick_clamped
+                && !extent.to_snapped_face
+                && runs_along(&tst, face, n)
+                && let kernel::points::EdgeEnd::Face(end) = edge_pick(&tst, face, p.0, n)
+            {
+                to_end_face = Some((face.0, end));
+                edge_end = true;
+            }
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
@@ -14559,7 +14577,7 @@ fn feature_tools_with_constructor(
                 }
                 // To a curved face (the first side's end): that side runs past the face, as a
                 // one-sided taper does, and is cut back to it before the sides are joined.
-                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_face).zip(extent.to);
+                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_end_face).zip(extent.to);
                 let b = match target {
                     Some(((tb, (_, fi)), p)) if b != 0.0 => {
                         b.signum() * tapered_reach(&ss, &regions, (tb, fi, p.0, to_offset), base, b.signum(), b.abs(), taper, extent.corner)?
@@ -14636,7 +14654,19 @@ fn feature_tools_with_constructor(
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
                     {
-                        first = trim_to_curved_face(first, tb, fi, p.0, to_offset, &ss.plane, base, base + b, extent.extend_to_face, trim_operand)?;
+                        first = trim_to_curved_face(
+                            first,
+                            tb,
+                            fi,
+                            p.0,
+                            to_offset,
+                            &ss.plane,
+                            base,
+                            base + b,
+                            extent.extend_to_face,
+                            edge_end,
+                            trim_operand,
+                        )?;
                     }
                     let second = side(a, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
@@ -14686,7 +14716,7 @@ fn feature_tools_with_constructor(
                         None => 0.0,
                     };
                 // To a curved face the tool runs past the face and is cut back to it once built.
-                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_face).zip(extent.to);
+                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_end_face).zip(extent.to);
                 let len = match target {
                     Some(((tb, (_, fi)), p)) => tapered_reach(&ss, &regions, (tb, fi, p.0, to_offset), base, sign, len, taper, extent.corner)?,
                     None => len,
@@ -14738,8 +14768,19 @@ fn feature_tools_with_constructor(
                     tools = join_apart_tools(tools)?;
                 }
                 if let Some(((tb, (_, fi)), p)) = target {
-                    tools =
-                        trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, base, base + sign * len, extent.extend_to_face, trim_operand)?;
+                    tools = trim_to_curved_face(
+                        tools,
+                        tb,
+                        fi,
+                        p.0,
+                        to_offset,
+                        &ss.plane,
+                        base,
+                        base + sign * len,
+                        extent.extend_to_face,
+                        edge_end,
+                        trim_operand,
+                    )?;
                 }
                 return Ok(tools);
             }
@@ -14911,12 +14952,12 @@ fn feature_tools_with_constructor(
                 tools = join_apart_tools(tools)?;
             }
             if let Some(tb) = curved.and_then(|bi| tst.bodies.get(bi))
-                && let Some((_, fi)) = to_face
+                && let Some((_, fi)) = to_end_face
                 && let Some(p) = extent.to
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 let far = if hi > 0.0 { hi + off } else { lo + off };
-                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, trim_operand)?;
+                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, edge_end, trim_operand)?;
             }
             if let Some((s_lo, s_hi)) = side_two {
                 let mut second = Vec::new();
@@ -17887,7 +17928,7 @@ fn copies_cut_by_history(
     // Each copy's exact box over its tools, grown by twice the tolerance of the bodies it cuts
     // (the tools' own is in [`more::exact_box`]): two copies closer than that may have the sliver
     // between them taken by the kernel as one. None where a box can't be worked out.
-    let grow = 2.0 * before.iter().map(|b| b.body.record().tolerance).fold(0.0, f64::max);
+    let grow = 2.0 * before.iter().map(|b| b.body.tolerance()).fold(0.0, f64::max);
     let boxes: Vec<Option<solidcraft_geom::Aabb3>> = instances
         .iter()
         .map(|range| {
@@ -18257,6 +18298,19 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // wall. A point named after a face square to the extrusion follows that face.
             Some(hit)
                 if normal.is_some_and(|d| plane_along(&fst, (hit.body, hit.face), d) && on_edge_without_cap(&fst, (hit.body, hit.face), *p, d)) => {}
+            // An extrude's To, From or To2 pick stays where it was made on its face, not moved clear of the
+            // face's edges, unless the design was built when it was. A face that moved, by any amount, takes
+            // the pick with it to the face's exact nearest point: no share of the body's size is "unmoved".
+            Some(hit)
+                if let FeatureKind::Extrude { extent, .. } = &f.kind
+                    && !extent.pick_clamped
+                    && let Some(q) = hit.exact_pick(input, *p) =>
+            {
+                if let Some(note) = hit.note(n) {
+                    notes.push(note);
+                }
+                *p = q;
+            }
             Some(hit) => {
                 if let Some(note) = hit.note(n) {
                     notes.push(note);
@@ -18532,7 +18586,7 @@ fn tool_cut_box(body: &Body, extra_tol: f64) -> Option<solidcraft_geom::Aabb3> {
         return None;
     }
     let b = body.exact_bounds().ok()?;
-    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.record().tolerance + extra_tol + 1e-6))
+    (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then(|| b.inflated(2.0 * body.tolerance() + extra_tol + 1e-6))
 }
 
 /// Whether no two boxes in `boxes` meet, swept along x.
@@ -19459,7 +19513,7 @@ fn replay(
             can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
-            2.0 * miss_scope(st, scoped, targets).map(|b| b.body.record().tolerance).fold(0.0, f64::max)
+            2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
         };
         let mut extra_tol = if can_batch { target_tol(st, &scoped, &targets) } else { 0.0 };
         let mut built = build_replay_copies(
@@ -20223,19 +20277,37 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
-/// What an extended To pick `p` on face `face` stands for when it is made on or near an edge
-/// between faces: the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the
-/// body's edges within the pick's own reach ([`crate::appearance::pick_tolerance`]), and from the
-/// faces' exact surfaces, which of them the extrusion along `n` runs along. A mesh body, or a
-/// record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
+/// How near an edge a To pick must lie to count as on it: the body's own tolerance `t`
+/// ([`crate::name_lookup::on_tolerance`]). Designs saved before exact picks (marked
+/// `Extent::pick_clamped` and, with an extended To, `Extent::to_snapped_face`) never ask.
+///
+/// A pick that asks is in one of two states:
+/// - It is still where it was made ([`crate::name_lookup::FaceHit::exact_pick`] keeps it within `t`
+///   of its face). A pick made on an edge's exact curve is then off that curve only by the rounding
+///   of the kernel's closest-point solve, far under `t`.
+/// - Its face moved, and `exact_pick` put it on the face more than `t` from every edge of that face.
+///
+/// A reach of `t` counts the first as on the edge and never the second. A wider reach would read a
+/// pick that `exact_pick` has just moved off an edge as still on it. The reach does not scale with
+/// the body's size: the pick tolerance (5% of the size) is wider than `t` on any body more than 20 `t`
+/// across.
+fn pick_reach(st: &ModelState, face: (usize, usize)) -> f64 {
+    st.bodies.get(face.0).map_or(0.0, crate::name_lookup::on_tolerance)
+}
+
+/// What a To pick `p` on face `face` stands for when it is made on or near an edge between faces:
+/// the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the body's edges within
+/// [`pick_reach`], from the faces' exact surfaces, which of them the extrusion along `n` runs along,
+/// and the kernel's exact tangency test, whether several that can end it meet smoothly. A mesh body,
+/// or a record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
 /// did before edge picks took the face that ends the cut.
 fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel::points::EdgeEnd {
     let Some(b) = st.bodies.get(face.0) else { return kernel::points::EdgeEnd::NotEdge };
     if b.body.is_mesh() {
         return kernel::points::EdgeEnd::NotEdge;
     }
-    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], crate::appearance::pick_tolerance(b))
-        .unwrap_or(kernel::points::EdgeEnd::NotEdge)
+    let reach = pick_reach(st, face);
+    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
@@ -20331,7 +20403,9 @@ fn trim_to_body(
 /// ([`trim_to_body`], as a profile only partly over the face always was). Where a piece still
 /// has its end cap at `far`, part of the profile lies beyond the face's edges: the tools then end
 /// at the face's surface extended past them ([`trim_to_offset_face`] with no offset), refused
-/// when a piece still runs out to `far`. `near` is a point on the face (the To pick).
+/// when a piece still runs out to `far`. `near` is a point on the face (the To pick). With `exact` (the
+/// face an edge pick stands for, not one the pick lies on) a section not wholly on the face is refused:
+/// the target's other faces were not picked.
 #[allow(clippy::too_many_arguments)]
 fn trim_to_face(
     tools: Vec<Traced>,
@@ -20342,6 +20416,7 @@ fn trim_to_face(
     start: f64,
     far: f64,
     extend: bool,
+    exact: bool,
     operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
     if extend {
@@ -20355,6 +20430,11 @@ fn trim_to_face(
             break;
         };
         out.extend(parts.into_iter().map(|part| Traced::step(part, &[t])));
+    }
+    if !on_face && exact {
+        return Err(DocError::Invalid(
+            "the face the picked edge stands for (the one there that can end the cut) does not lie over the whole profile: pick a face the profile lies over, or turn on Extend the To face".into(),
+        ));
     }
     if !on_face {
         let n = plane.normal();
@@ -20489,10 +20569,11 @@ fn trim_to_curved_face(
     start: f64,
     far: f64,
     extend: bool,
+    exact: bool,
     operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
     if to_offset.abs() <= 1e-9 {
-        return trim_to_face(tools, target, face, to, plane, start, far, extend, operand);
+        return trim_to_face(tools, target, face, to, plane, start, far, extend, exact, operand);
     }
     let n = plane.normal();
     let travel = if far > start { n } else { n * -1.0 };
@@ -20556,10 +20637,11 @@ fn tapered_reach(
             envelopes.extend(centered_extrude(&ss.plane, &outer, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
     }
-    let cut = match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, ModelBody::traced) {
-        Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
-        cut => cut?,
-    };
+    let cut =
+        match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, false, ModelBody::traced) {
+            Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
+            cut => cut?,
+        };
     let reach = cut.iter().map(|t| far_side(&t.body)).collect::<Result<Vec<_>>>()?.into_iter().fold(len, f64::max);
     Ok(reach + target.body.size() * 1e-3)
 }

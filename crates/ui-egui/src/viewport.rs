@@ -467,6 +467,9 @@ pub struct ViewportState {
     pub hover_origin: Option<String>,
     /// Joint whose browser row is under the cursor: its glyph is drawn in the hover colour.
     pub hover_joint: Option<u64>,
+    /// Joint whose glyph is under the cursor in the view: its glyph is drawn in the hover colour,
+    /// and a click there picks the joint before the geometry under it.
+    pub(crate) hover_glyph: Option<u64>,
     /// The point the orbit under way turns around (Preferences: orbit around the cursor, or the
     /// view's centre (`navigation::view_middle`)), chosen when it begins.
     pub orbit_pivot: Option<Vec3>,
@@ -7007,6 +7010,19 @@ fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
     hits.iter().find(|h| crate::sketch_tools::takes(cmd, h)).cloned()
 }
 
+/// Whether a click or right-click in the view picks a joint from its glyph before the face,
+/// edge or vertex under it. A tool or dialog takes its own pick, a sketch being edited takes
+/// sketch geometry, Render's product view takes its own objects, and Joint Move draws handles
+/// instead of glyphs.
+fn picks_joint_glyphs(app: &SolveApp) -> bool {
+    app.tool.is_none()
+        && app.dialog.is_none()
+        && crate::sketch_view::active_sketch(app).is_none()
+        && !crate::render_workspace::active(app)
+        && !crate::joint_handles::visible(app)
+        && !crate::joint_drag::active(app)
+}
+
 /// A sketch annotation under either a left-click or a context-menu click. Dimension text
 /// wins over geometry; dimension lines yield to points and curves, and glyphs to midpoints.
 pub(crate) fn sketch_constraint_at(app: &SolveApp, pos: Pos2, hit: Option<&Hit>) -> Option<Sel> {
@@ -9667,6 +9683,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);
+    // A joint glyph under the pointer takes the hover from the face, edge or vertex its glyph
+    // lies on: the joint is what a click there picks.
+    let over_view = picked.filter(|p| !crate::shell::covered(app, *p));
+    let glyphs = if over_view.is_some() && picks_joint_glyphs(app) { crate::dialogs_assembly::joint_glyph_plan(app, &proj) } else { Vec::new() };
+    let hover_glyph = over_view.and_then(|p| crate::dialogs_assembly::joint_glyph_at(&glyphs, p));
+    app.viewport.hover_glyph = hover_glyph;
+    let cand = if hover_glyph.is_some() { None } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
     if brush_pointer || picking_pivot || !(hover_frozen && inside) {
@@ -10130,6 +10153,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     app.dialog = Some(dialog);
                 }
+            } else if picks_joint_glyphs(app)
+                && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
+            {
+                pick_joint_glyph(app, id, add, allow_toggle);
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
@@ -10178,6 +10205,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // item there and back, so the selection before them gains the whole.
         if pen_select
             && resp.double_clicked()
+            && hover_glyph.is_none()
             && !held
             && app.tool.is_none()
             && app.dialog.is_none()
@@ -10195,6 +10223,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Double-click a dimension: edit its value in place (a finished sketch's shown dimension
         // too, without editing the sketch).
         let dim_edit = resp.double_clicked()
+            && hover_glyph.is_none()
             && !held
             && !crate::dim_view::editing()
             && app.tool.is_none()
@@ -10204,6 +10233,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
         if resp.double_clicked()
+            && hover_glyph.is_none()
             && !held
             && !dim_edit
             && app.tool.is_none()
@@ -10274,6 +10304,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
         if resp.double_clicked()
             && picked.is_some()
+            && hover_glyph.is_none()
             && hits.is_empty()
             && !pen_select
             && !held
@@ -10303,6 +10334,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if app.dialog.is_none() {
                 if crate::sketch_tools::detach_simulated_at(app, p) {
                     // Right-clicking a simulated break-off glyph detaches the curve endpoint immediately.
+                } else if picks_joint_glyphs(app)
+                    && let plan = crate::dialogs_assembly::joint_glyph_plan(app, &proj)
+                    && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&plan, p)
+                {
+                    // A joint glyph takes the menu too: the joint's own, whose items act on every
+                    // joint picked with it.
+                    if !app.tree.picked_joints.contains(&id) {
+                        pick_joint_glyph(app, id, false, false);
+                    }
+                    crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else {
                     crate::context_menu::open(app, p, held_mods);
                 }
@@ -11292,6 +11333,25 @@ pub(crate) fn paint_toast_ext(
         ToastPlace::Centre => crate::ui_kit::toast::Place::Centre,
     };
     crate::ui_kit::toast::show(ui, free, place, text, lead, actions, extras)
+}
+
+/// A click on a joint's glyph: the joint becomes the pick, as its Browser row would (Ctrl/Cmd
+/// toggles, Shift adds). A plain click on the joint already picked alone keeps it picked, as a
+/// click on any other picked item does.
+fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) {
+    if !add {
+        // `pick_joint` clears every other pick but takes the sole joint out too. A plain click
+        // keeps that joint picked while clearing the geometry added after it.
+        let sole = app.tree.picked_joints == [id];
+        crate::dialogs_assembly::pick_joint(app, id, false);
+        if sole {
+            app.tree.picked_joints.push(id);
+        }
+    } else if allow_toggle {
+        crate::dialogs_assembly::pick_joint(app, id, true);
+    } else if !app.tree.picked_joints.contains(&id) {
+        app.tree.picked_joints.push(id);
+    }
 }
 
 /// A click without a command: select the candidate (replacing the selection, or adding /
@@ -12322,6 +12382,9 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
         return false;
     }
     app.viewport.hover = hover;
+    // A glyph under the pointer is never part of this path: it needs the frame its tooltip
+    // and its hover light are drawn in.
+    app.viewport.hover_glyph = None;
     app.viewport.mouse = Some(pos);
     true
 }
@@ -19821,6 +19884,7 @@ mod tests {
                                 alpha: 1.0,
                                 width: 1.2,
                                 on_top: false,
+                                motion_slot: 0,
                             });
                         }
                     }
