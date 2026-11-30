@@ -310,14 +310,16 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     state.assembly_scroll_x = state.assembly_scroll_x.clamp(0.0, a_max_scroll_x);
 
     // 5. Handle mouse wheel scrolling and rubberband overscroll
+    // A mouse wheel reports lines and a touchpad points: both pan by points, as egui's scroll
+    // areas do.
+    let line_speed = ui.ctx().options(|o| o.input_options.line_scroll_speed);
     let scroll_delta = ui.input(|i| {
-        i.events
-            .iter()
-            .find_map(|e| match e {
-                egui::Event::MouseWheel { delta, .. } => Some(*delta),
-                _ => None,
-            })
-            .unwrap_or_default()
+        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => sum + *delta,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => sum + *delta * line_speed,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => sum + *delta * total_rect.height(),
+            _ => sum,
+        })
     });
     let pointer_in_asm = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| assembly_rect.is_some_and(|r| r.contains(pos))));
 
