@@ -311,6 +311,11 @@ pub(crate) fn bar_shown(app: &SolveApp) -> bool {
     !crate::render_workspace::active(app) && (search.shown || search.on())
 }
 
+/// Only this view filter gives the design history priority over text undo.
+pub(crate) fn field_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(egui::Id::unique("browser_search_field")))
+}
+
 /// The search box in `rect`, in @Nathan-Dane's design: the magnifier, the field, the filter of kinds
 /// and the ×, all inside one frame inset from the panel's edge. `rect` is the Browser panel's header,
 /// or its first row when the host can't give the header (a Browser grouped with other panels). The

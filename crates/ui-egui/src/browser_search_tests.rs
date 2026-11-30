@@ -120,6 +120,37 @@ fn typing_keeps_the_matches_with_their_parents() {
     assert!(handle_at("browser:search:select-all").is_some());
 }
 
+/// Browser filtering is not a design change, even with the search field focused.
+#[test]
+fn focused_search_leaves_undo_and_redo_on_the_design_history() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "First"})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "Second"})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    open(&mut h);
+    click(&mut h, "browser:search");
+    h.call("ui.text", json!({"text": "Second"}));
+    h.frames(2);
+    assert!(crate::browser_search::field_focused(&h.ctx));
+    assert_eq!(h.app.session.undo.len(), steps);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 1);
+
+    h.call("ui.key", json!({"key": "Z", "cmd": true}));
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), steps - 1);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 0);
+
+    h.call("ui.key", json!({"key": "Z", "cmd": true, "shift": true}));
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), steps);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 1);
+}
+
 /// The count is the rows that match: the browser and `browser.find` agree.
 /// A placement's Origin folder (#7313) is never searched, as the design's own Origin isn't: a
 /// search that lists a placement draws no Origin under it.

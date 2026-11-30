@@ -3071,6 +3071,43 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
+    // The Browser search is a view filter, not a design editor. Undo and Redo
+    // must reach the design even while that field has the keyboard (#24744).
+    if !popup_owner
+        && !inline_editor
+        && !chat_owner
+        && app.dialog.is_none()
+        && !app.ui.palette_open
+        && !app.prefs_window.shell.open
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && design_shown(app)
+        && !crate::drawing_workspace::active(app)
+        && !crate::render_workspace::active(app)
+        && crate::browser_search::field_focused(ctx)
+    {
+        let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
+        let mut handled = Vec::new();
+        for press in presses {
+            // Leave ordinary typing and AltGr input in the filter.
+            if !press.raw.command || press.raw.alt {
+                continue;
+            }
+            let key = crate::keymap::key_name(press.key, press.raw);
+            let commands = crate::keymap::commands_for(app, &key);
+            if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
+                drop(app.run(id, json!({})));
+                handled.push((press.key, press.raw));
+            }
+        }
+        if !handled.is_empty() {
+            let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
+            ctx.input_mut(|input| {
+                input.events.retain(keep);
+                input.raw.events.retain(keep);
+            });
+            return;
+        }
+    }
     if popup_owner
         || inline_editor
         || chat_owner
