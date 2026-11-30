@@ -2079,7 +2079,7 @@ impl FlatDrawing {
             Pocket,
             Outline,
         }
-        let mut loops: Vec<(Pass, &solidcore_record::Loop2, String)> = Vec::new();
+        let mut loops: Vec<(Pass, &_, String)> = Vec::new();
         for (j, r) in regions.iter().enumerate() {
             for (k, lp) in std::iter::once(&r.outer).chain(&r.holes).enumerate() {
                 // A letter's cut contour is a marking; a piece whose outer contour is the sheet's own
