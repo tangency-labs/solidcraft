@@ -578,6 +578,22 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
 }
 
 #[test]
+fn starting_forms_waits_for_the_sketch_to_restore_its_history() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    h.app.edit_sketch(sketches[0]);
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, Some(sketches[0]));
+    assert!(marker(&h).is_some());
+    h.app.start("form.prototype.create");
+    assert!(h.app.session.forms_prototype.is_none(), "the Form waits for the sketch to finish");
+    assert_eq!(h.app.start_after_roll.as_ref().map(|(id, _)| id.as_str()), Some("form.prototype.create"));
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(h.app.session.forms_prototype.is_some());
+    assert_eq!(marker(&h), None);
+}
+
+#[test]
 fn switching_from_a_sketch_to_a_feature_defers_press_pull_with_its_pick_contract() {
     let (mut h, sketches) = sketches_with_later_bodies();
     let feature = h.app.session.doc.features[3].id;
@@ -1909,6 +1925,55 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
+/// these tests the harness stops that clock, and the stopped clock goes with the call to the
+/// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
+/// panel data however busy the machine is.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
+    let mut h = Harness::new();
+    let root = plugin_package_for_worker_test("busy-machine");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version).replace(
+        "i32.const 0\n    )\n    (data",
+        "i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store i32.const 0\n    )\n    (data",
+    );
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+            "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+                "listeners":[{"entry":"refresh","on":["design.changed"]}],"limits":{"fuel":1000000,"memory_mib":16,"deadline_ms":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+    h.app.session.plugin_state.grants.insert(
+        "sample".into(),
+        solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+    );
+    h.app.preferences.plugin_grants.clone_from(&h.app.session.plugin_state.grants);
+    h.app.now = 1.0;
+    crate::plugin_events::observe(&mut h.app);
+    h.app.now = 1.11;
+    let mut worker_clock_stopped = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
+        None
+    });
+    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
+    h.app.now = 1.22;
+    crate::plugin_events::tick(&mut h.app, &h.ctx);
+    crate::plugin_events::drain(&mut h.app).unwrap();
+    assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+    assert_eq!(h.app.session.plugin_state.listener_data.get("sample.refresh"), Some(&json!({"design":h.app.session.design_token()})));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
@@ -1927,7 +1992,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
     assert_eq!(h.app.session.plugin_state.packages.get("sample"), Some(&path), "async inspection registers namespaced entries");
     assert_eq!(
         h.app.run("PLUGIN.RUN", json!({"path":path,"approval":inspected["approval"],"entry":"make"})).unwrap_err(),
-        h.app.tr("ui.plugin_standalone")
+        h.app.tr_by_id("ui.plugin_standalone")
     );
     let (release, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
@@ -2083,7 +2148,7 @@ fn plugin_commands_in_batches_and_scripts_are_refused_before_an_earlier_edit() {
             );
             let key = if command.eq_ignore_ascii_case("plugin.run") { "ui.plugin_standalone" } else { "ui.plugin_management_standalone" };
             assert_eq!(reply["ok"], false, "{method}: {reply}");
-            assert_eq!(reply["error"], h.app.tr(key), "{method}: {reply}");
+            assert_eq!(reply["error"], h.app.tr_by_id(key), "{method}: {reply}");
             assert_eq!(h.app.session.doc.to_json(), before, "{method}: {command}");
             assert!(h.app.session.undo.is_empty());
             assert_eq!(std::fs::read_to_string(package.join("keep.txt")).unwrap(), "removal must never reach this folder");
@@ -2104,7 +2169,7 @@ fn plugin_preflight_checks_namespaced_calls_after_ten_thousand_steps() {
     steps[0] = json!({"command":"solid.box","params":{"length":2,"width":3,"height":4}});
     steps.push(json!({"command":"sample.make","params":{"approval":inspected["approval"]}}));
     let (reply, _) = h.call_queued("engine.script", json!({"commands":steps}));
-    assert_eq!(reply["error"], h.app.tr("ui.plugin_standalone"), "{reply}");
+    assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_standalone"), "{reply}");
     assert_eq!(h.app.session.doc.to_json(), before);
     assert!(h.app.session.undo.is_empty());
     let _ = std::fs::remove_dir_all(root);
@@ -2139,7 +2204,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         release.send(()).unwrap();
         let reply = reply_to(&mut h, &first);
         assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["error"], h.app.tr("ui.plugin_context_changed"));
+        assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_context_changed"));
         if let Some(newer_root) = newer_root {
             assert_eq!(h.app.session.plugin_state.packages["sample"], newer_root.join("sample").to_string_lossy());
             let _ = std::fs::remove_dir_all(newer_root);
@@ -2399,6 +2464,348 @@ fn the_summary_row_stays_above_the_waiting_rows_when_one_unfolds() {
     assert_eq!(places, (1..=MAX_WAITING_SHOWN).map(|n| n.to_string()).collect::<Vec<_>>(), "in queue order: {shown:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn form_validation_harness(prepared: bool) -> (Harness, std::sync::Arc<solidcraft_engine::forms_prototype::validation::Input>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    let input = std::sync::Arc::new(solidcraft_engine::forms_prototype::validation::Input::capture(&h.app.session).unwrap());
+    if prepared {
+        crate::forms_prototype::install_validation_input_for_test(&mut h.app, input.clone());
+    }
+    (h, input)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request_form_validation(h: &mut Harness, method: &str, params: serde_json::Value) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (req, reply) = crate::ControlRequest::new(method, params);
+    assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_reads_pin_the_prepared_input_without_waiting_or_mutating_later_edits() {
+    let (mut h, input) = form_validation_harness(true);
+    let expected =
+        serde_json::to_value(input.check(&solidcraft_engine::schema::forms_prototype::Validate { tolerance: Some(0.01) }).unwrap()).unwrap();
+    h.app.apply_off_thread = Some(Duration::from_secs(10));
+    let reply = request_form_validation(
+        &mut h,
+        "engine.execute",
+        json!({"command":"form.prototype.validate","params":{"tolerance":0.01},"param_check":"strict"}),
+    );
+    assert_eq!(h.app.control_answering.len(), 1, "the special read never consumes within_wait, even if already completed");
+    assert!(h.app.control_form_validation.is_empty());
+    let p = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[0];
+    h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
+    let edited = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    h.app.finish_control_answers_for_test().unwrap();
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["param_check"], "strict");
+    assert_eq!(answer["result"], expected, "an immutable old read is allowed to finish after a later edit");
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), edited);
+    assert_eq!(h.app.session.param_check, solidcraft_engine::schema::ParamCheck::Off);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_waiting_preparation_refuses_changed_sources_documents_and_producer_errors() {
+    for case in 0..3 {
+        let (mut h, input) = form_validation_harness(false);
+        let reply =
+            request_form_validation(&mut h, "command", json!({"id":"form.prototype.validate","params":{"tolerance":0.01},"param_check":"warn"}));
+        assert_eq!(h.app.control_form_validation.len(), 1);
+        assert!(h.app.control_answering.is_empty());
+        match case {
+            0 => {
+                let p = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[0];
+                h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
+            }
+            1 => {
+                h.app.session = solidcraft_engine::Session::default();
+                h.app
+                    .session
+                    .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0}))
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), (case == 2).then_some("producer stopped"));
+        let answer = reply.recv().unwrap();
+        assert_eq!(answer["ok"], false, "case {case}: {answer}");
+        assert_eq!(answer["param_check"], "warn");
+        assert!(answer["error"].as_str().unwrap().contains(if case == 2 { "producer stopped" } else { "source changed" }));
+        assert!(h.app.control_form_validation.is_empty());
+        assert!(h.app.control_answering.is_empty());
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_waiting_for_slots_keeps_the_original_ready_arc_and_ui_requests_answer() {
+    let (mut h, input) = form_validation_harness(true);
+    let expected =
+        serde_json::to_value(input.check(&solidcraft_engine::schema::forms_prototype::Validate { tolerance: Some(0.01) }).unwrap()).unwrap();
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let count = std::sync::Arc::strong_count(&input);
+    let reply = request_form_validation(&mut h, "engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    assert_eq!(h.app.control_answering.len(), 4);
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    assert!(std::sync::Arc::strong_count(&input) > count, "the awaiting read owns its prepared source");
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let inspect = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert_eq!(inspect.try_recv().unwrap()["ok"], true, "inspection answers while all answer slots are held");
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    h.app.session.execute("form.prototype.close", &json!({})).unwrap();
+    let after = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+    h.app.advance_form_validation_for_test(None, None, None);
+    assert_eq!(h.app.control_answering.len(), 1, "a captured read does not retarget or refuse a later document");
+    h.app.finish_control_answers_for_test().unwrap();
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["result"], expected);
+    assert!(answer.get("param_check").is_none());
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), after);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_awaiting_queue_is_bounded_and_cancelled_chats_never_launch() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mut h, input) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let turn = Arc::new(AtomicBool::new(true));
+    let mut replies = Vec::new();
+    for _ in 0..256 {
+        let (mut req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{}}));
+        req.chat_turn = Some(turn.clone());
+        assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+        replies.push(reply);
+    }
+    let overflow = request_form_validation(&mut h, "command", json!({"command":"form.prototype.validate","params":{},"param_check":"strict"}));
+    let answer = overflow.recv().unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["param_check"], "strict");
+    assert!(answer["error"].as_str().unwrap().contains("maximum 256"));
+    assert_eq!(h.app.control_form_validation.len(), 256);
+    assert_eq!(h.app.control_answering.len(), 4);
+    turn.store(false, Ordering::Relaxed);
+    let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+    h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), None);
+    assert!(h.app.control_form_validation.is_empty());
+    for reply in replies {
+        assert_eq!(reply.recv().unwrap(), crate::control::cancelled_chat_response());
+    }
+    assert_eq!(h.app.control_answering.len(), 4, "none of the dropped chat reads starts a worker");
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_ticket_cancellation_drops_a_waiting_read() {
+    let (mut h, input) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{}}));
+    let ticket = req.ticket.clone();
+    assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+    assert_eq!(h.app.control_form_validation.len(), 1);
+
+    assert_eq!(ticket.cancel(), crate::control_job::Cancel::Stopped { writes_file: false });
+    let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+    h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), None);
+    assert!(h.app.control_form_validation.is_empty());
+    assert_eq!(h.app.control_answering.len(), 4);
+    let cancelled = reply.try_recv().unwrap();
+    assert_eq!(cancelled["stopped"], true);
+    assert!(!cancelled["error"].as_str().unwrap().contains("file"));
+
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_form_cad_control_workers_drain_before_releasing_their_answer_slots() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mut h, _) = form_validation_harness(true);
+    let turn = Arc::new(AtomicBool::new(true));
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(Some(turn.clone()))).collect();
+    turn.store(false, Ordering::Relaxed);
+    let ctx = egui::Context::default();
+    h.app.poll_control_jobs(&ctx);
+    for (_, reply) in &held {
+        assert_eq!(reply.recv().unwrap(), crate::control::cancelled_chat_response());
+    }
+    h.app.poll_control_jobs(&ctx);
+    for (_, reply) in &held {
+        assert!(reply.try_recv().is_err(), "a chat cancellation is answered once");
+    }
+    assert_eq!(h.app.control_answering.len(), 4, "cancelled CPU jobs still own the four slots");
+    let reply = request_form_validation(&mut h, "engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.poll_control_jobs(&ctx);
+    assert!(h.app.control_form_validation.is_empty());
+    assert_eq!(h.app.control_answering.len(), 1);
+    h.app.finish_control_answers_for_test().unwrap();
+    assert_eq!(reply.recv().unwrap()["ok"], true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_spawn_failure_and_scope_metadata_errors_never_run_synchronously() {
+    let (mut h, _) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    let root = h.dir.to_string_lossy().into_owned();
+    let reply = request_form_validation(
+        &mut h,
+        "command",
+        json!({"command":"form.prototype.validate","params":{},"allow_paths":[root],"param_check":"warn"}),
+    );
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+    let scope = h.app.fail_form_validation_spawn_for_test().unwrap().unwrap();
+    assert!(scope.check(&root).is_ok(), "the original validated folder scope reaches the launcher");
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["param_check"], "warn");
+    assert!(answer["error"].as_str().unwrap().contains("could not start"));
+    assert!(h.app.control_answering.is_empty());
+    assert!(h.app.control_form_validation.is_empty());
+    for (params, text) in [
+        (json!({"command":"form.prototype.validate","params":{},"allow_paths":false,"param_check":"strict"}), "allow_paths"),
+        (json!({"command":"form.prototype.validate","params":{},"allow_paths":false,"param_check":"loud"}), "param_check"),
+    ] {
+        let reply = request_form_validation(&mut h, "engine.execute", params).recv().unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains(text));
+        assert!(reply.get("param_check").is_none(), "metadata errors match control::handle before dispatch_checked");
+    }
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_checks_keep_canonical_schema_levels_and_headless_compatibility() {
+    use solidcraft_engine::schema::ParamCheck;
+    for (level, params) in [
+        (ParamCheck::Strict, json!({"tolerance":0.01})),
+        (ParamCheck::Strict, json!({"tolerence":0.01})),
+        (ParamCheck::Warn, json!({"tolerence":0.01})),
+        (ParamCheck::Off, json!({"tolerance":"invalid"})),
+    ] {
+        let (mut h, _) = form_validation_harness(true);
+        h.app.session.param_check = level;
+        let canonical = h.app.session.execute("form.prototype.validate", &params);
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        let reply = request_form_validation(
+            &mut h,
+            "engine.execute",
+            json!({"command":"form.prototype.validate","params":params,"param_check":level.name()}),
+        );
+        h.app.finish_control_answers_for_test().unwrap();
+        let answer = reply.recv().unwrap();
+        assert_eq!(answer["param_check"], level.name());
+        match canonical {
+            Ok(result) => {
+                assert_eq!(answer["ok"], true);
+                assert_eq!(answer["result"], result);
+            }
+            Err(error) => {
+                assert_eq!(answer["ok"], false);
+                assert_eq!(answer["error"], error.to_string());
+            }
+        }
+        assert_eq!(h.app.session.param_check, level);
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
+    let (mut h, _) = form_validation_harness(false);
+    h.app.apply_off_thread = None;
+    let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    let req = h.app.offload_control(&egui::Context::default(), req).expect("headless callers keep the existing direct execution path");
+    h.app.run_control(&egui::Context::default(), req);
+    assert_eq!(reply.recv().unwrap()["ok"], true);
+    assert!(h.app.control_form_validation.is_empty());
+    assert!(h.app.control_answering.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_honours_the_scoped_host_check_once_and_restores_effective_parameters() {
+    use solidcraft_engine::schema::ParamCheck;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for panic in [false, true] {
+        let (mut h, _) = form_validation_harness(true);
+        let root = h.dir.to_string_lossy().into_owned();
+        let folder = root.clone();
+        let uid = h.app.session.uid;
+        let source = h.app.session.forms_prototype.as_ref().unwrap().source_revision();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = calls.clone();
+        h.app.session.set_command_check(Some(Arc::new(move |id, params, session| {
+            called.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(id, "form.prototype.validate");
+            assert_eq!(params, &json!({"tolerance":0.01}));
+            assert_eq!(session.uid, uid);
+            assert_eq!(session.forms_prototype.as_ref().unwrap().source_revision(), source);
+            assert_eq!(session.param_check, ParamCheck::Strict);
+            assert!(solidcraft_engine::io::vfs::current_scope().unwrap().check(&folder).is_ok());
+            if panic {
+                panic!("deliberate host query check panic");
+            }
+            Err("host policy refused this CAD check".into())
+        })));
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        let answer = request_form_validation(
+            &mut h,
+            "engine.execute",
+            json!({"command":"form.prototype.validate","params":{"tolerance":0.01},"allow_paths":[root],"param_check":"strict"}),
+        )
+        .recv()
+        .unwrap();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["param_check"], "strict");
+        assert!(answer["error"].as_str().unwrap().contains(if panic { "host's command check failed" } else { "host policy refused" }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(h.app.session.param_check, ParamCheck::Off);
+        assert!(h.app.control_answering.is_empty());
+        assert!(h.app.control_form_validation.is_empty());
+        assert!(solidcraft_engine::io::vfs::current_scope().is_none());
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
+}
+
 /// A plugin run is a row of the operations panel named for the plugin and its entry, and its X
 /// stops it: nothing of it lands.
 #[test]
@@ -2585,4 +2992,138 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     let hits = r["result"]["collisions"].as_array().cloned().unwrap_or_default();
     assert_eq!(hits.len(), 1, "{r}");
     assert_eq!((&hits[0]["a"], &hits[0]["first_step"]), (&json!("A:1"), &json!(11.0)), "{r}");
+}
+
+/// #20484: `drawing.view.snapshot`, an automatic drawing's `drawing.scene`, and `drawing.export`
+/// run on a copy off the window thread so large-assembly hidden-line projection does not block the
+/// control channel; `ui.*` answers meanwhile and the replies match running on the window thread.
+#[test]
+fn drawing_snapshot_scene_and_export_answer_on_a_copy_without_blocking_control() {
+    let (mut h, tx) = agent_harness();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150, 150]})).unwrap();
+
+    let untimed_stats = |mut v: serde_json::Value| {
+        if let Some(stats) = v.pointer_mut("/stats").and_then(serde_json::Value::as_object_mut) {
+            for k in ["prepare_ms", "projection_ms", "occlusion_ms"] {
+                stats.remove(k);
+            }
+        }
+        if let Some(views) = v.pointer_mut("/views").and_then(serde_json::Value::as_array_mut) {
+            for view in views {
+                if let Some(stats) = view.pointer_mut("/stats").and_then(serde_json::Value::as_object_mut) {
+                    for k in ["prepare_ms", "projection_ms", "occlusion_ms"] {
+                        stats.remove(k);
+                    }
+                }
+            }
+        }
+        v
+    };
+
+    let snapshot_here = untimed_stats(h.app.run("drawing.view.snapshot", json!({"view": "front"})).unwrap());
+    let scene_here = untimed_stats(h.app.run("drawing.scene", json!({"sheet": "Sheet 1"})).unwrap());
+    let export_here = untimed_stats(h.app.run("drawing.export", json!({"sheet": "Sheet 1", "format": "svg"})).unwrap());
+
+    let snapshot = ask(&tx, "engine.execute", json!({"command": "drawing.view.snapshot", "params": {"view": "front"}}));
+    let scene = ask(&tx, "engine.execute", json!({"command": "drawing.scene", "params": {"sheet": "Sheet 1"}}));
+    let export = ask(&tx, "engine.execute", json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|v| v["ok"] == true), "ui.* answered while drawing commands ran");
+    // `drawing.view.snapshot` and `drawing.scene` run on copies in `control_answering`;
+    // `drawing.export` is dispatched off-thread through `file_load`.
+    assert_eq!(h.app.control_answering.len(), 2, "snapshot and scene answered on copies");
+
+    let r = reply_to(&mut h, &snapshot);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), snapshot_here);
+    let r = reply_to(&mut h, &scene);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), scene_here);
+    let r = reply_to(&mut h, &export);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), export_here);
+    assert!(h.app.control_answering.is_empty());
+}
+
+#[test]
+fn design_notifications_coalesce_changes_during_a_running_listener() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    let (send, done) = std::sync::mpsc::channel();
+    let mut reply = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        assert_eq!(scratch.plugin_state.listener_open_plugins, Some(Default::default()));
+        reply = Some(scratch.plugin_state);
+        Some(done)
+    });
+    for index in 0..3 {
+        app.now = 0.12 + f64::from(index) * 0.01;
+        app.run("document.metadata.set", json!({"key":"description","value":format!("Change {index}")})).unwrap();
+    }
+    app.now = 0.3;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("an active listener must not spawn another call");
+    });
+    send.send(reply.unwrap()).unwrap();
+    let latest = app.session.design_token();
+    let (send, done) = std::sync::mpsc::channel();
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, token| {
+        assert_eq!(token, Some(latest));
+        send.send(scratch.plugin_state).unwrap();
+        Some(done)
+    });
+    crate::plugin_events::drain(&mut app).unwrap();
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("the coalesced follow-up must drain the entire burst");
+    });
+}
+
+#[test]
+fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+    use solidcraft_engine::plugin::{PanelPackage, ui};
+    fn package(panels: usize) -> PanelPackage {
+        let mut data = std::collections::BTreeMap::new();
+        for index in 0..panels {
+            let mut panel = ui::PanelData::default();
+            panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
+            // Leave updates pending: those bytes count before the next rendering frame.
+            data.insert(format!("panel{index}"), panel);
+        }
+        PanelPackage {
+            name: "Budget test".into(),
+            approval: "approved".into(),
+            declarations: ui::Declarations::default(),
+            data,
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        }
+    }
+    let mut h = Harness::new();
+    for (id, count) in [("a", 8), ("b", 8), ("c", 1)] {
+        h.app.session.plugin_state.panels.insert(id.into(), package(count));
+        h.app
+            .preferences
+            .plugin_grants
+            .insert(id.into(), solidcraft_engine::plugin::Grants { package_hash: Some("approved".into()), ..Default::default() });
+    }
+    let mut result = h.app.session.plugin_state.clone();
+    result.grants = h.app.preferences.plugin_grants.clone();
+    result.panels.insert("a".into(), package(1));
+    result.panels.insert("c".into(), package(8));
+    let all_open = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &all_open).unwrap();
+    assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
+    let before = h.app.session.plugin_state.panels.clone();
+    let remaining = ["b", "c"].into_iter().map(String::from).collect();
+    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
+    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
+    // A worker retried with A closed must keep its eight live panels in its budget.
+    result.panels = before.clone();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels, before);
 }

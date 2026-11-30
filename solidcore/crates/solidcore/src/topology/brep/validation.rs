@@ -27,14 +27,17 @@ pub(crate) mod spatial;
 mod wide_vertices;
 
 pub use assert_valid::{
-    assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_scoped,
-    check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
+    assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
+    check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
     validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
     ValidityScope,
 };
 pub(crate) use pointers::validate_geometry;
 pub(crate) use pointers::GROWTH_PAST_RATIO;
-pub use pointers::{edge_tube_reaches, validate_pointers, vertex_ball_reaches, PointerCheck};
+pub use pointers::{
+    edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
+    PointerCheck,
+};
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
 pub(crate) use soundness::lost_manifold;
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};

@@ -4,14 +4,16 @@
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
 
+use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
-    develop, fold, Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, Joint,
-    JointKind, JointRefusal, Lap, Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet,
-    Surface, Tail, ZoneEnds,
+    develop, flat_hole_masses, fold, hole_masses, overlap_across, shared_edge_ways, zone_middle,
+    zones_cross, Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend,
+    HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel, Refusal, Relief, Rigid2,
+    Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds,
 };
 use crate::eval::vec::VecExt;
 use crate::math::Vec2;
@@ -617,7 +619,7 @@ fn a_roll_flattens_through_its_neutral_surface() {
 fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     let half_angle: f64 = 0.5;
     let turn = std::f64::consts::TAU;
-    let sweep = turn * half_angle.sin();
+    let sweep = turn * det::sin(half_angle);
     let sheet = Sheet {
         thickness: T,
         k_factor: K,
@@ -637,7 +639,7 @@ fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     let Some(Some(flat)) = dev.panels.first() else {
         panic!("laid out: {dev:?}")
     };
-    let d = K * T / half_angle.tan();
+    let d = K * T / det::tan(half_angle);
     let arcs: Vec<(f64, f64)> = flat
         .region
         .outer
@@ -754,7 +756,7 @@ fn a_hole_in_a_roll_flattens_to_an_exact_ellipse() {
     for s in &ellipse.segs {
         for t in [0.0, 0.3, 0.7, 1.0] {
             let p = s.point_at(t);
-            let e = ((p.x - c.x) / hole).powi(2) + ((p.y - c.y * k) / (hole * k)).powi(2);
+            let e = det::powi((p.x - c.x) / hole, 2) + det::powi((p.y - c.y * k) / (hole * k), 2);
             assert!((e - 1.0).abs() < 1e-12, "{e}");
         }
     }
@@ -1133,7 +1135,9 @@ fn a_corner_relief_is_centered_where_the_bends_cross() {
 
 /// A bend relief: where the base runs on past the bend's end at x = 80, a slot 2 wide past it,
 /// from 1 inside the base's tangent line (y = 4) out through the base's edge. At the end at
-/// x = 20 the base runs on less far than a slot 30 wide, and none is cut.
+/// x = 20 the base runs on less far than a slot 30 wide: no slot is cut, and the base's band
+/// goes from its tangent line out, past its edge at x = 0, so nothing of it lies against the
+/// zone's end.
 #[test]
 fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let mut b = bend(FRAC_PI_2, Datum::Sharp, (20.0, 80.0));
@@ -1152,6 +1156,15 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     let [slot] = cuts.as_slice() else {
         panic!("one relief: {:?}", dev.trims)
     };
+    let band = dev
+        .trims
+        .iter()
+        .find(|t| t.panel == 0)
+        .map(|t| bounds(&t.region));
+    assert!(
+        band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9),
+        "{band:?}"
+    );
     let sb = bounds(slot);
     assert!(
         (sb.min.x - 80.0).abs() < 1e-9
@@ -1263,10 +1276,227 @@ fn a_mitered_rip_keeps_both_panels_off_the_plane_between_them() {
     assert!(close(Lap::Cut(1.0, 2.0).cuts(0.3, T), (1.0, 2.0)));
 }
 
+/// A lapped rip cuts each panel square to the edge on its own surface: the covering panel to
+/// `amount` past the other's near face, the covered one to `gap` short of the covering one's. At
+/// a square corner toward the material those are T - amount and T + gap; away from it the
+/// covering panel runs on `amount` past the edge (a cut below 0) and the covered one stops `gap`
+/// short. At an obtuse turn the offset to the facing plane is divided by the sine, with the
+/// thickness leaning over the edge by its cosine. Either panel may be the one that covers.
+#[test]
+fn a_lapped_rip_covers_one_panel_with_the_other() {
+    let (amount, gap) = (1.0, 0.5);
+    let angle = 72.0_f64.to_radians();
+    let (sin, cos) = det::sin_cos(angle);
+    for (turn, covering, covered) in [
+        (FRAC_PI_2, T - amount, T + gap),
+        (-FRAC_PI_2, -amount, gap),
+        (
+            PI - angle,
+            (T * (1.0 + cos) - amount) / sin,
+            (T * (1.0 + cos) + gap) / sin,
+        ),
+        (angle - PI, -amount / sin, gap / sin),
+    ] {
+        for covering_a in [true, false] {
+            let lap = Lap::Overlap {
+                covering_a,
+                amount: Some(amount),
+                gap,
+            };
+            let got = lap.cuts(turn, T);
+            let want = if covering_a {
+                (covering, covered)
+            } else {
+                (covered, covering)
+            };
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "{turn}: {got:?}, not {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_acute_overlap_keeps_the_requested_gap_between_the_cut_walls() {
+    fn point_to_wall(point: Vec2, base: Vec2, normal: Vec2) -> f64 {
+        let depth = (point - base).dot(normal).clamp(0.0, 1.0);
+        point.dist(base + normal * depth)
+    }
+
+    let gap = 0.5;
+    for angle in [10.0_f64, 41.4, 60.0, 75.5, 89.99] {
+        for turn in [angle.to_radians(), -angle.to_radians()] {
+            let (sin, cos) = det::sin_cos(turn);
+            let normal_a = Vec2::new(1.0, 0.0);
+            let normal_b = Vec2::new(cos, -sin);
+            for amount in [None, Some(0.5), Some(0.1)] {
+                for covering_a in [true, false] {
+                    let (cut_a, cut_b) = Lap::Overlap {
+                        covering_a,
+                        amount,
+                        gap,
+                    }
+                    .cuts(turn, 1.0);
+                    let base_a = Vec2::new(0.0, -cut_a);
+                    let base_b = Vec2::new(sin, cos) * cut_b;
+                    let distance = point_to_wall(base_a, base_b, normal_b)
+                        .min(point_to_wall(base_a + normal_a, base_b, normal_b))
+                        .min(point_to_wall(base_b, base_a, normal_a))
+                        .min(point_to_wall(base_b + normal_b, base_a, normal_a));
+                    assert!(
+                        (distance - gap).abs() < 1e-9,
+                        "{turn}, {amount:?}, {covering_a}: {distance}"
+                    );
+                    let expected_cover =
+                        (if turn > 0.0 { 1.0 } else { cos } - amount.unwrap_or(1.0)) / sin.abs();
+                    let actual_cover = if covering_a { cut_a } else { cut_b };
+                    assert!((actual_cover - expected_cover).abs() < 1e-9);
+                }
+            }
+        }
+    }
+}
+
+/// A lap with no amount covers the other panel's whole thickness, whatever the sheet's is: at a
+/// square corner toward the material the covering panel is cut nothing and the covered one
+/// T + gap; away from it the covering panel runs on T past the edge.
+#[test]
+fn a_full_lap_follows_the_sheets_thickness() {
+    let gap = 0.5;
+    for thickness in [1.0, 2.0, 4.0] {
+        for (turn, covering, covered) in [
+            (FRAC_PI_2, 0.0, thickness + gap),
+            (-FRAC_PI_2, -thickness, gap),
+        ] {
+            for covering_a in [true, false] {
+                let lap = Lap::Overlap {
+                    covering_a,
+                    amount: None,
+                    gap,
+                };
+                let got = lap.cuts(turn, thickness);
+                let want = if covering_a {
+                    (covering, covered)
+                } else {
+                    (covered, covering)
+                };
+                assert!(
+                    (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                    "{thickness} at {turn}: {got:?}, not {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A lapped rip moves each panel's own edge in the flat: the 100 x 60 base and the 100 x 20
+/// flange of the bracket each lose their cut along the rip, and a cut below 0 adds that much.
+#[test]
+fn a_lapped_rip_moves_each_panels_own_edge() {
+    for turn in [FRAC_PI_2, -FRAC_PI_2] {
+        for amount in [Some(1.0), None] {
+            for covering_a in [true, false] {
+                let lap = Lap::Overlap {
+                    covering_a,
+                    amount,
+                    gap: 0.5,
+                };
+                let mut sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+                if let Some(j) = sheet.joints.get_mut(0) {
+                    j.kind = rip_along(j, 100.0, turn, lap);
+                    if let JointKind::Rip(rip) = &mut j.kind {
+                        let line = |edge: &[Vec2]| match edge {
+                            [a, b] => vec![Seg2::Line { a: *a, b: *b }],
+                            _ => Vec::new(),
+                        };
+                        rip.curves = (line(&rip.edges.0), line(&rip.edges.1));
+                    }
+                }
+                let dev = match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
+                    Ok(dev) => dev,
+                    Err(why) => panic!("{lap:?} at {turn}: {why}"),
+                };
+                let (Some(Some(base)), Some(Some(flange))) =
+                    (dev.panels.first(), dev.panels.get(1))
+                else {
+                    panic!("both panels are laid out: {dev:?}")
+                };
+                let (a, b) = lap.cuts(turn, T);
+                assert!(
+                    (area(&base.region) - 100.0 * (60.0 - a)).abs() < 1e-9,
+                    "{lap:?} at {turn}: the base is {}",
+                    area(&base.region)
+                );
+                assert!(
+                    (area(&flange.region) - 100.0 * (20.0 - b)).abs() < 1e-9,
+                    "{lap:?} at {turn}: the flange is {}",
+                    area(&flange.region)
+                );
+                assert!(
+                    (bounds(&base.region).min.y - a).abs() < 1e-9,
+                    "{lap:?} at {turn}: {:?}",
+                    bounds(&base.region)
+                );
+            }
+        }
+    }
+}
+
+/// A lap is refused, saying which, where its gap is not more than 0, where it covers nothing or
+/// more than the sheet's thickness, and where the sheet runs straight on or turns a half turn
+/// and so has no corner to lap.
+#[test]
+fn a_lapped_rip_out_of_range_is_refused() {
+    let lapped = |amount: f64, gap: f64| Lap::Overlap {
+        covering_a: true,
+        amount: Some(amount),
+        gap,
+    };
+    let laid = |turn: f64, lap: Lap| {
+        let mut sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+        if let Some(j) = sheet.joints.get_mut(0) {
+            j.kind = rip_along(j, 100.0, turn, lap);
+        }
+        develop(&sheet, &[(0, Rigid2::IDENTITY)])
+    };
+    let refused = |why: JointRefusal| Err(Refusal::Joint { joint: 0, why });
+    for lap in [
+        lapped(0.0, 0.5),
+        lapped(-1.0, 0.5),
+        lapped(T + 1.0, 0.5),
+        lapped(f64::INFINITY, 0.5),
+        lapped(f64::NAN, 0.5),
+        lapped(1.0, 0.0),
+        lapped(1.0, -0.5),
+        lapped(1.0, f64::NAN),
+    ] {
+        assert_eq!(
+            laid(FRAC_PI_2, lap),
+            refused(JointRefusal::OverlapRange),
+            "{lap:?}"
+        );
+    }
+    for turn in [0.0, PI, -PI] {
+        assert_eq!(
+            laid(turn, lapped(1.0, 0.5)),
+            refused(JointRefusal::OverlapTurn),
+            "{turn}"
+        );
+    }
+    for turn in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            laid(turn, lapped(1.0, 0.5)),
+            refused(JointRefusal::RipNotFinite),
+            "{turn}"
+        );
+    }
+}
+
 /// A plate whose top is a half round of radius 27.5 about (0, 23), ripped from a roll along
 /// that arc and cut back 3, its edge given at 33 points and, where `exact`, as the arc itself:
 /// the plate's flat outline, each edge with what it is.
-fn half_round_cut(exact: bool) -> Vec<(Seg2, EdgeFrom)> {
+fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
     let (r, c) = (27.5, Vec2::new(0.0, 23.0));
     let arc = Seg2::Arc {
         center: c,
@@ -1302,7 +1532,7 @@ fn half_round_cut(exact: bool) -> Vec<(Seg2, EdgeFrom)> {
         .map(|k| Vec2::new(0.0, PI * k as f64 / (n - 1) as f64))
         .collect();
     let curves = (if exact { vec![arc] } else { Vec::new() }, Vec::new());
-    let sheet = Sheet {
+    Sheet {
         thickness: T,
         k_factor: K,
         panels: vec![
@@ -1328,12 +1558,16 @@ fn half_round_cut(exact: bool) -> Vec<(Seg2, EdgeFrom)> {
                 edges: (along, round),
                 curves,
                 turns: vec![-FRAC_PI_2; n],
-                lap: Lap::Cut(3.0, 0.0),
+                lap,
             }),
         }],
         corners: Vec::new(),
         cuts: Vec::new(),
-    };
+    }
+}
+
+fn half_round_cut(exact: bool) -> Vec<(Seg2, EdgeFrom)> {
+    let sheet = half_round_sheet(exact, Lap::Cut(3.0, 0.0));
     let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
     assert!(dev.trims.is_empty(), "{:?}", dev.trims);
     let Some(Some(plate)) = dev.panels.first() else {
@@ -1341,6 +1575,34 @@ fn half_round_cut(exact: bool) -> Vec<(Seg2, EdgeFrom)> {
     };
     let from = plate.origins.first().cloned().unwrap_or_default();
     plate.region.outer.segs.iter().copied().zip(from).collect()
+}
+
+#[test]
+fn full_overlap_rejects_a_collapsed_exact_arc_and_mixed_turns() {
+    let lap = Lap::Overlap {
+        covering_a: false,
+        amount: None,
+        gap: 30.0,
+    };
+    let mut sheet = half_round_sheet(true, lap);
+    assert!(matches!(
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]),
+        Err(Refusal::Joint {
+            joint: 0,
+            why: JointRefusal::OverlapArcRadius
+        })
+    ));
+    let JointKind::Rip(rip) = &mut sheet.joints[0].kind else {
+        panic!("expected rip")
+    };
+    rip.turns[1] = FRAC_PI_2;
+    assert_eq!(
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]),
+        Err(Refusal::Joint {
+            joint: 0,
+            why: JointRefusal::OverlapTurn
+        })
+    );
 }
 
 /// A rip follows its edge wherever it runs: given only as points along the half round, the
@@ -1685,7 +1947,7 @@ fn slanted_bracket(relief: Relief) -> Sheet {
 }
 
 /// The points of a zone's outline at its start (x below 50), strictly between its tangent lines.
-fn zone_start_points(zone: &super::Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
+fn zone_start_points(zone: &Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
     zone.region
         .outer
         .segs
@@ -1722,9 +1984,9 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
         let across = -p.y;
         // On the plate's half, `q` past its tangent line; on the flange's, past the flange's.
         let along = if across <= ba / 2.0 - 4.0 {
-            -3.0 + 0.75 * r * ((across + 4.0) / rn).tan()
+            -3.0 + 0.75 * r * det::tan((across + 4.0) / rn)
         } else {
-            3.0 - 0.75 * r * (((ba - 4.0) - across) / rn).tan()
+            3.0 - 0.75 * r * det::tan(((ba - 4.0) - across) / rn)
         };
         assert!(
             (p.x - along).abs() < 2e-3,
@@ -1751,7 +2013,7 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
         "{ends:?}"
     );
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
-    let turn = (0.75 * r / rn).atan() - 0.75f64.atan();
+    let turn = det::atan(0.75 * r / rn) - det::atan(0.75f64);
     assert!(
         (turn.to_degrees() - 9.2992).abs() < 1e-3,
         "{}",
@@ -1871,4 +2133,295 @@ fn a_note_beside_a_hole_stands_level_with_its_centre_clear_of_its_rim() {
     assert_eq!((at.x, at.y), (30.0 + 2.125 + 1.5, 40.0 - 1.5));
     let at = note_beside((Vec2::new(-5.0, 0.0), 1.0), 5.0);
     assert_eq!((at.x, at.y), (-5.0 + 1.0 + 2.5, -2.5));
+}
+
+/// A bracket's panels, their material in the flat, its bend's zone as holes reach it, and the
+/// zone itself ([`perforated_bracket`]).
+type PerforatedBracket = (Vec<HolePanel>, Vec<(usize, Region2)>, Vec<HoleBend>, Zone);
+
+/// The bracket's base and flange as panels a perforation hole may lie on (each panel's frame in
+/// space and its place in the flat), each panel's material in the flat, and its bend's zone: the
+/// bracket laid out from its base and folded with the base where it is drawn.
+fn perforated_bracket(b: Bend) -> PerforatedBracket {
+    let sheet = bracket(b);
+    let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_else(|e| panic!("{e}"));
+    let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).unwrap_or_else(|e| panic!("{e}"));
+    let panels = (0..2)
+        .map(|i| HolePanel {
+            planar: true,
+            place: folded
+                .places
+                .get(i)
+                .copied()
+                .flatten()
+                .zip(dev.placements.get(i).copied().flatten()),
+        })
+        .collect();
+    let material = dev
+        .panels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.region.clone())))
+        .collect();
+    let (Some(zone), Some(Some(bent))) = (dev.zones.first(), folded.bends.first()) else {
+        panic!("one bend")
+    };
+    let bends = vec![HoleBend {
+        zone: zone.clone(),
+        bent: *bent,
+        tabs: Vec::new(),
+    }];
+    (panels, material, bends, zone.clone())
+}
+
+/// A perforation hole through a flat panel is a cylinder through the thickness: its volume
+/// π r² t, its walls 2π r t less the two disks it opens, its centroid mid-depth over its centre,
+/// and its inertia the cylinder's, V (3r² + t²)/12 across its axis and V r²/2 about it, turned
+/// with the panel. Here the panel's normal is the world's x.
+#[test]
+fn a_perforation_hole_through_a_flat_panel_is_a_cylinder() {
+    let (r, t) = (1.5, T);
+    let Some(frame) = Rigid3::frame(Vec3::new(1.0, 2.0, 3.0), Vec3::Y, Vec3::Z) else {
+        panic!("a frame")
+    };
+    let masses = flat_hole_masses(&frame, &[(Vec2::new(10.0, 20.0), r)], t)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let [hole] = masses.as_slice() else {
+        panic!("one hole")
+    };
+    let v = PI * r * r * t;
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+    assert!(close(hole.volume, v), "{}", hole.volume);
+    assert!(
+        close(hole.area, 2.0 * PI * r * t - 2.0 * PI * r * r),
+        "{}",
+        hole.area
+    );
+    assert!(
+        near3(hole.centroid, Vec3::new(1.0 + t / 2.0, 12.0, 23.0)),
+        "{:?}",
+        hole.centroid
+    );
+    let (across, about) = (v * (3.0 * r * r + t * t) / 12.0, v * r * r / 2.0);
+    let want = [[about, 0.0, 0.0], [0.0, across, 0.0], [0.0, 0.0, across]];
+    for (row, want_row) in hole.inertia.iter().zip(want) {
+        for (got, want) in row.iter().zip(want_row) {
+            assert!(close(*got, want), "{:?}", hole.inertia);
+        }
+    }
+    assert_eq!(
+        flat_hole_masses(&frame, &[(Vec2::ZERO, r)], 0.0),
+        Err(HoleRefusal::Thickness)
+    );
+}
+
+/// A bend that runs through a perforation hole bends it with the sheet, and the hole's volume
+/// stays π r² t when the neutral fiber lies mid-thickness (K = 0.5): the bend stretches the
+/// metal by its distance from the axis over the neutral radius, which averages 1 through the
+/// thickness. A hole wider than the zone has parts on both panels too; a hole beside the bend is
+/// the cylinder through its panel.
+#[test]
+fn a_perforation_hole_a_bend_runs_through_keeps_its_volume() {
+    for toward in [true, false] {
+        let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
+        b.toward_material = toward;
+        let (panels, material, bends, zone) = perforated_bracket(b);
+        let [n0, n1] = zone.near;
+        let [f0, f1] = zone.far;
+        let middle = (n0 + n1 + f0 + f1) * 0.25;
+        // One inside the zone, one across it onto both panels, one clear of it on the base.
+        let width = f0.dist(n0);
+        let beside = middle + (n0 - f0) * (12.0 / width);
+        let holes = [(middle, 0.4 * width), (middle, 2.0 * width), (beside, 2.0)];
+        let masses =
+            hole_masses(&panels, &material, &bends, &holes, T).unwrap_or_else(|e| panic!("{e:?}"));
+        for ((_, r), hole) in holes.iter().zip(&masses) {
+            let v = PI * r * r * T;
+            assert!(
+                (hole.volume - v).abs() <= 1e-9 * v,
+                "{toward}: {} against {v}",
+                hole.volume
+            );
+        }
+        let Some(cylinder) = masses.get(2) else {
+            panic!("three holes")
+        };
+        let Some(base) = panels.first().and_then(|p| p.place) else {
+            panic!("the base is placed")
+        };
+        let on_base = flat_hole_masses(&base.0, &[(base.1.inverse().point(beside), 2.0)], T)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(on_base.first(), Some(cylinder), "{toward}");
+    }
+}
+
+/// What the holes' masses are not found for: a hole a bend's end runs through, a hole on a panel
+/// that is not on a plane, a hole on no panel's material, a thickness that is no number, and a
+/// hole whose centre or radius is no number or whose radius is not positive.
+#[test]
+fn perforation_holes_the_masses_are_refused_for() {
+    let (mut panels, material, bends, zone) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, _] = zone.near;
+    let [f0, _] = zone.far;
+    let end = (n0 + f0) * 0.5;
+    let refused = |panels: &[HolePanel], c: Vec2, t: f64| {
+        hole_masses(panels, &material, &bends, &[(c, 1.0)], t).err()
+    };
+    assert_eq!(refused(&panels, end, T), Some(HoleRefusal::AcrossBendEnd));
+    assert_eq!(
+        refused(&panels, Vec2::new(500.0, 500.0), T),
+        Some(HoleRefusal::NoPanel)
+    );
+    assert_eq!(
+        refused(&panels, Vec2::new(50.0, 40.0), f64::NAN),
+        Some(HoleRefusal::Thickness)
+    );
+    for hole in [
+        (Vec2::new(50.0, 40.0), f64::NAN),
+        (Vec2::new(50.0, 40.0), -1.0),
+        (Vec2::new(50.0, 40.0), 0.0),
+        (Vec2::new(f64::INFINITY, 40.0), 1.0),
+        (Vec2::new(50.0, f64::NAN), 1.0),
+    ] {
+        assert_eq!(
+            hole_masses(&panels, &material, &bends, &[hole], T).err(),
+            Some(HoleRefusal::Hole),
+            "{hole:?}"
+        );
+        let flat = Rigid3::frame(Vec3::ZERO, Vec3::X, Vec3::Y);
+        if let Some(flat) = flat {
+            assert_eq!(
+                flat_hole_masses(&flat, &[hole], T),
+                Err(HoleRefusal::Hole),
+                "{hole:?}"
+            );
+        }
+    }
+    if let Some(base) = panels.first_mut() {
+        base.planar = false;
+    }
+    assert_eq!(
+        refused(&panels, Vec2::new(50.0, 40.0), T),
+        Some(HoleRefusal::OnRoll)
+    );
+}
+
+/// A bend's zone `w` wide along x from 0 to `len`, its near edge on y = 0.
+fn zone_along_x(len: f64, w: f64) -> Zone {
+    Zone {
+        joint: 0,
+        region: rect(0.0, 0.0, len, w),
+        near: [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0)],
+        far: [Vec2::new(0.0, w), Vec2::new(len, w)],
+        panels: [0, 1],
+    }
+}
+
+/// A zone whose near edge has no length.
+fn zone_of_no_length() -> Zone {
+    Zone {
+        near: [Vec2::new(3.0, 3.0); 2],
+        ..zone_along_x(10.0, 2.0)
+    }
+}
+
+#[test]
+fn a_zones_middle_and_whether_two_bends_lines_cross() {
+    let z = zone_along_x(10.0, 2.0);
+    assert!(near(zone_middle(&z), Vec2::new(5.0, 1.0)));
+    // A bend across it crosses it; one along it, either way, does not, nor one of no length.
+    let across = Zone {
+        near: [Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0)],
+        far: [Vec2::new(-2.0, 0.0), Vec2::new(-2.0, 10.0)],
+        ..z.clone()
+    };
+    let back = Zone {
+        near: [Vec2::new(10.0, 5.0), Vec2::new(0.0, 5.0)],
+        far: [Vec2::new(10.0, 7.0), Vec2::new(0.0, 7.0)],
+        ..z.clone()
+    };
+    assert!(zones_cross(&z, &across) && zones_cross(&across, &z));
+    assert!(!zones_cross(&z, &back) && !zones_cross(&z, &z));
+    let none = zone_of_no_length();
+    assert!(!zones_cross(&z, &none) && !zones_cross(&none, &across));
+}
+
+#[test]
+fn a_piece_running_into_another_across_its_bend_reads_its_overrun_and_their_overlap() {
+    // A flange 10 long hanging from the zone, from y 2 to 12, meets the far side of a hole that
+    // holds y 9 to 11 of it: its far end lies 3 past where they first meet, and they overlap by 2.
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &z),
+        Some((3.0, 2.0))
+    );
+    // A flange hanging the other way is read away from the bend on its own side.
+    let below = rect(1.0, -10.0, 9.0, 0.0);
+    assert_eq!(
+        overlap_across(&below, &[rect(1.0, -10.0, 9.0, -7.0)], &z),
+        Some((3.0, 3.0))
+    );
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &zone_of_no_length()),
+        None
+    );
+}
+
+#[test]
+fn a_curved_pieces_overrun_across_its_bend_is_read_off_the_curve_not_its_control_points() {
+    // A piece from y 2 to the top of a cubic whose control points reach y 22: the curve itself
+    // reaches only 17 (2 + ¾ × 20, at its middle), so where it meets a part held from y 3 to 4 its
+    // far end lies 14 past where they first meet, not 19.
+    let z = zone_along_x(10.0, 2.0);
+    let piece = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(1.0, 2.0),
+                    b: Vec2::new(9.0, 2.0),
+                },
+                Seg2::Cubic {
+                    p0: Vec2::new(9.0, 2.0),
+                    p1: Vec2::new(9.0, 22.0),
+                    p2: Vec2::new(1.0, 22.0),
+                    p3: Vec2::new(1.0, 2.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let read = overlap_across(&piece, &[rect(4.0, 3.0, 6.0, 4.0)], &z);
+    assert!(
+        read.is_some_and(
+            |(past, overlap)| (past - 14.0).abs() < 1e-6 && (overlap - 1.0).abs() < 1e-12
+        ),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn the_edges_two_pieces_share_are_read_along_and_across_the_bend() {
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    // Its tip on an edge along the bend: 8 along.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &z),
+        Some((8.0, 0.0))
+    );
+    // Its side on an edge across the bend: 10 across; the corner they also touch at is no edge.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(9.0, 0.0, 15.0, 12.0), &z),
+        Some((0.0, 10.0))
+    );
+    // Apart, they share nothing.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(20.0, 0.0, 30.0, 12.0), &z),
+        Some((0.0, 0.0))
+    );
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &zone_of_no_length()),
+        None
+    );
 }
