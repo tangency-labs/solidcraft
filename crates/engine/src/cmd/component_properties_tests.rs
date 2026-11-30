@@ -1364,3 +1364,60 @@ fn a_body_of_unknown_inertia_keeps_the_total_null_and_reports_the_partial_tensor
     let schema = output_schema_for::<PropertiesResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {}", schema.as_value());
 }
+
+/// A 10 mm cube `Block` with the mass values `saved` (`component.physical_override` without its
+/// `component`) saved for it, then a body of unknown inertia beside the cube; the component, its
+/// occurrence and the cube's mass (g).
+fn cube_with_tiny_shell(saved: Value) -> (Session, u64, u64, f64) {
+    let mut s = Session::default();
+    let (component, occurrence, body) = box_in(&mut s, "Block");
+    let mut saved = saved;
+    saved["component"] = json!(component);
+    run(&mut s, "component.physical_override", saved);
+    let last = s.model.results.last_mut().unwrap();
+    let mut next = (*last.state).clone();
+    let tiny = solidcraft_doc::ModelBody::new("TinyShell".into(), tiny_mesh_body(), last.id);
+    assert!(tiny.is_closed(), "injected test body must report as closed");
+    next.bodies.push(tiny);
+    last.state = std::sync::Arc::new(next);
+    let m = s.doc.density(&body);
+    (s, component, occurrence, m)
+}
+
+/// With `apply_overrides`, over a placement holding a body of unknown inertia: an added mass or a
+/// replacing one without an inertia withholds `total.partial_inertia_g_mm2` and keeps the body in
+/// `inertia_omitted_bodies`; a replacing one with an inertia drops the body from the list and
+/// gives the full tensor. `component.properties` and `occurrence.properties` agree.
+#[test]
+fn saved_mass_values_over_a_body_of_unknown_inertia_decide_the_partial_tensor_of_the_properties() {
+    let cases = [
+        // A 2 kg addition at (35, 5, 5): expected mass_g = the cube's + 2000; inertia null, no partial.
+        (json!({"mass": 2.0, "mode": "add", "com": [35, 5, 5]}), "add"),
+        // 5 kg in place of the bodies, no inertia: expected mass_g = 5000; inertia null, no partial.
+        (json!({"mass": 5.0}), "replace"),
+        // 2 kg at (1, 2, 3) with 0.1, 0.2, 0.3 kg m²: expected mass_g = 2000 and the tensor
+        // 1e8, 2e8, 3e8 g mm² on the diagonal; nothing omitted, no partial.
+        (json!({"mass": 2.0, "com": [1, 2, 3], "inertia": [0.1, 0.2, 0.3, 0, 0, 0]}), "replace with inertia"),
+    ];
+    for (saved, case) in cases {
+        let (mut s, component, occurrence, m) = cube_with_tiny_shell(saved);
+        let by_component = run(&mut s, "component.properties", json!({"component": component, "apply_overrides": true}));
+        let by_occurrence = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "apply_overrides": true}));
+        for r in [&by_component, &by_occurrence] {
+            let total = &r["total"];
+            assert!(total.get("partial_inertia_g_mm2").is_none(), "{case}: {r}");
+            match case {
+                "add" | "replace" => {
+                    close(&total["mass_g"], if case == "add" { m + 2000.0 } else { 5000.0 });
+                    assert_eq!(total["inertia_omitted_bodies"], json!(["TinyShell"]), "{case}: {r}");
+                    assert_eq!(total["inertia_g_mm2"], Value::Null, "{case}: {r}");
+                }
+                _ => {
+                    close(&total["mass_g"], 2000.0);
+                    assert!(total.get("inertia_omitted_bodies").is_none(), "{case}: {r}");
+                    tensor_close(&total["inertia_g_mm2"], [[1e8, 0.0, 0.0], [0.0, 2e8, 0.0], [0.0, 0.0, 3e8]], 1e-9);
+                }
+            }
+        }
+    }
+}
