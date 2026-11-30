@@ -216,7 +216,6 @@ crates/doc/src/hole_reference.rs:ReferenceLine::distance dot
 crates/doc/src/hole_reference.rs:ReferenceLine::foot dot
 crates/doc/src/hole_reference.rs:face_side raycast
 crates/doc/src/hole_reference.rs:flat_face dot
-crates/doc/src/hole_reference.rs:on_reference_face closest_on_triangle,triangles
 crates/doc/src/hole_reference.rs:reference_frame cross,dot,normalized
 crates/doc/src/joints.rs:frame_with_x_policy cross,dot,normalized
 crates/doc/src/joints.rs:mismatch atan2
@@ -895,7 +894,7 @@ crates/kernel/src/blend_variable.rs:extension_fits cross,dot,normalized
 crates/kernel/src/body.rs:Body::classify_point closest_on_triangle,triangles
 crates/kernel/src/body.rs:Body::crossed_faces dot
 crates/kernel/src/body.rs:Body::faces cross,dot,normalized,triangles
-crates/kernel/src/body.rs:Body::fire_ray dot,normalized
+crates/kernel/src/body.rs:Body::fire_rays dot,normalized
 crates/kernel/src/body.rs:Body::projected_on_cylinder cross,dot
 crates/kernel/src/body.rs:Body::retained_bytes triangles
 crates/kernel/src/body.rs:Body::transformed_sources cross,dot

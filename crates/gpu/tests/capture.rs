@@ -8,9 +8,9 @@
 #![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::view::{self, Guides, colors};
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
