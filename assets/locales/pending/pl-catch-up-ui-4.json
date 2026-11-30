@@ -467,8 +467,6 @@
     "ui.plugin_workspace.unknown": "To środowisko wtyczki jest niedostępne.",
     "ui.plugin_workspace.updated": "Ta wtyczka się zmieniła. Uruchom ponownie SolidCraft, zanim wejdziesz do jej środowiska.",
     "ui.point_cloud_up": "Oś pionowa pliku",
-    "ui.project_link_tools": "Wyświetlanie i wybieranie rzutów",
-    "ui.project_link_tools_note": "Tylko na tę sesję. Grupuje akcje rzutowania, pokazuje wiersze rzutów i pozwala rzutować geometrię innego szkicu podczas dodawania wiązań lub wymiarów. Wyłączone zachowuje dotychczasowe menu i wybieranie.",
     "ui.properties.frame": "Układ",
     "ui.properties.frame_in_parent": "W nadrzędnym",
     "ui.properties.frame_world": "Świat",
