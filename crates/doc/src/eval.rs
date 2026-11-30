@@ -14587,7 +14587,19 @@ fn feature_tools_with_constructor(
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
                     {
-                        first = trim_to_curved_face(first, tb, fi, p.0, to_offset, &ss.plane, base, base + b, extent.extend_to_face, trim_operand)?;
+                        first = trim_to_curved_face(
+                            first,
+                            tb,
+                            fi,
+                            p.0,
+                            to_offset,
+                            &ss.plane,
+                            base,
+                            base + b,
+                            extent.extend_to_face,
+                            trim_operand,
+                            end_check(*operation, targets, tb),
+                        )?;
                     }
                     let second = side(a, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
@@ -14689,8 +14701,20 @@ fn feature_tools_with_constructor(
                     tools = join_apart_tools(tools)?;
                 }
                 if let Some(((tb, (_, fi)), p)) = target {
-                    tools =
-                        trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, base, base + sign * len, extent.extend_to_face, trim_operand)?;
+                    let check = end_check(*operation, targets, tb);
+                    tools = trim_to_curved_face(
+                        tools,
+                        tb,
+                        fi,
+                        p.0,
+                        to_offset,
+                        &ss.plane,
+                        base,
+                        base + sign * len,
+                        extent.extend_to_face,
+                        trim_operand,
+                        check,
+                    )?;
                 }
                 return Ok(tools);
             }
@@ -14867,7 +14891,19 @@ fn feature_tools_with_constructor(
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 let far = if hi > 0.0 { hi + off } else { lo + off };
-                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, trim_operand)?;
+                tools = trim_to_curved_face(
+                    tools,
+                    tb,
+                    fi,
+                    p.0,
+                    to_offset,
+                    &ss.plane,
+                    start,
+                    far,
+                    extent.extend_to_face,
+                    trim_operand,
+                    end_check(*operation, targets, tb),
+                )?;
             }
             if let Some((s_lo, s_hi)) = side_two {
                 let mut second = Vec::new();
@@ -19947,9 +19983,30 @@ fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centr
     }
     // A curved or slanted face: where the profile's middle meets it. A surface round the sketch
     // plane is met both ways, and the end is on the side the pick is on (#23614): the level nearer
-    // the pick's, the one along the normal when they are as near.
-    let [along, against] =
-        [n, n * -1.0].map(|dir| ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t)));
+    // the pick's, the one along the normal when they are as near. A sphere's face (one that is a
+    // sphere, or lies within the body's tolerance of one, [`kernel::face_sphere`]), which the line
+    // crosses going in and coming out, ends at the crossing nearer the pick's level, not the first
+    // one each way (#23669): every exact crossing ahead of the middle, a meeting at the middle
+    // itself (a sketch on the face, within the body's tolerance of it) not being an end. Every
+    // other face, and a mesh body, which has no exact crossings: its first hit each way.
+    let on_face = b.body.record().tolerance;
+    let sphere = !b.body.is_mesh() && kernel::face_sphere(&b.body, fi).ok().flatten().is_some();
+    let first = |dir: Vec3| ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t));
+    let nearest = |dir: Vec3| -> Option<f64> {
+        let away = |level: f64| (level - h(p)).abs();
+        if !sphere {
+            return first(dir);
+        }
+        match b.body.face_hits_by_ray(centre.into(), dir.into()) {
+            Ok(hits) => hits
+                .into_iter()
+                .filter(|hit| hit.face == fi && hit.distance > on_face)
+                .map(|hit| h(centre + dir * hit.distance))
+                .min_by(|x, y| away(*x).total_cmp(&away(*y))),
+            Err(_) => first(dir),
+        }
+    };
+    let [along, against] = [n, n * -1.0].map(nearest);
     let away = |level: f64| (level - h(p)).abs();
     match (along, against) {
         (Some(along), Some(against)) if away(against) < away(along) => against,
@@ -20218,7 +20275,7 @@ fn trim_to_face(
             let travel = if far > start { n } else { n * -1.0 };
             // Its refusals speak of an offset this extent does not have: refused as before.
             let past = || DocError::Invalid("the profile reaches past the To face".into());
-            let surfaced = trim_to_offset_face(tools, target, face, near, travel, 0.0, from_start, operand).map_err(|_| past())?;
+            let surfaced = trim_to_offset_face(tools, target, face, near, travel, 0.0, from_start, operand, None).map_err(|_| past())?;
             if surfaced.iter().any(|t| kernel::has_cap_at(&t.body, plane, far, far - start)) {
                 return Err(past());
             }
@@ -20273,12 +20330,34 @@ fn footprint_points(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
     pts.into_iter().map(|p| plane.to_world(p)).collect()
 }
 
+/// The boolean an extrude's `operation` makes of the To body `to` and its tools, for a To
+/// offset's end to be built and checked by ([`kernel::check_sphere_end`]): `None` for a new body,
+/// or where the extrude's `targets` leave the To body out.
+fn end_check(operation: Operation, targets: &[crate::names::BodyName], to: &ModelBody) -> Option<kernel::BoolOp> {
+    if !(targets.is_empty() || targets.iter().any(|n| *n == to.name)) {
+        return None;
+    }
+    match operation {
+        Operation::Cut => Some(kernel::BoolOp::Cut),
+        Operation::Join => Some(kernel::BoolOp::Union),
+        Operation::Intersect => Some(kernel::BoolOp::Intersect),
+        Operation::NewBody => None,
+    }
+}
+
 /// Tools run through `target`, cut back to the surface of its face `face` offset by `offset`
 /// along `travel`, the direction the extent runs (a negative offset: that far short of the face):
 /// each tool split by the face's offset sheet (`offset_sheet`), extended, keeping the piece(s)
-/// that touch the start (a plane face of the piece at `dist_to_start` 0). The kernel refuses the offset for some
-/// surfaces (#8137): the feature then fails with that reason rather than ending somewhere else.
+/// that touch the start (a plane face of the piece at `dist_to_start` 0). A sphere's offset (a
+/// face that is a sphere, or lies within the body's tolerance of one) is the sphere about
+/// its centre grown or shrunk by the offset on the crossing the pick is on
+/// ([`kernel::split_at_offset_sphere`], #23669), with no offset sheet; with `check`, the boolean
+/// the extrude makes of the target and each kept piece is built and its end measured on what it
+/// builds ([`kernel::check_sphere_end`]), refused in words where the kernel cannot build it. The
+/// kernel refuses the offset for some surfaces (#8137): the feature then fails with that reason
+/// rather than ending somewhere else.
 /// `near` is a point on the face (the To pick). With no offset, see [`trim_to_face`].
+#[allow(clippy::too_many_arguments)]
 fn trim_to_offset_face(
     tools: Vec<Traced>,
     target: &ModelBody,
@@ -20288,17 +20367,39 @@ fn trim_to_offset_face(
     offset: f64,
     dist_to_start: impl Fn(Vec3) -> f64,
     operand: fn(&ModelBody) -> Traced,
+    check: Option<kernel::BoolOp>,
 ) -> Result<Vec<Traced>> {
     let target_traced = operand(target);
-    let sheet = offset_sheet(target, face, near, travel, offset)?;
-    // Split where each tool crosses the sheet the way it does at the pick (#20389).
-    let split = tools.iter().map(|t| kernel::split_at_facing_side(&t.body, &sheet, 0, near, travel)).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| {
-        DocError::Invalid(format!(
-            "not supported yet: To Object with an offset from this face: the extent cannot be cut by its offset surface ({e}); use a Distance, or an offset of 0"
-        ))
-    })?;
+    let sphere = kernel::face_sphere(&target.body, face).map_err(DocError::Kernel)?;
+    let mut ends = Vec::new();
+    let split = if let Some(sphere) = sphere {
+        // A sphere: its own sphere grown or shrunk by the offset, exactly, on the crossing the
+        // pick is on (#23669); no offset sheet to build. Refused in words, never the kernel's.
+        let mut split = Vec::new();
+        for t in &tools {
+            let (parts, end) = kernel::split_at_offset_sphere(&t.body, &target.body, sphere, near, travel, offset).map_err(|e| match e {
+                e @ kernel::KernelError::Internal(_) => DocError::Kernel(e),
+                kernel::KernelError::Invalid(why) => DocError::Invalid(why),
+                _ => DocError::Invalid(
+                    "not supported yet: To Object with an offset from this sphere: the offset sphere meets the side of the profile too nearly along it (it only grazes it) for the kernel to cut the extent there; use an offset a little larger or smaller, or a Distance".into(),
+                ),
+            })?;
+            split.push(parts);
+            ends.push(Some(end));
+        }
+        split
+    } else {
+        let sheet = offset_sheet(target, face, near, travel, offset)?;
+        ends.resize(tools.len(), None);
+        // Split where each tool crosses the sheet the way it does at the pick (#20389).
+        tools.iter().map(|t| kernel::split_at_facing_side(&t.body, &sheet, 0, near, travel)).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| {
+            DocError::Invalid(format!(
+                "not supported yet: To Object with an offset from this face: the extent cannot be cut by its offset surface ({e}); use a Distance, or an offset of 0"
+            ))
+        })?
+    };
     let mut out = Vec::new();
-    for (t, parts) in tools.iter().zip(split) {
+    for ((t, parts), end) in tools.iter().zip(split).zip(ends) {
         for part in parts {
             let tol = (part.size() * 1e-4).max(1e-6);
             // Touching the start: a plane face square to the travel at the start's level (a piece
@@ -20307,9 +20408,17 @@ fn trim_to_offset_face(
                 matches!(kernel::face_surface(&part, fi), Some(kernel::FaceSurface::Plane { normal, point })
                     if normal.vec().cross(travel).len() <= 1e-6 * travel.len() && dist_to_start(point) < tol)
             });
-            if touches {
-                out.push(Traced::step(part, &[t, &target_traced]));
+            if !touches {
+                continue;
             }
+            if let (Some(end), Some(op)) = (end.as_ref(), check) {
+                kernel::check_sphere_end(&target.body, &part, end, op).map_err(|e| match e {
+                    e @ kernel::KernelError::Internal(_) => DocError::Kernel(e),
+                    kernel::KernelError::Invalid(why) => DocError::Invalid(why),
+                    e => DocError::Kernel(e),
+                })?;
+            }
+            out.push(Traced::step(part, &[t, &target_traced]));
         }
     }
     if out.is_empty() {
@@ -20320,7 +20429,9 @@ fn trim_to_offset_face(
 
 /// Tools run from level `start` along `plane`'s normal out to `far`, through `target`, cut back
 /// to its curved To face `face` (`to` is the To pick): to the face itself ([`trim_to_face`]), or
-/// with a To offset to the face's offset surface ([`trim_to_offset_face`], #12617).
+/// with a To offset to the face's offset surface ([`trim_to_offset_face`], #12617), its end built
+/// and checked by `check` ([`end_check`]). A sphere's offset whose end lies behind the start, at
+/// the pick or anywhere over the profile ([`kernel::sphere_end_behind_start`]), is refused as that.
 #[allow(clippy::too_many_arguments)]
 fn trim_to_curved_face(
     tools: Vec<Traced>,
@@ -20333,13 +20444,36 @@ fn trim_to_curved_face(
     far: f64,
     extend: bool,
     operand: fn(&ModelBody) -> Traced,
+    check: Option<kernel::BoolOp>,
 ) -> Result<Vec<Traced>> {
     if to_offset.abs() <= 1e-9 {
         return trim_to_face(tools, target, face, to, plane, start, far, extend, operand);
     }
     let n = plane.normal();
     let travel = if far > start { n } else { n * -1.0 };
-    let trimmed = trim_to_offset_face(tools, target, face, to, travel, to_offset, |q: Vec3| ((q - plane.origin).dot(n) - start).abs(), operand)?;
+    // The end at the pick: `to_offset` along the travel from it. Behind the start, the extrude
+    // runs the wrong way to reach it.
+    let behind = || {
+        DocError::Invalid(format!(
+            "the To offset of {to_offset} mm ends behind the start of the extrude (at the To point, or about the middle of the profile), so the profile never reaches it there; use a smaller offset or reverse the extrude"
+        ))
+    };
+    let end_height = ((to + travel * to_offset) - plane.origin).dot(n);
+    let behind_start = (end_height - start) * (far - start).signum() < 0.0;
+    // A sphere's end is refused for that at any size of offset, rather than by what the kernel
+    // makes of an end a hair behind the start: at the pick, or over the profile where it goes
+    // into the ball (a sketch touching the ball, the offset sphere round it reaching past the
+    // sketch about its middle, whatever point of the face the pick stands at).
+    if let Some(sphere) = kernel::face_sphere(&target.body, face).map_err(DocError::Kernel)? {
+        let at = plane.origin + n * start;
+        for t in &tools {
+            if behind_start || kernel::sphere_end_behind_start(&t.body, sphere, to, travel, to_offset, at).map_err(DocError::Kernel)? {
+                return Err(behind());
+            }
+        }
+    }
+    let trimmed =
+        trim_to_offset_face(tools, target, face, to, travel, to_offset, |q: Vec3| ((q - plane.origin).dot(n) - start).abs(), operand, check)?;
     // A tool the offset surface misses comes back whole, its end cap still at the far height the
     // extent was run out to: refused, as `trim_to_face` does.
     if trimmed.iter().any(|t| kernel::has_cap_at(&t.body, plane, far, far - start)) {
@@ -20399,10 +20533,11 @@ fn tapered_reach(
             envelopes.extend(centered_extrude(&ss.plane, &outer, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
     }
-    let cut = match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, ModelBody::traced) {
-        Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
-        cut => cut?,
-    };
+    let cut =
+        match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, ModelBody::traced, None) {
+            Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
+            cut => cut?,
+        };
     let reach = cut.iter().map(|t| far_side(&t.body)).collect::<Result<Vec<_>>>()?.into_iter().fold(len, f64::max);
     Ok(reach + target.body.size() * 1e-3)
 }

@@ -270,6 +270,24 @@ impl FaceSurface {
         })
     }
 
+    /// The points at the face's (u, v) over the grid `us` by `vs`: row `i` at `us[i]`, its point
+    /// `j` at `vs[j]`. One kernel call for the whole grid.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal of an evaluation.
+    pub fn grid(&self, us: &[f64], vs: &[f64]) -> Result<Vec<Vec<[f64; 3]>>> {
+        run("face_surface::grid", |k| {
+            us.iter()
+                .map(|&u| {
+                    vs.iter()
+                        .map(|&v| fe::point(k, &self.face, [u, v]).map(triple))
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
     /// The unit normal at the face's (u, v), `∂S/∂u × ∂S/∂v` made unit.
     ///
     /// # Errors

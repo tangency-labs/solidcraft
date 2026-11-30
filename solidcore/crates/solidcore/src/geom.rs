@@ -24,6 +24,7 @@ pub mod extended_levels;
 pub mod extent1d;
 pub mod extent2d;
 pub mod extent3d;
+pub mod facing_cup;
 pub mod facing_trough;
 pub mod footprint;
 pub mod form_cage;
