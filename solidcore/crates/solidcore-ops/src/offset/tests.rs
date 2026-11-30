@@ -1858,7 +1858,13 @@ fn a_pocket_floor_raised_past_its_chamfers_consumes_them() {
         ([30.0, 150.0, 30.0], 10.0),
         ([370.0, 150.0, 30.0], 10.0),
     ]);
-    moved_to(&b, &[[200.0, 150.0, 30.0]], 20.0, RAISED_POCKET, [11, 24, 16]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
 }
 
 /// One floor edge chamfered 10, its chamfer ending on the two upright walls beside it, and
@@ -1867,7 +1873,13 @@ fn a_pocket_floor_raised_past_its_chamfers_consumes_them() {
 fn a_pocket_floor_raised_past_one_chamfered_edge_consumes_the_chamfer() {
     all_fixes();
     let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 10.0)]);
-    moved_to(&b, &[[200.0, 150.0, 30.0]], 20.0, RAISED_POCKET, [11, 24, 16]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
 }
 
 /// Two opposite floor edges chamfered 5 and 10 and the floor raised 20: the chamfer of 5
@@ -1876,7 +1888,13 @@ fn a_pocket_floor_raised_past_one_chamfered_edge_consumes_the_chamfer() {
 fn a_pocket_floor_raised_past_two_chamfers_of_different_sizes_consumes_both() {
     all_fixes();
     let b = chamfered_pocket(&[([200.0, 30.0, 30.0], 5.0), ([200.0, 270.0, 30.0], 10.0)]);
-    moved_to(&b, &[[200.0, 150.0, 30.0]], 20.0, RAISED_POCKET, [11, 24, 16]);
+    moved_to(
+        &b,
+        &[[200.0, 150.0, 30.0]],
+        20.0,
+        RAISED_POCKET,
+        [11, 24, 16],
+    );
 }
 
 /// The four chamfers of 10 with the floor raised 6, short of where they close: each keeps

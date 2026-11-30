@@ -86,6 +86,9 @@
 //! - **Closed walls.** 9504880's removal of the edges between a moved face and one that
 //!   stayed on one surface (WR-566 addendum): a face is on a new surface there when it is
 //!   a moved face ([`MARK_MOVED`]) lying on one.
+//! - **A move past a closing face** (not in the fork): planes moved past a plane face beside
+//!   them that closes to nothing on the way move to where it closes first, then on
+//!   ([`OffsetFacesExecutive::move_faces`]); at most the body's face count of passes.
 //! - No recursion.
 
 use crate::blend::feature_executive::{is_open_base_refusal, FeatureExecutive, RebuildBrepType};
@@ -97,6 +100,7 @@ use crate::blend::fillet_removal::FilletRemoval;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
+use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
@@ -110,6 +114,8 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::local_operation_simple;
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::AnalyticSupport;
@@ -124,7 +130,7 @@ use crate::topology::brep::p5::{
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
-use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 const OP: &str = "offset::offset_faces";
 
@@ -955,11 +961,127 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
     Ok(false)
 }
 
+/// The faces marked [`MARK_MOVED`].
+fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
+    Ok(crate::topology::brep::p1::faces(b, None)?
+        .into_iter()
+        .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED))
+        .collect())
+}
+
+/// The first distance, of the sign of `distance` and short of it by more than the
+/// tolerances, at which moving the faces `moved` closes a face beside one of them to
+/// nothing ([`closes_at`]); `None` when no face closes on the way, or when a moved face is
+/// not a plane (a plane moved by `e` and then by `d - e` is the plane moved by `d`).
+fn first_closing(b: &Brep, moved: &[FaceId], distance: f64) -> Result<Option<f64>> {
+    let mut planes = Vec::new();
+    for &f in moved {
+        let Some(p) = consumed::plane(b, f)? else {
+            return Ok(None);
+        };
+        planes.push((f, p));
+    }
+    let mut first: Option<f64> = None;
+    for &(f, p) in &planes {
+        for e in face_edges(b, f)? {
+            for c in edge::faces(b, e, None)? {
+                if moved.contains(&c) {
+                    continue;
+                }
+                let Some((height, tolerance)) = closes_at(b, c, p, moved)? else {
+                    continue;
+                };
+                if height * distance > 0.0
+                    && height.abs() + tolerance < distance.abs()
+                    && first.is_none_or(|x| height.abs() < x.abs())
+                {
+                    first = Some(height);
+                }
+            }
+        }
+    }
+    Ok(first)
+}
+
+/// The height along `p`'s normal at which face `c`, beside a moved face on the plane `p`,
+/// closes to nothing as that plane moves along its normal, and the largest of its
+/// vertices' tolerances. `c` is a plane bounded by lines, each of its vertices on `p` or on
+/// the parallel plane at that height (each to its own tolerance and the rounding of its
+/// height), with at least one vertex on each, and every edge of it on `p` an edge of a
+/// moved face. Such a face lies between the two planes, and the moved plane at that height
+/// holds its far edges: the edges on `p` move onto them and the face closes. `None` for
+/// any other face.
+fn closes_at(
+    b: &Brep,
+    c: FaceId,
+    p: consumed::Plane,
+    moved: &[FaceId],
+) -> Result<Option<(f64, f64)>> {
+    if consumed::plane(b, c)?.is_none() {
+        return Ok(None);
+    }
+    // Each vertex's height above `p`, and how far it may be from a plane at that height:
+    // its tolerance and a bound on the height's rounding (three products and their sum
+    // of the differences of the coordinates, each rounded once).
+    let height = |v: VertexId| -> Result<(f64, f64)> {
+        let x = vertex::point(b, v)?;
+        let (n, o) = (p.normal, p.origin);
+        let h = n.dot(x - o);
+        let magnitude = n.x.abs() * (x.x.abs() + o.x.abs())
+            + n.y.abs() * (x.y.abs() + o.y.abs())
+            + n.z.abs() * (x.z.abs() + o.z.abs());
+        Ok((h, vertex::tolerance(b, v)? + gamma(4) * magnitude))
+    };
+    let mut far = Vec::new();
+    let mut tolerance = 0.0_f64;
+    let mut on_p = false;
+    for e in face_edges(b, c)? {
+        let is_line = edge::curve(b, e)?.is_some_and(|x| matches!(x.kind(), CurveKind::Line(_)));
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        if !is_line {
+            return Ok(None);
+        }
+        let mut on = true;
+        for v in [s, t] {
+            let (h, slack) = height(v)?;
+            tolerance = tolerance.max(vertex::tolerance(b, v)?);
+            if h.abs() > slack {
+                on = false;
+                far.push((h, slack));
+            } else {
+                on_p = true;
+            }
+        }
+        if on && !edge::faces(b, e, None)?.iter().any(|g| moved.contains(g)) {
+            return Ok(None);
+        }
+    }
+    let Some(&(top, top_slack)) = far.iter().max_by(|x, y| x.0.abs().total_cmp(&y.0.abs())) else {
+        return Ok(None);
+    };
+    let level = far
+        .iter()
+        .all(|&(h, slack)| (h - top).abs() <= slack + top_slack);
+    Ok((on_p && level).then_some((top, tolerance)))
+}
+
 impl OffsetFacesExecutive {
     /// `OffsetFaces` step 4: the faces marked [`MARK_MOVED`] moved, each onto its
     /// surface's offset by `distance` along its outward normal (inward from its mate),
     /// the faces around extended or trimmed to meet it (`SmBrep::LocalOperation`); some
     /// face must then lie on one of the new surfaces.
+    ///
+    /// Not in the fork: where the move closes a face beside a moved plane to nothing short
+    /// of `distance` ([`first_closing`], a chamfer between a pocket's floor and its wall
+    /// once the floor rises by the chamfer's height), the faces move that far first. The
+    /// face closes there, the local operation squeezes it out (WR-566), and the faces move
+    /// the rest of the way on the body without it, one such event at a time, as a moving
+    /// front of offset planes passes its events (the straight skeleton's wavefront). Moved
+    /// in one step, the face beside would be carried past its own far edges and turned
+    /// inside out. Every pass but the last removes the face that closes, so there are at
+    /// most as many as the body has faces.
     ///
     /// # Errors
     ///
@@ -974,11 +1096,23 @@ impl OffsetFacesExecutive {
         distance: f64,
         tol: f64,
     ) -> Result<()> {
+        let passes = crate::topology::brep::p1::faces(b, None)?.len();
+        let mut left = distance;
+        for _ in 0..passes {
+            let Some(step) = first_closing(b, &marked_moved(b)?, left)? else {
+                break;
+            };
+            self.move_by(k, b, step, tol)?;
+            left -= step;
+        }
+        self.move_by(k, b, left, tol)
+    }
+
+    /// One pass of [`Self::move_faces`]: the faces marked [`MARK_MOVED`] moved by
+    /// `distance` in one local operation.
+    fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
-        let moved: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?
-            .into_iter()
-            .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED))
-            .collect();
+        let moved = marked_moved(b)?;
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
