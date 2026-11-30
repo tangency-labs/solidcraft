@@ -2060,6 +2060,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
+    if !sets_path(set, "extent.to_snapped_face") {
+        keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
+    }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
@@ -3264,6 +3267,15 @@ fn keep_from_level_on_the_same_face(s: &Session, before: &Feature, after: &mut F
     }
 }
 
+/// Keep an older design's extended To on the face its pick snapped to through edits that keep the
+/// same To pick; a new pick takes the face that ends the cut.
+fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.to_snapped_face = was.to_snapped_face && was.to == extent.to;
+    }
+}
+
 /// Keep an older curved start through edits that keep the same From face.
 fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
@@ -3703,6 +3715,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
+    keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).

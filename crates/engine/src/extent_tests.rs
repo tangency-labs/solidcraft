@@ -2065,3 +2065,30 @@ fn a_redefine_with_the_same_parameters_keeps_an_old_designs_pick() {
     run(&mut old, "timeline.edit", json!({"feature": post, "set": {"extent.to_offset": "0"}}));
     near(volume(&mut old, "Post"), want, "after an edit");
 }
+
+/// The cone-and-wall part of the edge pick above, saved before an extended To pick on an edge took
+/// the face that ends the cut and before face names (its `format_pending` without the change, every
+/// extrude's `face_names` empty): it opens with the face the pick snapped to, so the post keeps the
+/// body it was built with, ending at the pick's level z = -4: the 2 x 1 profile from z = 10,
+/// 2 * 1 * (10 - -4).
+#[test]
+fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
+    let mut s = Session::default();
+    turned(&mut s, "Part", &[[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]]);
+    rectangle_at(&mut s, 10.0, [3.0, -0.5], [5.0, 0.5]);
+    let to = [6.0, 0.0, -4.0];
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": true}));
+    let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    // The file as a build before this change saved it: without the change, and without face names.
+    if let Some(pending) = json["format_pending"].as_array_mut() {
+        pending.retain(|change| change != "extend-to-face-edge-picks");
+    }
+    for f in json["features"].as_array_mut().unwrap() {
+        if f["type"] == "extrude" {
+            f["face_names"] = json!([]);
+        }
+    }
+    let doc = solidcraft_doc::Document::from_json(&json.to_string()).unwrap();
+    let mut old = Session::new(doc);
+    near(volume(&mut old, "Tool"), 2.0 * 1.0 * (10.0 - to[2]), "old design");
+}

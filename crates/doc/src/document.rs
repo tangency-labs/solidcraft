@@ -650,6 +650,12 @@ pub struct Extent {
     /// design saved before it: they keep the refusal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extend_to_face: bool,
+    /// With `extend_to_face`, a To pick on the edge between a wall the extrusion runs along and a
+    /// face that can end it ends on the surface of the face the pick snapped to, not on the face
+    /// that ends the cut. Designs saved before an edge pick took that face open with it set, so
+    /// they keep the bodies they were built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_snapped_face: bool,
 }
 
 /// A To / From Object that is a construction plane or point, not a body face: see
