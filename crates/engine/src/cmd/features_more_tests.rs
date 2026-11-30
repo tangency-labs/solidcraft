@@ -5081,13 +5081,16 @@ fn a_pick_where_a_seam_splits_a_rim_is_on_that_rim_on_a_large_body() {
     }
 }
 
-/// The index of `body`'s edge whose polyline passes nearest `at`.
+/// The index of an edge of `body` that ends at `at`.
 fn edge_at(s: &Session, body: &str, at: [f64; 3]) -> usize {
-    let at = solidcore_record::Vec3::new(at[0], at[1], at[2]);
     let st = s.model.state();
     let m = st.body(body).map(|b| b.mesh()).expect("the body");
-    let d = |e: &Vec<solidcore_record::Vec3>| e.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-    (0..m.edges.len()).min_by(|&a, &b| d(&m.edges[a]).total_cmp(&d(&m.edges[b]))).expect("an edge")
+    m.edges
+        .iter()
+        .position(|e| {
+            [e.first(), e.last()].into_iter().flatten().any(|p| (p.x - at[0]).abs().max((p.y - at[1]).abs()).max((p.z - at[2]).abs()) < 1e-6)
+        })
+        .expect("an edge ends there")
 }
 
 /// #9969: a cut whose tool lies clear of the body reported "operation complete" and changed
