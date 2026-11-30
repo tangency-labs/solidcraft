@@ -929,6 +929,26 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
+    if crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+        let menu = app.viewport.context_menu.is_some();
+        for event in ui.input(|i| i.events.clone()) {
+            if let egui::Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } = event {
+                log::warn!(
+                    "touch-log: finger {} down at {pos:?}: taken {}, setting {}, pencil mode {}, a pen or Pencil mode {pen}, tool {}, dialog {}, menu {}, focused {}, view enabled {}, inside the view {inside}, orbit {}",
+                    id.0,
+                    app.viewport.touch.owned,
+                    app.preferences.touchscreen_navigation,
+                    app.preferences.pencil_mode,
+                    app.tool.is_some(),
+                    app.dialog.is_some(),
+                    menu,
+                    ui.input(|i| i.focused),
+                    ui.is_enabled(),
+                    caps.orbit,
+                );
+            }
+        }
+    }
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();

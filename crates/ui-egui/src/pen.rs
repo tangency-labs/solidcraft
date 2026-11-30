@@ -20,6 +20,11 @@
 
 use egui::{Event, PointerButton, Pos2, Vec2};
 
+/// A diagnostic (`?touch-log` in the web app): each finger that goes down writes one warning
+/// saying whether touchscreen navigation took it, and what it checked, for devices we can't test
+/// on. Off unless the platform turns it on.
+pub static TOUCH_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The most samples a frame carries. A pen reports a few hundred times a second, so this is
 /// about a second of them.
 pub const MAX_SAMPLES: usize = 256;

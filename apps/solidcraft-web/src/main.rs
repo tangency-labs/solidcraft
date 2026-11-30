@@ -6,6 +6,8 @@
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517),
 //! `?pen-record` writes a pen's raw events to the console, to record a test fixture (`pen`).
+//! `?touch-log` writes a warning for each finger that goes down: whether touchscreen navigation
+//! took it, and why not (`solidcraft_ui_egui::pen::TOUCH_LOG`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -1796,6 +1798,7 @@ mod web {
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
                         let pen = crate::pen::install(&window, &mouse_canvas, &cc.egui_ctx, crate::query_flag(&query(), "pen-record"));
+                        solidcraft_ui_egui::pen::TOUCH_LOG.store(crate::query_flag(&query(), "touch-log"), std::sync::atomic::Ordering::Relaxed);
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
