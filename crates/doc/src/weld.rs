@@ -6,10 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area"];
+/// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
+/// pick, only with a backing root ([`BACKING_ROOTS`]).
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
+/// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
+pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
+/// The roots on a backing strip, the only ones a `backing` pick goes with.
+pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 /// ISO 6947:2019 main welding positions.
 pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PJ", "PK"];
 /// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
@@ -149,6 +156,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// This weld's process texture switched off (Q266); otherwise its process's look shows
+    /// ([`crate::weld_process::look_of`]). Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain_texture: bool,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -193,6 +204,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            plain_texture: false,
         }
     }
 }
@@ -293,7 +305,7 @@ impl WeldSettings {
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
             ("groove", self.groove.as_str(), GROOVES),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
-            ("root", self.root.as_str(), &["as_welded", "melt_through", "backing_run"][..]),
+            ("root", self.root.as_str(), ROOTS),
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
             ("side", self.side.as_str(), &["arrow", "other"][..]),
             ("ends", self.ends.as_str(), &["square", "tapered", "rounded"][..]),
@@ -303,6 +315,13 @@ impl WeldSettings {
             if !allowed.contains(&value) {
                 return Err(format!("unknown {name}"));
             }
+        }
+        if let Some(backing) = self.picks.get("backing")
+            && (self.weld_type != "butt"
+                || !BACKING_ROOTS.contains(&self.root.as_str())
+                || !matches!(backing.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some()))
+        {
+            return Err("a backing pick is one face of a butt weld with a backing strip root".into());
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());

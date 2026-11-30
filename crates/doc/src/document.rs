@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
+pub use solidcraft_kernel::SharedRecords;
 use solidcraft_sketch::Sketch;
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
@@ -550,6 +551,12 @@ pub struct Extent {
     /// 1 mm); new through-all extrudes save it (`format/pending/through-all-join-far-corner.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub through_all_to_corner: bool,
+    /// Through All as builds before 0.40.0-rc.4 read it: the reach goes to the side Direction
+    /// names, whatever the sign of the saved distance. Designs of format 51 and older carry it
+    /// (`format/pending/through-all-side-by-direction.rs`), so they rebuild as they did (#13198).
+    /// New extrudes leave it off; an edit keeps it while the extrude stays Through All.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub through_all_by_direction: bool,
     /// Two Sides as older builds read it: `distance2` goes the other way from wherever the
     /// first side went, so a negative entered distance sends it back along the normal. Saved
     /// designs from before entered distances kept their sides carry it, so they rebuild as
@@ -601,6 +608,9 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
+    /// Keep the level start used before From Object followed curved faces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_curved_level: bool,
     /// A Join To Object leaves the body it runs to as its own body, joining only its targets.
     /// Designs saved before a Join also took that body (format 39 and older, #8151) open with
     /// it set, so they keep the bodies they were built with.
@@ -1086,7 +1096,7 @@ impl AlignFrame {
         let sketch = |id: &SketchId| st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("sketch {id}")));
         let (o, z) = match self {
             AlignFrame::Origin { origin } => {
-                let m = crate::joints::resolve_origin(doc, st, origin)?;
+                let m = crate::joints::resolve_origin_as_designed(doc, st, origin)?;
                 (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
             }
             AlignFrame::SketchPoint { sketch: id, point } => {
@@ -3539,7 +3549,7 @@ pub enum FeatureKind {
         /// through cadmpeg's neutral model), `step` then empty; shared like `step`. Designs
         /// from before `format/v60/import-records.rs` have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        records: Option<std::sync::Arc<solidcraft_kernel::ImportRecords>>,
+        records: Option<SharedRecords>,
         /// Which zero-based body occurrence of the STEP text to read, in the reader's order.
         /// None reads them all, as every design from before `format/pending/step-body-index.rs`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3897,7 +3907,8 @@ pub struct BlendSide {
 /// sketch's `curves` (planar or 3D, meeting end to end), a chain of `body`'s edges picked by points
 /// on them (`edges`), or a side collapsed to the point `point` (the apex of a three-sided patch).
 /// A chain of a surface's open edges may carry `continuity` with the face beside it (G0, the
-/// default, G1 or G2).
+/// default, G1 or G2), and with G1 or G2 a tangent `strength`: a unit-less expression, a factor
+/// on the length of the surface's tangent across the curve (none: 1, the kernel's own length).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3912,6 +3923,9 @@ pub struct NetworkCurve {
     pub point: Option<Position>,
     #[serde(default = "patch_g0", skip_serializing_if = "is_g0")]
     pub continuity: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 /// How a patch on a loop of edges meets the faces beside the loop: every edge with `all`, but the
@@ -5402,6 +5416,12 @@ pub struct DesignLink {
     /// Links asks the same importer to read the file again. Absent for designs and STEP sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importer: Option<LinkImporter>,
+    /// The linked design's own components, kept as components inside the linked one (a linked
+    /// assembly is a subassembly here). `None`: the link keeps no structure and every body of
+    /// the linked design is in the linked component itself, as in a link made before structure
+    /// was kept, or one asked to stay flat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<LinkTree>,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is
@@ -5419,7 +5439,7 @@ pub struct LinkImporter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The options the importer was given, read again with the same ones. Null: none.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null", deserialize_with = "crate::json_budget::deserialize_options_value")]
     pub options: serde_json::Value,
 }
 
@@ -5434,6 +5454,39 @@ impl LinkImporter {
     }
 }
 
+/// The components and placements a link keeps for the linked design's own, by the ids they have
+/// in that design. Update Links follows the linked design through it: a part that is still
+/// there keeps its component and its placements here, and so what refers to them (a joint, a
+/// hidden placement, a look).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkTree {
+    /// The component here, by the linked design's component id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub components: std::collections::BTreeMap<u64, u64>,
+    /// The occurrence here, by the linked design's occurrence id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub occurrences: std::collections::BTreeMap<u64, u64>,
+    /// The occurrences of the linked component that are flexible, each with its joints: the
+    /// joint here, by the linked design's joint id. A flexible occurrence moves by the linked
+    /// design's own joints, which are joints of this design too, on that occurrence's own copy
+    /// of the design's parts ([`crate::joints::PlacedPose`]), so two occurrences can stand in
+    /// different poses. The joints are the linked design's (Update Links writes them again);
+    /// their values are this design's. An occurrence that is not here is rigid: its parts are
+    /// where the linked design was saved with them, and it moves as one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub flexible: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, u64>>,
+    /// The occurrences kept here that the linked design holds still (grounded there): in a
+    /// flexible occurrence they stay with it, and its joints move the other parts from them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub fixed: std::collections::BTreeSet<u64>,
+    /// The occurrences kept here for ones that are flexible in the linked design, at any depth:
+    /// a flexible occurrence of this link has their joints too, and a copy of what is inside
+    /// each of them ([`crate::joints::PlacedPose::through`]). Kept while an occurrence of the
+    /// link is flexible.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub nested: std::collections::BTreeSet<u64>,
+}
+
 impl DesignLink {
     /// Whether the source is a design that Insert Design reads (not a STEP file or an importer's
     /// file): only such a link follows a design's configurations, is edited in place or relinked.
@@ -5445,6 +5498,28 @@ impl DesignLink {
     pub fn file_digest(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(bytes))
+    }
+}
+
+impl Document {
+    /// The linked component that keeps component `component` for one of its linked design's own
+    /// components ([`LinkTree`]): the linked design decides what it is and where it sits.
+    /// `None` for any other component, a linked one included.
+    pub fn link_keeping_component(&self, component: u64) -> Option<u64> {
+        self.links
+            .iter()
+            .find(|(_, link)| link.tree.as_ref().is_some_and(|tree| tree.components.values().any(|c| *c == component)))
+            .map(|(top, _)| *top)
+    }
+
+    /// The linked component that keeps occurrence `occurrence` for one of its linked design's
+    /// own placements ([`LinkTree`]). `None` for any other occurrence, a linked component's own
+    /// placements included.
+    pub fn link_keeping_occurrence(&self, occurrence: u64) -> Option<u64> {
+        self.links
+            .iter()
+            .find(|(_, link)| link.tree.as_ref().is_some_and(|tree| tree.occurrences.values().any(|o| *o == occurrence)))
+            .map(|(top, _)| *top)
     }
 }
 
@@ -5481,6 +5556,9 @@ pub fn is_counted_body_name(name: &str) -> bool {
 /// The document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    /// Repairs made while opening this design, reported by `doc.open`; never saved.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -5504,6 +5582,7 @@ pub struct Document {
     /// Named texts the words of sketch texts can be built from ([`crate::text_params`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_params: Vec<crate::text_params::TextParam>,
+    #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5689,6 +5768,12 @@ pub struct Visibility {
     /// nothing.
     #[serde(skip_serializing_if = "crate::display_opacity::unset")]
     pub opacity: std::sync::Arc<crate::display_opacity::DisplayOpacity>,
+    /// Placements turned off, by exact occurrence path, with all their descendants: still drawn,
+    /// see-through, and still counted in mass, the bill of materials and joints, but a click on
+    /// one of their faces goes through to an enabled part behind it. Their edges and vertices
+    /// stay pickable, so other parts can be sketched and built against them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -5738,6 +5823,7 @@ impl Visibility {
             && self.locked_bodies.is_empty()
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
+            && self.disabled_occurrences.is_empty()
     }
 }
 
@@ -5947,6 +6033,7 @@ impl Document {
 
     pub fn new(name: &str) -> Self {
         Document {
+            load_warnings: Vec::new(),
             newer_file: None,
             render: Default::default(),
             format: default_format(),
@@ -6273,16 +6360,25 @@ impl Document {
 
     fn painted_with_faces(&self, state: &crate::ModelState, authored_faces: bool) -> crate::ModelState {
         let mut st = state.clone();
-        for b in &mut st.bodies {
-            let c = self.body_color(b);
-            let face_colors = if authored_faces { self.face_colors(b) } else { self.imported_face_colors(b) };
+        let owners = self.model_body_components(state);
+        let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
+        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+            let look = self.model_body_look_in(b, owner);
+            let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
+            let face_colors = match &face_overrides {
+                Some(by_body) => {
+                    let overrides = by_body.get(b.definition_name()).map_or(&[][..], Vec::as_slice);
+                    self.face_colors_with_overrides(b, overrides)
+                }
+                None => self.imported_face_colors(b),
+            };
             let faces: Vec<solidcraft_kernel::FacePaint> = face_colors
                 .into_iter()
                 .map(|(face, l)| solidcraft_kernel::FacePaint { face, color: l.rgb(), opacity: l.opacity as f32, name: l.file_name() })
                 .collect();
-            let opacity = self.model_body_opacity(b) as f32;
+            let opacity = Self::body_opacity_with_look(b, look.as_ref()) as f32;
             // The look's name goes with its colour (a STEP `COLOUR_RGB` name), so it comes back on import.
-            let name = c.and_then(|_| self.model_display_look(b)).and_then(|l| l.file_name());
+            let name = c.and_then(|_| Self::display_look_with_look(b, look)).and_then(|l| l.file_name());
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
@@ -6561,6 +6657,24 @@ impl Document {
 
     /// Add a component under `parent` and return its id.
     pub fn add_component(&mut self, name: Option<&str>, parent: u64) -> Result<u64> {
+        let id = self.add_component_unplaced(name, parent)?;
+        let occurrence = self.add_occurrence(id, parent, crate::IDENTITY)?;
+        // The design's first part is grounded, so joints and drags have something fixed to work
+        // from (#2804); later parts and copies start free. Only creation decides this: opening a
+        // design never grounds anything.
+        if parent == 0
+            && !self.occurrences.iter().any(|o| o.parent == 0 && o.id != occurrence)
+            && let Some(o) = self.occurrences.iter_mut().find(|o| o.id == occurrence)
+        {
+            o.grounded = true;
+        }
+        Ok(id)
+    }
+
+    /// [`Self::add_component`] without an occurrence of the component: for a caller that places
+    /// it itself, where the design it follows has it (a link that keeps its linked design's
+    /// components).
+    pub fn add_component_unplaced(&mut self, name: Option<&str>, parent: u64) -> Result<u64> {
         if parent != 0 && !self.components.iter().any(|c| c.id == parent) {
             return Err(DocError::Unknown(format!("component {parent}")));
         }
@@ -6584,16 +6698,6 @@ impl Document {
         };
         self.components.push(Component { id, name, parent, identification_color_index: Some(color_index), ..Default::default() });
         self.next_component_color_index = next_color_index;
-        let occurrence = self.add_occurrence(id, parent, crate::IDENTITY)?;
-        // The design's first part is grounded, so joints and drags have something fixed to work
-        // from (#2804); later parts and copies start free. Only creation decides this: opening a
-        // design never grounds anything.
-        if parent == 0
-            && !self.occurrences.iter().any(|o| o.parent == 0 && o.id != occurrence)
-            && let Some(o) = self.occurrences.iter_mut().find(|o| o.id == occurrence)
-        {
-            o.grounded = true;
-        }
         Ok(id)
     }
 
@@ -7631,12 +7735,27 @@ impl Document {
     ) -> Result<solidcraft_sketch::SolveReport> {
         // The solve stops with the evaluation it runs for: the app's Cancel, a design that closed.
         match solidcraft_kernel::stop_token() {
-            Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_now(vals, sk, stored, moved_from, analysis)),
-            None => self.solve_sketch_now(vals, sk, stored, moved_from, analysis),
+            Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_settled(vals, sk, stored, moved_from, analysis)),
+            None => self.solve_sketch_settled(vals, sk, stored, moved_from, analysis),
         }
     }
 
-    fn solve_sketch_now(
+    /// The solve, then again while the sketch's dimensions that use its own driven dimensions
+    /// change what those measure (#11138).
+    fn solve_sketch_settled(
+        &self,
+        vals: &std::collections::BTreeMap<String, expr::Value>,
+        sk: &mut Sketch,
+        stored: &solidcraft_sketch::DrivingValues,
+        moved_from: Option<&Sketch>,
+        analysis: solidcraft_sketch::Analysis,
+    ) -> Result<solidcraft_sketch::SolveReport> {
+        let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
+        self.settle_own_driven(vals, sk, report, analysis)
+    }
+
+    /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
+    pub(crate) fn solve_sketch_once(
         &self,
         vals: &std::collections::BTreeMap<String, expr::Value>,
         sk: &mut Sketch,
@@ -7716,7 +7835,7 @@ enum CopyMaterialSources<'a> {
 }
 
 /// The built-in material library: (name, density), and each material's colour.
-#[path = "../../../assets/materials/library.rs"]
+#[path = "../embedded/assets/materials/library.rs"]
 mod materials;
 pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS, material_color};
 

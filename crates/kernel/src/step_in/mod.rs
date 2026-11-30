@@ -496,6 +496,8 @@ struct Reader {
     /// Items sent into SMLib as an operation would send them, to say which need repair: each
     /// once per class of the placements of its instances ([`check_class`]).
     modelling_checked: HashSet<(u64, Option<[u64; 16]>)>,
+    /// Run SMLib's check on the parts read ([`step_import_unchecked`] does not).
+    check_parts: bool,
     /// The bodies SMLib's check is to run on ([`checks`]), one per part and class of its
     /// placements, in read order, and which of them each such pair is.
     check_jobs: Vec<checks::Job>,
@@ -555,6 +557,7 @@ impl Reader {
             unmeshed_checked: HashSet::new(),
             split_edges: 0,
             modelling_checked: HashSet::new(),
+            check_parts: true,
             check_jobs: Vec::new(),
             check_of: HashMap::new(),
             check_outcomes: Vec::new(),
@@ -1353,7 +1356,7 @@ impl Reader {
                             let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
                             let msg = format!("{what}: needs repair before it can be modelled: {}{at}", refused.why);
                             self.note(IssueKind::NeedsRepair, Some(item), usize::from(refused.face.is_some()), msg);
-                        } else if part.refused.is_none() && !body.is_mesh() {
+                        } else if self.check_parts && part.refused.is_none() && !body.is_mesh() {
                             self.check_of.insert(class, self.check_jobs.len());
                             let (part_name, label) = (self.part_name(item), self.label(item));
                             self.check_jobs.push(checks::Job {
@@ -1810,6 +1813,16 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     StepReading::with_workers(text, workers)?.finish()
+}
+
+/// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
+/// the bodies as read, for a caller that only meshes them and models on none (an IFC item read
+/// as the exact shape it is). A part SMLib refuses outright still says so.
+pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
+    let _span = solidcraft_profile::span("import", "step.import");
+    let mut reading = StepReading::with_workers(text, parallel::workers())?;
+    reading.rd.check_parts = false;
+    reading.finish()
 }
 
 /// A STEP file being read a piece at a time, for a caller that can't wait for the whole read

@@ -2,16 +2,21 @@
 //! it is, so it is edited directly from then on (Press Pull, Delete Face, Move Face), as an
 //! imported body is.
 //!
-//! The base feature is an Import (the timeline's base feature), whose STEP the design file keeps
-//! as a binary part of its own, as it keeps any import's. The features that built only this body
-//! go; one that also builds or changes another body stays, with every feature of this body before
-//! it, so the other bodies keep their history and their geometry. When features kept still build
-//! the body, a Remove feature takes their body away just before the base feature brings the
-//! frozen one in.
+//! When the body passes SMLib's checks cleanly, the base feature freezes it into native
+//! `ImportRecords` (`records_from_bodies`, stored as `blobs/*.records`) rather than round-tripping
+//! through STEP, preserving per-edge/per-vertex tolerances (including repairs) and 1-to-1 face
+//! indexing. When the body has a kernel refusal or failing check, it falls back to STEP so the
+//! flaw is never hidden behind `native: true`.
+//!
+//! The features that built only this body go; one that also builds or changes another body stays,
+//! with every feature of this body before it, so the other bodies keep their history and their
+//! geometry. Unlinked single-body imports that own only this body are updated in place instead of
+//! being kept alongside a Remove feature. When other features kept still build the body, a Remove
+//! feature takes their body away just before the base feature brings the frozen one in.
 //!
 //! References to the body's faces and edges (later features, joints, face appearances) are moved
-//! to the base feature's faces through the exact correspondence the STEP writer and reader keep
-//! for each face. A reference that still fails is reported, never dropped silently.
+//! to the base feature's faces through the face correspondence kept for each face. A reference
+//! that still fails is reported, never dropped silently.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -38,17 +43,41 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.remove_history", 
         "body: its name → feature, name: the base feature that now holds the body's B-rep; removed: [the features that went: those that built only this body, and the sketches only they used]; kept: [features that built this body and also build or change other bodies, so they stay]; remove?: the Remove feature added before the base when kept features still build the body; faces, edges, vertices, volume_before, volume_after: the body before and after; broken: [{feature, error}] (features that worked and now fail); notes?: [references to the body's faces that could not move to the base feature's]. One undo step; refused, with why, when nothing can be removed",
     )];
 
-/// The body as it is frozen, and the base feature's STEP with each of its faces' place in it.
+enum FrozenPayload {
+    Records(solidcraft_kernel::SharedRecords),
+    Step(std::sync::Arc<str>),
+}
+
+/// The body as it is frozen, and the base feature's payload with each of its faces' place in it.
 struct Frozen {
-    step: std::sync::Arc<str>,
-    /// For each face of the body (by index), the face of the imported base it became, when the
-    /// STEP writer and reader agree on one face exactly.
+    payload: FrozenPayload,
+    /// For each face of the body (by index), the face of the imported base it became when
+    /// uniquely identified.
     faces: Vec<Option<usize>>,
     names: std::sync::Arc<Vec<String>>,
     component: u64,
 }
 
+fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
+    if body.body.smlib_refusal().is_some() {
+        return None;
+    }
+    if !matches!(solidcraft_kernel::failing_check(&body.body), Ok(None)) {
+        return None;
+    }
+    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body };
+    let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+    let imp = solidcraft_kernel::records_import(&records).ok()?;
+    (imp.bodies.len() == 1 && imp.warnings.is_empty()).then_some(FrozenPayload::Records(records))
+}
+
 fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
+    let names = solidcraft_doc::naming::face_names(body);
+    let component = s.doc.model_body_component(body);
+    if let Some(payload) = try_freeze_native(body) {
+        let faces = (0..body.body.face_count()).map(Some).collect();
+        return Ok(Frozen { payload, faces, names, component });
+    }
     let exported = solidcraft_kernel::step_export_with_face_ids(&[&body.body], "SolidCraft base body")?;
     let step: std::sync::Arc<str> = exported.text.into();
     let imported = solidcraft_kernel::step_import_shared(&step)?;
@@ -64,7 +93,7 @@ fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let faces = (0..body.body.face_count())
         .map(|k| written.get(k).filter(|entity| **entity != 0).and_then(|entity| read_faces.get(entity)).copied().flatten())
         .collect();
-    Ok(Frozen { step, faces, names: solidcraft_doc::naming::face_names(body), component: s.doc.model_body_component(body) })
+    Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
 
 /// One way of removing the history: the document, its model and what changed.
@@ -147,13 +176,23 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let built = all.get(&name).cloned().unwrap_or_default();
     let order: HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
     let shared: BTreeSet<u64> = all.iter().filter(|(body, _)| **body != name).flat_map(|(_, list)| list.iter().copied()).collect();
-    // A linked design's or an inserted file's import keeps its component and its link.
+    // An unlinked single-body import (owning no child subcomponents) can be updated in place so
+    // its component, occurrences and joints keep their identity without leaving an old import row.
+    let can_replace_in_place = |id: u64| {
+        !shared.contains(&id)
+            && !s.doc.links.values().any(|l| l.feature == id)
+            && s.doc.feature(id).is_some_and(|f| {
+                matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.is_empty())
+                    && !s.doc.components.iter().any(|c| c.parent == f.component && c.id != f.component)
+            })
+            && s.model.result(id).is_some_and(|r| r.state.bodies.iter().filter(|b| b.feature == id).count() == 1)
+    };
+    // A linked design's or multi-body inserted file's import keeps its component and its link.
     let fixed = |id: u64| {
         s.doc.feature(id).is_none_or(|f| {
-            f.inserted
-                || s.doc.links.values().any(|l| l.feature == id)
-                || s.doc.feature_owns_component(f)
+            s.doc.links.values().any(|l| l.feature == id)
                 || matches!(f.kind, FeatureKind::MeshImport { .. })
+                || ((f.inserted || s.doc.feature_owns_component(f)) && !can_replace_in_place(id))
         })
     };
     let place = |id: &u64| order.get(id).copied().unwrap_or(usize::MAX);
@@ -167,6 +206,10 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let last_kept = built.iter().filter(|id| shared.contains(id) || fixed(**id)).map(place).max();
     let mut removable: Vec<u64> = built.iter().copied().filter(|id| last_kept.is_none_or(|k| place(id) > k)).collect();
     removable.sort_by_key(place);
+    let in_place_import = removable
+        .first()
+        .copied()
+        .filter(|&id| can_replace_in_place(id) && s.doc.feature(id).is_some_and(|f| f.inserted || s.doc.feature_owns_component(f)));
     let feature_name = |id: &u64| s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_default();
     let kept_builders: Vec<u64> = built.iter().copied().filter(|id| !removable.contains(id)).collect();
     if removable.is_empty() {
@@ -194,7 +237,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         // With the sketches only the removed features used, then (when that breaks something)
         // without removing them.
         for take_sketches in [true, false] {
-            match trial(s, &name, &removable[start..], take_sketches, &frozen, &others, want) {
+            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &others, want) {
                 Ok(t) => {
                     let fewer = best.as_ref().is_none_or(|b| t.broken.len() < b.broken.len());
                     let clean = t.broken.is_empty();
@@ -220,7 +263,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(refusal.unwrap_or_else(|| bad(CMD, "the history could not be removed")));
     };
     let removed: Vec<String> = t.removed.iter().map(feature_name).collect();
-    let kept: Vec<String> = built.iter().filter(|id| !t.removed.contains(id)).map(feature_name).collect();
+    let kept: Vec<String> = built.iter().filter(|id| !t.removed.contains(id) && **id != t.base).map(feature_name).collect();
     let base_name = t.doc.feature(t.base).map(|f| f.name.clone()).unwrap_or_default();
     let remove = t.remove.and_then(|id| t.doc.feature(id)).map(|f| f.name.clone());
     let after = t.model.state().body(&name).map(shape).transpose()?.ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
@@ -255,12 +298,17 @@ fn trial(
     name: &str,
     removable: &[u64],
     take_sketches: bool,
+    in_place_import: Option<u64>,
     frozen: &Frozen,
     others: &BTreeMap<String, (Shape, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
+    let in_place = in_place_import.filter(|id| removable.first() == Some(id));
     let mut gone: BTreeSet<u64> = removable.iter().copied().collect();
+    if let Some(orig_id) = in_place {
+        gone.remove(&orig_id);
+    }
     if take_sketches {
         let sketches: Vec<u64> = doc
             .features
@@ -275,47 +323,57 @@ fn trial(
         gone.extend(sketches);
     }
     let last = removable.last().copied().ok_or_else(|| bad(CMD, "nothing to remove"))?;
-    // The body's creator stays: its body goes just before the base brings the frozen one in.
-    let creator = s.model.state().body(name).map(|b| b.feature);
-    let needs_remove = creator.is_some_and(|c| !gone.contains(&c));
+    let (step, records) = match &frozen.payload {
+        FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
+        FrozenPayload::Step(st) => (st.clone(), None),
+    };
     let taken = |doc: &Document, n: &str| doc.features.iter().any(|f| f.name == n);
     // The name itself while it is free, else the first numbered one that is.
     let free = |doc: &Document, n: String| if taken(doc, &n) { solidcraft_doc::copy_name(&n, |c| taken(doc, c)) } else { n };
-    let base_name = free(&doc, format!("{name} Base"));
-    let base = doc.add_feature(
-        FeatureKind::Import {
-            file: name.to_string(),
-            step: frozen.step.clone(),
-            components: Vec::new(),
-            skip: Vec::new(),
-            records: None,
-            body_index: None,
-        },
-        Some(&base_name),
-    )?;
-    if let Some(f) = doc.feature_mut(base) {
-        f.component = frozen.component;
+    let (base, remove) = if let Some(orig_id) = in_place {
+        let f = doc.feature_mut(orig_id).ok_or_else(|| bad(CMD, format!("import feature {orig_id} is gone")))?;
+        let file = match &f.kind {
+            FeatureKind::Import { file, .. } => file.clone(),
+            _ => name.to_string(),
+        };
+        f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
-    }
-    let remove = if needs_remove {
-        let remove_name = free(&doc, format!("Remove {name}"));
-        let id = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())] }, Some(&remove_name))?;
-        if let Some(f) = doc.feature_mut(id) {
-            f.component = frozen.component;
-        }
-        Some(id)
+        f.requested_body_names.clear();
+        (orig_id, None)
     } else {
-        None
+        // The body's creator stays: its body goes just before the base brings the frozen one in.
+        let creator = s.model.state().body(name).map(|b| b.feature);
+        let needs_remove = creator.is_some_and(|c| !gone.contains(&c));
+        let base_name = free(&doc, format!("{name} Base"));
+        let base = doc.add_feature(
+            FeatureKind::Import { file: name.to_string(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+            Some(&base_name),
+        )?;
+        if let Some(f) = doc.feature_mut(base) {
+            f.component = frozen.component;
+            f.body_names = vec![name.to_string()];
+        }
+        let remove = if needs_remove {
+            let remove_name = free(&doc, format!("Remove {name}"));
+            let id = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())] }, Some(&remove_name))?;
+            if let Some(f) = doc.feature_mut(id) {
+                f.component = frozen.component;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        // Both were added at the end: they go right after the last feature removed, the Remove first.
+        let added: Vec<_> = doc.features.iter().filter(|f| f.id == base || Some(f.id) == remove).cloned().collect();
+        doc.features.retain(|f| f.id != base && Some(f.id) != remove);
+        let at = doc.feature_index(last).map_or(doc.features.len(), |i| i + 1);
+        let mut added = added;
+        added.sort_by_key(|f| f.id != remove.unwrap_or(u64::MAX));
+        for (k, f) in added.into_iter().enumerate() {
+            doc.features.insert(at + k, f);
+        }
+        (base, remove)
     };
-    // Both were added at the end: they go right after the last feature removed, the Remove first.
-    let added: Vec<_> = doc.features.iter().filter(|f| f.id == base || Some(f.id) == remove).cloned().collect();
-    doc.features.retain(|f| f.id != base && Some(f.id) != remove);
-    let at = doc.feature_index(last).map_or(doc.features.len(), |i| i + 1);
-    let mut added = added;
-    added.sort_by_key(|f| f.id != remove.unwrap_or(u64::MAX));
-    for (k, f) in added.into_iter().enumerate() {
-        doc.features.insert(at + k, f);
-    }
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
     let other_names: BTreeSet<String> = s

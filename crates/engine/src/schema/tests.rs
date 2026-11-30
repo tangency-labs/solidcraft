@@ -175,6 +175,60 @@ fn points_accept_what_the_point_readers_accept() {
     }
 }
 
+/// A direction and a move read numbers exactly as a point does (#23215): only their meaning, and
+/// so their published description, differs. Unit text is refused by all of them, as before.
+#[test]
+fn directions_and_moves_accept_what_points_accept() {
+    let three =
+        [json!([1, 2, 3]), json!([0, 0, 0]), json!({"x": 1, "y": 2, "z": 3}), json!([1, 2]), json!([1e9, 0, 0]), json!(["2 in", 0, 0]), json!(null)];
+    for v in three {
+        let point = parse::<Point3>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction3>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move3>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+    let two = [json!([1, 2]), json!([0, 0]), json!({"x": 1, "y": 2}), json!([1, 2, 3]), json!(["2 in", 0]), json!(null)];
+    for v in two {
+        let point = parse::<Point2>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction2>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move2>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+}
+
+/// No command publishes a direction as a point in mm (#23215): a property named like a
+/// direction refers to a direction type, never to `Point3` or `Point2`, directly or as one of
+/// its alternatives.
+#[test]
+fn no_command_publishes_a_direction_as_a_point() {
+    const DIRECTION_KEYS: [&str; 13] =
+        ["along", "axis", "dir", "dir1", "dir2", "direction", "direction2", "hook", "normal", "pull", "rotate_axis", "x_dir", "y_dir"];
+    let refs = |property: &Value| -> Vec<String> {
+        let mut found: Vec<String> = property.get("$ref").and_then(Value::as_str).map(str::to_string).into_iter().collect();
+        for key in ["anyOf", "oneOf"] {
+            for item in property.get(key).and_then(Value::as_array).into_iter().flatten() {
+                found.extend(item.get("$ref").and_then(Value::as_str).map(str::to_string));
+            }
+        }
+        found
+    };
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let root = c.input_schema();
+        for (key, property) in root.as_value()["properties"].as_object().into_iter().flatten() {
+            if !DIRECTION_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            checked += 1;
+            if refs(property).iter().any(|r| r.ends_with("/Point3") || r.ends_with("/Point2")) {
+                wrong.push(format!("{} `{key}`", spec.id));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "published as a point in mm: {}", wrong.join(", "));
+    assert!(checked >= 20, "only {checked} direction properties were checked");
+}
+
 #[test]
 fn names_and_lists() {
     assert_eq!(parse::<StringList>(json!("A")).map(|l| l.0), Some(vec!["A".to_string()]));
@@ -1445,19 +1499,19 @@ fn step_and_component_link_schema_keys_and_replies() {
     let examples = [
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "importer": {"format": "step"}, "file": "/parts/part.step", "found": true, "changed": false}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "importer": {"format": "step"}, "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 2, "name": "Board", "path": "board.kic", "importer": {"format": "kic.convert", "plugin": "kic", "version": "1.2"}, "file": "/parts/board.kic", "found": true, "changed": true}]}),
+            json!({"links": [{"component": 2, "name": "Board", "path": "board.kic", "importer": {"format": "kic.convert", "plugin": "kic", "version": "1.2"}, "file": "/parts/board.kic", "found": true, "changed": true, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
@@ -1467,7 +1521,14 @@ fn step_and_component_link_schema_keys_and_replies() {
             "component.update_links",
             json!({"updated": ["Part"], "unchanged": [], "failed": [{"component": 2, "name": "Missing", "error": "file missing"}], "warnings": ["Missing keeps its bodies"]}),
         ),
-        ("component.break_link", json!({"component": 1, "path": "part.step"})),
+        (
+            "component.break_link",
+            json!({"component": 1, "path": "part.step", "history": false, "features": [], "components": 0, "parameters": [], "renamed_parameters": [], "nested_links": [], "notices": ["Part has no history"], "warnings": []}),
+        ),
+        (
+            "component.break_link",
+            json!({"component": 1, "path": "plate.sc", "history": true, "features": ["Box1"], "components": 0, "parameters": ["w_2"], "renamed_parameters": [{"from": "w", "to": "w_2"}], "nested_links": [], "notices": [], "warnings": []}),
+        ),
         ("component.links", json!({"links": [], "param_warnings": ["unknown parameter"]})),
         (
             "file.insert_step",

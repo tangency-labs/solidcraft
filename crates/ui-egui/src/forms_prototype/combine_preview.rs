@@ -295,7 +295,7 @@ pub(super) fn busy(app: &SolveApp) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn localized_error(error: String) -> String {
     match error.as_str() {
-        browser::UNAVAILABLE | browser::SOURCE_LIMIT | browser::DISPLAY_LIMIT => solidcraft_ui_text::tr(&error).to_owned(),
+        browser::UNAVAILABLE | browser::SOURCE_LIMIT | browser::DISPLAY_LIMIT => solidcraft_ui_text::tr_by_id(&error).to_owned(),
         _ => error,
     }
 }

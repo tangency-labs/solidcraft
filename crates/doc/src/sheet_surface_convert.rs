@@ -148,7 +148,7 @@ pub fn corner_relief(shape: ReliefShape) -> CornerRelief {
 const ALONGSIDE: f64 = 1.0 - 1e-9;
 
 /// Relief sizes below this (mm) are not cut, as on a flanged sheet.
-const MIN_RELIEF: f64 = 0.01;
+pub(crate) const MIN_RELIEF: f64 = 0.01;
 
 /// A body converted to sheet metal: its sheet of panels and joints and their development, the body's face each panel
 /// is and where that face puts the panel's frame in space, a point on the edge of each joint,
@@ -419,8 +419,11 @@ type RipEnds = (usize, [Vec3; 2], [Option<Vec3>; 2], [Vec3; 2]);
 
 /// An edge read exactly in a plane as segments, one per Bezier span: a free-form curve of several
 /// spans split at its knots (exact: knot insertion on its homogeneous points). None for a rational
-/// span above degree two, which no segment holds.
-fn segments(pieces: &[solidcraft_kernel::PlanarPiece]) -> Option<Vec<Seg2>> {
+/// span above degree two, which no segment holds. A span whose control points all lie within `tol`
+/// of its start (a knot a hair inside the edge's ends, as an arc read from its circle's seam has)
+/// is no segment: its neighbour runs on to where it ends, moving a control point less than `tol`.
+/// An edge all of whose spans are that short keeps them.
+fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<Seg2>> {
     use solidcraft_geom::bspline::HPoint;
     use solidcraft_geom::spline_space::{Space, embed};
     let mut out = Vec::new();
@@ -450,11 +453,39 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece]) -> Option<Vec<Seg2>> {
         let spans = embed(&from, &ctrl, &Space::new(d, knots).ok()?).ok()?;
         let rational = s.weights.windows(2).any(|w| w[0] != w[1]);
         // Clamped, every inner knot of multiplicity d: span i is control points i d ..= i d + d.
+        let mut read: Vec<(Vec<Vec2>, Option<f64>)> = Vec::new();
         for span in (0..(spans.len() - 1) / d).filter_map(|i| spans.get(i * d..=i * d + d)) {
             let pts: Vec<Vec2> = span.iter().map(|h| h.project().map(|p| Vec2::new(p.x, p.y))).collect::<Option<_>>()?;
-            out.push(match (rational, pts.as_slice()) {
-                (false, _) => solidcraft_geom::bezier(&pts)?,
-                (true, &[a, apex, b]) => Seg2::Conic { a, apex, b, w: span.get(1)?.w / (span.first()?.w * span.get(2)?.w).sqrt() },
+            let w = match (rational, span) {
+                (true, [h0, h1, h2]) => Some(h1.w / (h0.w * h2.w).sqrt()),
+                (true, _) => return None,
+                (false, _) => None,
+            };
+            read.push((pts, w));
+        }
+        let short = |pts: &[Vec2]| pts.first().is_some_and(|a| pts.iter().all(|p| p.dist(*a) <= tol));
+        if read.iter().any(|(pts, _)| !short(pts)) {
+            let mut kept: Vec<(Vec<Vec2>, Option<f64>)> = Vec::with_capacity(read.len());
+            let mut from: Option<Vec2> = None;
+            for (mut pts, w) in read {
+                if short(&pts) {
+                    match kept.last_mut().and_then(|(k, _)| k.last_mut()) {
+                        Some(end) => *end = pts.last().copied().unwrap_or(*end),
+                        None => from = from.or(pts.first().copied()),
+                    }
+                    continue;
+                }
+                if let (Some(p), Some(first)) = (from.take(), pts.first_mut()) {
+                    *first = p;
+                }
+                kept.push((pts, w));
+            }
+            read = kept;
+        }
+        for (pts, w) in read {
+            out.push(match (w, pts.as_slice()) {
+                (None, _) => solidcraft_geom::bezier(&pts)?,
+                (Some(w), &[a, apex, b]) => Seg2::Conic { a, apex, b, w },
                 _ => return None,
             });
         }
@@ -469,7 +500,7 @@ fn exact_edge(b: &Body, shape: &Shape, e: usize, path: &[Vec2], tol: f64) -> Vec
     let Shape::Plane { plane, .. } = shape else { return Vec::new() };
     let (Some(first), Some(last)) = (path.first(), path.last()) else { return Vec::new() };
     let Some(Some(pieces)) = b.planar_edges(plane, &[e]).into_iter().next() else { return Vec::new() };
-    let Some(curve) = segments(&pieces) else { return Vec::new() };
+    let Some(curve) = segments(&pieces, tol) else { return Vec::new() };
     let Some((p, q)) = curve.first().zip(curve.last()).map(|(p, q)| (p.start(), q.end())) else { return Vec::new() };
     // A closed edge (a whole circle) ends where it starts: it runs the path's way where it
     // leaves its start toward the path's second point.
@@ -2597,8 +2628,17 @@ fn read_surfaces(
         .collect();
     if let [rest @ .., last] = gone.as_slice() {
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
+        // with the thickness Recognize reads.
+        let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
+            Some(Ok(m)) => format!(
+                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces, or use a thinner rule",
+                m.thickness
+            ),
+            _ => "Skip those faces, or use a thinner rule".to_owned(),
+        };
         return err(format!(
-            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. Skip those faces, or use a thinner rule"
+            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
         ));
     }
     let mut conversion = SurfaceConversion {
@@ -4625,6 +4665,8 @@ impl SurfaceSheet {
         let seeds = if keep_origins { self.panel_origin_seeds() } else { Vec::new() };
         let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
+        // A flange on a hole's edge must lie clear in the hole when laid flat.
+        crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
@@ -5519,6 +5561,53 @@ mod tests {
             let watched = super::rigid_region_observed(&region, f, Some(&mut observe));
             assert_eq!(watched, plain);
             assert_eq!(events, want);
+        }
+    }
+
+    /// An arc read from its circle's seam (an imported plate's corner): its edge comes as a spline
+    /// whose first span is 1e-12 long, a knot a hair past the edge's start, then the quarter
+    /// circle. Read at a tolerance it is that quarter's one conic, from the edge's start; with no
+    /// tolerance the short span is a segment of its own. A plate's face bounded by it, with a hole
+    /// at the arc's centre, intersects the same face read from each other start of its outline, as
+    /// Recognize intersects a face with the one behind it: with the short span a segment of its
+    /// own, every start but the first fails (status 1001).
+    #[test]
+    fn a_span_shorter_than_the_tolerance_runs_on_into_its_neighbour() {
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::{BoolOp, PlanarPiece, PlanarSpline, planar_regions_boolean};
+        let r = 3.6;
+        let (a, apex, b) = (Vec2::new(r, 0.0), Vec2::new(r, r), Vec2::new(0.0, r));
+        let (first, second) = (Vec2::new(r, -2e-12), Vec2::new(r, -1e-12));
+        let start = 4.0 - 1.1e-12;
+        let piece = PlanarPiece::Spline(PlanarSpline {
+            degree: 2,
+            knots: vec![start, start, start, 4.0, 4.0, 4.5, 4.5, 4.5],
+            points: vec![first, second, a, apex, b],
+            weights: vec![1.0, 1.0, 1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0],
+        });
+        let read = super::segments(std::slice::from_ref(&piece), 1e-6).unwrap_or_default();
+        let [Seg2::Conic { a: from, apex: corner, b: to, w }] = read.as_slice() else { panic!("one conic, not {read:?}") };
+        assert_eq!((*from, *corner, *to), (first, apex, b));
+        assert!((w - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12, "{w}");
+        assert_eq!(super::segments(std::slice::from_ref(&piece), 0.0).map(|s| s.len()), Some(2));
+        let corner_lines = [
+            (b, Vec2::new(-1.0, r)),
+            (Vec2::new(-1.0, r), Vec2::new(-1.0, -1.0)),
+            (Vec2::new(-1.0, -1.0), Vec2::new(r, -1.0)),
+            (Vec2::new(r, -1.0), first),
+        ];
+        let outline: Vec<Seg2> = read.iter().copied().chain(corner_lines.iter().map(|&(a, b)| Seg2::Line { a, b })).collect();
+        let hole = Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 0.8, start: 0.0, sweep: -2.0 * PI }] };
+        let face = Region2 { outer: Loop2 { segs: outline.clone() }, holes: vec![hole.clone()] };
+        let want = PI * r * r / 4.0 + (r + 1.0) + r - PI * 0.64;
+        for k in 0..outline.len() {
+            let mut from_k = outline.clone();
+            from_k.rotate_left(k);
+            let behind = Region2 { outer: Loop2 { segs: from_k }, holes: vec![hole.clone()] };
+            let both = planar_regions_boolean(std::slice::from_ref(&face), std::slice::from_ref(&behind), BoolOp::Intersect, 9.4e-6)
+                .unwrap_or_else(|e| panic!("start {k}: {e}"));
+            let area: f64 = both.iter().map(Region2::area).sum();
+            assert!((area - want).abs() < 1e-6, "start {k}: {area} against {want}");
         }
     }
 }

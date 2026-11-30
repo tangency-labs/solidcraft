@@ -481,7 +481,11 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         .enumerate()
         .filter_map(|(i, f)| match &f.kind {
             // A selected import keeps the tree and slots of its own read: it is not realigned with a whole one.
-            FeatureKind::Import { step, components, body_index: None, .. } if !f.suppressed && !step.is_empty() && !components.is_empty() => Some(i),
+            FeatureKind::Import { step, components, records, body_index: None, .. }
+                if !f.suppressed && !components.is_empty() && (!step.is_empty() || records.is_some()) =>
+            {
+                Some(i)
+            }
             _ => None,
         })
         .collect();
@@ -493,43 +497,68 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     #[cfg(target_arch = "wasm32")]
     let cores = 1usize;
     if targets.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
-        // Deduplicate identical STEP payloads so shared imports decode once across worker threads.
-        let mut unique_steps: Vec<std::sync::Arc<str>> = Vec::new();
-        let mut by_key: HashMap<(u64, usize), Vec<usize>> = HashMap::new();
+        enum RealignPayload {
+            Step(std::sync::Arc<str>),
+            Records(solidcraft_doc::SharedRecords),
+        }
+        // Deduplicate identical STEP or records payloads so shared imports decode once across worker threads.
+        let mut unique: Vec<RealignPayload> = Vec::new();
+        let mut by_key: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
         let mut target_job: Vec<usize> = Vec::with_capacity(targets.len());
         for &idx in &targets {
-            let FeatureKind::Import { step, .. } = &doc.features[idx].kind else { continue };
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            step.hash(&mut h);
-            let key = (h.finish(), step.len());
+            let FeatureKind::Import { step, records, .. } = &doc.features[idx].kind else { continue };
+            let (key, payload) = match records {
+                Some(r) => {
+                    let (hash, len) = r.digest().map_or((0, 0), |d| (d.hash, d.bytes));
+                    ((1u8, hash, len), RealignPayload::Records(r.clone()))
+                }
+                None => {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    step.hash(&mut h);
+                    ((0u8, h.finish(), step.len()), RealignPayload::Step(step.clone()))
+                }
+            };
             let found = by_key.get(&key).and_then(|jobs| {
-                jobs.iter().copied().find(|&j| std::sync::Arc::ptr_eq(&unique_steps[j], step) || unique_steps[j].as_ref() == step.as_ref())
+                jobs.iter().copied().find(|&j| match (&unique[j], &payload) {
+                    (RealignPayload::Step(a), RealignPayload::Step(b)) => std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+                    (RealignPayload::Records(a), RealignPayload::Records(b)) => a == b,
+                    _ => false,
+                })
             });
             let job = match found {
                 Some(j) => j,
                 None => {
-                    let j = unique_steps.len();
-                    unique_steps.push(step.clone());
+                    let j = unique.len();
+                    unique.push(payload);
                     by_key.entry(key).or_default().push(j);
                     j
                 }
             };
             target_job.push(job);
         }
-        let decoded: Vec<Option<std::sync::Arc<StepImport>>> = if unique_steps.len() > 1 {
-            let outer = cores.min(16).min(unique_steps.len());
+        let decoded: Vec<Option<std::sync::Arc<StepImport>>> = if unique.len() > 1 {
+            let outer = cores.min(16).min(unique.len());
             let inner = (cores / outer.max(1)).clamp(1, 8);
-            solidcraft_kernel::map_on_threads(&unique_steps, outer, |step| {
+            solidcraft_kernel::map_on_threads(&unique, outer, |payload| {
                 if solidcraft_kernel::watch::cancelled() {
                     return None;
                 }
-                solidcraft_doc::kernel::step_import_shared_with_workers(step, inner).ok()
+                match payload {
+                    RealignPayload::Step(step) => solidcraft_doc::kernel::step_import_shared_with_workers(step, inner).ok(),
+                    RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared_with_workers(r, inner).ok(),
+                }
             })
             .into_iter()
             .map(Option::flatten)
             .collect()
         } else {
-            unique_steps.iter().map(|step| solidcraft_doc::kernel::step_import_shared(step).ok()).collect()
+            unique
+                .iter()
+                .map(|payload| match payload {
+                    RealignPayload::Step(step) => solidcraft_doc::kernel::step_import_shared(step).ok(),
+                    RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared(r).ok(),
+                })
+                .collect()
         };
         let mut reads = Vec::with_capacity(targets.len());
         for (&idx, job) in targets.iter().zip(target_job) {
@@ -546,9 +575,14 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     let mut reads = Vec::with_capacity(targets.len());
     for idx in targets {
         let f = &mut doc.features[idx];
-        let FeatureKind::Import { step, .. } = &f.kind else { continue };
+        let FeatureKind::Import { step, records, .. } = &f.kind else { continue };
         // A file that doesn't read fails the feature when it is evaluated, which reports it.
-        let Ok(imp) = solidcraft_doc::kernel::step_import_shared(step) else { continue };
+        let Ok(imp) = (match records {
+            Some(r) => solidcraft_doc::kernel::records_import_shared(r),
+            None => solidcraft_doc::kernel::step_import_shared(step),
+        }) else {
+            continue;
+        };
         if realign_import(f, &imp) {
             log::info!("{}: the stored body names follow this version's numbering of the file's bodies", f.name);
         }
@@ -954,15 +988,16 @@ fn add_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result
 
 impl Session {
     /// The component whose contents hold occurrence `occ` where it is: a rigid group holds the
-    /// contents of a component it sits in, or a rigid joint ties it to a placement of the
-    /// component it sits in (an imported assembly's part, in a design saved before rigid groups).
-    /// `None` when it is free to move on its own.
+    /// contents of a component it sits in, a rigid joint ties it to a placement of the component
+    /// it sits in (an imported assembly's part, in a design saved before rigid groups), or it is
+    /// a part of a linked assembly, which sits where that assembly's design has it. `None` when
+    /// it is free to move on its own.
     pub fn held_by_rigid_group(&self, occ: u64) -> Option<u64> {
         let parent = self.doc.occurrences.iter().find(|o| o.id == occ)?.parent;
         if parent == 0 {
             return None;
         }
-        if self.doc.rigid_group_holding(occ).is_some() {
+        if self.doc.rigid_group_holding(occ).is_some() || self.doc.link_keeping_occurrence(occ).is_some() {
             return Some(parent);
         }
         let of_parent = |o: u64| self.doc.occurrences.iter().any(|x| x.id == o && x.component == parent);
@@ -992,11 +1027,21 @@ impl Session {
                 .find(|o| o.id == occ)
                 .is_some_and(|o| o.component == component || self.doc.component_within(o.parent, component))
         };
+        // A rigid joint a flexible occurrence of a linked subassembly has from its design is
+        // that design's, not what holds an imported assembly together.
+        let linked: std::collections::BTreeSet<u64> = self
+            .doc
+            .links
+            .values()
+            .filter_map(|link| link.tree.as_ref())
+            .flat_map(|tree| tree.flexible.values())
+            .flat_map(|joints| joints.values().copied())
+            .collect();
         self.doc
             .assembly
             .joints
             .iter()
-            .filter(|j| j.kind == JointKind::Rigid && inside(j.a.occurrence) && inside(j.b.occurrence))
+            .filter(|j| j.kind == JointKind::Rigid && !linked.contains(&j.id) && inside(j.a.occurrence) && inside(j.b.occurrence))
             .map(|j| j.id)
             .collect()
     }
