@@ -15,7 +15,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+pub(crate) use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_develop::Cut;
 use solidcraft_develop::prelude::*;
 use solidcraft_develop::set_back_past;

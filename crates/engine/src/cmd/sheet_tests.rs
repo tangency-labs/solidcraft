@@ -4,6 +4,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use serde_json::{Value, json};
 use solidcraft_io::DxfShape;
 
+use super::Vec3;
 use crate::Session;
 
 fn dxf_has_layer(text: &str, name: &str) -> bool {
@@ -12412,7 +12413,7 @@ fn holed_profile_flange(s: &mut Session) -> (u64, Vec<String>) {
 }
 
 /// Each face of the sheet's body: its name (empty for none), whether it is exact, and its centroid.
-fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, solidcore_record::Vec3)> {
+fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, Vec3)> {
     let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
     let r = run(s, "model.faces", json!({"body": body}));
     r["faces"]
@@ -12421,8 +12422,7 @@ fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, solidcore_record::Ve
         .flatten()
         .map(|f| {
             let c = &f["centroid"];
-            let at =
-                solidcore_record::Vec3::new(c[0].as_f64().unwrap_or(f64::NAN), c[1].as_f64().unwrap_or(f64::NAN), c[2].as_f64().unwrap_or(f64::NAN));
+            let at = Vec3::new(c[0].as_f64().unwrap_or(f64::NAN), c[1].as_f64().unwrap_or(f64::NAN), c[2].as_f64().unwrap_or(f64::NAN));
             (f["name"].as_str().unwrap_or_default().to_string(), f["exact"].as_bool().unwrap_or(false), at)
         })
         .collect()
@@ -12430,14 +12430,13 @@ fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, solidcore_record::Ve
 
 /// Every named face (`f`), edge (`e`) and vertex (`v`) of the sheet's body, with where it is: a
 /// face's centroid, an edge's middle, a vertex's point.
-fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, solidcore_record::Vec3)> {
-    let mut all: Vec<(char, String, solidcore_record::Vec3)> =
-        named_sheet_faces(s).into_iter().filter(|f| !f.0.is_empty()).map(|(n, _, at)| ('f', n, at)).collect();
+fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, Vec3)> {
+    let mut all: Vec<(char, String, Vec3)> = named_sheet_faces(s).into_iter().filter(|f| !f.0.is_empty()).map(|(n, _, at)| ('f', n, at)).collect();
     let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
     let edges = run(s, "model.edges", json!({"body": body}));
     for e in edges["edges"].as_array().into_iter().flatten() {
         let (Some(name), Some(m)) = (e["name"].as_str().filter(|n| !n.is_empty()), e["mid"].as_array()) else { continue };
-        let at = solidcore_record::Vec3::new(m[0].as_f64().unwrap_or(f64::NAN), m[1].as_f64().unwrap_or(f64::NAN), m[2].as_f64().unwrap_or(f64::NAN));
+        let at = Vec3::new(m[0].as_f64().unwrap_or(f64::NAN), m[1].as_f64().unwrap_or(f64::NAN), m[2].as_f64().unwrap_or(f64::NAN));
         all.push(('e', name.to_string(), at));
     }
     let state = s.model.state();
@@ -12445,7 +12444,7 @@ fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, solidcore_record:
     let points = &b.body.record().vertices;
     for (name, v) in solidcraft_doc::naming::vertex_names(b).into_iter().zip(points) {
         if !name.is_empty() {
-            all.push(('v', name, solidcore_record::Vec3::new(v.point[0], v.point[1], v.point[2])));
+            all.push(('v', name, Vec3::new(v.point[0], v.point[1], v.point[2])));
         }
     }
     all
@@ -12465,9 +12464,9 @@ fn a_profile_flanges_hole_and_slot_walls_are_named_after_their_profile_curves() 
     assert!(inexact.is_empty(), "named from no history: {inexact:?}");
     // The walls: the faces whose middles lie in the hole or the slot, seen from the front.
     let small = 1e-6;
-    let in_hole = |p: solidcore_record::Vec3| (p.x - 60.0).hypot(p.z - 25.0) < 5.0 + small;
-    let in_slot = |p: solidcore_record::Vec3| p.x > 11.0 - small && p.x < 39.0 + small && p.z > 21.0 - small && p.z < 29.0 + small;
-    let walls: Vec<&(String, bool, solidcore_record::Vec3)> = faces.iter().filter(|f| in_hole(f.2) || in_slot(f.2)).collect();
+    let in_hole = |p: Vec3| (p.x - 60.0).hypot(p.z - 25.0) < 5.0 + small;
+    let in_slot = |p: Vec3| p.x > 11.0 - small && p.x < 39.0 + small && p.z > 21.0 - small && p.z < 29.0 + small;
+    let walls: Vec<&(String, bool, Vec3)> = faces.iter().filter(|f| in_hole(f.2) || in_slot(f.2)).collect();
     assert!(walls.len() >= 5, "{faces:?}");
     let curve_of = |name: &str| {
         let rest = name.strip_prefix(&format!("F{flange}:side:"))?;

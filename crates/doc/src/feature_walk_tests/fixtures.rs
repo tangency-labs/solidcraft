@@ -395,12 +395,11 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let extra = match name {
         "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "thicken" => json!({"targets": ["B"]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "shell" | "dome" | "draft"
-        | "offset_face" | "delete_face" | "replace_face" | "sheet_hem" | "sheet_perforate" | "sheet_path" | "sheet_tab" | "sheet_unfold" | "boss"
-        | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
+        | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path" | "sheet_tab"
+        | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
             json!({"body": "B"})
         }
         "sheet_bead" => json!({"body": "B"}),
-        "sheet_flange" => json!({"body": "B", "profile": 2}),
         "tab_slot" => {
             json!({"tab_plates": [{"key": 1, "body": "B", "near": o}], "slot_plates": [{"key": 2, "body": "B"}], "sheet_picks": [{"kind": "joint", "key": 3, "name": "J"}]})
         }
@@ -421,6 +420,12 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
+    }
+    // A flange's profile sketch (#3516), so the walks see that reference as well.
+    if name == "sheet_flange"
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("profile".into(), json!(2));
     }
     v
 }
