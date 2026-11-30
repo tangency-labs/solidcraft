@@ -24,8 +24,12 @@ pub(crate) fn unique_reference<T>(cmd: &str, kind: &str, key: &str, mut matches:
     Ok(Some(first))
 }
 
+/// The size (1e9) from which a number is out of range for any parameter: no length, angle or
+/// count a design holds comes near it, and past it arithmetic loses the mm.
+pub const MAX_MAGNITUDE: f64 = 1e9;
+
 pub fn finite(x: f64) -> Option<f64> {
-    (x.is_finite() && x.abs() < 1e9).then_some(x)
+    (x.is_finite() && x.abs() < MAX_MAGNITUDE).then_some(x)
 }
 
 pub fn str_<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
@@ -110,7 +114,9 @@ pub fn number_text(n: &serde_json::Number) -> Option<String> {
     n.as_f64().and_then(finite).map(|v| format!("{v}"))
 }
 
-/// The longest expression text a parameter may carry.
+/// The longest expression text a parameter may carry, in bytes (`str::len`; a two-byte letter
+/// counts twice): far longer than any real formula, short enough that a hostile value cannot
+/// make the evaluator chew on megabytes. The refusals say bytes, as this counts.
 const MAX_EXPR_TEXT: usize = 4096;
 
 /// How a value given for a number reads. Every number parameter of every command is read
@@ -143,7 +149,7 @@ fn given(v: Option<&Value>) -> Given<'_> {
             None => Given::Unusable("must be a number between -1e9 and 1e9"),
         },
         Some(Value::String(s)) if s.trim().is_empty() => Given::Lenient,
-        Some(Value::String(s)) if s.len() > MAX_EXPR_TEXT => Given::Unusable("must be an expression of at most 4096 characters"),
+        Some(Value::String(s)) if s.len() > MAX_EXPR_TEXT => Given::Unusable("must be an expression of at most 4096 bytes"),
         Some(Value::String(s)) => Given::Text(s.trim()),
         Some(Value::Bool(_) | Value::Array(_) | Value::Object(_)) => Given::Lenient,
     }
@@ -164,9 +170,7 @@ pub fn expr_problem(v: Option<&Value>) -> &'static str {
 fn unusable(cmd: &str, k: &str, why: &str, v: Option<&Value>, optional: bool) -> EngineError {
     match v {
         Some(Value::Number(n)) if optional => bad(cmd, format!("`{k}` {why} ({n} is out of range)")),
-        Some(Value::String(s)) if optional && s.len() > MAX_EXPR_TEXT => {
-            bad(cmd, format!("`{k}` {why} (a text of {} characters was given)", s.len()))
-        }
+        Some(Value::String(s)) if optional && s.len() > MAX_EXPR_TEXT => bad(cmd, format!("`{k}` {why} (a text of {} bytes was given)", s.len())),
         Some(Value::Number(_)) => bad(cmd, format!("`{k}` {why}")),
         Some(Value::String(s)) if s.len() > MAX_EXPR_TEXT => bad(cmd, format!("`{k}` {why}")),
         Some(v) => bad(cmd, format!("`{k}` {why}, not {}", json_brief(v))),
@@ -177,7 +181,7 @@ fn unusable(cmd: &str, k: &str, why: &str, v: Option<&Value>, optional: bool) ->
 /// An optional expression parameter: `Ok(None)` when the key is absent or `null` (or holds a
 /// value of no number's kind, see [`Given`]), `Ok(Some(_))` for a number or a text, and an error
 /// naming the parameter when the value is given but cannot be used (a number of 1e9 or more in
-/// size, a text over 4096 characters). Such a value is never read as left out, so a caller that
+/// size, a text over 4096 bytes). Such a value is never read as left out, so a caller that
 /// then defaults (a 1e9 degree revolve as a full turn, a 1e9 mm offset as no offset) cannot take
 /// a value the caller gave for one it left out.
 pub fn opt_expr(cmd: &str, p: &Value, k: &str) -> Result<Option<Expr>> {

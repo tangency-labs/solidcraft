@@ -328,7 +328,7 @@ fn shape_problems_are_issues() {
     assert_eq!(messages(&c.check(&json!({"length": -2e12, "width": 5, "height": 5}))), vec!["`length` must be a number between -1e9 and 1e9"]);
     assert_eq!(
         messages(&c.check(&json!({"length": "1+".repeat(2049) + "1", "width": 5, "height": 5}))),
-        vec!["`length` must be an expression of at most 4096 characters"]
+        vec!["`length` must be an expression of at most 4096 bytes"]
     );
     assert_eq!(
         messages(&c.check(&json!({"length": 5, "width": 5, "height": 5, "corner": null}))),
