@@ -2282,13 +2282,14 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
             out.push(format!("the sheet of faces {:?} was built, but {note}", p.faces));
         }
         // A step or blockage the joint with a round wall accounts for: said again when this build
-        // leaves that round wall out, or does not make the joint (the flat sheet says so, or the
-        // round sheet's end could not be carried to a flat wall).
+        // leaves that round wall out, or does not make this joint. Whether this joint was made is
+        // read on this flat sheet, which names every joint with a round wall not made (an end of
+        // the round sheet not carried to it included). The round sheet's own notes are not read:
+        // they do not say which flat wall an end was not carried to, and a round sheet with two
+        // ends may be joined to one flat wall and not the other.
         for (by, note) in &p.explained {
             let not_made = format!("a joint with the round wall of faces {by:?} was not made");
-            let round_built = sheets
-                .iter()
-                .any(|s| s.faces == *by && !s.collapsed && !s.notes.iter().any(|n| n.starts_with("a joint with a flat wall was not made")));
+            let round_built = sheets.iter().any(|s| s.faces == *by && !s.collapsed);
             let flat_says_not = sheets.iter().any(|s| s.faces == p.faces && s.notes.iter().any(|n| n.starts_with(&not_made)));
             if round_built && !flat_says_not {
                 continue;
@@ -3982,6 +3983,46 @@ mod tests {
             notes.iter().any(|n| n.contains("a joint with the round wall") && n.contains("does not lie on this sheet's halfway plane")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_round_sheet_joined_at_one_end_only_keeps_the_joined_walls_step_explained() {
+        // The ring round the tube (`a_ring_round_a_tube_...`): the ring's step is explained by
+        // the joints with the tube's two round walls, both made. A round sheet with two ends,
+        // joined to this ring at one and not carried to another flat wall at the other, keeps
+        // that other end's note ("a joint with a flat wall was not made", which does not say
+        // which flat wall). The ring's own sheet names every joint with a round wall not made,
+        // and names none here: its step stays explained. Only when the ring's sheet says this
+        // joint was not made is the step said again, once per note the joint accounts for.
+        // (A round wall between two flat walls reads as one to review today, its faces' openings
+        // not matched across the wall, so the two-ended sheet is given its note here rather
+        // than built.)
+        let part = union(&tube(8.0, 10.0, 0.0, 40.0), &tube(9.0, 30.0, 18.0, 22.0));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let s = sheets(&part, &confident(&a)).unwrap();
+        let ring = a.pairs.iter().find(|p| !p.is_round()).unwrap_or_else(|| panic!("{:?}", a.pairs));
+        let by = ring.explained.first().map(|(by, _)| *by).unwrap_or_else(|| panic!("{ring:?}"));
+        let accounted = ring.explained.iter().filter(|(b, _)| *b == by).count();
+        assert!(accounted >= 1, "{ring:?}");
+        let again = |sheets: &[Sheet]| {
+            let not_made = format!("(the joint with the round wall of faces {by:?} that accounts for it is not made)");
+            report_chosen(&a, &confident(&a), sheets).iter().filter(|n| n.ends_with(&not_made)).count()
+        };
+        assert_eq!(again(&s), 0);
+        // The round sheet's other end not carried: the ring's joint is still made.
+        let mut other_end = s.clone();
+        let round = other_end.iter_mut().find(|x| x.faces == by).unwrap_or_else(|| panic!("{s:?}"));
+        round.notes.push(
+            "a joint with a flat wall was not made: the end carried 2.000 mm along the axis does not lie on the flat wall's halfway plane, so it keeps its own end"
+                .to_string(),
+        );
+        assert_eq!(again(&other_end), 0);
+        // The ring's sheet says the joint with this round wall was not made: said again.
+        let plate = other_end.iter_mut().find(|x| x.faces == ring.faces).unwrap_or_else(|| panic!("{s:?}"));
+        plate.notes.push(format!(
+            "a joint with the round wall of faces {by:?} was not made: the round sheet's end, carried 2.000 mm along its axis, does not lie on this sheet's halfway plane (it keeps its own end)"
+        ));
+        assert_eq!(again(&other_end), accounted);
     }
 
     #[test]
