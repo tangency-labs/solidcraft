@@ -622,10 +622,7 @@ mod tests {
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(self.0.record()))))
         }
-        fn face_surface(
-            &self,
-            face: u64,
-        ) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
+        fn face_surface(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::HeldSurface, solidcraft_kernel_api::BackendError>> {
             // the inverse of `scrambled`'s ids
             let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
             Some(Ok(match crate::surface_kind::face_surface(&self.0, face) {
