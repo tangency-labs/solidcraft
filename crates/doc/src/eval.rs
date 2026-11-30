@@ -5907,8 +5907,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                 }
                 read_mapped_sketch(&mut reads, sketch.0);
             }
-            for r in rails {
-                read_mapped_sketch(&mut reads, r.sketch.0);
+            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+                read_mapped_sketch(&mut reads, sketch.0);
             }
         }
         FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, .. } => {
@@ -5916,8 +5916,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                 read_mapped_sketch(&mut reads, path_sketch.0);
                 read_mapped_sketch(&mut reads, sketch.0);
             }
-            for r in rails {
-                read_mapped_sketch(&mut reads, r.sketch.0);
+            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+                read_mapped_sketch(&mut reads, sketch.0);
             }
         }
         FeatureKind::Pipe { path_sketch, .. } | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, .. }, .. } => {
@@ -5927,8 +5927,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             read_mapped_sketch(&mut reads, p.0);
         }
         FeatureKind::Loft { rails, .. } => {
-            for r in rails {
-                read_mapped_sketch(&mut reads, r.sketch.0);
+            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+                read_mapped_sketch(&mut reads, sketch.0);
             }
         }
         FeatureKind::SurfaceLoft { sections, rails, .. } => {
@@ -5937,8 +5937,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                     read_mapped_sketch(&mut reads, sec.sketch.0);
                 }
             }
-            for r in rails {
-                read_mapped_sketch(&mut reads, r.sketch.0);
+            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+                read_mapped_sketch(&mut reads, sketch.0);
             }
         }
         FeatureKind::SurfaceNetwork { u, v, .. } => {
@@ -15642,8 +15642,9 @@ pub(crate) fn kernel_rail_fit(fit: crate::RailFit) -> kernel::RailFit {
     }
 }
 
-/// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of its sketch's curves
-/// (planar or 3D) from the end nearest `start` (the start of the path, the loft's first section).
+/// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of curves
+/// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
+/// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
@@ -15654,14 +15655,21 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             if rail.curves.is_empty() {
                 return Err(DocError::Invalid("a guide rail needs its curves".into()));
             }
-            let rs = st
-                .sketch(rail.sketch.0)
-                .ok_or_else(|| DocError::Unknown(format!("rail sketch {} (it must come earlier in the timeline)", rail.sketch)))?;
-            let mapped = path_in_frame(doc, rs, consumer)?;
-            let rs = mapped.as_ref();
-            match path_points(&curves_in(rs, &rail.curves), start)? {
+            let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
+            for sketch in rail.sketches() {
+                let rs =
+                    st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch} (it must come earlier in the timeline)")))?;
+                mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
+            }
+            let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
+            for entry in &rail.curves {
+                let (sketch, id) = entry.split(rail.sketch);
+                let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
+                curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
+            }
+            match path_points(&curves, start)? {
                 Some(path) => Ok(path.points()),
-                None => Ok(kernel::path_polyline(&path_segments(rs, &rail.curves, start)?)?),
+                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
             }
         })
         .collect()
@@ -15857,8 +15865,8 @@ fn sweep_readers(doc: &Document, profile: u64, path: &[crate::PathEntry], path_s
     for entry in path {
         owners.push(owner(entry.split(path_sketch).0.0));
     }
-    for rail in rails {
-        owners.push(owner(rail.sketch.0));
+    for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+        owners.push(owner(sketch.0));
     }
     owners
 }
