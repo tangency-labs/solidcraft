@@ -946,12 +946,12 @@ crates/kernel/src/emboss.rs:complete_wall dot
 crates/kernel/src/emboss.rs:cylinder_emboss_anchor dot,normalized
 crates/kernel/src/emboss.rs:emboss_anchor dot,normalized
 crates/kernel/src/emboss.rs:emboss_impl atan2,cross,dot
+crates/kernel/src/emboss.rs:emboss_project_face cross,dot,normalized
 crates/kernel/src/emboss.rs:face_axial_bounds dot,hypot
 crates/kernel/src/emboss.rs:infer_cylinder_emboss dot
 crates/kernel/src/emboss.rs:newell cross,normalized
 crates/kernel/src/emboss.rs:on_wall atan2,dot
 crates/kernel/src/emboss.rs:profile_interval_overlaps dot
-crates/kernel/src/emboss.rs:project_face cross,dot,normalized
 crates/kernel/src/emboss.rs:rectangular_wall cross,dot
 crates/kernel/src/emboss.rs:span dot
 crates/kernel/src/emboss.rs:validate_profiles cross
