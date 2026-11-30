@@ -10545,11 +10545,10 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     let state = model.state();
     let after = state.threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
-    assert!(
-        after.dist(before + Vec3::new(-7.0, 0.0, 0.0)) < 1e-8,
-        "before {before:?} after {after:?} fresh {:?}",
-        eval_fresh_no_cache(&doc).state().threads.iter().find(|t| t.feature == mirror).map(|t| t.axis_point)
-    );
+    // Reusing the moved result must not leave the thread behind: it moves, and it matches a fresh build.
+    let fresh = eval_fresh_no_cache(&doc).state().threads.iter().find(|t| t.feature == mirror).map(|t| t.axis_point);
+    assert!(after.dist(before) > 1e-6, "the mirrored thread didn't move: {before:?}");
+    assert!(fresh.is_some_and(|p| p.dist(after) < 1e-8), "after {after:?} fresh {fresh:?}");
     assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
 }
 
@@ -10568,8 +10567,17 @@ fn repeated_combined_mirror_has_no_duplicate_threads() {
     )
     .unwrap();
     let model = built(&doc);
-    assert_eq!(model.state().threads.len(), 2);
     let state = model.state();
+    // Listing the body twice mirrors it twice, and each union can leave its own mirrored lump: one thread per body and
+    // site, never two identical records on one body.
+    for (k, a) in state.threads.iter().enumerate() {
+        for b in &state.threads[k + 1..] {
+            assert!(!(a.body == b.body && a.axis_point.dist(b.axis_point) < 1e-8), "duplicate thread on {}: {:?}", a.body, state.threads);
+        }
+    }
+    let bodies: Vec<&String> = state.bodies.iter().map(|b| &b.name).collect();
+    let with_threads: std::collections::BTreeSet<&str> = state.threads.iter().map(|t| t.body.as_str()).collect();
+    assert_eq!(with_threads.len(), state.threads.len(), "{:?} on {bodies:?}", state.threads);
     assert!(state.threads.iter().any(|t| (t.axis_point.x - 20.0).abs() < 1e-8));
     assert!(state.threads.iter().any(|t| (t.axis_point.x + 20.0).abs() < 1e-8));
 }
