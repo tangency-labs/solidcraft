@@ -169,6 +169,8 @@ pub mod link_folders_prompt;
 mod linked_source;
 pub mod links;
 #[cfg(test)]
+mod loft_centerline_dialog_tests;
+#[cfg(test)]
 mod loft_rails_dialog_tests;
 pub mod log_file;
 #[cfg(test)]

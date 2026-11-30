@@ -138,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
+        "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -6362,6 +6363,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles: profiles_or_default(s, sec, sketch, cmd)?, point: None });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
+    let centerline = loft_centerline(s, p, cmd)?;
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
@@ -6383,7 +6385,27 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit })
+    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline })
+}
+
+/// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
+/// guide rail is. What the chain must be (lines and arcs, crossing every section's plane) is the
+/// design's evaluation to check.
+fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
+    let given = match p.get("centerline") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err(bad(cmd, "`centerline` must be one chain of curves: {sketch, curves: [ids]}")),
+    };
+    if given.get("sketch").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "the centerline needs the `sketch` its curves are in"));
+    }
+    let sketch = sketch_id(s, given.get("sketch"), cmd, "centerline.sketch")?;
+    let curves = string_list(cmd, given, "curves")?;
+    if curves.is_empty() || curves.len() > 1000 {
+        return Err(bad(cmd, "the centerline's `curves` must list 1…1000 curve ids in order"));
+    }
+    Ok(Some(SweepRail { sketch: SketchId(sketch), curves }))
 }
 
 fn thread(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6821,6 +6843,10 @@ mod prism_local_tests;
 #[cfg(test)]
 #[path = "loft_rails_tests.rs"]
 mod loft_rails_tests;
+
+#[cfg(test)]
+#[path = "loft_centerline_tests.rs"]
+mod loft_centerline_tests;
 
 #[cfg(test)]
 #[path = "revolve_axis_sketch_tests.rs"]

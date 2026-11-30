@@ -1650,6 +1650,12 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// A centerline the loft follows between its sections like a sweep along its path: one
+        /// chain of lines and arcs of a sketch, crossing the plane of every section. The
+        /// sections between stay square to it while the loft blends from one profile to the
+        /// next (#20229; `format/pending/loft-centerline.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {

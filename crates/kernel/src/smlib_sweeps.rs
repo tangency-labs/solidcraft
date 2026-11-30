@@ -81,9 +81,9 @@ pub(crate) struct Draft {
 #[cfg(test)]
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_centerline, loft_curves,
+    loft_many_rails, loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -2767,6 +2767,27 @@ mod imp {
     /// ([`railed_skin`]), capped into a solid.
     pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
         loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
+    }
+
+    /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
+    /// that follows `centerline`: solidcore's
+    /// ([`solidcore_ops::sweep::centerline::loft_centerline`]), capped into a solid. The
+    /// sections' curves are brought to one form first, as a loft along rails brings them.
+    pub(crate) fn loft_centerline(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        centerline: &[solidcore_ops::sweep::controlled::Piece],
+    ) -> Result<Body> {
+        let planar = skin_sections(&matched(sections)?)?
+            .into_iter()
+            .map(|s| {
+                let (origin, normal) = s.plane.ok_or_else(|| KernelError::Invalid("a loft section without a plane".into()))?;
+                Ok(solidcore_ops::sweep::railed::RailSection { origin, normal, curves: s.curves })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
+        loft_roles(body_from_record(&record, "loft")?, sections, first)
     }
 
     /// Refused unless a loft has 1…[`crate::MAX_LOFT_RAILS`] guide rails.

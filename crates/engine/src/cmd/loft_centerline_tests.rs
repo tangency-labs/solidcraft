@@ -1,0 +1,115 @@
+//! A centerline through solid.loft (#20229): circles lofted along an arc make that part of a
+//! torus, checked against its closed-form volume; the centerline is saved with the feature; and
+//! what a centerline cannot be, or cannot yet be combined with, is refused.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::f64::consts::PI;
+
+use serde_json::{Value, json};
+use solidcraft_doc::{FeatureKind, SweepRail};
+
+use crate::Session;
+
+fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+/// Circles of radius 5: `Start` about (20, 0, 0) on a plane standing on the x axis, `End` about
+/// (0, 20, 0) on a plane standing on the y axis, and `Far` about (-20, 0, 0) on the plane `Start`
+/// is on. In `Path` on XY: the quarter circle `quarter` of radius 20 about the origin from
+/// `Start`'s middle to `End`'s, the quarter circle `rest` on from there to `Far`'s middle, the
+/// line `stub` from `Start`'s middle away from `End`, and the two lines `leg` and `turn` that go
+/// from `Start`'s middle to `End`'s round a corner at (20, 20). In `Side` on a plane through the
+/// circles' outlines: the line `rail` from `Start`'s outermost point.
+fn setup() -> Session {
+    let mut s = Session::default();
+    for (name, origin, x_dir) in [("Start", [20, 0, 0], [1, 0, 0]), ("End", [0, 20, 0], [0, 1, 0]), ("Far", [-20, 0, 0], [1, 0, 0])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "end": [0, 20], "through": [h, h], "id": "quarter"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 20], "end": [-20, 0], "through": [-h, h], "id": "rest"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 10]], "ids": ["stub"]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, 20], [0, 20]], "ids": ["leg", "turn"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 0], [0, 25]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn volume(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(body).unwrap().body).unwrap().volume
+}
+
+fn loft(s: &mut Session, sections: [&str; 2], body: &str, extra: Value) -> Result<Value, String> {
+    let mut p = json!({"sections": [{"sketch": sections[0]}, {"sketch": sections[1]}], "operation": "new", "body_name": body});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.execute("solid.loft", &p).map_err(|e| e.to_string())
+}
+
+/// Equal circles at the ends of a quarter circle of radius 20, each square to it: the loft
+/// along that centerline is a quarter of a torus, `pi r^2 * (pi R / 2) = 250 pi^2` (to the
+/// accuracy of its fitted circles). The centerline is saved with the feature and builds the
+/// same solid when the design is opened again.
+#[test]
+fn circles_lofted_along_a_quarter_circle_make_a_quarter_torus() {
+    let mut s = setup();
+    loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "name": "Bent"})).unwrap();
+    let want = 250.0 * PI * PI;
+    let built = volume(&s, "Elbow");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    match &s.doc.find_feature("Bent").unwrap().kind {
+        FeatureKind::Loft { centerline, rails, .. } => {
+            assert_eq!(centerline, &Some(SweepRail { sketch: solidcraft_doc::SketchId(path), curves: vec!["quarter".into()] }));
+            assert!(rails.is_empty());
+        }
+        k => panic!("{k:?}"),
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
+}
+
+/// A U bend: `Start` and `Far` are drawn on one plane, and the centerline is the half circle
+/// of two arcs between their middles. The plain loft has no volume to build there; along the
+/// centerline it is half of the torus, `pi r^2 * pi R = 500 pi^2`.
+#[test]
+fn circles_on_one_plane_lofted_along_a_half_circle_make_half_a_torus() {
+    let mut s = setup();
+    assert!(loft(&mut s, ["Start", "Far"], "Flat", json!({})).is_err());
+    loft(&mut s, ["Start", "Far"], "Bend", json!({"centerline": {"sketch": "Path", "curves": ["quarter", "rest"]}})).unwrap();
+    let want = 500.0 * PI * PI;
+    let built = volume(&s, "Bend");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+/// Refused, and the design stays as it was: a centerline that is not a chain of curves of a
+/// sketch, one that stops short of the last section's plane, one with a corner, and one
+/// together with guide rails.
+#[test]
+fn a_centerline_the_loft_cannot_follow_is_refused() {
+    let mut s = setup();
+    let before = s.doc.features.len();
+    let said = |s: &mut Session, extra: Value| loft(s, ["Start", "End"], "Bad", extra.clone()).expect_err(&extra.to_string());
+    for bad in [
+        json!({"centerline": "quarter"}),
+        json!({"centerline": {"curves": ["quarter"]}}),
+        json!({"centerline": {"sketch": "Path", "curves": []}}),
+        json!({"centerline": {"sketch": "Nowhere", "curves": ["quarter"]}}),
+        json!({"centerline": {"sketch": "Path", "curves": ["nope"]}}),
+    ] {
+        said(&mut s, bad);
+    }
+    let short = said(&mut s, json!({"centerline": {"sketch": "Path", "curves": ["stub"]}}));
+    assert!(short.contains("does not reach a section's plane"), "{short}");
+    let cornered = said(&mut s, json!({"centerline": {"sketch": "Path", "curves": ["leg", "turn"]}}));
+    assert!(cornered.contains("a centerline with a corner"), "{cornered}");
+    let railed = said(&mut s, json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "rails": [{"sketch": "Side", "curves": ["rail"]}]}));
+    assert!(railed.contains("not supported yet: a loft with both a centerline and guide rails"), "{railed}");
+    assert_eq!(s.doc.features.len(), before);
+}
