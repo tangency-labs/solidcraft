@@ -460,6 +460,37 @@ mod tests {
         assert!(checked() - start < 256, "jumping to the last columns must not analyze the intervening steps");
     }
 
+    /// A mouse wheel reports lines: one step pans the track by a line's points, not by one point.
+    #[test]
+    fn a_shift_wheel_step_pans_the_long_timeline_by_a_line() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..64 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let before = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(chip.x, chip.y))], shift);
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: shift,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel], shift);
+        let line = h.ctx.options(|o| o.input_options.line_scroll_speed);
+        let after = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        assert!(line > 1.0 && (after - before - line).abs() < 1e-3, "{before} -> {after}, a line is {line}");
+    }
+
     #[test]
     fn component_tracks_keep_changed_and_removed_bodies_after_a_reorder() {
         use std::sync::Arc;
