@@ -6,7 +6,7 @@ use solidcraft_doc::{BodyName, Expr, FacePick, FeatureKind, MorphMapMode, MorphP
 
 use super::CommandSpec;
 use super::features::add_feature;
-use crate::params::{bad, opt_expr, str_, vec3};
+use crate::params::{bad, direction3, opt_expr, str_, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_morph::MorphSurfaceParams;
 use crate::schema::{TypedContract, output_schema_for};
@@ -66,7 +66,7 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some("direction") => {
             let d = p
                 .get("direction")
-                .and_then(vec3)
+                .and_then(direction3)
                 .ok_or_else(|| bad(cmd, "`direction` [dx, dy, dz] is required when `projection` is \"direction\""))?;
             if !solidcraft_kernel::services::morph::is_valid_direction([d.x, d.y, d.z]) {
                 return Err(bad(cmd, "`direction` must be a non-zero finite vector"));

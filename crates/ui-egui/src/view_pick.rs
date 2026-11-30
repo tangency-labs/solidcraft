@@ -159,12 +159,16 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     let mut hits: Vec<Value> = Vec::with_capacity(inputs.len());
     for input in &inputs {
         let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted, None).unwrap_or_default();
-        cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+        // A disabled placement's faces come after every enabled face, as the mouse picker
+        // takes them: they neither hide nor are picked while an enabled face lies along the ray.
+        sort_enabled_first(app, &mut cands);
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
-        let kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
+        let mut kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
         let cap = section_cap(app, &st, &bounds, input, &section, kept.first().map(|c| c.t), include_ghosted, replaced, &active_bodies);
-        let face_t = kept.first().map(|c| c.t).or(cap.as_ref().map(|c| c.t));
+        // Only an enabled face hides edges and vertices: a disabled placement is see-through.
+        let off = app.session.disabled_bodies();
+        let face_t = kept.iter().find(|c| !off.contains(&c.body)).map(|c| c.t).or(cap.as_ref().map(|c| c.t));
         let (edge, vertex) = match (edges_on, input.pixel) {
             (true, Some(pos)) => near_edges(
                 app,
@@ -184,6 +188,19 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             ),
             _ => (None, None),
         };
+        // An edge or vertex of a disabled placement under the pixel is picked, as the mouse
+        // picker takes it: the hit answers on that placement's face, which carries it.
+        let on_disabled = edge.as_ref().map(|e| &e.body).or(vertex.as_ref().map(|v| &v.body)).filter(|b| off.contains(*b));
+        if let Some(body) = on_disabled
+            && kept.first().is_some_and(|c| &c.body != body)
+            && let Some(i) = kept.iter().position(|c| &c.body == body)
+        {
+            let c = kept.remove(i);
+            kept.insert(0, c);
+        }
+        // Its edge or vertex with no face of it along the ray (right on its outline): answered
+        // on its own, as a pixel off every face is.
+        let edge_only = on_disabled.filter(|body| kept.first().is_some_and(|c| &c.body != *body)).cloned();
         // Whatever is nearest in front hides the cloud: the first kept face or the section's cap.
         let cover_t = match (kept.first().map(|c| c.t), cap.as_ref().map(|c| c.t)) {
             (Some(f), Some(c)) => Some(f.min(c)),
@@ -201,6 +218,14 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 rows.extend(cloud_hits.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px))));
                 rows.sort_by(|a, b| a.0.total_cmp(&b.0));
                 Value::Array(rows.into_iter().map(|(_, v)| v).collect())
+            }
+            (false, _, _) if edge_only.is_some() => {
+                let body = edge_only.unwrap_or_default();
+                json!({
+                    "pixel": input.raw, "body": body, "face": null,
+                    "edge": edge.as_ref().filter(|e| e.body == body).map(edge_json),
+                    "vertex": vertex.as_ref().filter(|v| v.body == body).map(vertex_json),
+                })
             }
             (false, cap, kept) => {
                 let surface = match (cap, kept.first()) {
@@ -299,6 +324,12 @@ fn face_candidates(
         out.push(Cand { body: b.name.clone(), face: m.tri_face.get(ti).copied().unwrap_or(0) as usize, point, normal, t, ghosted });
     }
     Some(out)
+}
+
+/// Face candidates nearest first, those of disabled placements after every enabled one.
+fn sort_enabled_first(app: &SolveApp, cands: &mut [Cand]) {
+    let off = app.session.disabled_bodies();
+    cands.sort_by(|a, b| off.contains(&a.body).cmp(&off.contains(&b.body)).then(a.t.total_cmp(&b.t)));
 }
 
 /// The hit point and outward surface normal in world space. A flat face (constant mesh
@@ -427,7 +458,7 @@ pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane
     let active_bodies = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
     let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false, None)?;
-    cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+    sort_enabled_first(app, &mut cands);
     let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
     section_cap(app, &st, &bounds, &input, &section, first_kept, false, replaced, &active_bodies).map(|c| c.plane)
 }

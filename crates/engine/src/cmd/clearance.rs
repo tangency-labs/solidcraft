@@ -138,10 +138,34 @@ fn check_memory_headroom(cmd: &str, avail_bytes: Option<u64>, remaining_pairs: u
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SkipWithin {
+pub(super) enum SkipWithin {
     Nothing,
     Occurrence,
     Component,
+}
+
+/// Reads `skip_within` (`"occurrence"`, `"component"` or `null`/absent), shared with
+/// `inspect.interference`.
+pub(super) fn read_skip_within(p: &Value, cmd: &str) -> Result<SkipWithin> {
+    match p.get("skip_within") {
+        None | Some(Value::Null) => Ok(SkipWithin::Nothing),
+        Some(_) => match str_(p, "skip_within") {
+            Some("occurrence") => Ok(SkipWithin::Occurrence),
+            Some("component") => Ok(SkipWithin::Component),
+            _ => Err(bad(cmd, "`skip_within` must be \"occurrence\", \"component\" or null")),
+        },
+    }
+}
+
+/// Whether `skip_within` keeps the pair of two bodies whose occurrence paths are `a` and `b`:
+/// `occurrence` drops the pairs inside one occurrence, `component` those inside one placed
+/// component (its subcomponents included); a body at the root is never skipped.
+pub(super) fn skip_keeps_pair(skip: SkipWithin, a: &[u64], b: &[u64]) -> bool {
+    match skip {
+        SkipWithin::Nothing => true,
+        SkipWithin::Occurrence => a.is_empty() || a != b,
+        SkipWithin::Component => a.is_empty() || a.first() != b.first(),
+    }
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -184,14 +208,7 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let gap = param("clearance", 0.0, MAX_CLEARANCE)?;
     let tolerance = param("tolerance", 1e-6, 1.0)?;
     let nearest = param("nearest", 0.0, MAX_NEAREST as f64)?.floor() as usize;
-    let skip = match p.get("skip_within") {
-        None | Some(Value::Null) => SkipWithin::Nothing,
-        Some(_) => match str_(p, "skip_within") {
-            Some("occurrence") => SkipWithin::Occurrence,
-            Some("component") => SkipWithin::Component,
-            _ => return Err(bad(cmd, "`skip_within` must be \"occurrence\", \"component\" or null")),
-        },
-    };
+    let skip = read_skip_within(p, cmd)?;
 
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let st = s.world_state()?;
@@ -271,12 +288,7 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return false;
         }
-        let (a, b) = (path_of(i), path_of(j));
-        match skip {
-            SkipWithin::Nothing => true,
-            SkipWithin::Occurrence => a.is_empty() || a != b,
-            SkipWithin::Component => a.is_empty() || a.first() != b.first(),
-        }
+        skip_keeps_pair(skip, path_of(i), path_of(j))
     };
 
     // Snapshot pre-existing kernel forms so any SMLib / solidcore-ops forms created during this

@@ -164,7 +164,7 @@ pub struct Caches {
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
-    pub(crate) hold_trim_raise: bool,
+    pub(crate) hold_trim_raise: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -181,6 +181,14 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
+    /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
+    /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
+    /// face is then the only one that may cover. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_surface`] takes out the splits a blend
+    /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_spline_by_analytic: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -190,9 +198,10 @@ impl Default for Caches {
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
-            hold_trim_raise: false,
+            hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            cover_spline_by_analytic: Cell::new(false),
         }
     }
 }
@@ -203,9 +212,10 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
-            hold_trim_raise: self.hold_trim_raise,
+            hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
         };
     }
@@ -1915,11 +1925,24 @@ impl Kernel {
     /// value or an error: the validate-only tolerance pass's `bValidateOnly`, carried for the
     /// pass instead of written to the B-rep it checks (#21105).
     pub(crate) fn with_held_trim_raise<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
-        let held = self.caches.hold_trim_raise;
-        self.caches.hold_trim_raise = true;
+        let held = self.caches.hold_trim_raise.replace(true);
         let out = f(self);
-        self.caches.hold_trim_raise = held;
+        self.caches.hold_trim_raise.set(held);
         out
+    }
+
+    /// Runs `f` with [`Caches::hold_trim_raise`] set through `&Kernel`, restoring the
+    /// previous mode on return or unwind (#21105).
+    pub(crate) fn with_held_trim_raise_ref<T>(&self, f: impl FnOnce(&Kernel) -> T) -> T {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let held = self.caches.hold_trim_raise.replace(true);
+        let _guard = Guard(&self.caches.hold_trim_raise, held);
+        f(self)
     }
 
     /// What the profiler recorded since the last call (feature `profile`;
