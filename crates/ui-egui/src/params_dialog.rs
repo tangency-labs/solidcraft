@@ -150,6 +150,8 @@ struct Row {
     reader_features: usize,
     /// A text parameter's text.
     text: Option<String>,
+    /// Read-only evaluated parameter (e.g. driven sketch dimension, #14426).
+    read_only: bool,
 }
 
 impl Row {
@@ -179,6 +181,11 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                     owner.insert(p.clone(), f.name.clone());
                     measures.insert(p.clone(), redesign::measure(sketch, &c.kind));
                 }
+                if c.driven
+                    && let Some(p) = &c.driven_param
+                {
+                    measures.insert(p.clone(), redesign::measure(sketch, &c.kind));
+                }
             }
         }
     }
@@ -197,7 +204,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
             let name = s(r, "name");
             let source = s(r, "source");
             let group = match source.as_str() {
-                "feature" => s(r, "feature"),
+                "feature" | "driven" => s(r, "feature"),
                 "sketch" => owner.get(&name).cloned().unwrap_or_else(|| "Sketch".into()),
                 _ => String::new(),
             };
@@ -216,6 +223,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                 comment: s(r, "comment"),
                 favorite: r.get("favorite").and_then(Value::as_bool).unwrap_or(false),
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
+                read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
                 source,
                 group,
                 name,
@@ -334,7 +342,7 @@ fn draw_entries(
             Entry::Group(i) => {
                 if let Some((group, members)) = groups.get(*i) {
                     let label = if d.redesign.selected_group.as_deref() == Some(group) {
-                        solidcraft_ui_text::format("parameters.redesign.selected_group", &[("group", group)])
+                        tr!("parameters.redesign.selected_group", group = group)
                     } else {
                         group.to_string()
                     };
@@ -469,7 +477,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
     let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    let shown = panel.window(ctx).show(ctx, |ui| {
+    panel.window(ctx).show(ctx, |ui| {
         outcome = panel.feature_with_left(
             ui,
             ui_kit::FeatureOptions {
@@ -512,7 +520,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             apply_held(app, &mut d, &all);
         }
     }
-    SIZE.apply(ctx, resize, shown.as_ref().map(|r| r.response.rect), panel.last_body_height(ctx), viewport);
+    SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
     // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
     // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
@@ -736,8 +744,10 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 
     fn kind(&self, row: usize, col: usize) -> Option<ui_kit::CellKind> {
         let col = self.column(col);
+        let r = self.row(row)?;
         // A model parameter's unit is the dimension's: shown, not chosen.
-        (col == UNIT && self.row(row).is_some_and(|r| r.source != "user")).then_some(ui_kit::CellKind::ReadOnly)
+        // A driven dimension's expression is measured, not edited (#14426).
+        ((col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only)).then_some(ui_kit::CellKind::ReadOnly)
     }
 
     fn message(&self, row: usize, col: usize) -> Option<(std::borrow::Cow<'_, str>, bool)> {
@@ -752,8 +762,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let Some(r) = self.row(row) else { return Err(String::new()) };
         match col {
             NAME if !redesign::named(r) => redesign::validate_name(self.app, &r.name, text, true),
-            NAME if text.trim().is_empty() => Err(solidcraft_ui_text::tr("parameters.grid_name_required").to_owned()),
+            NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
+            EXPRESSION if r.read_only => Err(String::new()),
             // Applied as you go, an expression is checked before it is handed back, so a wrong one
             // keeps its box open; held for Apply, it is checked when it is held (#9279).
             EXPRESSION if self.app.preferences.parameters_apply_live => {
@@ -797,6 +808,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 Some(response)
             }
             UNIT if r.source != "user" => Some(ui_kit::text(ui, unit_label(&r.unit), ui_kit::Text::MonoCell)),
+            EXPRESSION if r.read_only => Some(ui_kit::text(ui, &r.expression, ui_kit::Text::MonoCell)),
             VALUE => {
                 let (shown, error) = self.shown(r);
                 let number = if self.d.redesign.view == redesign::View::Named && !self.d.redesign.narrow && !error && !r.unit.is_empty() {
@@ -891,11 +903,7 @@ const ACTIONS: usize = 6;
 /// The unit a Unit cell's text names: its label ("none" for no unit) or the unit itself.
 fn unit_from(text: &str) -> Result<&'static str, String> {
     let text = text.trim();
-    UNITS
-        .iter()
-        .copied()
-        .find(|u| *u == text || unit_label(u) == text)
-        .ok_or_else(|| solidcraft_ui_text::format("parameters.grid_unknown_unit", &[("unit", text)]))
+    UNITS.iter().copied().find(|u| *u == text || unit_label(u) == text).ok_or_else(|| tr!("parameters.grid_unknown_unit", unit = text))
 }
 
 /// The grid state of section `salt` in this opening of the window: a new opening starts clean.
@@ -914,7 +922,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let column_state = columns_id().with((d.redesign.view == redesign::View::Dimensions, d.redesign.narrow));
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
-    ui_kit::table_custom(ui, "parameters", &layout, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+    ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
         redesign::bulk(app, ui, d, all);
         table.headers_resizable(ui, column_state, |ui, index| {
             if cols.get(index) != Some(&NAME) {
@@ -927,8 +935,8 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             true
         });
         if d.redesign.view == redesign::View::Named {
-            band(app, ui, table, d, ("fav", solidcraft_ui_text::tr("parameters.redesign.key"), &sections.favorites), &columns);
-            band(app, ui, table, d, ("user", solidcraft_ui_text::tr("parameters.redesign.named"), &sections.users), &columns);
+            band(app, ui, table, d, ("fav", tr!("parameters.redesign.key"), &sections.favorites), &columns);
+            band(app, ui, table, d, ("user", tr!("parameters.redesign.named"), &sections.users), &columns);
         } else {
             // The Dimensions view keeps the component tree and flat-list preference.
             let order = {
@@ -991,7 +999,7 @@ fn band_at(
         return;
     }
     if salt == "fav" && rows.is_empty() {
-        ui_kit::text(ui, solidcraft_ui_text::tr("parameters.redesign.empty_key"), ui_kit::Text::Hint("empty_key"));
+        ui_kit::text(ui, tr!("parameters.redesign.empty_key"), ui_kit::Text::Hint("empty_key"));
     }
     // The band has a namespaced key, while the grid keeps its original agent-facing id.
     let salt = salt.strip_prefix("model:").unwrap_or(salt);
@@ -1002,7 +1010,9 @@ fn band_at(
     }
     let mut live = std::collections::HashMap::new();
     for r in rows {
-        if let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression) {
+        if !r.read_only
+            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression)
+        {
             let edited = edited.clone();
             live.insert(r.name.clone(), check(app, &edited, &r.unit));
         }
@@ -1112,6 +1122,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
             ui_kit::RowRef::Existing(name) => {
                 let Some(r) = find(name) else { continue };
                 match edit.col() {
+                    EXPRESSION if r.read_only => {}
                     EXPRESSION if !live => {
                         // Kept in `editing` for Apply or OK, checked now (#9279).
                         held_error = held_error.or(check(app, text, &r.unit).err());
@@ -1161,7 +1172,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     for [name, unit_text, expression, comment] in new_rows.into_values() {
         if name.trim().is_empty() || expression.trim().is_empty() {
-            let message = solidcraft_ui_text::tr("parameters.grid_new_needs").to_owned();
+            let message = tr!("parameters.grid_new_needs").to_owned();
             ui_kit::Grid::refuse(ctx, grid_state(d, salt), &message);
             d.error = Some(message);
             return;
@@ -1276,20 +1287,23 @@ fn enter_for(ui: &mut egui::Ui, focused: bool) -> bool {
 
 /// The expression edits waiting for Apply (#9279): each draft that differs from the design.
 fn held(d: &ParamsDialog, rows: &[Row]) -> serde_json::Map<String, Value> {
-    rows.iter().filter_map(|r| d.editing.get(&r.name).filter(|e| **e != r.expression).map(|e| (r.name.clone(), json!(e)))).collect()
+    rows.iter()
+        .filter(|r| !r.read_only)
+        .filter_map(|r| d.editing.get(&r.name).filter(|e| **e != r.expression).map(|e| (r.name.clone(), json!(e))))
+        .collect()
 }
 
 /// The hint at the top of the dialog: when edits apply, as the check box under it says.
 fn hint(live: bool) -> &'static str {
-    solidcraft_ui_text::tr(if live { "manage.parameters_hint" } else { "parameters.held_hint" })
+    if live { tr!("manage.parameters_hint") } else { tr!("parameters.held_hint") }
 }
 
 /// The footer's note of the edits waiting for Apply, if any.
 fn held_status(count: usize) -> Option<String> {
     match count {
         0 => None,
-        1 => Some(solidcraft_ui_text::tr("parameters.held_one").to_string()),
-        n => Some(solidcraft_ui_text::format("parameters.held", &[("count", &n.to_string())])),
+        1 => Some(tr!("parameters.held_one").to_string()),
+        n => Some(tr!("parameters.held", count = &n.to_string())),
     }
 }
 
@@ -1346,8 +1360,8 @@ fn revert_applied(app: &mut SolveApp, d: &mut ParamsDialog) -> bool {
 /// "Apply each change as you leave its field", remembered across sessions (#9279). Turning it
 /// back on applies what was waiting.
 fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>) {
-    let response = ui_kit::checkbox(ui, solidcraft_ui_text::tr("parameters.apply_live"), live)
-        .backing_on_hover_text(solidcraft_ui_text::tr("parameters.apply_live_tip"))
+    let response = ui_kit::checkbox(ui, tr!("parameters.apply_live"), live)
+        .backing_on_hover_text(tr!("parameters.apply_live_tip"))
         .backing_on_hover_text(status.unwrap_or_else(|| hint(*live)));
     crate::scenario::publish_target("params:apply_live", response.rect);
 }
@@ -1355,7 +1369,7 @@ fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>)
 /// "Group model parameters by component" (#20648), remembered across sessions; off lists the model
 /// parameters flat, in listing order.
 fn group_checkbox(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let response = ui_kit::checkbox(ui, solidcraft_ui_text::tr("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
+    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
     crate::scenario::publish_handle("params:group_by_component", response.rect.center());
 }
 
@@ -1410,7 +1424,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     let comment_id = ui.make_persistent_id("pnew_comment");
     let focused_id = ui.memory(|m| [name_id, expr_id, comment_id].into_iter().find(|id| m.has_focus(*id) || m.had_focus_last_frame(*id)));
     let mut row_ids = vec![name_id, expr_id, comment_id];
-    let menu_was_open = egui::Popup::is_any_open(ui.ctx());
+    let menu_was_open = egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx());
     let mut submit = false;
     let mut left = false;
     let mut discard = false;
@@ -1491,7 +1505,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     // Losing a cell's focus is not leaving the draft: a click or Tab into another cell
     // must keep its values and geometry (#4461). The unit menu and comment overlay belong to the draft too.
     let left_row = !menu_was_open
-        && !egui::Popup::is_any_open(ui.ctx())
+        && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && (clicked_outside || (left && !ui.memory(|m| row_ids.iter().any(|id| m.has_focus(*id))) && !clicked.is_some_and(inside_row)));
     let abandoned = d.new_name.trim().is_empty() && clicked_outside;
     if discard || abandoned {
@@ -1577,17 +1591,17 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             prefixes.push(first);
         }
     }
-    for prefix in prefixes {
-        if let Ok(v) = app.session.execute("parameters.complete", &json!({ "prefix": prefix })) {
-            for s in v["suggestions"].as_array().into_iter().flatten() {
-                let text = s["text"].as_str().unwrap_or_default().to_string();
-                if !text.is_empty() && !all.iter().any(|x| x.text == text) {
-                    all.push(Suggestion {
-                        text,
-                        kind: s["kind"].as_str().unwrap_or_default().into(),
-                        detail: s["detail"].as_str().unwrap_or_default().into(),
-                    });
-                }
+    // The first of each text is kept: a set, as the list holds up to 200 names a prefix.
+    let mut seen = std::collections::HashSet::new();
+    for v in solidcraft_engine::parameter_completions(&app.session, &prefixes) {
+        for s in v["suggestions"].as_array().into_iter().flatten() {
+            let text = s["text"].as_str().unwrap_or_default().to_string();
+            if !text.is_empty() && seen.insert(text.clone()) {
+                all.push(Suggestion {
+                    text,
+                    kind: s["kind"].as_str().unwrap_or_default().into(),
+                    detail: s["detail"].as_str().unwrap_or_default().into(),
+                });
             }
         }
     }
@@ -1775,11 +1789,11 @@ mod tests {
         for (key, rect) in
             [("parameters.redesign.import", import), ("parameters.redesign.export_csv", csv), ("parameters.redesign.export_json", json)]
         {
-            assert!(!solidcraft_ui_text::tr(key).ends_with(['…', '.']));
+            assert!(!solidcraft_ui_text::tr_by_id(key).ends_with(['…', '.']));
             assert!(
-                h.shapes
-                    .iter()
-                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == solidcraft_ui_text::tr(key) && rect.contains(t.pos))),
+                h.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == solidcraft_ui_text::tr_by_id(key) && rect.contains(t.pos))
+                ),
                 "{key} should have a visible label"
             );
         }
@@ -2095,6 +2109,21 @@ mod tests {
         assert_eq!(order, [STAR, NAME, EXPRESSION, VALUE, ACTIONS]);
         let out = redesign::project_output(ui_kit::GridOutput { editing: Some(("width".into(), 2, "30".into())), ..Default::default() }, order);
         assert_eq!(out.editing.unwrap().1, EXPRESSION);
+    }
+
+    #[test]
+    fn active_form_refuses_parameters_without_queuing_a_hidden_dialog() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
+        h.app.start("parameters.change");
+        assert!(h.app.params.is_none());
+        let (message, _, error) = h.app.status.as_ref().unwrap();
+        assert!(*error);
+        assert_eq!(message, tr!(h.app, "forms.context.finish_before_parameters"));
+        h.app.run("form.prototype.close", json!({})).unwrap();
+        assert!(h.app.params.is_none());
+        h.app.start("parameters.change");
+        assert!(h.app.params.is_some());
     }
 
     #[test]
@@ -2589,7 +2618,7 @@ mod tests {
         crate::i18n::install();
         assert!(crate::prefs::Prefs::default().parameters_apply_live, "live updates stay the default");
         // The footer check box's tooltip says when edits apply, whichever way it is set.
-        assert_eq!(hint(true), solidcraft_ui_text::tr("manage.parameters_hint"));
+        assert_eq!(hint(true), tr!("manage.parameters_hint"));
         assert_ne!(hint(false), hint(true));
         assert!(hint(false).contains("Apply") && !hint(false).contains("leaving"), "{}", hint(false));
         let mut h = held_dialog();
@@ -3900,5 +3929,105 @@ mod tests {
         h.frames(2);
         let short = crate::scenario::rect_of("param:width").unwrap();
         assert!(short.width() <= cell.width() + 0.5, "a formula that fits stays in its cell: {short:?} vs {cell:?}");
+    }
+
+    /// #14426 + #21892: a named driven sketch dimension appears in Named (and moves to Dimensions
+    /// if demoted to `dN`), keeps its Expression and Unit cells read-only under every column
+    /// layout, reserves its name against renames/promotions, and renders read-only in Key view.
+    #[test]
+    fn driven_dimension_parameters_stay_read_only_across_named_and_dimensions_views() {
+        use crate::ui_kit::GridSource as _;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a": "p1", "b": "origin"})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 30})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l2"], "value": 40})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        let all = rows(&mut h.app);
+        let diag = all.iter().find(|r| r.name == "diag").expect("driven parameter listed").clone();
+        assert_eq!(diag.source, "driven");
+        assert!(diag.read_only);
+        assert_eq!(diag.group, "Sketch1");
+        assert!(diag.measures.contains("Distance"), "measures comes from the sketch constraint: {}", diag.measures);
+        assert!(redesign::validate_name(&h.app, "d1", "diag", true).is_err(), "driven name is taken");
+
+        let visible: Vec<&Row> = all.iter().collect();
+        let shown = sections(&visible, ui_kit::Sort::Listed);
+        assert!(shown.users.iter().any(|r| r.name == "diag"), "custom-named driven dimension belongs in Named");
+
+        // Column remapping in Named (wide & narrow) and Dimensions keeps Expression and Unit read-only.
+        for (view, narrow) in [(redesign::View::Named, false), (redesign::View::Named, true), (redesign::View::Dimensions, false)] {
+            let mut d = ParamsDialog::new();
+            d.redesign.view = view;
+            d.redesign.narrow = narrow;
+            let cols = redesign::column_order(&d);
+            let columns = redesign::columns(120.0, 60.0, cols);
+            let row_slice = [&diag];
+            let grid = ParamGrid {
+                app: &mut h.app,
+                d: &mut d,
+                rows: &row_slice,
+                salt: "user",
+                columns: &columns,
+                right: 800.0,
+                live: Default::default(),
+                cols,
+            };
+            let expr_col = cols.iter().position(|c| *c == EXPRESSION).unwrap();
+            assert_eq!(grid.kind(0, expr_col), Some(ui_kit::CellKind::ReadOnly));
+            if let Some(unit_col) = cols.iter().position(|c| *c == UNIT) {
+                assert_eq!(grid.kind(0, unit_col), Some(ui_kit::CellKind::ReadOnly));
+            }
+        }
+
+        // Expression edits are ignored; comment edits still apply cleanly.
+        let mut d = h.app.params.take().unwrap();
+        apply_grid(
+            &mut h.app,
+            &h.ctx,
+            &mut d,
+            &[&diag],
+            "user",
+            ui_kit::GridOutput {
+                edits: vec![
+                    ui_kit::Edit::Set { row: ui_kit::RowRef::Existing("diag".into()), col: EXPRESSION, text: "99 mm".into() },
+                    ui_kit::Edit::Set { row: ui_kit::RowRef::Existing("diag".into()), col: COMMENT, text: "diagonal".into() },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(h.app.session.doc.param_comments.get("diag").map(String::as_str), Some("diagonal"));
+        h.app.params = Some(d);
+
+        // Starring a driven dimension puts it in Key parameters and compact mode keeps it read-only.
+        h.app.run("parameters.favorite", json!({"name": "diag", "favorite": true})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:key:toggle"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("params:key:diag").is_some(), "compact Key view shows the driven parameter");
+        assert!(crate::scenario::rect_of("params:key:slider:diag").is_none(), "read-only driven parameter has no slider");
+        assert!(!h.app.params.as_ref().unwrap().redesign.compact.as_ref().unwrap().contains_key("diag"));
+
+        // Demoting a driven dimension moves it to Dimensions under its owning sketch group.
+        let mut d = h.app.params.take().unwrap();
+        let all = rows(&mut h.app);
+        let diag_row = all.iter().find(|r| r.name == "diag").unwrap();
+        redesign::demote(&mut h.app, &mut d, diag_row, &all).unwrap();
+        assert!(d.redesign.view == redesign::View::Dimensions);
+        let after = rows(&mut h.app);
+        let demoted = after.iter().find(|r| r.source == "driven").expect("demoted driven parameter");
+        assert!(demoted.read_only && demoted.group == "Sketch1");
+        let after_visible: Vec<&Row> = after.iter().collect();
+        let after_sections = sections(&after_visible, ui_kit::Sort::Listed);
+        assert!(after_sections.groups.iter().any(|(g, m)| *g == "Sketch1" && m.iter().any(|r| r.name == demoted.name)));
     }
 }

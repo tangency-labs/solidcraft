@@ -855,7 +855,7 @@ fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool) {
     let Some(i) = t.dims.iter().position(|b| b.label == "Width") else { return };
     let Some(width_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
     let tokens = Tokens::get();
-    let options = [solidcraft_ui_text::tr("sketch.rectangle.fixed"), solidcraft_ui_text::tr("sketch.rectangle.can_turn")];
+    let options = [tr!("sketch.rectangle.fixed"), tr!("sketch.rectangle.can_turn")];
     let mut selected = usize::from(t.rotatable);
     let frame = crate::ui_kit::Container::popup_frame(ui.style()).inner_margin(egui::Margin::same(1)).fill(tokens.panel);
     crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Canvas)
@@ -1044,7 +1044,11 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             let mut x = start.x;
             // Letters and grey values centred on the boxes' height.
             let mid = start.y + (crate::ui_kit::placement_field_content_size(ui, "0") + field_frame.total_margin().sum()).y * 0.5;
-            for (k, (axis, label, value)) in roles.into_iter().enumerate() {
+            // Keep editable dimension fields, but hide passive coordinates when disabled.
+            let show_passive = app.preferences.sketch_cursor_coordinates;
+            for (k, (axis, label, value)) in
+                roles.into_iter().filter(|(_, label, _)| show_passive || t.dims.iter().any(|b| b.label == *label)).enumerate()
+            {
                 if k > 0 {
                     x += tk.space_8;
                 }
@@ -1067,8 +1071,10 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                 }
             }
         } else {
-            let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
-            crate::scenario::publish_rect("viewport:readout", shown);
+            if app.preferences.sketch_cursor_coordinates {
+                let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
+                crate::scenario::publish_rect("viewport:readout", shown);
+            }
             quiet = true;
         }
     }
@@ -1135,7 +1141,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                     if focus && i == 0 {
                         r.request_focus();
                     }
-                    any_focused |= r.has_focus() || r.lost_focus();
+                    // `Response::has_focus` is false while the window is not the focused one, which
+                    // would drop a script's Enter (`ui.key`) sent from another window.
+                    any_focused |= ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || focus;
                     if has_focus && ui.is_sizing_pass() {
                         ui.ctx().data_mut(|d| d.insert_temp(refocus, Some(id)));
                     }
@@ -1161,7 +1169,14 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
     // A box waiting before the first click only places on Enter once it has the keyboard.
     let nothing = ui.ctx().memory(|m| m.focused().is_none()) && !(construction && t.pts.is_empty());
-    (enter && (any_focused || nothing)).then_some(e)
+    let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| !(0..t.dims.len()).any(|i| id == egui::Id::unique(("sc_dim", i)))));
+    let eligible = any_focused || nothing || (!t.pts.is_empty() && !other_focused);
+    if enter && eligible {
+        let hover = t.hover.clone().or_else(|| t.pts.last().map(|(p, id)| (*p + Vec2::X, id.clone())));
+        hover.map(|h| shown(app, t, &h))
+    } else {
+        None
+    }
 }
 
 /// Place measured rectangle fields nearest their edge anchors, keeping the pointer and

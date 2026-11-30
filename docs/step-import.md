@@ -14,6 +14,8 @@ A STEP **assembly** keeps its structure: each product under the file's root beco
 
 A part bought in, such as a circuit board's 3D model, never moves inside, and its structure costs hundreds of components and joints. `file.insert_step` with **`flatten: true`** brings every solid in as a body of the import's own component instead: no components below it, no further occurrences, no joints and no rigid group, so the reply has no `subcomponents` or `rigid_members`. A part the file places several times becomes one body per placement, each where the file puts it (nothing is skipped). As no component says any more which part a body belongs to, each body's name is prefixed with the outermost named product holding it below the file's root (`R63: Terminal`), and a placeholder name (empty, a bare number such as a library model's id, or the names an exporter makes up for sub-shapes, such as Open CASCADE's `Open CASCADE STEP translator 7.5 2.1.1`) gives way to its nearest named product's. The names are stored with the Import feature, so reopening, undo and rebuilding give the same bodies.
 
+A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
+
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
 folder again on each frame. Geometry edits, assembly changes and uncaptured or reverted
@@ -57,6 +59,17 @@ Files from different systems differ in which way is up and in what they call the
 
 ```json
 {"command": "file.insert_step", "params": {"path": "frame.step", "up": "y", "names": "instance"}}
+```
+
+- **`split_to_files`**: `true` writes each leaf product once as a `.sc` part file and each assembly
+  (including nested ones) as a `.sc` that links its children with `component.insert_design`, under
+  **`split_folder`** (default: the STEP file's directory). STEP (`.step` / `.stp`) only. A multi-body
+  part that is not an assembly stays one file. Open then opens the top assembly; Insert links it
+  into the current design. Mutually exclusive with `flatten`. An existing target file is refused
+  unless **`overwrite`: true**. The reply names `split_root` and `split_files`.
+
+```json
+{"command": "file.insert_step", "params": {"path": "machine.step", "split_to_files": true, "split_folder": "/path/to/out"}}
 ```
 
 In automatic naming, a body labelled `NONE` uses its original face label when every imported

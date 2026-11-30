@@ -292,7 +292,7 @@ pub fn curve_derivs_over(
     ld: usize,
     piece: Option<usize>,
 ) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, None)
+    derivs_over(cn, s, ld, piece, CurveShift::None)
 }
 
 /// [`curve_derivs_over`] of the curve moved by `−about`: the derivatives of `C − about`,
@@ -312,17 +312,47 @@ pub fn curve_derivs_over_about(
     piece: Option<usize>,
     about: [f64; 3],
 ) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, Some(about))
+    derivs_over(cn, s, ld, piece, CurveShift::About(about))
 }
 
-/// [`curve_derivs_over`], of the curve moved by `−about` where given
-/// ([`curve_derivs_over_about`]).
+/// [`curve_derivs_over`], the rational quotient on each non-degenerate piece taken about the
+/// curve's point at the piece's middle `o` and added back to `D[0]` (`(C − o) + o`), with no
+/// extra basis evaluation. On a rational curve far from the origin every derivative is far
+/// narrower than from the origin (as [`nurbs_partials_within_span_centred`] centres a
+/// surface's partials); a single-point interval (`a == b`), or a piece where `o` is not
+/// finite, is enclosed identically to [`curve_derivs_over`].
+///
+/// # Errors
+///
+/// As [`curve_derivs_over`].
+pub fn curve_derivs_over_centred(
+    cn: &NurbsCurve,
+    s: Ivl,
+    ld: usize,
+    piece: Option<usize>,
+) -> Result<Vec<V3<Ivl>>> {
+    derivs_over(cn, s, ld, piece, CurveShift::Middle)
+}
+
+/// The point the rational quotient of [`derivs_over`] is taken about.
+#[derive(Clone, Copy)]
+enum CurveShift {
+    /// The origin: the derivatives of `C`.
+    None,
+    /// `about`: the derivatives of `C − about` ([`curve_derivs_over_about`]).
+    About([f64; 3]),
+    /// Each non-degenerate piece's midpoint `o`, added back to `D[0]`
+    /// ([`curve_derivs_over_centred`]).
+    Middle,
+}
+
+/// [`curve_derivs_over`], the quotient taken about the point `shift` names.
 fn derivs_over(
     cn: &NurbsCurve,
     s: Ivl,
     ld: usize,
     piece: Option<usize>,
-    about: Option<[f64; 3]>,
+    shift: CurveShift,
 ) -> Result<Vec<V3<Ivl>>> {
     let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
@@ -369,15 +399,31 @@ fn derivs_over(
                 z = z + nj * Ivl::from(pw_at(&cn.pw, li + 2));
                 w = w + nj * Ivl::from(pw_at(&cn.pw, li + 3));
             }
-            if let Some([ox, oy, oz]) = about {
-                // (A − o w): the homogeneous form of C − o
-                x = x - Ivl::from(ox) * w;
-                y = y - Ivl::from(oy) * w;
-                z = z - Ivl::from(oz) * w;
-            }
             if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
                 *ad = V3 { x, y, z };
                 *wd = w;
+            }
+        }
+        let (about, add_back) = match shift {
+            CurveShift::None => (None, false),
+            CurveShift::About(o) => (Some(o), false),
+            CurveShift::Middle if a == b => (None, false),
+            CurveShift::Middle => {
+                // The curve's point at the piece's middle, as doubles: any finite point is
+                // sound, and this makes C − o smallest over [a, b].
+                let a0 = at1(&am, 0, VZ);
+                let w0 = at1(&wm, 0, IZ).mid();
+                let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
+                let finite = o.iter().all(|x| x.is_finite());
+                (finite.then_some(o), finite)
+            }
+        };
+        if let Some([ox, oy, oz]) = about {
+            for (ad, &w) in am.iter_mut().zip(&wm) {
+                // (A − o w): the homogeneous form of C − o
+                ad.x = ad.x - Ivl::from(ox) * w;
+                ad.y = ad.y - Ivl::from(oy) * w;
+                ad.z = ad.z - Ivl::from(oz) * w;
             }
         }
         let dt = Ivl::new(a, b) - Ivl::from(m);
@@ -422,6 +468,14 @@ fn derivs_over(
                     y: v.y / w0,
                     z: v.z / w0,
                 };
+            }
+        }
+        if let (true, Some([ox, oy, oz])) = (add_back, about) {
+            // C = (C − o) + o, rounded outward
+            if let Some(c0) = cv.first_mut() {
+                c0.x = c0.x + Ivl::from(ox);
+                c0.y = c0.y + Ivl::from(oy);
+                c0.z = c0.z + Ivl::from(oz);
             }
         }
         for (r, c) in rd.iter_mut().zip(&cv) {
@@ -4596,6 +4650,7 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
+    use crate::math::det;
     use crate::math::{Vec2, Vec3};
     use crate::nurbs::b_spline_curve::NurbCircleParam;
     use crate::surface::cone::Cone;
@@ -5302,10 +5357,10 @@ mod tests {
         /// control radii, is the leader. A constant `r` is no law.
         fn wedge(k: &Kernel, phi: f64, r: [f64; 3]) -> Self {
             let len = 10.0;
-            let (cp, sp) = (phi.cos(), phi.sin());
+            let (cp, sp) = (det::cos(phi), det::sin(phi));
             let f1 = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
             let f2 = plane(Vec3::ZERO, Vec3::X, Vec3::new(0.0, cp, sp));
-            let (bc, bs) = ((0.5 * phi).cos(), (0.5 * phi).sin());
+            let (bc, bs) = (det::cos(0.5 * phi), det::sin(0.5 * phi));
             let ctrl = |i: usize| {
                 let rho = r[i] / bs;
                 Vec3::new(len * i as f64 / 2.0, rho * bc, rho * bs)
@@ -6267,9 +6322,9 @@ mod tests {
             let (h0, h1) = (at(u, v0).z, at(u, v1).z);
             let rate = (h1 - h0) / (v1 - v0);
             let edge = at(u, v1);
-            let t = edge.y.atan2(edge.x);
+            let t = det::atan2(edge.y, edge.x);
             let radius = |h: f64| bot + (top - bot) * h / height;
-            let cone = |h: f64| Vec3::new(radius(h) * t.cos(), radius(h) * t.sin(), h);
+            let cone = |h: f64| Vec3::new(radius(h) * det::cos(t), radius(h) * det::sin(t), h);
             let (va, vb) = (v1 - 0.5 * (v1 - v0), v1 + 0.2 * (v1 - v0));
             let e = nurbs_partials_over_box_ending(&n, ends, u, u, va, vb, 1, FEET_BOX_CONTINUITY)
                 .unwrap();
@@ -6388,11 +6443,11 @@ mod tests {
         let k = Kernel::default();
         let (bot, r) = (5.0, 2.0);
         let a = 30.0_f64.to_radians();
-        let foot_h = r * (1.0 - a.sin());
-        let top = bot - foot_h * a.tan();
+        let foot_h = r * (1.0 - det::sin(a));
+        let top = bot - foot_h * det::tan(a);
         let fp = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
         let fc = upright_cone(&k, bot, top, foot_h);
-        let rho = bot + r * (1.0 - a.sin()) / a.cos();
+        let rho = bot + r * (1.0 - det::sin(a)) / det::cos(a);
         let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, r), Vec3::X, Vec3::Y);
         let leader = BSplineCurve::create_circle_segment(
             3,
@@ -6409,7 +6464,7 @@ mod tests {
         let lpt = |s: f64| leader.evaluate_point(s).unwrap();
         let foot_c = |s: f64| {
             let l = lpt(s);
-            let q = (rho - r * a.cos()) / rho;
+            let q = (rho - r * det::cos(a)) / rho;
             Vec3::new(l.x * q, l.y * q, foot_h)
         };
         // the sides: the plane's normal is +z, towards the ball; the cone's by its net
@@ -6518,12 +6573,12 @@ mod tests {
         let k = Kernel::default();
         let (bot, r) = (5.0, 2.0);
         let a = 30.0_f64.to_radians();
-        let foot_h = r * (1.0 - a.sin());
+        let foot_h = r * (1.0 - det::sin(a));
         let height = 2.0 * foot_h;
-        let top = bot - height * a.tan();
+        let top = bot - height * det::tan(a);
         let fp = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
         let fc = upright_cone(&k, bot, top, height);
-        let rho = bot + r * (1.0 - a.sin()) / a.cos();
+        let rho = bot + r * (1.0 - det::sin(a)) / det::cos(a);
         let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, r), Vec3::X, Vec3::Y);
         let leader = BSplineCurve::create_circle_segment(
             3,
@@ -6540,7 +6595,7 @@ mod tests {
         let lpt = |s: f64| leader.evaluate_point(s).unwrap();
         let foot_c = |s: f64| {
             let l = lpt(s);
-            let q = (rho - r * a.cos()) / rho;
+            let q = (rho - r * det::cos(a)) / rho;
             Vec3::new(l.x * q, l.y * q, foot_h)
         };
         // the quarter knot, doubled, in the cone net's u
@@ -7089,12 +7144,12 @@ mod tests {
         let k = Kernel::default();
         let (bot, r) = (5.0, 2.0);
         let a = 30.0_f64.to_radians();
-        let foot_h = r * (1.0 - a.sin());
+        let foot_h = r * (1.0 - det::sin(a));
         let height = 2.0 * foot_h;
-        let top = bot - height * a.tan();
+        let top = bot - height * det::tan(a);
         let fp = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
         let fc = upright_cone(&k, bot, top, height);
-        let rho = bot + r * (1.0 - a.sin()) / a.cos();
+        let rho = bot + r * (1.0 - det::sin(a)) / det::cos(a);
         let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, r), Vec3::X, Vec3::Y);
         let leader = BSplineCurve::create_circle_segment(
             3,
@@ -7111,7 +7166,7 @@ mod tests {
         let lpt = |s: f64| leader.evaluate_point(s).unwrap();
         let foot_c = |s: f64| {
             let l = lpt(s);
-            let q = (rho - r * a.cos()) / rho;
+            let q = (rho - r * det::cos(a)) / rho;
             Vec3::new(l.x * q, l.y * q, foot_h)
         };
         let (cu, cv) = nearest_uv(&nc, foot_c(0.3));

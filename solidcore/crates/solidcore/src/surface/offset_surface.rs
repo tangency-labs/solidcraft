@@ -124,6 +124,7 @@
 //!   too: `SmOffsetSurface::GetSingularities()` (no arguments, returning the stored
 //!   flags) hides the virtual rather than overriding it.
 
+use crate::math::det;
 use core::f64::consts::PI;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -561,6 +562,24 @@ impl OffsetSurface {
     /// `f` must not evaluate this offset (it would not see the pending extension).
     pub fn with_extended_base_surface<T>(&self, f: impl FnOnce(Option<&Surface>) -> T) -> T {
         self.with_current_extension(f)
+    }
+
+    /// Not upstream (SolidCraft #19679): the point at which [`OffsetSurface::evaluate_point`]
+    /// reads its base (or the extension in its place) for `uv`: `uv` wrapped across a
+    /// periodic seam, clamped to a singular side or to the domain, as that evaluation picks
+    /// it. The offset point's foot is there: past a periodic seam, the base read at `uv`
+    /// itself clamps to the seam where the offset wraps `uv` across it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::evaluate_point`]'s choice of surface (an offset nested
+    /// twice, a base that must be extended and is no B-spline, the extension).
+    pub fn evaluated_uv(&self, k: &Kernel, uv: Point2) -> Result<Point2> {
+        self.with_extension(|ext| {
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (_use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
+            Ok(uv)
+        })
     }
 
     /// Runs `f` on the surface upstream's `m_pExtendedSurface` holds now: the pending
@@ -1133,6 +1152,24 @@ impl OffsetSurface {
         self.with_extension(|ext| self.point_with(k, ext, uv))
     }
 
+    /// The base surface's point at `uv`, extended past its domain as the offset is, with no
+    /// offset applied; an extension made serves this call only, as
+    /// [`OffsetSurface::evaluate_point`] evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Those of the base surface's evaluation and of its extension.
+    pub fn base_point_extending_for_call(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
+        // a base that is itself an offset is evaluated as itself, with the offset it carries
+        if matches!(self.surface.kind(), SurfaceKind::OffsetSurface(_)) {
+            return self.surface.evaluate_point(k, uv);
+        }
+        self.with_extension(|ext| {
+            let (surface, uv) = self.surface_in_use(k, ext, &self.surface, uv)?;
+            surface.evaluate_point(k, uv)
+        })
+    }
+
     /// [`OffsetSurface::evaluate_point`], storing an extension it makes in
     /// `m_pExtendedSurface` (upstream's `const` cast).
     ///
@@ -1459,8 +1496,15 @@ impl OffsetSurface {
     }
 
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
-    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
-        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+    /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
+    /// [`OffsetSurface::select_surface`] picks it.
+    fn surface_in_use<'s>(
+        &self,
+        k: &Kernel,
+        ext: &'s mut Extension<'_>,
+        base: &'s Surface,
+        uv: Point2,
+    ) -> Result<(&'s Surface, Point2)> {
         let (use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
@@ -1476,6 +1520,12 @@ impl OffsetSurface {
         } else {
             base
         };
+        Ok((surface, uv))
+    }
+
+    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
+        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+        let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
 
         // Optimization for zero offset distance
         if offset_distance == 0.0 {
@@ -2436,7 +2486,7 @@ struct WeightedPoint {
 /// `sm_TurnAbout`).
 fn turn_about(x: Point3, o: Point3, a: Vec3, t: f64) -> Point3 {
     let v = x - o;
-    o + v * t.cos() + a.cross(v) * t.sin() + a * (a.dot(v) * (1.0 - t.cos()))
+    o + v * det::cos(t) + a.cross(v) * det::sin(t) + a * (a.dot(v) * (1.0 - det::cos(t)))
 }
 
 /// The control points of `n` spans of `angle` (a quarter turn at most) carrying on, about
@@ -2444,7 +2494,7 @@ fn turn_about(x: Point3, o: Point3, a: Vec3, t: f64) -> Point3 {
 /// end, ... (the fork's `sm_ArcSpans`; the rational quadratic arc, its middle point where
 /// the end tangents meet at weight `cos(angle / 2)` times the end's).
 fn arc_spans(e: WeightedPoint, o: Point3, a: Vec3, n: usize, angle: f64) -> Vec<WeightedPoint> {
-    let c = (0.5 * angle).cos();
+    let c = det::cos(0.5 * angle);
     let foot = o + a * a.dot(e.p - o);
     let mut out = Vec::new();
     for k in 1..=n {
@@ -2643,7 +2693,7 @@ pub(crate) fn closed_turn(
 /// the ends' geometric mean the cosine of half the span's angle, which is also half the
 /// turn at `P1`. Every span on one circle: one centre and radius. (A round's cross section
 /// revolved round a boss's axis, the surface SMLib's concave round of an arc is.)
-fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
+pub(crate) fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
     let turn = rot_turn(rev).ok()?;
     let l_gen = 1 - turn.rot;
     let e_gen = if l_gen == 0 {
@@ -2710,13 +2760,13 @@ fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
         let d = ta.dot(tb);
         let d = if 1.0 < d { 1.0 } else { d };
         let d = if -1.0 > d { -1.0 } else { d };
-        let half = 0.5 * d.acos();
-        if (half.cos() - cos).abs() > 1.0e-9 {
+        let half = 0.5 * det::acos(d);
+        if (det::cos(half) - cos).abs() > 1.0e-9 {
             return None;
         }
         // the centre: from P0 square to its tangent, toward P2, a radius |P0 P1| / tan(half) away
         let inward = ((b.p - a.p) - ta * ta.dot(b.p - a.p)).unitize().ok()?;
-        let r = la / half.tan();
+        let r = la / det::tan(half);
         let c = a.p + inward * r;
         if sp == 0 {
             centre = c;
@@ -2899,8 +2949,8 @@ fn angle_to_axis(end: Point3, centre: Point3, axis: Vec3, o: Point3, m: Vec3) ->
     if !gt(r, 0.0) || -a / r <= -1.0 || -a / r > 1.0 {
         return None;
     }
-    let phi = c.atan2(b);
-    let alpha = (-a / r).acos();
+    let phi = det::atan2(c, b);
+    let alpha = det::acos(-a / r);
     let turn = 2.0 * PI;
     let first = (phi + alpha)
         .rem_euclid(turn)
@@ -3168,7 +3218,7 @@ fn extend_as_itself(
                 let at = net_at(&g, r, i_ref)?;
                 let rho = radial(at.p, o, z);
                 let scale = rho.length() / d_ref;
-                let angle = rho0.cross(rho).dot(z).atan2(rho0.dot(rho));
+                let angle = det::atan2(rho0.cross(rho).dot(z), rho0.dot(rho));
                 let dw = at.w / ref0.w;
                 let column = new
                     .first()
@@ -3816,6 +3866,26 @@ mod tests {
         assert!(twice.evaluate_point(&k, Point2::new(0.5, 0.5)).is_err());
     }
 
+    /// A nested offset's base point is the inner offset's point, where its flattened distance
+    /// (here zero) would put the centre.
+    #[test]
+    fn a_nested_offsets_base_point_is_the_inner_offset_not_the_flattened_one() {
+        let k = Kernel::default();
+        let inner = OffsetSurface::new(&k, 2.0, plane(), true, SS_UNKNOWN).unwrap();
+        let outer = OffsetSurface::new(&k, -2.0, Surface::from(inner), true, SS_UNKNOWN).unwrap();
+        let uv = Point2::new(0.5, 0.5);
+        let centre = outer.evaluate_point(&k, uv).unwrap();
+        assert!(
+            (centre - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-12,
+            "{centre:?}"
+        );
+        let base = outer.base_point_extending_for_call(&k, uv).unwrap();
+        assert!(
+            (base - Vec3::new(0.5, 0.5, 2.0)).length() < 1e-12,
+            "{base:?}"
+        );
+    }
+
     #[test]
     fn constructor_bounds_nesting_before_domain_queries() {
         let k = Kernel::default();
@@ -4246,10 +4316,10 @@ mod tests {
         let luv = 6.0 + 36.0 * u * v;
         let luuv = 36.0 * v;
         let luvv = 36.0 * u;
-        let w = l.powf(-0.5);
-        let a = -0.5 * l.powf(-1.5);
-        let b = 0.75 * l.powf(-2.5);
-        let c = -1.875 * l.powf(-3.5);
+        let w = det::powf(l, -0.5);
+        let a = -0.5 * det::powf(l, -1.5);
+        let b = 0.75 * det::powf(l, -2.5);
+        let c = -1.875 * det::powf(l, -3.5);
         let w_u = a * lu;
         let w_v = a * lv;
         let w_uu = b * lu * lu + a * luu;
@@ -4820,7 +4890,7 @@ mod tests {
 
     /// The angle of `p` about the z axis, in degrees.
     fn wr650_deg(p: Point3) -> f64 {
-        p.y.atan2(p.x).to_degrees()
+        det::atan2(p.y, p.x).to_degrees()
     }
 
     /// The half cylinder r 5 offset 4 of the fork's tangency-labs/smlib@93db777 (WR-650):
@@ -5202,7 +5272,10 @@ mod tests {
         // uniform in angle, so the parameter of 180 deg lies near, not at, 180 deg)
         let deg = wr650_deg(p).rem_euclid(360.0);
         assert!(150.0 < deg && deg < 220.0, "the point lies at {deg} deg");
-        assert!((p.x.hypot(p.y) - 9.0).abs() < 1e-9 * 9.0, "{p:?} off r 9");
+        assert!(
+            (det::hypot(p.x, p.y) - 9.0).abs() < 1e-9 * 9.0,
+            "{p:?} off r 9"
+        );
     }
 
     /// The fork's tangency-labs/smlib@43fd6b6 (WR-633): a surface of revolution whose

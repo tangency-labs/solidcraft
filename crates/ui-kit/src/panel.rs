@@ -69,7 +69,7 @@ fn header_actions(
         vec2(t.form_close_size, t.form_close_size),
     );
     if closeable {
-        let close = icon_button_at(ui, close_rect, "close", "Close");
+        let close = icon_button_at(ui, close_rect, "close", "ui.close");
         solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
         if close.clicked() {
             on_close();
@@ -176,7 +176,7 @@ impl<'a> TopHeader<'a> {
             solidcraft_ui_registry::publish_handle("dialog:close", cancel_rect.center());
         } else {
             let close_rect = target(right);
-            let response = icon_button_at(ui, close_rect, "close", "Close");
+            let response = icon_button_at(ui, close_rect, "close", "ui.close");
             solidcraft_ui_registry::publish_handle("dialog:close", response.rect.center());
             if response.clicked() {
                 *close = true;
@@ -259,7 +259,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("Close"));
+    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("ui.close"));
     solidcraft_ui_registry::publish_target(names.close, close.rect);
     if close.clicked() {
         action = Some(InspectorAction::Close);
@@ -268,12 +268,11 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
     {
         let mut more_ui = ui.new_child(egui::UiBuilder::new().id_salt("inspector_more").max_rect(more_rect));
         let ui = &mut more_ui;
-        super::Menu::text(ui, "…", |ui| {
-            if super::MenuItem::new(names.remove, names.remove_label, "").show(ui).clicked() {
-                action = Some(InspectorAction::Remove);
-                ui.close();
-            }
-        });
+        let more = super::text_button(ui, "\u{2026}", true);
+        let items = [super::Item::action(names.remove, names.remove_label, "")];
+        if super::Menu::button_items(&more, &items).is_some() {
+            action = Some(InspectorAction::Remove);
+        }
     }
     let badge_width = ui.painter().layout_no_wrap(kind.to_owned(), crate::type_face::semibold(t.font_small), t.form_ink).size().x + t.space_16;
     let badge = egui::Rect::from_center_size(
@@ -652,15 +651,12 @@ impl<'a> Panel<'a> {
                     .interact(grip_rect, ui.scope_id().with("workspace_grip"), egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 solidcraft_ui_registry::publish_target(&format!("{}:grip", options.id), grip.rect);
-                super::Menu::context(&grip, |ui| {
-                    let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
-                    let item = super::MenuItem::new(options.move_command, label, "").show(ui);
-                    solidcraft_ui_registry::publish_target(&format!("{}:move_side", options.id), item.rect);
-                    if item.clicked() {
-                        move_side = Some(target);
-                        ui.close();
-                    }
-                });
+                let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
+                let mut item = super::Item::action(options.move_command, label, "");
+                item.aliases.push(format!("{}:move_side", options.id));
+                if super::Menu::context_items(&grip, &[item]).is_some() {
+                    move_side = Some(target);
+                }
                 header(ui, &options);
                 solidcraft_ui_registry::publish_rect(&format!("{}:header", options.id), band);
                 if grip.dragged() {
@@ -1024,8 +1020,12 @@ impl<'a> Panel<'a> {
                                 .show(ui, body)
                                 .inner
                         });
+                    // egui's `inner_rect` is the room the body may take; a body that shrinks to
+                    // short content is shown at its content's height (#23917).
+                    let shown =
+                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(self.id.with("body_height"), scroll.inner_rect.height());
+                        d.insert_temp(self.id.with("body_height"), shown);
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1585,9 +1585,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
