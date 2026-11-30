@@ -2614,7 +2614,6 @@
     "prefs.select_hidden_edges_help": "Kantvalg, også til Afrunding og Affasning, kan vælge en kant bag en flade i alle visningsstile. Slå fra for at beholde valgmåden fra v0.30.1. Skjulte emner kan stadig ikke vælges.",
     "prefs.shortcuts_import": "Importér",
     "prefs.shortcuts_intro": "Taster for hver kommando.",
-    "prefs.shortcuts_not_assigned": "Ikke tildelt",
     "prefs.shortcuts_press": "Tryk på en tast…",
     "prefs.show_design_view_switcher": "Vis designets visningsvælger",
     "prefs.show_design_view_switcher_note": "Hver designfane viser sin visningsvælger, og redigering af en skitse eller åbning af Rendering tilføjer en særskilt visning. Fra: En designfane viser først vælgeren, når du åbner endnu en visning af designet (Ctrl+T).",
