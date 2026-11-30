@@ -619,19 +619,22 @@ fn check_with_keys_counted(
     if let Some(salt) = salt {
         check_memo::begin(k, check_memo::Stars::of(b, salt));
     }
+    let stamps = salt.map(|_| b.write_stamps());
     let ran = check_once(k, b, level, keys, scope);
-    let after = match (&ran, salt) {
+    let (clean, after) = match (&ran, salt) {
         (Ok((c, _, true)), Some(salt))
             if c.pointers.is_passed()
                 && c.assert_valid == Some(true)
                 && c.pointer_reports.is_empty()
                 && c.reports.is_empty() =>
         {
-            Some(check_memo::Stars::of(b, salt))
+            // a check that wrote nothing left the digests it began with
+            let written = stamps.as_ref() != Some(&b.write_stamps());
+            (true, written.then(|| check_memo::Stars::of(b, salt)))
         }
-        _ => None,
+        _ => (false, None),
     };
-    check_memo::end(k, after);
+    check_memo::end(k, clean, after.as_ref());
     ran.map(|(c, passes, _)| (c, passes))
 }
 
@@ -1097,6 +1100,7 @@ mod tests {
     use crate::geom::assert_array::labels::BREP_TYPE;
     use crate::geom::extent1d::Extent1d;
     use crate::geom::vector3d::Vec3;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
 
     /// An edge use end without vertex makes the tolerance update an `SM_ERR` that says
@@ -1714,7 +1718,7 @@ mod tests {
             1e-4, 5e-4, 1e-3, 1.3e-3, 1.4e-3, 1.4897e-3, 2e-3, 2.5e-3, 2.889e-3, 4e-3, 1e-2,
         ];
         // and 200 tolerances spaced evenly in log from 1e-5 to 2e-2
-        let sweep = (0..200).map(|i| 1e-5 * 2000.0_f64.powf(f64::from(i) / 199.0));
+        let sweep = (0..200).map(|i| 1e-5 * det::powf(2000.0_f64, f64::from(i) / 199.0));
         for t in issue.into_iter().chain(sweep) {
             let found = face::partially_coincident(&k, &c21, &i21, &c24, &i24, t).unwrap();
             assert!(!found, "tol {t:e}");

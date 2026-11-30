@@ -266,8 +266,9 @@ fn collision_rows(
     } else {
         json!({"contact_sets": a.among == 1})
     };
+    let token = app.session.design_token();
     let check = study.as_ref().ok().map(|st| (st.clone(), among));
-    let key = key_of(&check);
+    let key = key_of((&check, &token.document_id, &token.revision));
     if a.collisions.as_ref().is_some_and(|(k, _)| *k != key) {
         a.collisions = None;
     }
@@ -300,7 +301,7 @@ fn collision_rows(
             }
             if a.check.is_some() {
                 // The check runs off the window thread: Cancel where the button was.
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.cancel"), crate::ui_kit::Button::Normal).clicked() {
+                if crate::ui_kit::button(ui, tr!("ui.cancel"), crate::ui_kit::Button::Normal).clicked() {
                     // Its thread finishes the check; the reply is left unread.
                     a.check = None;
                 }
@@ -320,7 +321,7 @@ fn collision_rows(
             let seconds = ((crate::now_ms() - c.started) / 1000.0).floor().max(0.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(t.font_small));
-                ui.label(RichText::new(solidcraft_ui_text::format("dialog.computing", &[("seconds", &format!("{seconds:.0}"))])).color(t.text_dim));
+                ui.label(RichText::new(tr!("dialog.computing", seconds = &format!("{seconds:.0}"))).color(t.text_dim));
             });
         }
     });
@@ -330,7 +331,7 @@ fn collision_rows(
             ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     if hits.is_empty() {
-                        ui.label(RichText::new(solidcraft_ui_text::tr("motion.no_collisions")).color(t.text_dim));
+                        ui.label(RichText::new(tr!("motion.no_collisions")).color(t.text_dim));
                     }
                     for (i, c) in hits.iter().enumerate() {
                         let steps: Vec<String> = c["steps"]
@@ -343,8 +344,7 @@ fn collision_rows(
                             })
                             .collect();
                         let name = |k: &str| c[k].as_str().unwrap_or_default().to_string();
-                        let text =
-                            solidcraft_ui_text::format("motion.collision", &[("a", &name("a")), ("b", &name("b")), ("steps", &steps.join(", "))]);
+                        let text = tr!("motion.collision", a = &name("a"), b = &name("b"), steps = &steps.join(", "));
                         // A click shows where they first collide.
                         let link = ui.link(RichText::new(text).color(t.error));
                         crate::scenario::publish_handle(&format!("motion:collision:{i}"), link.rect.center());
@@ -356,7 +356,7 @@ fn collision_rows(
                     }
                     if v["truncated"] == true {
                         let to = v["checked_to"].as_f64().map(|x| x.round().to_string()).unwrap_or_default();
-                        ui.label(RichText::new(solidcraft_ui_text::format("motion.checked_to", &[("step", &to)])).color(t.warning));
+                        ui.label(RichText::new(tr!("motion.checked_to", step = &to)).color(t.warning));
                     }
                 });
             });
@@ -450,8 +450,9 @@ fn plot_rows(
             let r = crate::ui_kit::cell_editor(ui, ui.scope_id().with("duration"), &mut a.duration, "motion.duration_hint", false);
             crate::scenario::publish_handle("dialog:Duration", r.rect.center());
         });
+        let token = s.design_token();
         let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
-        let key = key_of(&params);
+        let key = key_of((&params, &token.document_id, &token.revision));
         if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
             let r = params.and_then(|(st, mut p)| {
                 let mut sc = s.scratch();
