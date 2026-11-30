@@ -23,9 +23,11 @@
 //! Deviations: moved out of `spring.rs` unchanged (the frame, `to_plane` and `partials` are
 //! the same operations in the same order); the frame is a value of its own. No recursion.
 
-use super::{bern_elevate, bern_mul, el, sm_err, Face, FaceKind, Hom};
+use super::{bern_elevate, bern_mul, corner_step, el, Face, FaceKind, Hom};
+use crate::error::blend::CornerStep;
 use crate::error::Result;
 use crate::geom::vector3d::sqrt;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 
 /// A point in homogeneous plane coordinates `(x w, y w, w)`.
@@ -99,8 +101,11 @@ impl FacePlane {
     }
 
     /// The parameter-plane point and tangent of a point `x` with a tangent `t` on the face
-    /// (the closure `toPlane`). `SM_ERR` where the point is on a quadric's axis or pole, or
-    /// more than a half turn about a cylinder's or cone's axis.
+    /// (the closure `toPlane`). `SM_ERR` where the point is at a sphere's pole
+    /// ([`CornerStep::SetbackSpringPointAtPole`]) or on a cylinder's or cone's axis
+    /// ([`CornerStep::SetbackSpringPointOnAxis`]), or a quarter turn or more about the axis
+    /// from the frame's radial direction, P and Q a half turn or more apart
+    /// ([`CornerStep::SetbackSpringEndsHalfTurnApart`]).
     pub(crate) fn to_plane(self, x: Point3, t: Vec3) -> Result<([f64; 2], [f64; 2])> {
         let (o, e1, e2, e3) = (self.o, self.e1, self.e2, self.e3);
         let r = self.radius;
@@ -112,7 +117,7 @@ impl FacePlane {
             FaceKind::Sphere => {
                 let den = r + u3;
                 if !(den > EFF_ZERO * r) {
-                    return Err(sm_err());
+                    return Err(corner_step(CornerStep::SetbackSpringPointAtPole));
                 }
                 Ok((
                     [u1 / den, u2 / den],
@@ -125,14 +130,15 @@ impl FacePlane {
             FaceKind::Cylinder | FaceKind::Cone => {
                 let rho = sqrt(u1 * u1 + u2 * u2);
                 if !(rho > EFF_ZERO) {
-                    return Err(sm_err());
+                    return Err(corner_step(CornerStep::SetbackSpringPointOnAxis));
                 }
-                let theta = u2.atan2(u1);
+                let theta = det::atan2(u2, u1);
                 if theta.abs() >= 0.5 * PI {
-                    return Err(sm_err()); // more than a half turn between P and Q
+                    // more than a half turn between P and Q
+                    return Err(corner_step(CornerStep::SetbackSpringEndsHalfTurnApart));
                 }
-                let tt = (0.5 * theta).tan();
-                let dtheta = (-theta.sin() * d1 + theta.cos() * d2) / rho;
+                let tt = det::tan(0.5 * theta);
+                let dtheta = (-det::sin(theta) * d1 + det::cos(theta) * d2) / rho;
                 Ok(([tt, u3], [0.5 * (1.0 + tt * tt) * dtheta, d3]))
             }
         }
@@ -295,13 +301,13 @@ mod tests {
             match f.kind {
                 FaceKind::Plane => Vec3::new(a, h, 1.0),
                 FaceKind::Sphere => Vec3::new(
-                    10.0 * h.cos() * a.cos(),
-                    10.0 * h.cos() * a.sin(),
-                    10.0 * h.sin(),
+                    10.0 * det::cos(h) * det::cos(a),
+                    10.0 * det::cos(h) * det::sin(a),
+                    10.0 * det::sin(h),
                 ),
                 FaceKind::Cylinder | FaceKind::Cone => {
                     let rho = f.radius + f.slope * h;
-                    Vec3::new(rho * a.cos(), rho * a.sin(), h)
+                    Vec3::new(rho * det::cos(a), rho * det::sin(a), h)
                 }
             }
         };

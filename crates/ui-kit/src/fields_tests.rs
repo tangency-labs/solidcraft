@@ -5,6 +5,94 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
+    for dark in [false, true] {
+        let t = solidcraft_theme::Tokens::themed(dark, solidcraft_theme::ColorVision::default());
+        let _tokens = solidcraft_theme::scoped_tokens(t);
+        for (focused, invalid) in [(false, false), (true, false), (true, true)] {
+            let ctx = context();
+            let id = egui::Id::unique("single_cell_ring");
+            let mut value = "10 mm".to_owned();
+            let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let mut draw = |ui: &mut Ui| {
+                ui.set_width(280.0);
+                scope(ui, |ui| {
+                    rect.set(cell_editor(ui, id, &mut value, "", invalid).rect);
+                });
+            };
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            if focused {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            let output =
+                raw_frame(&ctx, egui::RawInput { events: vec![egui::Event::PointerMoved(rect.get().center())], ..Default::default() }, &mut draw);
+            let mut rings = Vec::new();
+            for s in &output.shapes {
+                each_shape(&s.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.stroke.width > 0.0
+                    {
+                        rings.push(r.clone());
+                    }
+                });
+            }
+            assert_eq!(rings.len(), 1, "dark {dark}, focus {focused}, invalid {invalid}: {rings:?}");
+            assert_eq!(rings[0].rect, rect.get());
+            assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
+            assert_eq!(rings[0].corner_radius, egui::CornerRadius::same(t.control_radius));
+            assert_eq!(rings[0].stroke.width, if focused && !invalid { 1.5 } else { 1.0 });
+            assert_eq!(
+                rings[0].stroke.color,
+                if invalid {
+                    t.form_error
+                } else if focused {
+                    crate::selection_ink(&t)
+                } else {
+                    t.control_border.lerp_to_gamma(t.form_dim, 0.35)
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
+    let t = solidcraft_theme::Tokens::get();
+    for invalid in [false, true] {
+        let ctx = context();
+        let id = egui::Id::unique("wide_ring");
+        let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut last = egui::FullOutput::default();
+        for _ in 0..4 {
+            last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(100.0);
+                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false));
+                });
+            });
+        }
+        let mut rings = Vec::new();
+        for s in &last.shapes {
+            each_shape(&s.shape, &mut |shape| {
+                if let egui::Shape::Rect(r) = shape
+                    && r.stroke.width > 0.0
+                {
+                    assert!(s.clip_rect.contains_rect(r.rect));
+                    rings.push(r.clone());
+                }
+            });
+        }
+        assert_eq!(rings.len(), 1, "invalid {invalid}: {rings:?}");
+        assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
+        assert_eq!(rings[0].corner_radius, egui::CornerRadius::same(t.control_radius));
+        assert_eq!(rings[0].stroke.width, if invalid { 1.0 } else { 1.5 });
+        assert!(rings[0].rect.width() > 300.0);
+        assert!(text_shapes(&last).any(|text| text.galley.job.text == "Live value" && rings[0].rect.contains(text.pos)));
+    }
+}
+
+#[test]
 fn combo_backing_zero_preserves_stock_shapes_and_semantics() {
     let fixture = |stock: bool| {
         let ctx = crate::test_support::context();
@@ -70,8 +158,23 @@ fn every_text_input_centres_its_galley_for_mono_and_proportional_fonts() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{case}: missing text"));
-        let center = galley.pos.y + galley.galley.rect.center().y;
-        assert!((center - rect.center().y).abs() < 0.01, "{case}: galley centre {center} differs from field {rect:?}");
+        if galley.galley.rows.len() == 1 {
+            // #23381: what must read centred in the frame is the capitals' ink, not the row box
+            // around it: the font's capitals sit low in the row box (ascent exceeds cap height,
+            // a descent hangs under the baseline), so the row box is placed high by the measured
+            // offset and the ink lands in the middle. egui pixel-snaps glyph positions, so the
+            // limit is the issue's: half a point, which is half a device pixel at this DPR.
+            let ink = galley.pos.y + galley.galley.mesh_bounds.center().y;
+            assert!(
+                (ink - rect.center().y).abs() <= 0.5,
+                "{case}: capital ink centre {ink} is {} pt off the field centre {}",
+                ink - rect.center().y,
+                rect.center().y
+            );
+        } else {
+            let center = galley.pos.y + galley.galley.rect.center().y;
+            assert!((center - rect.center().y).abs() < 0.01, "{case}: galley centre {center} differs from field {rect:?}");
+        }
         if case == "search" {
             assert!(galley.pos.x >= rect.left() + solidcraft_theme::Tokens::get().space_24, "search text leaves room for its icon");
         }
@@ -322,6 +425,261 @@ fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
         frame(&ctx, pointer(pick, false), &mut draw);
         assert_eq!(chosen.as_deref(), Some(if custom { "/fonts/face.ttf" } else { "two" }));
     }
+}
+
+#[test]
+fn searchable_dropdown_default_keys_keep_enter_and_close_on_escape_without_focus() {
+    for kind in ["text", "custom", "icon", "fitting"] {
+        for focused in [true, false] {
+            let ctx = crate::test_support::context();
+            let mut filter = "tw".to_owned();
+            let picked = std::cell::RefCell::new(None);
+            let widget = std::cell::Cell::new(egui::Id::NULL);
+            let enter_reaches_host = std::cell::Cell::new(false);
+            let options = [SearchOption { value: "two", label: "Two", handle: None }];
+            let mut draw = |ui: &mut Ui| {
+                row(ui, "Font", |ui| {
+                    let id = if kind == "icon" { "icon_search_menu" } else { "default_keys" };
+                    widget.set(ui.make_persistent_id(egui::IdSalt::new(id)));
+                    let value = match kind {
+                        "icon" => searchable_icon_dropdown(ui, "settings", "Two", &mut filter, &options),
+                        "fitting" => searchable_dropdown_fitting(ui, id, "Two", &mut filter, &options, None, false),
+                        _ => searchable_dropdown(ui, id, "Two", &mut filter, &options, (kind == "custom").then_some("Use typed value"), None),
+                    };
+                    if value.is_some() {
+                        *picked.borrow_mut() = value;
+                    }
+                });
+                enter_reaches_host.set(ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            };
+            frame(&ctx, vec![], &mut draw);
+            let at = registry::handle_at("dialog:Font").unwrap();
+            frame(&ctx, pointer(at, true), &mut draw);
+            frame(&ctx, pointer(at, false), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+            frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
+            frame(&ctx, key(egui::Key::Enter), &mut draw);
+            assert!(picked.borrow().is_none(), "{kind}: Enter must not choose a value without opting in");
+            assert!(enter_reaches_host.get(), "{kind}: Enter remains available to the enclosing dialog");
+            assert!(egui::ComboBox::is_open(&ctx, widget.get()), "{kind}: Enter leaves the popup open");
+            let focus = if focused { widget.get().with("search_keyboard").with("editor") } else { egui::Id::unique("elsewhere") };
+            ctx.memory_mut(|memory| memory.request_focus(focus));
+            frame(&ctx, key(egui::Key::Escape), &mut draw);
+            assert!(!egui::ComboBox::is_open(&ctx, widget.get()), "{kind}: Escape closes the popup with editor focus={focused}");
+        }
+    }
+}
+
+#[test]
+fn searchable_dropdown_fits_rows_and_keeps_loading_status_inside_popup() {
+    let ctx = crate::test_support::context();
+    let count = std::cell::Cell::new(3);
+    let pending = std::cell::Cell::new(true);
+    let widget = std::cell::Cell::new(egui::Id::NULL);
+    let names: Vec<_> = (0..40).map(|i| format!("Family {i}")).collect();
+    let mut filter = String::new();
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(300.0);
+        row(ui, "Font", |ui| {
+            widget.set(ui.make_persistent_id(egui::IdSalt::new("fitting_fonts")));
+            let options: Vec<_> = names.iter().take(count.get()).map(|name| SearchOption { value: name, label: name, handle: None }).collect();
+            searchable_dropdown_fitting(
+                ui,
+                "fitting_fonts",
+                "Family 0",
+                &mut filter,
+                &options,
+                pending.get().then_some("Looking for installed fonts…"),
+                false,
+            );
+        });
+    };
+    let mut render = |events| {
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| scope(ui, &mut draw),
+        )
+    };
+    render(vec![]);
+    let at = registry::handle_at("dialog:Font").unwrap();
+    render(pointer(at, true));
+    render(pointer(at, false));
+    let mut measure = |rows, loading| {
+        count.set(rows);
+        pending.set(loading);
+        let mut output = egui::FullOutput::default();
+        for _ in 0..4 {
+            output = render(vec![]);
+        }
+        let popup = ctx.read_response(widget.get().with("popup")).unwrap().rect;
+        let mut status = None;
+        let mut painted_text = Vec::new();
+        for clipped in &output.shapes {
+            each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    painted_text.push(text.galley.job.text.clone());
+                    if text.galley.job.text == "Looking for installed fonts…" {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        assert!(popup.expand(1.0).contains_rect(rect), "status {rect:?} outside popup {popup:?}");
+                        assert!(clipped.clip_rect.contains_rect(rect), "status must not be clipped");
+                        status = Some(rect);
+                    }
+                }
+            });
+        }
+        assert_eq!(status.is_some(), loading, "{rows} rows in {popup:?}: {painted_text:?}");
+        popup.height()
+    };
+    let three = measure(3, true);
+    let one = measure(1, true);
+    assert!(one < three - 20.0, "one row ({one}) must shrink from three ({three})");
+    assert!(one < 140.0, "one match and status must not reserve an empty list: {one}");
+    let loaded = measure(1, false);
+    assert!(loaded < one - 5.0, "loaded list drops the status row");
+    let many = measure(40, true);
+    assert!(many > three + 20.0, "more rows grow the popup again");
+    assert!(many < solidcraft_theme::Tokens::get().space_24 * 15.0, "long lists stay bounded and scroll: {many}");
+}
+
+#[test]
+fn searchable_dropdown_keyboard_picks_the_filtered_full_value() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let mut picked = None;
+    let options = [
+        SearchOption { value: "Celtic Gaelige", label: "Celtic Gaelige", handle: Some("font:gaelige") },
+        SearchOption { value: "CelticHand", label: "CelticHand", handle: Some("font:hand") },
+        SearchOption { value: "Liberation Sans", label: "Liberation Sans", handle: Some("font:liberation") },
+    ];
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Font", |ui| {
+            if let Some(value) = searchable_dropdown_fitting(ui, "keyboard_fonts", "", &mut filter, &options, None, true) {
+                picked = Some(value);
+            }
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::handle_at("dialog:Font").unwrap();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    frame(&ctx, vec![egui::Event::Text("cElTiC".into())], &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert!(registry::handle_at("font:liberation").is_none());
+    for key in [egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter] {
+        frame(&ctx, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], &mut draw);
+        frame(&ctx, vec![], &mut draw);
+    }
+    assert_eq!(picked.as_deref(), Some("CelticHand"));
+}
+
+#[test]
+fn searchable_dropdown_keyboard_starts_at_the_current_family() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let picked = std::cell::RefCell::new(Vec::new());
+    let options = [SearchOption { value: "one", label: "One", handle: None }, SearchOption { value: "two", label: "Two", handle: None }];
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Font", |ui| {
+            if let Some(value) = searchable_dropdown_fitting(ui, "current_font", "Two", &mut filter, &options, None, true) {
+                picked.borrow_mut().push(value);
+            }
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    for keys in [vec![egui::Key::Enter], vec![egui::Key::ArrowUp, egui::Key::Enter]] {
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        for pressed in keys {
+            frame(&ctx, key(pressed), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+        }
+    }
+    assert_eq!(*picked.borrow(), ["two", "one"], "Enter picks the highlighted current family; Up moves from that family");
+}
+
+#[test]
+fn searchable_dropdown_discovery_refreshes_current_family_until_arrow_navigation() {
+    for navigated in [false, true] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let picked = std::cell::RefCell::new(None);
+        let loaded = std::cell::Cell::new(false);
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| {
+                let names = if !loaded.get() {
+                    vec!["Liberation Sans"]
+                } else if navigated {
+                    vec!["Arial", "Liberation Sans"]
+                } else {
+                    vec!["Liberation Sans", "Arial"]
+                };
+                let options: Vec<_> = names.iter().map(|name| SearchOption { value: name, label: name, handle: None }).collect();
+                if let Some(value) = searchable_dropdown_fitting(ui, "discovered_fonts", "Arial", &mut filter, &options, None, true) {
+                    *picked.borrow_mut() = Some(value);
+                }
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        if navigated {
+            frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+        }
+        loaded.set(true);
+        for _ in 0..4 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(
+            picked.borrow().as_deref(),
+            Some(if navigated { "Liberation Sans" } else { "Arial" }),
+            "discovery updates the automatic highlight and preserves an arrow choice even when rows move"
+        );
+    }
+}
+
+#[test]
+fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let mut picked = None;
+    let options = [SearchOption { value: "Liberation Sans", label: "Liberation Sans", handle: None }];
+    let escaped = std::cell::Cell::new(false);
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Font", |ui| {
+            if let Some(value) = searchable_dropdown_fitting(ui, "empty_fonts", "", &mut filter, &options, None, true) {
+                picked = Some(value);
+            }
+        });
+        escaped.set(ui.input(|input| input.key_pressed(egui::Key::Escape)));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::handle_at("dialog:Font").unwrap();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    frame(&ctx, vec![egui::Event::Text("no such family".into())], &mut draw);
+    frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
+    frame(&ctx, key(egui::Key::Enter), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert!(registry::handle_at("dialog:Font search").is_some());
+    frame(&ctx, key(egui::Key::Escape), &mut draw);
+    assert!(!escaped.get(), "Esc must not also cancel the containing dialog");
+    frame(&ctx, vec![], &mut draw);
+    assert!(registry::handle_at("dialog:Font search").is_none());
+    assert!(picked.is_none());
 }
 
 #[test]
@@ -1095,6 +1453,34 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
     }
 }
 
+/// The text menu names its four keys the way the platform names them, like every other menu:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn the_text_menu_names_its_keys_as_the_platform_names_them() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("text_menu_chord_labels");
+    let value = RefCell::new("12 mm".to_owned());
+    let rect = Cell::new(egui::Rect::NOTHING);
+    let mut draw = |ui: &mut Ui| {
+        rect.set(cell_editor(ui, id, &mut value.borrow_mut(), "", false).rect);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    right_click(&ctx, rect.get().center(), &mut draw);
+    let output = menu_frame(&ctx, vec![], &mut draw);
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
+        let named = chord_label(chord);
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
+    }
+}
+
 #[test]
 fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     let ctx = crate::test_support::context();
@@ -1261,6 +1647,47 @@ fn a_right_click_on_a_value_box_over_the_canvas_does_not_reach_the_canvas() {
 }
 
 #[test]
+fn keyboard_text_menu_refreshes_clipboard_once_per_opening() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("keyboard_clipboard");
+    let value = RefCell::new(String::new());
+    let mut draw = |ui: &mut Ui| {
+        cell_editor(ui, id, &mut value.borrow_mut(), "", false);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    for text in ["first", "second"] {
+        set_clipboard(Some(text));
+        select(&ctx, id, 0, value.borrow().chars().count());
+        let modifiers = egui::Modifiers::SHIFT;
+        let events = vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: false, repeat: false, modifiers },
+        ];
+        registry::clear_handles();
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(280.0);
+                scope(ui, draw);
+            },
+        );
+        // The open menu uses its snapshot, even if another app changes the clipboard.
+        set_clipboard(Some("changed while open"));
+        menu_frame(&ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], &mut draw);
+        pick(&ctx, "text_paste", &mut draw);
+        assert_eq!(*value.borrow(), text, "each keyboard opening refreshes the snapshot");
+    }
+}
+
+#[test]
 fn esc_closes_the_text_menu_alone() {
     set_clipboard(None);
     let ctx = crate::test_support::context();
@@ -1409,4 +1836,185 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+}
+
+#[test]
+fn dropdown_marks_response_changed_only_when_selection_changes() {
+    for variant in ["choice_row", "dropdown_icons", "dropdown_previews"] {
+        let ctx = crate::test_support::context();
+        let selected = std::cell::Cell::new(0usize);
+        let changed = std::cell::Cell::new(false);
+        let mut draw = |ui: &mut Ui| {
+            let mut value = selected.get();
+            let response = match variant {
+                "choice_row" => crate::choice_row(ui, "Kind", "kind", &mut value, &["A", "B"]),
+                "dropdown_icons" => row(ui, "Kind", |ui| super::dropdown_icons(ui, "kind_icons", &mut value, &[("A", "a"), ("B", "b")])),
+                _ => row(ui, "Kind", |ui| super::dropdown_previews(ui, "kind_previews", &mut value, &["A", "B"], |_, _| {})),
+            };
+            selected.set(value);
+            changed.set(response.changed());
+        };
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: idle frame must not report changed");
+
+        // Opening the popup and picking the already-selected option must not report changed.
+        let trigger = registry::handle_at("dialog:Kind").unwrap();
+        frame(&ctx, pointer(trigger, true), &mut draw);
+        frame(&ctx, pointer(trigger, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: opening the dropdown must not report changed");
+        let option_a = registry::handle_at("dialog:Kind:A").unwrap();
+        frame(&ctx, pointer(option_a, true), &mut draw);
+        frame(&ctx, pointer(option_a, false), &mut draw);
+        assert!(!changed.get(), "{variant}: re-picking the active option must not report changed");
+        assert_eq!(selected.get(), 0, "{variant}: active option stays selected");
+        frame(&ctx, vec![], &mut draw);
+
+        // Re-opening and picking a different option must mark the returned Response changed.
+        if registry::handle_at("dialog:Kind:B").is_none() {
+            let trigger = registry::handle_at("dialog:Kind").unwrap();
+            frame(&ctx, pointer(trigger, true), &mut draw);
+            frame(&ctx, pointer(trigger, false), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+        }
+        let option_b = registry::handle_at("dialog:Kind:B").unwrap();
+        frame(&ctx, pointer(option_b, true), &mut draw);
+        frame(&ctx, pointer(option_b, false), &mut draw);
+        assert!(changed.get(), "{variant}: picking a different option must mark response changed");
+        assert_eq!(selected.get(), 1, "{variant}: picked option updates selected index");
+
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: subsequent idle frame clears changed");
+    }
+}
+
+/// Lengths shown in a design unit as SolidCraft shows them: `scale` units per millimetre,
+/// `decimals` places, a bare number read in that unit.
+struct DisplayUnits {
+    scale: f64,
+    unit: &'static str,
+}
+
+impl Expressions for DisplayUnits {
+    fn is_literal(&self, text: &str) -> bool {
+        parse_number(text).is_some()
+    }
+
+    fn is_unit(&self, unit: &str) -> bool {
+        unit.trim().is_empty()
+    }
+
+    fn complete(&self, _: &mut Ui, _: &egui::Response, _: &mut String) -> bool {
+        false
+    }
+
+    fn unit_scale(&self, _: &str) -> (f64, &'static str) {
+        (self.scale, self.unit)
+    }
+
+    fn length_number(&self, mm: f64, _: &str, decimals: u8) -> String {
+        format!("{:.*}", usize::from(decimals), mm * self.scale)
+    }
+
+    fn parse_length_mm(&self, text: &str, scale: f64) -> Option<f64> {
+        parse_number(text).map(|number| number / scale)
+    }
+}
+
+/// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>` or `<down>`), then leave it with Enter. Returns the value after
+/// and whether any frame reported it changed.
+fn edit_number(value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+    edit_number_in(crate::test_support::context(), value, add, handle, edit)
+}
+
+fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+    let mut value = value;
+    let mut changed = false;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Value", |ui| {
+            changed |= add(ui, &mut value).changed();
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::rect_of(handle).unwrap_or_else(|| panic!("{handle}")).center();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert!(ctx.memory(|m| m.focused().is_some()), "{handle}: the click puts the keyboard in the field");
+    for text in edit {
+        let events = match *text {
+            "<end>" => key(egui::Key::End),
+            "<back>" => key(egui::Key::Backspace),
+            "<up>" => key(egui::Key::ArrowUp),
+            "<down>" => key(egui::Key::ArrowDown),
+            text => vec![egui::Event::Text(text.into())],
+        };
+        frame(&ctx, events, &mut draw);
+    }
+    for events in [key(egui::Key::Enter), vec![], vec![], vec![]] {
+        frame(&ctx, events, &mut draw);
+    }
+    assert!(ctx.memory(|m| m.focused().is_none()), "{handle}: Enter leaves the field");
+    (value, changed)
+}
+
+fn units_context(scale: f64, unit: &'static str) -> egui::Context {
+    let ctx = crate::test_support::context();
+    install_expressions(&ctx, std::sync::Arc::new(DisplayUnits { scale, unit }));
+    ctx
+}
+
+/// Reported by the CamCraft developers: in inches, selecting a length field set it to its
+/// rounded display (10 mm shown as 0.3937 in became 9.99998 mm) and reported an edit.
+/// Selecting and leaving it, or typing the shown text back, keeps the exact value.
+#[test]
+fn selecting_a_length_shown_rounded_keeps_its_exact_value_and_reports_no_change() {
+    let inches = 1.0 / 25.4;
+    let length = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "in", 4);
+    let bounded = |ui: &mut Ui, value: &mut f64| bounded_length_field(ui, value, "in", 4, 0.0..=1000.0, 0.1);
+    for (name, add) in [("length", &length as &dyn Fn(&mut Ui, &mut f64) -> egui::Response), ("bounded", &bounded)] {
+        let run = |edit: &[&str]| edit_number_in(units_context(inches, "in"), 10.0, add, "dialog:length:Value", edit);
+        assert_eq!(run(&[]), (10.0, false), "{name}: select and leave");
+        assert_eq!(run(&["0.3937"]), (10.0, false), "{name}: the shown text typed over itself");
+        assert_eq!(run(&["<end>", "<back>", "7"]).0, 10.0, "{name}: an edit undone by hand gives the exact value back");
+        let (typed, changed) = run(&["0.5"]);
+        assert!((typed - 12.7).abs() < 1e-9 && changed, "{name}: a typed length is read in inches: {typed}");
+    }
+}
+
+/// The same in millimetres: 0.123456 mm shown with three decimals stays 0.123456 mm.
+#[test]
+fn selecting_a_metric_length_shown_rounded_keeps_its_exact_value() {
+    let add = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "mm", 3);
+    let run = |ctx: egui::Context, edit: &[&str]| edit_number_in(ctx, 0.123456, add, "dialog:length:Value", edit);
+    assert_eq!(run(units_context(1.0, "mm"), &[]), (0.123456, false));
+    assert_eq!(run(units_context(1.0, "mm"), &["0.123"]), (0.123456, false));
+    // A host without expressions shows plain millimetres.
+    assert_eq!(run(crate::test_support::context(), &[]), (0.123456, false));
+    let (typed, changed) = run(units_context(1.0, "mm"), &["0.2"]);
+    assert!((typed - 0.2).abs() < 1e-12 && changed, "{typed}");
+}
+
+/// Every kit number field keeps an exact value its display rounds when it is only selected.
+#[test]
+fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
+    let exact = 0.123456789;
+    let cases: [(&str, &str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 4] = [
+        ("scalar", "dialog:scalar:Value", &|ui, value| scalar_field(ui, value, 0.0..=1.0)),
+        ("angle", "dialog:angle:Value", &|ui, value| angle_field(ui, value)),
+        ("fraction", "dialog:fraction:Value", &|ui, value| fraction_field(ui, value)),
+        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, 0.0..=1.0, 0.01, "")),
+    ];
+    for (name, handle, add) in cases {
+        assert_eq!(edit_number(exact, add, handle, &[]), (exact, false), "{name}");
+    }
+}
+
+/// An arrow-key step is kept when the field is left, even where its text is the text the field
+/// showed when it was selected (0.123456789 shows as 0.12; up then down is 0.12 exactly).
+#[test]
+fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
+    let add = |ui: &mut Ui, value: &mut f64| fraction_field(ui, value);
+    let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
+    assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
 }

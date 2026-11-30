@@ -1,6 +1,6 @@
-//! Pre-allocation bounds for versioned analytic offset roles and boundary references.
-use std::collections::BTreeSet;
-
+//! Profile references and offset topology: the entry points that read one reference by itself, and
+//! the checks of the typed design. The raw checks of a design's offsets and references live in
+//! the one design validator (`format_stream.rs`).
 use serde_json::Value;
 
 use crate::{DocError, Document, FeatureKind, ProfileSel, Result};
@@ -9,216 +9,37 @@ fn invalid() -> DocError {
     DocError::Invalid("damaged design: invalid analytic offset topology or boundary reference".into())
 }
 
-fn id(value: &Value) -> Result<&str> {
-    value.as_str().filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)).ok_or_else(invalid)
-}
-
-fn exact_keys(value: &Value, keys: &[&str]) -> Result<()> {
-    let object = value.as_object().ok_or_else(invalid)?;
-    if object.len() != keys.len() || object.keys().any(|key| !keys.contains(&key.as_str())) {
+/// A profile reference of one of `kinds`, judged by the design validator's own check of profile
+/// references ([`crate::format::validate_profile_selection`]), then decoded.
+fn selection_from_value(value: &Value, kinds: &[&str]) -> Result<ProfileSel> {
+    if !value.get("type").and_then(Value::as_str).is_some_and(|kind| kinds.contains(&kind)) {
         return Err(invalid());
     }
-    Ok(())
+    crate::format::validate_profile_selection(&value.to_string())?;
+    serde_json::from_value(value.clone()).map_err(|_| invalid())
 }
 
 /// Validate a complete-source profile reference before copying or decoding it.
 pub fn whole_profile_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    validate_whole_reference(value)?;
-    serde_json::from_value(value.clone()).map_err(|_| invalid())
+    selection_from_value(value, &["whole_boundaries"])
 }
 
-fn validate_whole_reference(value: &Value) -> Result<()> {
-    exact_keys(value, &["type", "profiles"])?;
-    if value.get("type").and_then(Value::as_str) != Some("whole_boundaries") {
-        return Err(invalid());
-    }
-    let profiles = value.get("profiles").and_then(Value::as_array).ok_or_else(invalid)?;
-    if profiles.is_empty() || profiles.len() > 128 {
-        return Err(invalid());
-    }
-    let mut total = 0usize;
-    let mut identities = BTreeSet::new();
-    for profile in profiles {
-        exact_keys(profile, &["outer", "holes"])?;
-        let mut boundary = |value: &Value| -> Result<Vec<String>> {
-            let values = value.as_array().ok_or_else(invalid)?;
-            if values.is_empty() || values.len() > crate::profile_refs::MAX_WHOLE_LOOP_CURVES {
-                return Err(invalid());
-            }
-            total = total.saturating_add(values.len());
-            if total > crate::profile_refs::MAX_WHOLE_CURVES {
-                return Err(invalid());
-            }
-            // Bound each raw ID before any owned allocation. A loop is a set of curves: its
-            // written order (any start, either direction) carries no meaning, so it is made
-            // canonical here instead of refusing the design (#6499).
-            let mut ids = Vec::with_capacity(values.len());
-            for value in values {
-                ids.push(id(value)?.to_owned());
-            }
-            ids.sort();
-            if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(invalid());
-            }
-            Ok(ids)
-        };
-        let outer = boundary(profile.get("outer").ok_or_else(invalid)?)?;
-        let holes = profile.get("holes").and_then(Value::as_array).ok_or_else(invalid)?;
-        if holes.len() > 128 {
-            return Err(invalid());
-        }
-        // Holes may share a curve (a curve splitting an island bounds two of them, #17613), but
-        // never one of the outer boundary's.
-        let mut canonical_holes = Vec::with_capacity(holes.len());
-        for hole in holes {
-            let hole = boundary(hole)?;
-            if hole.iter().any(|curve| outer.binary_search(curve).is_ok()) {
-                return Err(invalid());
-            }
-            canonical_holes.push(hole);
-        }
-        canonical_holes.sort();
-        if canonical_holes.windows(2).any(|pair| pair[0] == pair[1]) || !identities.insert((outer, canonical_holes)) {
-            return Err(invalid());
-        }
-    }
-    Ok(())
+/// Validate a text profile reference (`text_regions`: the letters of whole sketch texts) before
+/// decoding it.
+pub fn text_regions_selection_from_value(value: &Value) -> Result<ProfileSel> {
+    selection_from_value(value, &["text_regions"])
 }
 
-pub(crate) fn validate_raw(value: &Value) -> Result<()> {
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    let mut total_roles = 0usize;
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        let Some(offsets) = feature.get("sketch").and_then(|sketch| sketch.get("offsets")) else { continue };
-        let offsets = offsets.as_array().ok_or_else(invalid)?;
-        let mut groups = BTreeSet::new();
-        let mut outputs = BTreeSet::new();
-        let mut point_owners = std::collections::BTreeMap::new();
-        let mut sketch_roles = 0usize;
-        for offset in offsets {
-            let Some(topology) = offset.get("topology").filter(|topology| !topology.is_null()) else { continue };
-            if groups.len() >= 128 {
-                return Err(invalid());
-            }
-            exact_keys(topology, &["version", "id", "roles"])?;
-            let group = id(topology.get("id").ok_or_else(invalid)?)?;
-            if !groups.insert(group)
-                || topology.get("version").and_then(Value::as_u64) != Some(1)
-                || offset.get("closed").and_then(Value::as_bool) != Some(true)
-            {
-                return Err(invalid());
-            }
-            let distance = offset.get("distance").and_then(Value::as_f64).ok_or_else(invalid)?;
-            if !distance.is_finite() || distance.abs() <= 1e-9 || distance.abs() >= 1e9 {
-                return Err(invalid());
-            }
-            let sources = offset.get("sources").and_then(Value::as_array).ok_or_else(invalid)?;
-            let roles = topology.get("roles").and_then(Value::as_array).ok_or_else(invalid)?;
-            let active = offset.get("outputs").and_then(Value::as_array).ok_or_else(invalid)?;
-            if roles.is_empty() || roles.len() > 512 || roles.len() != sources.len() || active.len() > roles.len() {
-                return Err(invalid());
-            }
-            total_roles = total_roles.saturating_add(roles.len());
-            sketch_roles = sketch_roles.saturating_add(roles.len());
-            if total_roles > 1_000_000 || sketch_roles > 20_000 {
-                return Err(invalid());
-            }
-            let mut active_index = 0;
-            let mut source_ids = BTreeSet::new();
-            for (source, role) in sources.iter().zip(roles) {
-                let source = source.as_array().ok_or_else(invalid)?;
-                if source.len() != 2 || source.get(1).and_then(Value::as_bool).is_none() {
-                    return Err(invalid());
-                }
-                let source = id(source.first().ok_or_else(invalid)?)?;
-                if !source_ids.insert(source) {
-                    return Err(invalid());
-                }
-                let role_object = role.as_object().ok_or_else(invalid)?;
-                if role_object.keys().any(|key| !matches!(key.as_str(), "output" | "kind" | "start" | "end" | "retired" | "flags")) {
-                    return Err(invalid());
-                }
-                if let Some(flags) = role.get("flags") {
-                    exact_keys(flags, &["construction", "centerline", "reversed", "fixed"])?;
-                    if flags.as_object().is_none_or(|flags| flags.values().any(|flag| flag.as_bool().is_none())) {
-                        return Err(invalid());
-                    }
-                }
-                let output = id(role.get("output").ok_or_else(invalid)?)?;
-                if source == output || !outputs.insert(output) {
-                    return Err(invalid());
-                }
-                if role.get("start") == role.get("end") {
-                    return Err(invalid());
-                }
-                for key in ["start", "end"] {
-                    let point = id(role.get(key).ok_or_else(invalid)?)?;
-                    if point == output || point == source || point_owners.insert(point, group).is_some_and(|owner| owner != group) {
-                        return Err(invalid());
-                    }
-                }
-                let kind = role.get("kind").and_then(Value::as_str).ok_or_else(invalid)?;
-                let retired = role.get("retired").and_then(Value::as_bool).ok_or_else(invalid)?;
-                if !matches!(kind, "line" | "arc") || (retired && kind != "arc") {
-                    return Err(invalid());
-                }
-                if !retired {
-                    if active.get(active_index).map(id).transpose()?.is_none_or(|id| id != output) {
-                        return Err(invalid());
-                    }
-                    active_index += 1;
-                }
-            }
-            if active_index != active.len() || active_index < 3 {
-                return Err(invalid());
-            }
-        }
-        if groups.iter().any(|group| outputs.contains(group) || point_owners.contains_key(group))
-            || outputs.iter().any(|output| point_owners.contains_key(output))
-        {
-            return Err(invalid());
-        }
-    }
-    fn references(value: &Value) -> Result<()> {
-        if value.get("type").and_then(Value::as_str) == Some("whole_boundaries") {
-            return validate_whole_reference(value);
-        }
-        if value.get("type").and_then(Value::as_str) == Some("offset_boundaries") {
-            exact_keys(value, &["type", "associations"])?;
-            let ids = value.get("associations").and_then(Value::as_array).ok_or_else(invalid)?;
-            if ids.is_empty() || ids.len() > 128 {
-                return Err(invalid());
-            }
-            let mut seen = BTreeSet::new();
-            for value in ids {
-                if !seen.insert(id(value)?) {
-                    return Err(invalid());
-                }
-            }
-        }
-        Ok(())
-    }
-    // Only feature profile fields can contain this variant. Do not impose a new
-    // document-wide node limit on unrelated legacy sketches or imported payloads.
-    for feature in features {
-        if let Some(selection) = feature.get("profiles") {
-            references(selection)?;
-        }
-        if let Some(sections) = feature.get("sections").and_then(Value::as_array) {
-            if sections.len() > 10_000 {
-                return Err(invalid());
-            }
-            for section in sections {
-                if let Some(selection) = section.get("profiles") {
-                    references(selection)?;
-                }
-            }
-        }
-    }
-    Ok(())
+/// Validate a face profile reference (`linked_faces`: the whole faces a sketch's face projections
+/// outline) before decoding it.
+pub fn linked_faces_selection_from_value(value: &Value) -> Result<ProfileSel> {
+    selection_from_value(value, &["linked_faces"])
+}
+
+/// Validate a sided profile reference (`sided_curves`: each profile's curves with the side of each
+/// it lies on) before decoding it.
+pub fn sided_curves_selection_from_value(value: &Value) -> Result<ProfileSel> {
+    selection_from_value(value, &["sided_curves"])
 }
 
 pub(crate) fn validate_typed(document: &Document) -> Result<()> {
@@ -251,6 +72,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use serde_json::json;
+
+    /// A design's JSON as the one design validator judges it, old files and current alike.
+    fn validate_raw(value: &Value) -> Result<()> {
+        crate::format::validate_design_value(value)
+    }
 
     fn fixture() -> Value {
         json!({"features":[{"type":"sketch","sketch":{"offsets":[{
@@ -314,6 +140,27 @@ mod tests {
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":aggregate})).is_ok());
         aggregate.push(json!({"outer":["one more"],"holes":[]}));
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":aggregate})).is_err());
+    }
+
+    #[test]
+    fn curve_pick_sides_are_one_list_per_loop_and_a_loop_may_have_none() {
+        let pick = |sides: Value| json!({"features":[{"type":"extrude","profiles":{"type":"curves","loops":[["c1"],["l1","l2"]],"sides":sides}}]});
+        assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[{"curve":"l1","side":"left"},{"curve":"l2","side":"right"}]]))).is_ok());
+        // A loop of offset curves, or one whose sides can't be told, is read by its curves alone
+        // (#23291).
+        assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[]]))).is_ok());
+        for bad in [
+            json!([[{"curve":"c1","side":"inside"}]]),
+            json!([[{"curve":"c1","side":"up"}],[]]),
+            json!([[{"curve":"c1","side":"inside"},{"curve":"c1","side":"outside"}],[]]),
+            json!([[], 3]),
+            json!("inside"),
+            // Sides that name curves the loop doesn't have, or miss one of its curves.
+            json!([[{"curve":"other","side":"inside"}],[]]),
+            json!([[{"curve":"c1","side":"inside"}],[{"curve":"l1","side":"left"}]]),
+        ] {
+            assert!(validate_raw(&pick(bad.clone())).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]
@@ -478,15 +325,25 @@ mod tests {
                             symmetric_offset: false,
                             through_all: false,
                             second_follows_first: false,
+                            through_all_to_corner: false,
+                            through_all_by_direction: false,
                             taper: None,
+                            taper2: None,
                             corner: Default::default(),
                             to: None,
                             to_offset: None,
                             from: None,
                             to_body_apart: false,
+                            through_all2: false,
+                            to2: None,
+                            to_offset2: None,
                             from_level: false,
+                            from_curved_level: false,
                             picked_placements: Vec::new(),
                             one_sided_direction: None,
+                            to_ref: None,
+                            from_ref: None,
+                            extend_to_face: false,
                         },
                         operation: crate::Operation::NewBody,
                         targets: vec![],

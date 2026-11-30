@@ -39,9 +39,13 @@ mod construct;
 mod construct_auto;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
+mod dogbone;
 mod drawing;
+mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
+mod drawing_centre_line;
+mod drawing_centre_mark;
 mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
@@ -60,9 +64,12 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod face;
+mod fastener_rationalize;
 mod features;
 mod features_more;
+mod hole_stacks;
 mod join_pieces;
+mod tab_slot;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -86,16 +93,21 @@ pub use construct_auto::is_construct_tool;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
+pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
 pub use features::auto_operation;
+#[cfg(test)]
+pub(crate) use features::auto_operation_point_tests;
 pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
+pub(crate) use features::axis_param;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
 pub(crate) use features::edge_ref_form;
@@ -109,12 +121,15 @@ pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
 pub(crate) use features::rail_fit_form;
 pub use features::shown_scope;
+pub use features::shown_scope_for;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sweep_orientation;
+pub(crate) use features::transform_face_motion;
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
+pub(crate) use features_more::coil_placed_edge;
 pub(crate) use features_more::side_point;
 pub(crate) use features_more::sketch_frame_id;
 pub(crate) use file::GEOMETRY_MESSAGE;
@@ -130,14 +145,25 @@ pub use file::runs_plugin_importer;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
+pub use frame::member_section_view;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::MAX_REACH_JOINTS;
+pub use joints::drive_preview;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub use parameters::parameter_completions;
 pub use parts::part_length_label;
+pub use shaft_spline::SplineArc;
+pub use shaft_spline::SplineCircle;
+pub use shaft_spline::SplineMaster;
+pub use shaft_spline::SplineOutline;
+pub use shaft_spline::SplinePart;
+pub use shaft_spline::SplinePreview;
+pub use shaft_spline::SplineRefusal;
+pub use shaft_spline::shaft_spline_preview;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
 pub(crate) use sketch::finish_model_edit;
@@ -162,17 +188,23 @@ pub use view_dxf::sketch::exportable as view_dxf_exportable;
 pub(crate) use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
+pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 mod config;
 mod design_link;
 mod documents;
 mod file;
+#[cfg(test)]
+pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
+mod file_locks;
+mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
 mod frame_gusset;
 mod frame_rotate_member;
+mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
@@ -196,10 +228,15 @@ pub(crate) use plugin::shared_corners as plugin_shared_corners;
 mod plugin_storage;
 mod point_cloud;
 mod point_cloud_deviation;
+mod pulleys;
+#[cfg(test)]
+mod pulleys_tests;
+pub(crate) mod scan_align;
 mod script;
 mod section;
 mod selection;
 pub mod settings;
+mod shaft_spline;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use component::base_transform;
@@ -219,6 +256,7 @@ mod parameter_sweep;
 mod parameters;
 mod plastic;
 mod print_face;
+mod remove_history;
 mod render;
 pub(crate) use render::PreparedCapture;
 pub(crate) use render::prepare_capture_with_metadata;
@@ -234,6 +272,7 @@ mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
 pub(crate) use sheet::DxfText;
+pub(crate) use sheet::DxfUnits;
 pub(crate) use sheet::FlangeType;
 pub(crate) use sheet::ThenStep;
 pub(crate) use sheet::bend_table_format;
@@ -241,6 +280,7 @@ pub(crate) use sheet::dxf_curves;
 pub(crate) use sheet::dxf_layers;
 pub(crate) use sheet::dxf_note_height;
 pub(crate) use sheet::dxf_text;
+pub(crate) use sheet::dxf_units;
 pub(crate) use sheet::flange_edge;
 pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
@@ -282,7 +322,10 @@ mod sketch_equation;
 mod sketch_freeform;
 mod sketch_import;
 mod sketch_inspect;
+mod sketch_links;
+mod sketch_merge_lines;
 mod sketch_modify;
+mod sketch_pierce;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
@@ -291,20 +334,43 @@ pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
+mod socket_reach;
 mod surface;
 mod surface_analysis;
 mod surface_boundary;
 mod surface_match;
+mod surface_morph;
+mod surface_offset_curve;
 mod tab_layouts;
 mod tab_views;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
+mod weld;
+mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
+use crate::schema::edit::FailingFeature;
 use crate::{Result, Session};
+
+/// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
+pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect()
+}
+
+pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    s.model
+        .results
+        .iter()
+        .filter_map(|r| {
+            let error = r.error.as_ref()?;
+            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+        })
+        .collect()
+}
 
 pub type Run = fn(&mut Session, &Value) -> Result<Value>;
 /// A command's form for one frame of an interactive gesture: its result and the sketch it
@@ -599,13 +665,27 @@ pub fn not_in_sketch(s: &Session) -> std::result::Result<(), String> {
 
 /// Every command, in toolbar order.
 pub fn command_specs() -> Vec<&'static CommandSpec> {
+    all_command_specs().to_vec()
+}
+
+/// Every command, in toolbar order, gathered once: the window looks commands up by id many
+/// times a frame (its buttons, menus and shortcuts), and gathering them from every module each
+/// time was most of what a lookup cost.
+fn all_command_specs() -> &'static [&'static CommandSpec] {
+    static ALL: std::sync::OnceLock<Vec<&'static CommandSpec>> = std::sync::OnceLock::new();
+    ALL.get_or_init(gather_command_specs)
+}
+
+fn gather_command_specs() -> Vec<&'static CommandSpec> {
     let mut v: Vec<&'static CommandSpec> = Vec::new();
     v.extend(sketch::COMMANDS.iter());
     v.extend(sketch_create::COMMANDS.iter());
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
+    v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
+    v.extend(sketch_pierce::COMMANDS.iter());
     v.extend(sketch_import::COMMANDS.iter());
     v.extend(sketch_inspect::COMMANDS.iter());
     v.extend(sketch_ends::COMMANDS.iter());
@@ -613,16 +693,23 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
     v.extend(canvas_sketch::COMMANDS.iter());
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
+    v.extend(scan_align::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
+    v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
     v.extend(surface_boundary::COMMANDS.iter());
     v.extend(surface::COMMANDS.iter());
     v.extend(surface_match::COMMANDS.iter());
+    v.extend(surface_morph::COMMANDS.iter());
+    v.extend(surface_offset_curve::COMMANDS.iter());
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
+    v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
+    v.extend(dogbone::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
@@ -631,22 +718,31 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sheet::COMMANDS.iter());
     v.extend(plastic::COMMANDS.iter());
     v.extend(frame::COMMANDS.iter());
+    v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
+    v.extend(weld::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
+    v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(fastener_rationalize::COMMANDS.iter());
+    v.extend(socket_reach::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
+    v.extend(pulleys::COMMANDS.iter());
+    v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
+    v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
@@ -658,10 +754,12 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
+    v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());
     v.extend(silhouette::COMMANDS.iter());
@@ -678,6 +776,9 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
+    v.extend(drawing_auto_mark::COMMANDS.iter());
+    v.extend(drawing_centre_line::COMMANDS.iter());
+    v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
@@ -708,9 +809,17 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
 /// classification, a host's check) decides on the id this returns, never the id as sent, so it
 /// and the engine cannot disagree about which command a request runs.
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
+    static BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static CommandSpec>> = std::sync::OnceLock::new();
     let id = normalize_command_id(id)?;
-    let all = command_specs();
-    all.iter().find(|c| c.id == id).or_else(|| all.iter().find(|c| c.id.eq_ignore_ascii_case(id))).copied()
+    let by_id = BY_ID.get_or_init(|| {
+        let mut by_id = std::collections::HashMap::new();
+        // The first command of an id wins, as a search in toolbar order finds it.
+        for c in all_command_specs() {
+            by_id.entry(c.id).or_insert(*c);
+        }
+        by_id
+    });
+    by_id.get(id).copied().or_else(|| all_command_specs().iter().find(|c| c.id.eq_ignore_ascii_case(id)).copied())
 }
 
 /// Whether two ids use common alternative verbs in the same namespace. This only ranks
@@ -775,7 +884,7 @@ const MAX_SUGGESTED_NAME_BYTES: usize = 512;
 
 /// "no body `name`", and the closest of `bodies` when it is near enough to be a typo or another
 /// case of the same name (`b` for `B`): `no body `Bdy`; did you mean `Body`?` (#9740).
-pub(crate) fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
+pub fn no_body<'a>(name: &str, bodies: impl IntoIterator<Item = &'a str>) -> String {
     let want = name.to_lowercase();
     let near = (want.chars().count() / 3).max(1);
     let closest = (want.len() <= MAX_SUGGESTED_NAME_BYTES)

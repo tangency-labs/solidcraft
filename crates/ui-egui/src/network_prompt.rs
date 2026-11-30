@@ -75,12 +75,14 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
     if link["found"].is_null() {
         match link["host"].as_str() {
             Some(host) => app.network_prompt = Some(NetworkPrompt { hosts: vec![host.to_string()], then: Then::OpenLinked(file.to_string()) }),
-            None => app.set_status(format!("{file}: {}", link["reason"].as_str().unwrap_or("not a file")), true),
+            None => {
+                app.set_localized_status(format!("{file}: {}", crate::i18n::tr_diagnostic(link["reason"].as_str().unwrap_or("not a file"))), true)
+            }
         }
         return;
     }
     if link["found"] != true {
-        app.set_status(format!("Linked design not found: {file}"), true);
+        app.set_localized_status(format!("Linked design not found: {file}"), true);
         return;
     }
     app.open_path_async(file);
@@ -140,19 +142,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(prompt) = app.network_prompt.as_ref() else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let hosts = prompt.hosts.iter().map(|h| format!("\\\\{h}")).collect::<Vec<_>>().join(", ");
-    let detail = solidcraft_ui_text::format("network.prompt_detail", &[("host", &hosts)]);
-    let (closed, action) =
-        ui_kit::Confirm::new(egui::Id::unique("sc_network_prompt"), "status_warning", solidcraft_ui_text::tr("network.prompt_title"))
-            .tone(ui_kit::Tone::Warning)
-            .actions(
-                solidcraft_ui_text::tr("network.allow_once"),
-                solidcraft_ui_text::tr("ui.cancel"),
-                Some(solidcraft_ui_text::tr("network.always_allow")),
-            )
-            .selected(ui_kit::Action::Cancel)
-            .show(ctx, true, |ui| {
-                ui_kit::text(ui, &detail, ui_kit::Text::Report("network_prompt", false));
-            });
+    let detail = tr!("network.prompt_detail", host = &hosts);
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_network_prompt"), "status_warning", tr!("network.prompt_title"))
+        .tone(ui_kit::Tone::Warning)
+        .actions(tr!("network.allow_once"), tr!("ui.cancel"), Some(tr!("network.always_allow")))
+        .selected(ui_kit::Action::Cancel)
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &detail, ui_kit::Text::Report("network_prompt", false));
+        });
     let mut chosen = match action {
         ui_kit::Action::Ok => Some(Answer::Once),
         ui_kit::Action::Apply => Some(Answer::Always),
