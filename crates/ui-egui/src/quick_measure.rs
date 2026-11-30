@@ -62,7 +62,7 @@ impl QuickMeasure {
 
 /// The two ends of a measured pair's distance, as the Measure tool shows it first; none for one
 /// item or a total.
-fn ends(r: &Value) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
+fn ends(r: &Value) -> Option<(solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)> {
     if r["items"].as_array().is_none_or(|items| items.len() != 2) {
         return None;
     }
