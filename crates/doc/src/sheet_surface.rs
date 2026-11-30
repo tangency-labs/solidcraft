@@ -327,7 +327,8 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
             None => late.push(c),
         }
     }
-    Ok(halved(sort_zones(dev, cut_from(out, &late, work)?)?, work))
+    let cut = cut_from(out, &late, work)?;
+    Ok(halved(sort_zones(dev, cut, work)?, work))
 }
 
 /// The pieces with each arc of more than three quarters of a turn (a hole's whole circle) halved
@@ -482,25 +483,116 @@ fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// its panels' tangent lines bends with the zone; one that runs along only one is a tab of that
 /// panel. A piece that runs along neither is refused. A zone left with nothing that bends (cuts
 /// part the sheet there) leaves its panels as pieces of their own, each where the bend held it.
-fn sort_zones(dev: &Development, pieces: Pieces) -> Result<Pieces> {
-    let mut out = Vec::with_capacity(pieces.geometry.len());
-    for (piece, region) in pieces.geometry {
-        let Piece::Zone(z) = piece else {
-            out.push((piece, region));
+///
+/// A tab that runs along its panel's line only beside that panel's material, sharing no edge
+/// with it, holds no more than what the rest of the flat leaves it. Such a tab is where the
+/// zone's reach runs on past a cut: a fold of a tab between slanted slits takes a zone as wide as
+/// the tab where the tab is widest, so its corners lie past the slits, on the plate, or on the
+/// zone of the next tab where that is folded too (a collar's corner). What the panels and the
+/// other bends' zones hold there is theirs; what they leave (where the other panel's trim stops
+/// it short of the zone) stays flat with the zone's other panel. Before, these corners rode up
+/// with the folded tab, loose beside it (#24259).
+fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<Pieces> {
+    /// What a piece of the flat is, once sorted: anything but a tab as it is, or a tab of zone
+    /// `z` riding with panel `rides` along `line`, `other` the zone's other panel.
+    enum Kind {
+        Is(Piece),
+        Tab { z: usize, rides: usize, other: usize, line: [Vec2; 2] },
+    }
+    let Regions { geometry, origins } = pieces;
+    let mut kinds = Vec::with_capacity(geometry.len());
+    for (piece, region) in &geometry {
+        let Piece::Zone(z) = *piece else {
+            kinds.push(Kind::Is(*piece));
             continue;
         };
         let zone = dev.zones.get(z).ok_or_else(|| DocError::Invalid(format!("the flat has no bend {}", z + 1)))?;
-        let sorted = match (along(&region, zone.near), along(&region, zone.far)) {
-            (true, true) => Piece::Zone(z),
-            (true, false) => Piece::Tab(z, zone.panels[0]),
-            (false, true) => Piece::Tab(z, zone.panels[1]),
+        kinds.push(match (along(region, zone.near), along(region, zone.far)) {
+            (true, true) => Kind::Is(Piece::Zone(z)),
+            (true, false) => Kind::Tab { z, rides: zone.panels[0], other: zone.panels[1], line: zone.near },
+            (false, true) => Kind::Tab { z, rides: zone.panels[1], other: zone.panels[0], line: zone.far },
             (false, false) => {
                 return Err(DocError::Invalid(format!("a cut leaves a piece of bend {} joined to neither of its panels: not supported yet", z + 1)));
             }
-        };
-        out.push((sorted, region));
+        });
     }
-    Ok(Regions { geometry: out, origins: pieces.origins })
+    // For each tab that shares no edge with its panel: what the rest of the flat leaves of it.
+    let mut left: Vec<Option<Pieces>> = Vec::with_capacity(geometry.len());
+    for (k, ((_, region), kind)) in geometry.iter().zip(&kinds).enumerate() {
+        let &Kind::Tab { z, rides, other, line } = kind else {
+            left.push(None);
+            continue;
+        };
+        let pieces_of = |p: usize| geometry.iter().filter(move |(x, _)| *x == Piece::Panel(p)).map(|(_, r)| r);
+        if pieces_of(rides).any(|r| beside_along(region, r, line)) {
+            left.push(None);
+            continue;
+        }
+        let reach = loop_box(&region.outer);
+        let holds = |kind: &Kind| matches!(*kind, Kind::Is(Piece::Panel(_))) || matches!(*kind, Kind::Is(Piece::Zone(w)) if w != z);
+        let held: Vec<(&Region2, &RegionOrigins)> = geometry
+            .iter()
+            .zip(&origins)
+            .zip(&kinds)
+            .filter(|(((_, r), _), kind)| holds(kind) && !boxes_clear(&reach, &[loop_box(&r.outer)]))
+            .map(|(((_, r), o), _)| (r, o))
+            .collect();
+        if held.is_empty() {
+            left.push(None);
+            continue;
+        }
+        // One at a time: the planar booleans don't take several tools that share an edge, as the
+        // panels and zones round a corner do.
+        let source = origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(region));
+        let mut cut = Regions { geometry: vec![region.clone()], origins: vec![source] };
+        for (h, o) in held {
+            if cut.geometry.is_empty() {
+                break;
+            }
+            let by = boolean_past_holes(&cut.geometry, std::slice::from_ref(h), BoolOp::Cut, &cut.origins, std::slice::from_ref(o), work);
+            cut = stage("sorting a bend's pieces", by)?;
+        }
+        let geometry = cut.geometry.into_iter().map(|r| (Piece::Tab(z, other), r)).collect();
+        left.push(Some(Regions { geometry, origins: cut.origins }));
+    }
+    let mut out = Regions { geometry: Vec::with_capacity(geometry.len()), origins: Vec::with_capacity(geometry.len()) };
+    let mut origins = origins.into_iter();
+    for (((_, region), kind), left) in geometry.into_iter().zip(kinds).zip(left) {
+        let source = origins.next().unwrap_or_else(|| RegionOrigins::unknown(&region));
+        if let Some(left) = left {
+            out.geometry.extend(left.geometry);
+            out.origins.extend(left.origins);
+            continue;
+        }
+        let piece = match kind {
+            Kind::Is(piece) => piece,
+            Kind::Tab { z, rides, .. } => Piece::Tab(z, rides),
+        };
+        out.geometry.push((piece, region));
+        out.origins.push(source);
+    }
+    Ok(out)
+}
+
+/// Whether `tab` and `panel` share more than [`SHARED`] of an edge on the line from `a` to `b`.
+fn beside_along(tab: &Region2, panel: &Region2, [a, b]: [Vec2; 2]) -> bool {
+    let Some(u) = (b - a).normalized() else { return false };
+    // Each line segment of `r`'s loops on the line, as its span along it.
+    let spans = |r: &Region2| -> Vec<(f64, f64)> {
+        std::iter::once(&r.outer)
+            .chain(&r.holes)
+            .flat_map(|l| &l.segs)
+            .filter_map(|s| match *s {
+                Seg2::Line { a: p, b: q } if (p - a).cross(u).abs() <= ON_LINE && (q - a).cross(u).abs() <= ON_LINE => {
+                    let (x, y) = ((p - a).dot(u), (q - a).dot(u));
+                    Some((x.min(y), x.max(y)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let theirs = spans(panel);
+    spans(tab).iter().any(|&(lo, hi)| theirs.iter().any(|&(l, h)| hi.min(h) - lo.max(l) > SHARED))
 }
 
 /// Whether an edge of `region`'s outline runs along the line from `a` to `b` for more than a
@@ -582,9 +674,9 @@ enum Meets {
 /// stretches (`junctions`) stand side by side in the hole, joined at the junction, and the pieces
 /// of each may share an edge with the other's but no area either. A bend's tabs
 /// (what a cut leaves of its zone, lying flat with one of its panels) are compared with nothing:
-/// they lie in the zone's reach, beside the panels, which show any overlap there; and where a
-/// fold's zone crosses a slanted slit (a tab of a collar, #11903's Fold route), its tab at the
-/// corner is the sheet's own material past the slit, which the sheet's piece holds as well.
+/// they lie in the zone's reach, beside the panels, which show any overlap there (and where a
+/// fold's zone runs past a slanted slit onto the sheet, a collar's tab, #11903's Fold route, what
+/// is left of it there stays with the sheet: see [`sort_zones`]).
 pub(crate) fn refuse_overlaps(
     sheet: &solidcraft_develop::Sheet,
     junctions: &[[usize; 2]],
