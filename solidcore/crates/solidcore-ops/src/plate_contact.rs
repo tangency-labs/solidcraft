@@ -565,22 +565,34 @@ impl Body {
 /// The tool faces one pair's cuts bring to each plate's boolean (design v2 6.4, counted against
 /// `MAX_TOOL_FACES` and `SLOW_TOOL_FACES` per plate): `(T's, S's)`, over the tabs that
 /// [`Body::tab_slot_cut`] makes (tab outline made and slot not skipped). A prism of a region has
-/// one face per segment of each of its loops and two caps.
+/// one face per segment of each of its loops and two caps, so a relieved slot (8 segments) brings
+/// 10. With `tab_roots` (a relief whose [`SlotRelief::tab_roots`] is on) each made tab also brings
+/// T its two root reliefs, a circle prism each (2 arcs and 2 caps, [`ROOT_RELIEF_FACES`]; relief
+/// design 6).
 #[must_use]
-pub fn tool_faces(plan: &[StretchPlan]) -> (usize, usize) {
+pub fn tool_faces(plan: &[StretchPlan], tab_roots: bool) -> (usize, usize) {
     let prism = |r: &Region2| {
         r.holes
             .iter()
             .fold(r.outer.segs.len(), |n, h| n + h.segs.len())
             + 2
     };
+    let roots = if tab_roots { 2 * ROOT_RELIEF_FACES } else { 0 };
     plan.iter()
         .filter_map(|st| st.tabs.as_ref().ok())
         .flatten()
         .filter(|t| t.skip.is_none())
-        .filter_map(|t| t.tab.as_ref().ok().map(|tab| (prism(tab), prism(&t.slot))))
+        .filter_map(|t| {
+            t.tab
+                .as_ref()
+                .ok()
+                .map(|tab| (prism(tab) + roots, prism(&t.slot)))
+        })
         .fold((0, 0), |(a, b), (t, s)| (a + t, b + s))
 }
+
+/// The tool faces of one root relief's prism (relief design 6): a circle of two arcs, and two caps.
+pub const ROOT_RELIEF_FACES: usize = 4;
 
 /// The level `δ` of T's end face above `p` in T's `(u, z)` frame: the touch's gap, 0 for an
 /// overlap (T trimmed to `p`).
@@ -887,8 +899,9 @@ pub fn tab_slot_tool_faces_each(
 ) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
     let planned = plan_joints(plates, joints, specs, tol)?;
     let mut faces = vec![0_usize; plates.len()];
-    for (&(t, s, _), (_, plan)) in joints.iter().zip(&planned) {
-        let (on_t, on_s) = tool_faces(plan);
+    for ((&(t, s, _), (_, plan)), spec) in joints.iter().zip(&planned).zip(specs) {
+        let roots = spec.relief.as_ref().is_some_and(|r| r.tab_roots);
+        let (on_t, on_s) = tool_faces(plan, roots);
         for (plate, n) in [(t, on_t), (s, on_s)] {
             if let Some(f) = faces.get_mut(plate) {
                 *f = f.saturating_add(n);
@@ -1889,7 +1902,8 @@ mod tests {
     }
 
     /// Design v2 6.4: two made laser tabs bring 6 + 6 faces to each plate; a skipped slot, a
-    /// tab too short and a stretch with no tabs bring none.
+    /// tab too short and a stretch with no tabs bring none. With root reliefs each made tab
+    /// brings T 2 × 4 more (relief design O4).
     #[test]
     fn tool_faces_count_made_tabs() {
         use solidcore::tab_slot::{tab_outline, StretchSkip, TabSkip};
@@ -1927,8 +1941,9 @@ mod tests {
                 }),
             },
         ];
-        assert_eq!(tool_faces(&plan), (12, 12));
-        assert_eq!(tool_faces(&[]), (0, 0));
+        assert_eq!(tool_faces(&plan, false), (12, 12));
+        assert_eq!(tool_faces(&plan, true), (12 + 2 * 2 * 4, 12));
+        assert_eq!(tool_faces(&[], false), (0, 0));
     }
 
     /// Design v2 6.4 per plate: two walls apart on Bottom, 2 laser tabs each, bring 6 faces a tab
@@ -1946,6 +1961,22 @@ mod tests {
             tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], spec2(), TOL).unwrap();
         assert_eq!(skips, vec![None, None]);
         assert_eq!(faces, vec![24, 12, 12, 0]);
+        // Relief design O4: a relieved slot brings 10 faces, and each made tab's two root
+        // reliefs 4 each to its wall (6 + 8 a tab), none with `tab_roots` off.
+        let dog = |tab_roots| TabSlotSpec {
+            relief: Some(SlotRelief {
+                tab_roots,
+                ..relief(3.0, solidcore::dogbone::Style::Normal)
+            }),
+            ..spec2()
+        };
+        let (skips, faces) =
+            tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], dog(true), TOL).unwrap();
+        assert_eq!(skips, vec![None, None]);
+        assert_eq!(faces, vec![40, 28, 28, 0]);
+        let (_, faces) =
+            tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], dog(false), TOL).unwrap();
+        assert_eq!(faces, vec![40, 12, 12, 0]);
         let (skips, faces) =
             tab_slot_tool_faces(&plates, &[(1, 0, p), (3, 0, p)], spec2(), TOL).unwrap();
         assert_eq!(skips, vec![None, Some(JointSkip::MeetsOtherJoint(0))]);
