@@ -565,7 +565,7 @@ type Split = Vec<Vec<(Cutter, Traced)>>;
 /// tool itself), so only over their overlap; a tool or cut the kernel can't make leaves the piece as it was. One piece
 /// left is a notch, in `made` as before; two or more, a split: the first from its line's drawn start stays in `made`,
 /// and the others come back in order along it, each with the tube cut at its start; a piece wholly inside the tool is
-/// gone. The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
+/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame). The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
 /// overlap's, [`overlap_overrides`]) must name two members that overlap.
 fn resolve_overlaps(
     made: &mut [Option<Traced>],
@@ -675,6 +675,15 @@ fn resolve_overlaps(
             if members + pieces.len() > MAX_MEMBERS + 1 {
                 return Err(too_many_pieces());
             }
+        }
+        // A piece wholly past its line's start or end that an earlier tube split off is what a corner or a fit
+        // built on through that tube and out of it: it sticks out of the frame, and is gone as one wholly inside is.
+        if pieces.len() > 1 && by.iter().any(|c| matches!(c, Cutter::Earlier(_))) {
+            let beyond = |at: Vec3, out: Vec3, t: &Traced| {
+                Plane::from_normal(at, out).is_some_and(|pl| matches!(kernel::half_space(&t.body, &pl, false), Ok((None, _))))
+            };
+            let (gone, kept): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|(_, t)| beyond(*a, -d, t) || beyond(*b, d, t));
+            pieces = if kept.is_empty() { gone } else { kept };
         }
         let mut pieces = pieces.into_iter();
         *slot = pieces.next().map(|p| p.1);

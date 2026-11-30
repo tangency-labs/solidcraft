@@ -10664,3 +10664,27 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
         assert!(o < 1e-3, "angle {angle}, anchor {anchor:?}: the members overlap by {o} mm³");
     }
 }
+
+/// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
+/// frame, its arms ending on the top channel's. Where the arms meet inside the channel, their
+/// corner builds them on through it and out; with Fit Ends nothing is left outside the frame
+/// (the channel's outer faces at y = -25 and 425), whatever the corner type.
+#[test]
+fn a_corner_inside_an_earlier_channel_leaves_nothing_outside_the_frame() {
+    for corner in ["butt", "mitre", "auto"] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+        run(&mut s, "sketch.line", json!({"points": [[150, 400], [300, 0], [450, 400]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+        run(&mut s, "frame.member", json!({"sketch": "V", "profile": beam, "corner": corner, "fit_ends": true, "body_name": "Arm"}));
+        let bs = bodies(&mut s);
+        for b in &bs {
+            assert!(b.2[1] > -25.0 - 1e-6 && b.3[1] < 425.0 + 1e-6, "{corner}: {} sticks out of the frame: {bs:?}", b.0);
+        }
+        assert_eq!(bs.iter().filter(|b| b.0.starts_with("Arm")).count(), 2, "{corner}: {bs:?}");
+    }
+}
