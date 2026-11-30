@@ -129,7 +129,7 @@ pub(super) fn section(
 
 /// Build a member: its section run along its line, each end square at the line's end or cut in
 /// its plane (`ends`, normals out of the member).
-fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
+fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
     let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_kernel::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
@@ -145,7 +145,19 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
             h.faces.iter().position(|face| face.origins.iter().any(|o| matches!(o, kernel::history::FaceOrigin::Cap { end } if *end == high)))
         })
     });
-    let mut body = crate::lineage::numbered_rebuilt(body, feature);
+    // Each face numbered by what it was built from, as Frame Member numbers it (#23812), where
+    // the history says so; else, and for a member without `Feature::section_face_order`, by the
+    // kernel's order.
+    let segments = std::iter::once(&m.region.outer).chain(&m.region.holes).map(|l| l.segs.len()).sum();
+    let numbers = if kernel_order { None } else { crate::lineage::section_numbers(&body, segments) };
+    let number = |k: usize| numbers.as_ref().and_then(|n| n.get(k).copied()).unwrap_or(k);
+    let caps = caps.map(|cap| cap.map(number));
+    // A marked member's faces are named after its line too, as Frame Member names them.
+    let role = |r: String| if kernel_order { r } else { format!("{}:{r}", m.id) };
+    let mut body = match &numbers {
+        Some(n) => crate::lineage::numbered_rebuilt_as(body, feature, &n.iter().map(|k| role(format!("face:{k}"))).collect::<Vec<_>>()),
+        None => crate::lineage::numbered_rebuilt(body, feature),
+    };
     for ((end, cut), cap) in ends.iter().zip([s_cut, e_cut]).zip(caps) {
         if let (Some(pl), true) = (end, cut) {
             // Keep the side the normal points away from. The half-space tool's end cap is
@@ -156,7 +168,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
             let roles = crate::lineage::ProfileRoles {
                 sketch: None,
                 region: None,
-                caps: [None, Some(format!("face:{cap}"))],
+                caps: [None, Some(role(format!("face:{cap}")))],
                 cap_synonyms: Default::default(),
                 thin: None,
             };
@@ -368,7 +380,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             runs.push((c, run));
         }
-        let mut body = build(laid, &ends, rec.feature)?;
+        let kernel_order = doc.feature(rec.feature).is_none_or(|f| !f.section_face_order);
+        let mut body = build(laid, &ends, (rec.feature, kernel_order))?;
         for (c, run) in &runs {
             body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
         }

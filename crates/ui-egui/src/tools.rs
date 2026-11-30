@@ -1220,26 +1220,8 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
 /// `x` or `y` when the origin axis `name` is the active sketch's own x or y axis: along it, and
 /// through the sketch's origin.
 pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str> {
-    use solidcore_record::Vec3;
-    let dir = match name {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return None,
-    };
     let st = crate::open_meshing::session_world(&app.session);
-    let plane = st.sketch(app.session.active_sketch?)?.plane;
-    let o = plane.origin;
-    if (o - dir * o.dot(dir)).len() > 1e-6 {
-        return None;
-    }
-    if plane.x.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("x")
-    } else if plane.y.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("y")
-    } else {
-        None
-    }
+    solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Sketch>) -> Option<Value> {
@@ -1279,13 +1261,8 @@ pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
 /// The sketch's own `x` / `y` that origin axis `name` lies along, unless a curve or point of the
 /// active sketch has that id.
 fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
-    sketch_axis_of(app, name).filter(|id| {
-        let Ok(st) = app.session.world_state() else { return true };
-        !app.session
-            .active_sketch
-            .and_then(|s| st.sketch(s))
-            .is_some_and(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.point_index(id).is_some())
-    })
+    let st = crate::open_meshing::session_world(&app.session);
+    solidcraft_engine::sketch_selection::own_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
@@ -1483,7 +1460,9 @@ pub(crate) fn paint_preview_curve(
     crate::scenario::publish_count("tool_preview_curves", sketch.curves.len() as f64);
 }
 
-pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+/// `phase` is where a dashed path's pattern stands at its first point (see
+/// [`crate::viewport::sketch_segments`]).
+pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     if mode == 0 {
         let screen: Vec<_> = points.iter().filter_map(|point| proj.to_screen(*point)).collect();
         if screen.len() >= 2 {
@@ -1492,7 +1471,7 @@ pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, pai
         return;
     }
     let unit = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
-    for (a, b) in crate::viewport::sketch_segments(points, mode, unit) {
+    for (a, b) in crate::viewport::sketch_segments(points, mode, unit, phase) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             painter.line_segment([a, b], stroke);
         }
@@ -1526,7 +1505,7 @@ pub(crate) fn paint_curve_placed(
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
         let mode = sketch.curves.get(index).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-        paint_sketch_path(&part, mode, painter, proj, stroke);
+        paint_sketch_path(&part, mode, crate::sketch_display::dash_phase(sketch, index, plane, &part), painter, proj, stroke);
     }
 }
 
@@ -1825,8 +1804,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         if snap.as_deref() == Some("Midpoint") && t.kind == Kind::HorizontalVertical {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));
         }
-        // The design's coordinates: not while a value is typed and the sketch is drawn at it.
-        if (t.kind == Kind::Dimension || !is_constraint_pick_tool(t)) && crate::dim_view::preview_world(app).is_none() {
+        // The design's coordinates: not when hidden in Preferences, nor while a value is typed and the sketch is drawn at it.
+        if app.preferences.sketch_cursor_coordinates
+            && (t.kind == Kind::Dimension || !is_constraint_pick_tool(t))
+            && crate::dim_view::preview_world(app).is_none()
+        {
             let readout = painter.text(
                 crate::tool_cursor::readout_at(painter, proj.rect, sp),
                 egui::Align2::LEFT_TOP,
@@ -1855,7 +1837,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                     };
                     if let Some(dir) = dir {
                         let span = app.cam.half_height() * 2.0;
-                        paint_sketch_path(&[-dir * span, dir * span], 0, painter, proj, curve_stroke);
+                        paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
                     }
                 } else if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array)
                     && let (Some(x), Some(y), Some(z)) =
@@ -1894,7 +1876,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let h = crate::sketch_dims::shown(app, t, hover);
     if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
-        paint_sketch_path(&outline, crate::sketch_palette::mode(app), painter, proj, stroke);
+        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);
         if t.cmd == "sketch.polygon.edge" {
             return;
@@ -1913,7 +1895,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     let pts: Vec<Vec2> = t.pts.iter().map(|p| p.0).collect();
     let line = |a: Vec2, b: Vec2| {
-        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), painter, proj, stroke);
+        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
     };
     match (t.cmd, pts.as_slice()) {
         ("sketch.line", [.., last]) => {
@@ -1929,7 +1911,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         ("sketch.rectangle.rounded", [a]) => {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), painter, proj, stroke);
+            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
         }
         ("sketch.rectangle.edge_center", [a]) => {
             let e = edge_end(*a, &(h, t.hover.as_ref().and_then(|x| x.1.clone())));

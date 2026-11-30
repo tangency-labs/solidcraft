@@ -510,6 +510,34 @@ fn version_uses_the_backend_found_during_automatic_discovery() {
     assert_eq!(seen.lock().unwrap().1, ["ui.help"]);
 }
 
+/// #24255: a bridged auto-mode server whose app stopped listening asks again where the app is
+/// (`current.port`) and calls it there, instead of failing until the server restarts; while the
+/// app reports no other port, the call fails as before.
+#[test]
+fn an_auto_bridge_follows_the_app_to_its_new_port() {
+    use crate::Backend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let port = Rc::new(Cell::new(Some(gone)));
+    let discover = port.clone();
+    let token = Some("0123456789abcdef0123456789abcdef");
+    let mut auto = crate::Auto::new(Headless::default(), Box::new(move || discover.get()), token);
+    let error = auto.call("ui.help", json!({})).unwrap_err();
+    assert!(error.starts_with(crate::backend::NOT_RUNNING) && error.contains(&gone.to_string()), "{error}");
+    assert!(auto.has_ui(), "bridged to the app's first port");
+    // The app restarts on another port and says so in current.port: the same call reaches it.
+    port.set(Some(moved));
+    assert_eq!(auto.call("ui.help", json!({})).unwrap()["version"], "0.52.0");
+    assert_eq!(seen.lock().unwrap().1, ["ui.help"], "sent once, to the new port");
+    assert!(auto.describe().contains(&moved.to_string()), "{}", auto.describe());
+}
+
 #[test]
 fn version_is_refused_in_batches_including_execute_wrappers() {
     for step in [json!({"command": "version"}), json!({"command": "execute", "params": {"command": "version"}})] {
@@ -1611,6 +1639,149 @@ fn batch_stops_at_first_error_and_rolls_back() {
     assert_eq!(tool(&mut s, "measure", json!({"names_only": true, "summary": true})), n, "summary has nothing to narrow in a names list");
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "measure", "params": {"names_only": true, "summary": true}}]}));
     assert!(r.to_string().contains("\"definition\""), "{r}");
+}
+
+/// #24349: every step of a batch can go through and still leave a feature failing. A parameter
+/// change makes the shell's wall thicker than the box, and `parameters.change` only lists the
+/// shell in its own `errors`. The batch is an error that names the shell first, as an unmet
+/// `expect` is, and the design stays as built. A feature that failed before the batch is not
+/// reported again.
+#[test]
+fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
+    let mut s = server();
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+            {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+        ]}),
+    );
+    // 20 x 10 x 6 less the 18 x 8 x 5 cavity.
+    assert!(rel(volume(&mut s), 1200.0 - 720.0) < 1e-9);
+    let thick = json!([{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]);
+    let failing = |r: &Value| {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let content = r["result"]["content"].as_array().unwrap();
+        let first = content[0]["text"].as_str().unwrap().to_string();
+        assert!(
+            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            "{first}"
+        );
+        let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true, "every step went through: {body}");
+        assert_eq!(body["completed"], 1, "{body}");
+        let listed = body["failing"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{body}");
+        assert_eq!(
+            (&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{body}"
+        );
+        first
+    };
+    // A dry run says so too, and puts the design back.
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick.clone(), "dry_run": true})));
+    assert!(first.ends_with("The dry run was rolled back, so the design is unchanged."), "{first}");
+    assert!(rel(volume(&mut s), 480.0) < 1e-9);
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick})));
+    assert!(first.contains("kept as built"), "{first}");
+    // Kept as built: the shell fails and the box is whole.
+    assert!(rel(volume(&mut s), 1200.0) < 1e-9);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{d}");
+    // The shell failed before the next batch, which changes nothing it needs: no error.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+    // Bridged, the app's one `engine.batch` names them itself, and the server reads nothing more.
+    let hollow = json!({"id": 2, "name": "Hollow", "type": "ShellFeature", "error": "too thick", "new_feature": false});
+    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "undone": 0, "failing": [hollow.clone()]})) };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}]}));
+    assert_eq!(methods(&b), ["engine.batch"]);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."),
+        "{r}"
+    );
+    let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["failing"], json!([hollow]), "{body}");
+    // A failed step is the error: nothing is added for features the steps before it broke.
+    let failed = json!({"index": 1, "command": "a.two", "error": "boom"});
+    let mut b = Recorder {
+        calls: Vec::new(),
+        batch: Ok(
+            json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]}),
+        ),
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}, {"command": "a.two"}]}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(r["isError"] == true && body["failed"]["index"] == 1 && body.get("failing").is_none(), "{r}");
+}
+
+/// #24349: a batch that opens another design names nothing that fails there. The saved design's
+/// shell already fails, and the feature ids of the design the batch started on say nothing about it.
+#[test]
+fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-opened-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("thick-wall.sc");
+    let mut saved = solidcraft_engine::Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "wall", "expression": "1 mm"})),
+        ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]})),
+        ("solid.shell", json!({"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"})),
+        ("parameters.change", json!({"name": "wall", "expression": "30 mm"})),
+        ("file.save_as", json!({"path": path, "overwrite": true})),
+    ] {
+        saved.execute(command, &params).unwrap();
+    }
+    let mut s = server();
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "open", "params": {"path": path}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["ok"] == true && body.get("failing").is_none(), "{body}");
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "the opened shell fails: {d}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// #24349: a step this server does not know may switch the app to another design (a newer app,
+/// step by step with `rollback: false`), so feature ids before and after say nothing about each
+/// other. Feature 1 of the design it switches to fails; the batch names nothing.
+#[test]
+fn a_batch_with_a_command_this_server_does_not_know_names_nothing_failing() {
+    struct OtherDesign {
+        switched: bool,
+    }
+    impl crate::backend::Backend for OtherDesign {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            match (method, params["command"].as_str()) {
+                ("engine.batch", _) => Err("unknown method `engine.batch`".into()),
+                ("engine.execute", Some("newer.open_other_design")) => {
+                    self.switched = true;
+                    Ok(json!({}))
+                }
+                ("document.inspect", _) if self.switched => {
+                    Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]}))
+                }
+                ("document.inspect", _) => Ok(json!({"timeline": [{"id": 1, "name": "Box", "type": "BoxFeature"}]})),
+                (other, _) => Err(format!("unknown method `{other}`")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a newer app".into()
+        }
+    }
+    let mut b = OtherDesign { switched: false };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"rollback": false, "commands": [{"command": "newer.open_other_design"}]}));
+    assert!(b.switched, "{r}");
+    assert_ne!(r["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
 }
 
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
@@ -3673,6 +3844,74 @@ fn mechanisms_skill_example_moves_as_documented() {
     let hinge = value(&list, "Hinge");
     assert!((hinge - stop).abs() < 0.01, "stopped at {hinge}, the rod's limit is at {stop}");
     assert!(value(&list, "Stroke") <= 10.0 + 1e-6 && (value(&list, "Stroke") - stroke(hinge)).abs() < 1e-6, "{list}");
+}
+
+/// The second worked example in `skills/solidcraft-mechanisms/reference.md`: a hinge design
+/// placed twice in a machine comes in as two rigid occurrences whose components the bill of
+/// materials counts; each made flexible, it has the hinge's joint for itself and its own pose.
+#[test]
+fn mechanisms_skill_linked_subassembly_example_moves_as_documented() {
+    let doc = include_str!("../../../skills/solidcraft-mechanisms/reference.md");
+    let section = doc.find("## Worked example: a hinge as a linked subassembly").expect("the reference has the linked subassembly example");
+    let start = section + doc[section..].find("{\"commands\":[").expect("the example's commands");
+    let end = start + doc[start..].find("```").expect("the example's code block ends");
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-linked-example-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let example: Value = serde_json::from_str(&doc[start..end].replace("DIR", &folder)).expect("the example is JSON");
+    let mut s = server();
+    tool(&mut s, "batch", example);
+    let exec = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+    let centre = |p: &Value| -> Vec<f64> { p["total"]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    let hinge = |s: &mut Server, occurrence: &str| centre(&exec(s, "occurrence.properties", json!({"occurrence": occurrence})));
+    // What the reference states, to its three decimals.
+    let stated = |got: &[f64], want: [f64; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 5e-4);
+    let volume = |s: &mut Server| exec(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let names = |s: &mut Server| -> Vec<String> {
+        exec(s, "joint.list", json!({}))["joints"].as_array().unwrap().iter().map(|j| j["name"].as_str().unwrap().to_string()).collect()
+    };
+    const SAVED: [f64; 3] = [19.464, 10.0, 52.982];
+
+    // The machine's two hinges, counted through; both rigid, as the design was saved.
+    let bom = exec(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(&str, u64)> =
+        bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(rows, [("AR-1", 2), ("BS-1", 2)], "{bom}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+    assert!(names(&mut s).is_empty());
+    let saved = hinge(&mut s, "hinge:1");
+    assert!(stated(&saved, SAVED), "{saved:?}");
+    let refused = raw_tool(&mut s, "execute", json!({"command": "occurrence.properties", "params": {"occurrence": "arm:1"}}));
+    assert!(refused["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("`path`")), "the arm is in both hinges: {refused}");
+
+    // The first flexible: the hinge's own joint, for that occurrence, and nothing else.
+    let mode = exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:1", "flexible": true}));
+    assert_eq!((mode["joints"].clone(), mode["flexible"].as_array().map(Vec::len)), (json!(1), Some(1)), "{mode}");
+    assert_eq!(names(&mut s), ["Hinge"]);
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [19.464, 110.0, 52.982]), "the rigid one stays as saved: {two:?}");
+
+    // The second flexible too, in a pose of its own.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "occurrence": "hinge:2", "flexible": true}));
+    assert_eq!(names(&mut s), ["Hinge", "hinge:2: Hinge"]);
+    exec(&mut s, "occurrence.ground", json!({"occurrence": "hinge:2", "grounded": true}));
+    let driven = exec(&mut s, "joint.drive", json!({"joint": "hinge:2: Hinge", "value": -90}));
+    assert_eq!(driven["moved"], true, "{driven}");
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, [17.857, 11.607, 52.982]), "{one:?}");
+    assert!(stated(&two, [17.857, 108.393, 52.982]), "{two:?}");
+    assert!((volume(&mut s) - 8960.0).abs() < 1e-6);
+
+    // Rigid again: both as the hinge design was saved, and its joints are gone from here.
+    exec(&mut s, "component.link_mode", json!({"component": "hinge", "flexible": false}));
+    assert!(names(&mut s).is_empty());
+    let (one, two) = (hinge(&mut s, "hinge:1"), hinge(&mut s, "hinge:2"));
+    assert!(stated(&one, SAVED) && stated(&two, [19.464, 110.0, 52.982]), "{one:?} {two:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every tool the server offers has a name for the person watching an agent use it (the UI shows
@@ -6742,7 +6981,11 @@ fn batch_report_gives_the_volume_a_parameter_moved_and_the_feature_it_broke() {
     assert_eq!(wider["report"]["features"]["newly_in_error"], json!([]), "{wider}");
     assert!(rel(volume(&mut s), box_with_cylinder_volume(40.0)) < 5e-4, "the dry run was rolled back");
 
-    let broken = tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    // The batch that breaks a feature is an error that names it first (#24349); the reply follows.
+    let r = raw_tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken["failing"], broken["report"]["features"]["newly_in_error"], "{broken}");
     let failing = broken["report"]["features"]["newly_in_error"].as_array().unwrap();
     assert!(!failing.is_empty(), "{broken}");
     assert!(failing.iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty()) && f["id"].is_u64() && f["type"].is_string()), "{broken}");

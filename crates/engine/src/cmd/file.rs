@@ -33,7 +33,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepInserted};
+use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{SaveAsParams, SaveParams, SaveResult, SignedSave};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
@@ -84,6 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
+            "body_index?: zero-based body occurrence of a .step/.stp file, in the reader's order (SolidCraft reader only; see file.insert_step); ",
             "geometry?: meshes|exact for an OpenUSD file (see file.insert_mesh); ",
             "for a KiCad PCB: thickness?: board thickness in mm (default from the board); ",
             "components?: bool (default true); ",
@@ -114,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<StepInserted>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder); ",
+            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -125,6 +126,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
             "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
+            "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
             "tolerance? (see occurrence.move; envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`)",
             "link?: bool (default true: keep a STEP source link for Update Links; false keeps an independent copy; without a disk path the web app keeps a copy); ",
@@ -237,7 +239,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
         .params(concat!(
             "path; ",
-            "bodies?: [names] (default: every body); ",
+            "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest (default standard); ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
             "lay_on_print_faces?: bool (default false: as file.export); ",
@@ -251,7 +253,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
         .params(concat!(
             "path; ",
-            "bodies?: [names] (default: every body); ",
+            "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest (default standard); ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
             "objects?: body|component (as file.export); ",
@@ -264,7 +266,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
         .params(concat!(
             "path; ",
-            "bodies?: [names] (default: every body); ",
+            "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest (default standard); ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); → {path, bytes, format, files, skipped?, warnings?}: OBJ, with the colours of the bodies in a material library (`.mtl`) next to it",
         )),
@@ -308,7 +310,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name? (default: the folder's name); ",
             "static?: bool (default true; false gives the link the bodies' mass and inertia); ",
             "model_uris?: bool (default false: files named relative to model.sdf; true: model://<name>/<file>); ",
-            "bodies?: [names] (default: every body); ",
+            "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest; ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); → {path, format, name, files, bodies, decals, warnings}: a Gazebo model folder with model.config, model.sdf, an STL per body and each shown decal's image on a textured COLLADA quad, the image also the visual's PBR albedo map; ",
             "docs/sdf.md",
@@ -528,6 +530,8 @@ pub(super) struct StepOptions {
     /// model; `solidcraft` (the default) is SolidCraft's own STEP or IGES reader (for FreeCAD and
     /// Rhino, of the STEP that cadmpeg's writer restates them as).
     reader: solidcraft_io::StepReader,
+    /// `body_index`: read only this zero-based body occurrence of a STEP file (SolidCraft reader).
+    body_index: Option<usize>,
     /// Write each leaf product and each assembly node as its own `.sc` under `split_folder`.
     split_to_files: bool,
     /// Destination folder for `split_to_files` (default: the STEP file's directory).
@@ -573,7 +577,26 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => solidcraft_io::StepReader::default(),
         Some(v) => v.as_str().and_then(solidcraft_io::StepReader::parse).ok_or_else(|| bad(cmd, READER_MESSAGE))?,
     };
-    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader, split_to_files: false, split_folder: None, split_name: None })
+    let body_index = match p.get("body_index") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
+    };
+    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader, body_index, split_to_files: false, split_folder: None, split_name: None })
+}
+
+const BODY_INDEX_NUMBER_MESSAGE: &str = "`body_index` must be a whole number, 0 or more";
+const BODY_INDEX_FILE_MESSAGE: &str = "`body_index` selects a body of a STEP file read by SolidCraft's own reader";
+
+/// The selection of a staged read of a raw STEP file, checked as the open or insert will check it.
+pub fn staged_step_body_index(p: &Value, cmd: &str) -> Result<Option<usize>> {
+    Ok(step_options(p, cmd)?.body_index)
+}
+
+fn check_step_body_index(path: &str, options: &StepOptions, cmd: &str) -> Result<()> {
+    if options.body_index.is_some() && !options.reader.supports_body_selection(path) {
+        return Err(bad(cmd, BODY_INDEX_FILE_MESSAGE));
+    }
+    Ok(())
 }
 
 /// The warning, logged, for a STEP file that may need more memory than the machine can spare,
@@ -712,7 +735,7 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = solidcraft_io::step_import_feature_read(bytes, path, options.names, options.reader)
+    let mut sf = solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index)
         .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
@@ -773,6 +796,7 @@ fn add_read_step(
     };
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let surface_bodies = surfaced_bodies(&sf.import, &body_names);
     let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree)?;
     let content_sha256 = unchanged
         .then(|| {
@@ -823,8 +847,24 @@ fn add_read_step(
         param_warnings: Vec::new(),
         split_root: None,
         split_files: None,
+        surface_bodies,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// The bodies of `import` that came in as open surfaces because no closed solid could be made of
+/// them, each named as `names` names the import's bodies (by index), with the reason the import
+/// gives.
+fn surfaced_bodies(import: &solidcraft_kernel::StepImport, names: &[String]) -> Vec<SurfaceBody> {
+    import
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let why = b.refused.as_ref()?;
+            Some(SurfaceBody { name: names.get(i).cloned().unwrap_or_else(|| b.name.clone()), reason: Some(why.clone()) })
+        })
+        .collect()
 }
 
 /// An assembly's import (one whose parts its rigid group holds) goes into a history folder of
@@ -851,6 +891,9 @@ fn next_group_name(doc: &Document) -> String {
 fn import_key_options(options: &StepOptions) -> Value {
     let mut key =
         json!({"y_up": options.y_up, "names": format!("{:?}", options.names), "folder": options.folder, "reader": format!("{:?}", options.reader)});
+    if let Some(index) = options.body_index {
+        key["body_index"] = json!(index);
+    }
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
     }
@@ -867,6 +910,7 @@ fn open_step(
 ) -> Result<(Session, Value)> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let options = step_options(p, "doc.open")?;
+    check_step_body_index(path, &options, "doc.open")?;
     let reuse = match p.get("reuse_import") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(reuse)) => *reuse,
@@ -976,6 +1020,7 @@ fn add_rebuilt(
         param_warnings: Vec::new(),
         split_root: None,
         split_files: None,
+        surface_bodies: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1128,6 +1173,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         history: false,
         flatten: false,
         reader: solidcraft_io::StepReader::Cadmpeg,
+        body_index: None,
         split_to_files: false,
         split_folder: None,
         split_name: None,
@@ -1305,6 +1351,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted"));
     }
     let mut options = step_options(p, cmd)?;
+    check_step_body_index(path, &options, cmd)?;
     // The translation column may be length expressions that name parameters (#8192): the
     // occurrence keeps them and follows them.
     let mut kept = [None, None, None];
@@ -1532,6 +1579,7 @@ fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPa
 fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
     let model_dir = std::path::Path::new(&board_path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let libraries = paths.libraries();
+    let paths = paths.for_board(&board_path);
     let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
@@ -1701,18 +1749,30 @@ fn at_origin(s: &mut Session, placed: &import::Placed, corner: [f64; 2]) {
 ///
 /// The names are the board's, not ours: a board drawn in KiCad 8 says `${KICAD8_3DMODEL_DIR}`
 /// while KiCad 10 may be installed, so the version in a name decides nothing. A variable is
-/// looked up in the shell first (it wins), then in KiCad's own variable table (Preferences →
+/// looked up in the shell first (it wins), then in the project's own `text_variables` (more
+/// specific than a machine-wide setting), then in KiCad's own variable table (Preferences →
 /// Configure Paths, which is the only place KiCad defines them on Linux: it sets no environment
 /// variable), and any `KICAD<n>_3DMODEL_DIR`/`KISYS3DMOD` finally lands in the 3D library that is
-/// actually installed here.
+/// actually installed here. A value may name further variables as `${NAME}`.
+#[derive(Clone, Default)]
 struct KicadPaths {
+    /// `text_variables` of the board's `.kicad_pro` ([`KicadPaths::for_board`]).
+    project: Vec<(String, String)>,
     configured: Vec<(String, String)>,
     library: Option<std::path::PathBuf>,
 }
 
 impl KicadPaths {
     fn current() -> Self {
-        Self { configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+        Self { project: Vec::new(), configured: kicad_configured_variables(), library: installed_kicad_3dmodel_dir() }
+    }
+
+    /// These paths with the variables of the project beside `board_path`. A project that is
+    /// missing, refused or malformed defines none.
+    fn for_board(&self, board_path: &str) -> Self {
+        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
+        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
+        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -1721,6 +1781,10 @@ impl KicadPaths {
         {
             return Some(value);
         }
+        // KiCad's text variable names are case-sensitive.
+        if let Some((_, value)) = self.project.iter().find(|(key, _)| key == name) {
+            return Some(value.clone());
+        }
         if let Some((_, value)) = self.configured.iter().find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty()) {
             return Some(value.clone());
         }
@@ -1728,6 +1792,44 @@ impl KicadPaths {
             return self.library.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         }
         None
+    }
+
+    /// The value of the variable `name`, with the `${…}` references inside it put in. `depth`
+    /// stops a cycle, and `budget` stops values that name each other many times over.
+    fn value(&self, name: &str, model_dir: &std::path::Path, depth: usize, budget: &mut usize) -> std::io::Result<String> {
+        if name == "KIPRJMOD" {
+            return Ok(model_dir.to_string_lossy().into_owned());
+        }
+        let unresolved = || {
+            // Every model that names the variable has a warning with its name.
+            let mut shown: String = name.chars().take(60).collect();
+            if shown.len() < name.len() {
+                shown.push('…');
+            }
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{shown}`"))
+        };
+        if depth >= MAX_KICAD_VARIABLE_DEPTH {
+            return Err(unresolved());
+        }
+        *budget = budget.checked_sub(1).ok_or_else(unresolved)?;
+        let value = self.get(name).ok_or_else(unresolved)?;
+        let mut rest = value.as_str();
+        let mut out = String::new();
+        // Only `${…}` is read inside a value: a lone `$` or `%` can be part of a folder's name.
+        while let Some((before, after)) = rest.split_once("${") {
+            let Some((inner, after)) = after.split_once('}') else { break };
+            out.push_str(before);
+            out.push_str(&self.value(inner, model_dir, depth + 1, budget)?);
+            if out.len() > MAX_KICAD_VARIABLE_BYTES {
+                return Err(unresolved());
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        if out.len() > MAX_KICAD_VARIABLE_BYTES {
+            return Err(unresolved());
+        }
+        Ok(out)
     }
 
     /// The folders a board's model references may lead to even when an agent's scope does not
@@ -1747,6 +1849,7 @@ impl KicadPaths {
     }
 
     fn resolve(&self, path: &str, model_dir: &std::path::Path) -> std::io::Result<String> {
+        let mut budget = MAX_KICAD_VARIABLE_USES;
         let mut expanded = String::with_capacity(path.len());
         let mut chars = path.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -1775,23 +1878,41 @@ impl KicadPaths {
                 if name.is_empty() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty environment variable in model path"));
                 }
-                if name == "KIPRJMOD" {
-                    expanded.push_str(&model_dir.to_string_lossy());
-                } else {
-                    expanded.push_str(
-                        &self
-                            .get(&name)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("unresolved environment variable `{name}`")))?,
-                    );
+                expanded.push_str(&self.value(&name, model_dir, 0, &mut budget)?);
+                if expanded.len() > MAX_KICAD_VARIABLE_BYTES {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "model path is too long once its variables are put in"));
                 }
             } else {
                 expanded.push(ch);
             }
         }
+        if expanded.len() > MAX_KICAD_VARIABLE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "model path is too long once its variables are put in"));
+        }
         let resolved = std::path::Path::new(&expanded);
         let resolved = if resolved.is_absolute() { resolved.to_path_buf() } else { model_dir.join(resolved) };
         Ok(resolved.to_string_lossy().into_owned())
     }
+}
+
+/// How deeply variables may name variables in a model path, how many may be put into one path,
+/// and how many bytes a project variable's name or value, and the resulting path, may have (the
+/// longest path Linux opens).
+const MAX_KICAD_VARIABLE_DEPTH: usize = 8;
+const MAX_KICAD_VARIABLE_USES: usize = 64;
+const MAX_KICAD_VARIABLE_BYTES: usize = 4096;
+
+/// The `text_variables` table of a `.kicad_pro`, as text; anything unexpected, or too long to be
+/// part of a path, is no variable.
+fn kicad_project_variables_of(bytes: &[u8]) -> Vec<(String, String)> {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    let Some(vars) = json.get("text_variables").and_then(Value::as_object) else { return Vec::new() };
+    vars.iter()
+        .filter_map(|(name, value)| value.as_str().filter(|text| !text.is_empty()).map(|text| (name, text)))
+        .filter(|(name, text)| name.len() <= MAX_KICAD_VARIABLE_BYTES && text.len() <= MAX_KICAD_VARIABLE_BYTES)
+        .take(256)
+        .map(|(name, text)| (name.clone(), text.to_string()))
+        .collect()
 }
 
 /// KiCad's own variable table — `environment.vars` in `kicad_common.json` — from the newest
@@ -1988,6 +2109,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
     let path = path_arg(p, "doc.open")?;
+    if p.get("body_index").is_some_and(|v| !v.is_null())
+        && (!solidcraft_io::StepReader::SolidCraft.supports_body_selection(path) || str_(p, "format").is_some())
+    {
+        return Err(bad("doc.open", BODY_INDEX_FILE_MESSAGE));
+    }
     if p.get("tab").is_some_and(|v| !v.is_null() && v.as_u64().is_none()) {
         return Err(bad("doc.open", "`tab` must be a whole number, 0 or more"));
     }
@@ -3461,8 +3587,14 @@ pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(soli
 
 /// Cache only warm display geometry. A save never waits for an unevaluated mesh.
 fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
-    // Nor while a joint drag shows a frame: the world placed for it is not the design's.
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || !s.drag_moves().is_empty() || s.model.results.iter().any(|r| r.error.is_some()) {
+    // Nor while a joint drag shows a frame, or a motion preview shows its poses: the world
+    // placed for them is not the design's.
+    if s.active_sketch.is_some()
+        || !s.pending_moves.is_empty()
+        || s.pending_poses.is_some()
+        || !s.drag_moves().is_empty()
+        || s.model.results.iter().any(|r| r.error.is_some())
+    {
         return None;
     }
     let world = s.cached_world_state()?;
@@ -4809,7 +4941,7 @@ mod tests {
             )
             .unwrap();
         };
-        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], library: None };
+        let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], ..Default::default() };
         let open = |model: &str| {
             write_board(model);
             let scope = PathScope::new([]).with_design_file(&board.to_string_lossy());
@@ -4834,6 +4966,102 @@ mod tests {
             if why.starts_with("outside") {
                 assert!(warnings.iter().any(|w| w.contains("--allow-path <folder>")), "the refusal names how to allow it: {warnings:?}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A model path may use the project's own `text_variables`, whose values may name further
+    /// variables (`${KIPRJMOD}/..` is the usual one).
+    #[test]
+    fn a_models_path_may_use_the_projects_text_variables() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-project-vars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw").join("board"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            library.join("part.wrl"),
+            b"#VRML V2.0 utf8
+Shape { geometry Box { size 2 2 2 } }",
+        )
+        .unwrap();
+        let board = project.join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_PROJECT_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(base.join("hw").join("board").join("board.kicad_pro"), r#"{"text_variables": {"SC_TEST_PROJECT_LIB": "${KIPRJMOD}/../lib"}}"#)
+            .unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_PROJECT_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The shell beats the project and the project beats KiCad's own table; variables that name
+    /// each other, without end or many times over, are an error; a damaged project defines none.
+    #[test]
+    fn project_variables_have_their_precedence_and_their_limits() {
+        let vars = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let paths = KicadPaths {
+            project: vars(&[
+                ("PATH", "project"),
+                ("SC_TEST_BOTH", "project"),
+                ("A", "${B}"),
+                ("B", "${A}"),
+                ("SELF", "${SELF}"),
+                ("WIDE", "${W1}${W1}${W1}${W1}${W1}${W1}${W1}${W1}"),
+                ("W1", "${W2}${W2}${W2}${W2}${W2}${W2}${W2}${W2}"),
+                ("W2", "x"),
+            ]),
+            configured: vars(&[("SC_TEST_BOTH", "configured")]),
+            library: None,
+        };
+        assert_eq!(paths.get("PATH"), std::env::var("PATH").ok());
+        assert_eq!(paths.get("SC_TEST_BOTH").as_deref(), Some("project"));
+        for model in ["${A}/part.wrl", "${SELF}/part.wrl", "${WIDE}/part.wrl"] {
+            assert!(paths.resolve(model, std::path::Path::new("board")).is_err(), "{model}");
+        }
+        assert!(kicad_project_variables_of(b"{not json").is_empty());
+        assert!(kicad_project_variables_of(br#"{"text_variables": [1]}"#).is_empty());
+        // The text after the last variable counts too, and a name or a value too long for a path
+        // defines nothing.
+        let long = "x".repeat(MAX_KICAD_VARIABLE_BYTES + 1);
+        assert!(paths.resolve(&format!("${{W2}}/{long}.wrl"), std::path::Path::new("board")).is_err());
+        let project = json!({"text_variables": {"LONG": &long, &long: "folder", "SHORT": "folder"}}).to_string();
+        assert_eq!(kicad_project_variables_of(project.as_bytes()), vars(&[("SHORT", "folder")]));
+    }
+
+    /// A warning does not repeat a whole variable name, however long the project made it: every
+    /// model that names the variable has such a warning.
+    #[test]
+    fn a_long_variable_name_does_not_make_the_warnings_grow() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-long-variable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let board = base.join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\") (model \"${SC_TEST_LONG}/part.wrl\")))",
+        )
+        .unwrap();
+        // One name the project's reader drops, and one just short enough for it to keep.
+        for length in [1 << 20, 4000] {
+            let project = json!({"text_variables": {"SC_TEST_LONG": format!("${{{}}}", "x".repeat(length))}});
+            std::fs::write(base.join("board.kicad_pro"), project.to_string()).unwrap();
+            let options = solidcraft_io::KicadOptions::default();
+            let reply = add_kicad_with(&mut Session::default(), &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+            let warnings = reply["warnings"].to_string();
+            assert!(warnings.contains("unresolved environment variable"), "{}", &warnings[..warnings.len().min(500)]);
+            assert!(warnings.len() < 2000, "{} bytes of warnings", warnings.len());
         }
         let _ = std::fs::remove_dir_all(&base);
     }

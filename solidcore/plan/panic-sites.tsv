@@ -75,8 +75,8 @@ crates/solidcore-step/src/write/topology.rs	BrepWriter::edge_geometry	with_capac
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	1	proven	Vec::with_capacity(face.loops.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::shell	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	1	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	2	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	signed_area	int-rem	1	proven	(i + 1) % n	inside a range 0..n, so n > 0
@@ -632,6 +632,7 @@ crates/solidcore/src/intersect/surface_drop_lib/p1.rs	fix_boundary_curves	int-di
 crates/solidcore/src/intersect/surface_drop_lib/p3.rs	Surface::drop_curve_base_in	Vec::drain	1	proven	drain(..)	full drain(..) has no invalid bounds
 crates/solidcore/src/intersect/surface_drop_lib/p3.rs	Surface::drop_curve_base_in	int-div	1	proven	stack.len() / 5	constant non-zero divisor
 crates/solidcore/src/intersect/surface_intersector/p1.rs	SurfaceIntersector::add_start_point	Vec::insert	1	proven	insert(0, id)	index 0 is never past the end
+crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::collapse_end_runs	with_capacity	1	proven	Vec::with_capacity(n)	n = pnts.len(), already in memory
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::flush_curve	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::walk_gap_side	int-rem	1	proven	((tgt + 3) - 1) % 3	constant non-zero divisor
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::walk_gap_side	int-rem	2	proven	((tgt + 3) - 2) % 3	constant non-zero divisor

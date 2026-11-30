@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.52.0"
+version = "0.53.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -265,6 +265,10 @@ incremental = true
 [profile.web-release]
 inherits = "release"
 opt-level = "s"
+# No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
+# the web build installs no crash hook that would read them. Without them the wasm the linker
+# writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
+debug = false
 
 [profile.web-release.package.solidcore]
 opt-level = 3

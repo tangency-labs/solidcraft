@@ -1,4 +1,5 @@
 {
+  "policy.set_by_organization": "Ustawione przez Twoją organizację",
   "prefs.anti_aliasing_amd_dx12": "Wygładzanie krawędzi używa 1×, ponieważ test przy uruchomieniu nic nie narysował z wielopróbkowaniem i przeszedł przy 1×. Możesz wybrać inne ustawienie powyżej; uruchom ponownie, aby je zastosować, jeśli test przejdzie.",
   "prefs.appearance.colour_vision_help": "Zmienia kolory, które mają znaczenie: stany szkicu, osie, gięcia, analizy i ikony.",
   "prefs.appearance.interface_scale": "Skala interfejsu",
@@ -252,5 +253,12 @@
   "prefs.windows_smooth_window_drag_help": "Gdy przeciągasz okno za pasek tytułu, SolidCraft nic nie rysuje, a okno płynnie podąża za wskaźnikiem. Animacje i postęp są wstrzymane, dopóki nie puścisz. Wyłączone: SolidCraft rysuje dalej podczas przeciągania, a okno może poruszać się nierówno.",
   "prefs.zoom_stop_at_model": "Zatrzymuj powiększanie na modelu",
   "prefs.zoom_stop_at_model_tip": "Mysz 3D i aplikacja urządzenia powiększają w stronę powierzchni na środku widoku; powiększanie przeciąganiem trzyma punkt, w którym zaczęło się przeciąganie. Wyłączone: powiększanie może przejść przez model. Kółko i szczypanie korzystają osobno z ustawienia Powiększaj w stronę kursora",
-  "prefs.zoom_toward_cursor": "Powiększanie w stronę kursora"
+  "prefs.zoom_toward_cursor": "Powiększanie w stronę kursora",
+  "ui.colour_vision": "Widzenie barw",
+  "ui.colour_vision_deutan": "Deuteranopia",
+  "ui.colour_vision_mode": "Tryb",
+  "ui.colour_vision_off": "Wyłączone",
+  "ui.colour_vision_protan": "Protanopia",
+  "ui.colour_vision_tritan": "Tritanopia",
+  "ui.theme": "Motyw"
 }

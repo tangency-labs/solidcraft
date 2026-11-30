@@ -24,6 +24,14 @@ impl UnitVec3 {
     pub fn new(v: Vec3) -> Option<UnitVec3> {
         v.normalized().map(UnitVec3)
     }
+    /// `v` as it is when its length is 1 within a few roundings (a unit vector another kernel
+    /// gave, kept bit for bit), else `v` scaled to length 1 ([`UnitVec3::new`]); `None` when it
+    /// has no length (or is not finite).
+    pub fn from_unit(v: Vec3) -> Option<UnitVec3> {
+        let finite = v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if finite && (v.x * v.x + v.y * v.y + v.z * v.z - 1.0).abs() <= 8.0 * f64::EPSILON { Some(UnitVec3(v)) } else { UnitVec3::new(v) }
+    }
+
     pub fn vec(self) -> Vec3 {
         self.0
     }

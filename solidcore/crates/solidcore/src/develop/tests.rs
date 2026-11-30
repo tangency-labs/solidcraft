@@ -7,12 +7,14 @@
 use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+use super::cut_holes;
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
-    develop, flat_hole_masses, fold, hole_masses, Anchor, Bend, Corner, CornerRelief, Datum,
-    Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap,
-    Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, ZoneEnds,
+    develop, flat_hole_masses, fold, hole_masses, overlap_across, shared_edge_ways, zone_middle,
+    zones_cross, Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend,
+    HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel, Refusal, Relief, Rigid2,
+    Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds,
 };
 use crate::eval::vec::VecExt;
 use crate::math::Vec2;
@@ -1946,7 +1948,7 @@ fn slanted_bracket(relief: Relief) -> Sheet {
 }
 
 /// The points of a zone's outline at its start (x below 50), strictly between its tangent lines.
-fn zone_start_points(zone: &super::Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
+fn zone_start_points(zone: &Zone, near_y: f64, far_y: f64) -> Vec<Vec2> {
     zone.region
         .outer
         .segs
@@ -2136,12 +2138,7 @@ fn a_note_beside_a_hole_stands_level_with_its_centre_clear_of_its_rim() {
 
 /// A bracket's panels, their material in the flat, its bend's zone as holes reach it, and the
 /// zone itself ([`perforated_bracket`]).
-type PerforatedBracket = (
-    Vec<HolePanel>,
-    Vec<(usize, Region2)>,
-    Vec<HoleBend>,
-    super::Zone,
-);
+type PerforatedBracket = (Vec<HolePanel>, Vec<(usize, Region2)>, Vec<HoleBend>, Zone);
 
 /// The bracket's base and flange as panels a perforation hole may lie on (each panel's frame in
 /// space and its place in the flat), each panel's material in the flat, and its bend's zone: the
@@ -2176,6 +2173,50 @@ fn perforated_bracket(b: Bend) -> PerforatedBracket {
         tabs: Vec::new(),
     }];
     (panels, material, bends, zone.clone())
+}
+
+/// Holes of two cut fields that touch are refused ([`cut_holes`]) whatever their sizes and
+/// wherever they fall on its grids: two of radius 1 just within the contact distance whose
+/// centres lie two diameters' cells apart, and a wide hole that touches one of a field of narrow
+/// ones beside it (each a hole's width apart), which the wide hole's cells must not hide.
+#[test]
+fn cut_holes_meet_across_a_grids_cells_and_sizes() {
+    let (panels, material, bends, _) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let cut =
+        |holes: &[((Vec2, f64), u64, bool)]| cut_holes(&panels, &material, &bends, holes, &[]);
+    let pair = [
+        ((Vec2::new(49.999_999_75, 40.0), 1.0), 1, true),
+        ((Vec2::new(52.000_000_25, 40.0), 1.0), 2, true),
+    ];
+    assert_eq!(cut(&pair), Err(HoleRefusal::Meet { fields: [1, 2] }));
+    let narrow: Vec<((Vec2, f64), u64, bool)> = (0..20)
+        .flat_map(|i| {
+            (0..20).map(move |j| {
+                let at = Vec2::new(49.0 + 0.1 * f64::from(i), 39.0 + 0.1 * f64::from(j));
+                ((at, 0.04), 1, true)
+            })
+        })
+        .collect();
+    let with_wide = |gap: f64| {
+        let mut holes = narrow.clone();
+        holes.push((
+            (Vec2::new(49.0 + 1.9 + 0.04 + 2.0 + gap, 40.0), 2.0),
+            2,
+            true,
+        ));
+        cut(&holes)
+    };
+    assert_eq!(
+        with_wide(0.0),
+        Err(HoleRefusal::Meet { fields: [1, 2] }),
+        "touching"
+    );
+    let clear = with_wide(0.01).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        clear.iter().all(|h| h.as_ref().map(|h| h.0) == Some(0)),
+        "{clear:?}"
+    );
 }
 
 /// A perforation hole through a flat panel is a cylinder through the thickness: its volume
@@ -2309,4 +2350,189 @@ fn perforation_holes_the_masses_are_refused_for() {
         refused(&panels, Vec2::new(50.0, 40.0), T),
         Some(HoleRefusal::OnRoll)
     );
+}
+
+/// A bend's zone `w` wide along x from 0 to `len`, its near edge on y = 0.
+fn zone_along_x(len: f64, w: f64) -> Zone {
+    Zone {
+        joint: 0,
+        region: rect(0.0, 0.0, len, w),
+        near: [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0)],
+        far: [Vec2::new(0.0, w), Vec2::new(len, w)],
+        panels: [0, 1],
+    }
+}
+
+/// A zone whose near edge has no length.
+fn zone_of_no_length() -> Zone {
+    Zone {
+        near: [Vec2::new(3.0, 3.0); 2],
+        ..zone_along_x(10.0, 2.0)
+    }
+}
+
+#[test]
+fn a_zones_middle_and_whether_two_bends_lines_cross() {
+    let z = zone_along_x(10.0, 2.0);
+    assert!(near(zone_middle(&z), Vec2::new(5.0, 1.0)));
+    // A bend across it crosses it; one along it, either way, does not, nor one of no length.
+    let across = Zone {
+        near: [Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0)],
+        far: [Vec2::new(-2.0, 0.0), Vec2::new(-2.0, 10.0)],
+        ..z.clone()
+    };
+    let back = Zone {
+        near: [Vec2::new(10.0, 5.0), Vec2::new(0.0, 5.0)],
+        far: [Vec2::new(10.0, 7.0), Vec2::new(0.0, 7.0)],
+        ..z.clone()
+    };
+    assert!(zones_cross(&z, &across) && zones_cross(&across, &z));
+    assert!(!zones_cross(&z, &back) && !zones_cross(&z, &z));
+    let none = zone_of_no_length();
+    assert!(!zones_cross(&z, &none) && !zones_cross(&none, &across));
+}
+
+#[test]
+fn a_piece_running_into_another_across_its_bend_reads_its_overrun_and_their_overlap() {
+    // A flange 10 long hanging from the zone, from y 2 to 12, meets the far side of a hole that
+    // holds y 9 to 11 of it: its far end lies 3 past where they first meet, and they overlap by 2.
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &z),
+        Some((3.0, 2.0))
+    );
+    // A flange hanging the other way is read away from the bend on its own side.
+    let below = rect(1.0, -10.0, 9.0, 0.0);
+    assert_eq!(
+        overlap_across(&below, &[rect(1.0, -10.0, 9.0, -7.0)], &z),
+        Some((3.0, 3.0))
+    );
+    assert_eq!(
+        overlap_across(&flange, &[rect(1.0, 9.0, 9.0, 11.0)], &zone_of_no_length()),
+        None
+    );
+}
+
+#[test]
+fn a_curved_pieces_overrun_across_its_bend_is_read_off_the_curve_not_its_control_points() {
+    // A piece from y 2 to the top of a cubic whose control points reach y 22: the curve itself
+    // reaches only 17 (2 + ¾ × 20, at its middle), so where it meets a part held from y 3 to 4 its
+    // far end lies 14 past where they first meet, not 19.
+    let z = zone_along_x(10.0, 2.0);
+    let piece = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(1.0, 2.0),
+                    b: Vec2::new(9.0, 2.0),
+                },
+                Seg2::Cubic {
+                    p0: Vec2::new(9.0, 2.0),
+                    p1: Vec2::new(9.0, 22.0),
+                    p2: Vec2::new(1.0, 22.0),
+                    p3: Vec2::new(1.0, 2.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let read = overlap_across(&piece, &[rect(4.0, 3.0, 6.0, 4.0)], &z);
+    assert!(
+        read.is_some_and(
+            |(past, overlap)| (past - 14.0).abs() < 1e-6 && (overlap - 1.0).abs() < 1e-12
+        ),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn the_edges_two_pieces_share_are_read_along_and_across_the_bend() {
+    let z = zone_along_x(10.0, 2.0);
+    let flange = rect(1.0, 2.0, 9.0, 12.0);
+    // Its tip on an edge along the bend: 8 along.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &z),
+        Some((8.0, 0.0))
+    );
+    // Its side on an edge across the bend: 10 across; the corner they also touch at is no edge.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(9.0, 0.0, 15.0, 12.0), &z),
+        Some((0.0, 10.0))
+    );
+    // Apart, they share nothing.
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(20.0, 0.0, 30.0, 12.0), &z),
+        Some((0.0, 0.0))
+    );
+    assert_eq!(
+        shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &zone_of_no_length()),
+        None
+    );
+}
+
+/// Which perforation holes go into the solid ([`cut_holes`]): those of a field cut into the solid
+/// that lie on a flat panel clear of the bend, each through its panel. One the bend reaches, and
+/// every hole of a field that is not cut, stay out (their masses are [`hole_masses`]'s). Holes of
+/// two cut fields that meet or touch, and a cut hole that meets a keep-out region, are refused;
+/// holes that keep clear of both are not.
+#[test]
+fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
+    let (panels, material, bends, zone) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, n1] = zone.near;
+    let [f0, f1] = zone.far;
+    let middle = (n0 + n1 + f0 + f1) * 0.25;
+    let base = Vec2::new(50.0, 40.0);
+    let holes = [
+        ((base, 1.0), 7, true),
+        ((middle, 0.5), 7, true),
+        ((base + Vec2::new(5.0, 0.0), 1.0), 8, false),
+    ];
+    let cut =
+        cut_holes(&panels, &material, &bends, &holes, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let on: Vec<Option<usize>> = cut.iter().map(|h| h.as_ref().map(|h| h.0)).collect();
+    assert_eq!(on, vec![Some(0), None, None]);
+    // The hole through the base as a cut-out: two half circles round it, clockwise.
+    let Some((_, outline)) = &cut[0] else {
+        panic!("the hole through the base")
+    };
+    assert_eq!(outline.segs.len(), 2);
+    assert!(outline
+        .signed_area()
+        .is_ok_and(|a| (a.value + PI).abs() < 1e-9));
+    assert!(outline.segs.iter().all(|g| matches!(g, Seg2::Arc { center, radius, sweep, .. }
+        if center.dist(base) < 1e-12 && (radius - 1.0).abs() < 1e-12 && (sweep + PI).abs() < 1e-12)));
+    let pair = |dx: f64| {
+        [
+            ((base, 1.0), 9, true),
+            ((base + Vec2::new(dx, 0.0), 1.0), 7, true),
+        ]
+    };
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(1.5), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] })
+    );
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(2.0), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] }),
+        "touching"
+    );
+    assert!(cut_holes(&panels, &material, &bends, &pair(2.5), &[]).is_ok());
+    // A bead's footprint 3 wide beside the hole: one 1.5 from the hole's edge is clear of it.
+    let footprint = |x: f64| Region2 {
+        outer: polygon(&[
+            Vec2::new(x, 30.0),
+            Vec2::new(x + 3.0, 30.0),
+            Vec2::new(x + 3.0, 50.0),
+            Vec2::new(x, 50.0),
+        ]),
+        holes: Vec::new(),
+    };
+    let one = [((base, 1.0), 7, true)];
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &one, &[footprint(50.5)]),
+        Err(HoleRefusal::KeepOut { field: 7 })
+    );
+    assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
 }

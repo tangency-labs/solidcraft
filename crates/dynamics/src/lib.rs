@@ -5,7 +5,8 @@
 //! inertia about the centre of mass, starting pose and velocities), joints between frames on
 //! them ([`JointKind`]: rigid, revolute, slider, cylindrical, planar, ball), force elements
 //! (point and joint spring-dampers, motors along joint values, loads), drives that make a joint
-//! value follow a [`Profile`] in time, and motion links (gears, racks, screws) between values;
+//! value follow a [`Profile`] in time, motion links (gears, racks, screws) between values, and
+//! joint value ranges that stop and hold a value at its limit ([`Stop`]);
 //! [`simulate`] returns a [`Trajectory`] of poses, joint values and rates, joint reactions and
 //! energies at a fixed output interval. The assembly layer maps occurrences and joints to it.
 //!
@@ -28,8 +29,8 @@ mod model;
 mod system;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 
 pub use integrate::simulate;
 pub use math::Mat3;
@@ -57,6 +58,7 @@ pub use model::Model;
 pub use model::Profile;
 pub use model::STANDARD_GRAVITY;
 pub use model::Settings;
+pub use model::Stop;
 
 /// Why a simulation could not run or stopped.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -100,6 +102,10 @@ pub struct JointResult {
     pub values: Vec<f64>,
     /// Their rates (rad/s, mm/s); a ball joint gives the relative angular velocity in A's frame.
     pub rates: Vec<f64>,
+    /// Which of `values` sit at a stop ([`Model::stops`]): `true` where a value is at its
+    /// limit. Empty when no value has a stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_stop: Vec<bool>,
     /// The force the joint puts on `b`'s side (world, mN). Joints whose equations repeat
     /// others' (a planar linkage of revolutes) share their reactions in one of many valid ways.
     pub force: Vec3,
