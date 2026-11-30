@@ -4,7 +4,9 @@
 //! The loop does what eframe's wgpu integration does: input goes to each window's egui-winit
 //! state, `RedrawRequested` runs that window's pass and paints it, egui's repaint requests (also
 //! from other threads) wake the loop through its proxy, and the viewport commands of each pass
-//! are applied to its window. Every egui viewport gets a native window:
+//! are applied to its window. A hidden or minimized window gets no `RedrawRequested` on Windows,
+//! so the loop paints it itself when its repaint is due, at most every 100 ms. Every egui viewport
+//! gets a native window:
 //! - the main window (`ViewportId::ROOT`) runs [`App::ui`];
 //! - a deferred viewport (`Context::show_viewport_deferred`) runs its own callback in its own pass;
 //! - an immediate viewport (`Context::show_viewport_immediate`) runs inside its parent's pass and
@@ -20,6 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{
     DeferredViewportUiCallback, ImmediateViewport, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdMap, ViewportIdPair,
@@ -28,17 +31,52 @@ use egui::{
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
+use crate::recovery::{DeviceReset, Request};
 use egui_wgpu::{RenderState, WgpuConfiguration, WgpuError};
+
+/// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
+/// the same interval for invisible windows: long enough not to busy-loop, short enough that a
+/// viewport command such as `Visible(true)` is applied promptly.
+const HIDDEN_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What runs in the main window.
 pub trait App {
+    /// The app's logic, before each pass's UI, and alone when the loop is asked for it
+    /// ([`Waker::run_logic`]) without painting.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &Frame<'_>) {}
+
     /// One pass of the main window's UI. `frame` has the window's graphics state once the device
     /// is up. Pop-out windows are egui viewports shown from here.
     fn ui(&mut self, ui: &mut egui::Ui, frame: &Frame<'_>);
+
+    /// Change the main window's input before its pass sees it.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {}
+
+    /// Whether a main-window event asks for a pass; `None` keeps egui-winit's answer.
+    fn repaint_on_window_event(&mut self, _event: &WindowEvent) -> Option<bool> {
+        None
+    }
+
+    /// Whether a device event (raw mouse motion) asks for a pass; `None` keeps egui-winit's answer.
+    fn repaint_on_device_event(&mut self, _event: &winit::event::DeviceEvent) -> Option<bool> {
+        None
+    }
+
+    /// Save what the app keeps across runs: every [`App::auto_save_interval`] and before exit.
+    fn save(&mut self) {}
+
+    /// The main window's size and place, given just before each [`App::save`] for the app to keep
+    /// (and hand back as [`RunOptions::window_settings`] next run).
+    fn window_settings(&mut self, _settings: egui_winit::WindowSettings) {}
+
+    /// How often [`App::save`] runs while the app runs.
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
 
     /// The colour the main window is cleared to before egui draws.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -47,6 +85,11 @@ pub trait App {
 
     /// Called once when the main window closes, before the loop ends.
     fn on_exit(&mut self) {}
+
+    /// The device was lost and, as asked ([`Created::reset`]), a new one was made for the same
+    /// windows: `render_state` is it, for the app to build its own GPU resources on again (egui's
+    /// textures are back already). `None`: no new device could be made; the windows can't draw.
+    fn device_recreated(&mut self, _ctx: &egui::Context, _render_state: Option<&RenderState>) {}
 }
 
 /// The window's state an [`App`] pass can see.
@@ -61,13 +104,45 @@ impl Frame<'_> {
     }
 }
 
+/// What the app is made with, once the main window and its device are up.
+pub struct Created {
+    pub ctx: egui::Context,
+    pub render_state: Option<RenderState>,
+    /// Wakes the loop from other threads.
+    pub waker: Waker,
+    /// The main window, for what needs its native handle (its monitor's work area, an X11
+    /// activation request).
+    pub window: Option<Arc<Window>>,
+    /// Asks for a new device once this one is lost ([`crate::recovery`]); the runner makes it
+    /// between frames and calls [`App::device_recreated`].
+    pub reset: DeviceReset,
+}
+
+/// Wakes the loop from any thread.
+#[derive(Clone)]
+pub struct Waker(EventLoopProxy<UserEvent>);
+
+impl Waker {
+    /// Run the app's logic once now, without painting (a control request on a window the
+    /// compositor gives no frames, #743).
+    pub fn run_logic(&self) {
+        // The loop is gone once the main window has closed: nothing to wake.
+        let _ = self.0.send_event(UserEvent::RunLogicNow);
+    }
+}
+
 /// How the main window is opened and drawn.
 pub struct RunOptions {
     pub viewport: ViewportBuilder,
+    /// Changes winit's event loop before it is built (X11 instead of Wayland, for one).
+    pub event_loop_builder: Option<Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<UserEvent>)>>,
     /// The device and surfaces, as eframe takes them (`NativeOptions::wgpu_options`).
     pub wgpu: WgpuConfiguration,
     pub renderer: egui_wgpu::RendererOptions,
     pub transparent: bool,
+    /// The main window's size and place from the last run, restored when it opens (clamped to
+    /// the monitors there are now), as eframe's `persist_window` does.
+    pub window_settings: Option<egui_winit::WindowSettings>,
 }
 
 /// An error running the window.
@@ -86,17 +161,34 @@ pub enum RunError {
 pub enum UserEvent {
     /// egui asked `viewport` to repaint at `when`, during the pass numbered `cumulative_pass_nr`.
     Repaint { viewport: ViewportId, when: Instant, cumulative_pass_nr: u64 },
+    /// [`Waker::run_logic`].
+    RunLogicNow,
+    /// A screen reader's request or state change (AccessKit).
+    AccessKit(egui_winit::accesskit_winit::Event),
 }
 
-/// Opens the main window and runs `app` in it until it closes.
+impl From<egui_winit::accesskit_winit::Event> for UserEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+/// Opens the main window, makes the app with `create` once the window and its device are up, and
+/// runs it until the main window closes.
 ///
 /// # Errors
 /// The event loop, the main window or the graphics device could not be created.
-pub fn run(options: RunOptions, app: impl App + 'static) -> Result<(), RunError> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn App + 'a> + 'a) -> Result<(), RunError> {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    if let Some(change) = options.event_loop_builder.take() {
+        change(&mut builder);
+    }
+    let event_loop = builder.build()?;
     let ctx = egui::Context::default();
     ctx.set_embed_viewports(false);
     let proxy = event_loop.create_proxy();
+    let waker = Waker(proxy.clone());
+    let accesskit_proxy = proxy.clone();
     ctx.set_request_repaint_callback(move |info| {
         let when = Instant::now() + info.delay;
         let cumulative_pass_nr = info.current_cumulative_pass_nr;
@@ -106,7 +198,16 @@ pub fn run(options: RunOptions, app: impl App + 'static) -> Result<(), RunError>
     let painter = pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer));
     let mut viewports = ViewportIdMap::default();
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
-    let shared = Rc::new(RefCell::new(Shared { ctx: ctx.clone(), painter, viewports, by_window: HashMap::new() }));
+    let shared = Rc::new(RefCell::new(Shared {
+        ctx: ctx.clone(),
+        painter,
+        viewports,
+        by_window: HashMap::new(),
+        restore: options.window_settings,
+        normal_geometry: None,
+        shown_settings: None,
+        proxy: accesskit_proxy,
+    }));
     egui::Context::set_immediate_viewport_renderer({
         let shared = Rc::downgrade(&shared);
         move |ctx, immediate| match shared.upgrade() {
@@ -115,7 +216,8 @@ pub fn run(options: RunOptions, app: impl App + 'static) -> Result<(), RunError>
             None => run_without_window(ctx, immediate),
         }
     });
-    let mut runner = Runner { shared, app: Box::new(app), error: None };
+    let mut runner =
+        Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default() };
     event_loop.run_app(&mut runner)?;
     match runner.error.take() {
         Some(error) => Err(error),
@@ -139,6 +241,9 @@ struct Viewport {
     pending_delta: egui::epaint::textures::TexturesDelta,
     /// When the window asked to be painted next, if it did.
     repaint_at: Option<Instant>,
+    /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
+    /// it never shows blank, and AccessKit can attach to it before it shows.
+    show_after_paint: bool,
 }
 
 impl Viewport {
@@ -155,11 +260,24 @@ impl Viewport {
             state: None,
             pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
+            show_after_paint: false,
         }
     }
 
     fn ask_repaint(&mut self, when: Instant) {
         self.repaint_at = Some(self.repaint_at.map_or(when, |at| at.min(when)));
+    }
+
+    /// Asks for a repaint, but no sooner than [`HIDDEN_WINDOW_REPAINT_INTERVAL`] for a window that
+    /// the window system will not ask to paint: else a pass's own request would paint it in a loop.
+    fn ask_repaint_throttled(&mut self, when: Instant) {
+        self.ask_repaint(throttled_repaint_at(Instant::now(), when, self.paints_itself()));
+    }
+
+    /// Whether the loop paints this viewport itself: a hidden or minimized window gets no
+    /// `RedrawRequested` on Windows.
+    fn paints_itself(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| paints_without_redraw_request(window.is_visible(), window.is_minimized()))
     }
 }
 
@@ -169,6 +287,15 @@ struct Shared {
     painter: Painter,
     viewports: ViewportIdMap<Viewport>,
     by_window: HashMap<WindowId, ViewportId>,
+    /// The main window's settings to restore when it opens.
+    restore: Option<egui_winit::WindowSettings>,
+    /// The main window's last size and place while neither maximized nor fullscreen.
+    normal_geometry: Option<egui_winit::WindowGeometry>,
+    /// The restored settings of the main window until it first shows (macOS enters fullscreen
+    /// only then).
+    shown_settings: Option<egui_winit::WindowSettings>,
+    /// For AccessKit (screen readers) to wake the loop.
+    proxy: EventLoopProxy<UserEvent>,
 }
 
 impl Shared {
@@ -178,7 +305,27 @@ impl Shared {
         pending.sort_by_key(|id| *id != ViewportId::ROOT);
         for id in pending {
             let Some(viewport) = self.viewports.get_mut(&id) else { continue };
-            let window = match egui_winit::create_window(&self.ctx, event_loop, &viewport.builder) {
+            let restore = if id == ViewportId::ROOT { self.restore.take() } else { None };
+            if let Some(mut settings) = restore {
+                let zoom = self.ctx.zoom_factor();
+                settings.clamp_size_to_sane_values(largest_monitor_points(zoom, event_loop));
+                settings.clamp_position_to_monitors(zoom, event_loop);
+                viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
+                self.restore = Some(settings);
+            } else if id == ViewportId::ROOT
+                && viewport.builder.clamp_size_to_monitor_size.unwrap_or(true)
+                && let Some(size) = viewport.builder.inner_size
+            {
+                // A window larger than the monitor crashes on some Linux systems and doesn't
+                // appear on Windows, so its first size is at most the largest monitor's, as in
+                // eframe.
+                let largest = largest_monitor_points(self.ctx.zoom_factor(), event_loop);
+                viewport.builder = viewport.builder.clone().with_inner_size(size.min(largest));
+            }
+            // Hidden until its first frame is painted (`show_after_paint`) unless it asked to stay hidden.
+            let shows = viewport.builder.visible.unwrap_or(true);
+            let hidden = viewport.builder.clone().with_visible(false);
+            let window = match egui_winit::create_window(&self.ctx, event_loop, &hidden) {
                 Ok(window) => Arc::new(window),
                 Err(error) if id == ViewportId::ROOT => return Err(error.into()),
                 Err(error) => {
@@ -194,7 +341,7 @@ impl Shared {
                     continue;
                 }
             }
-            let state = egui_winit::State::new(
+            let mut state = egui_winit::State::new(
                 self.ctx.clone(),
                 id,
                 event_loop,
@@ -202,15 +349,115 @@ impl Shared {
                 event_loop.system_theme(),
                 self.painter.max_texture_side(),
             );
+            // Screen readers: AccessKit attaches to the window while it is still hidden.
+            state.init_accesskit(event_loop, &window, self.proxy.clone());
             egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, true);
             let commands = std::mem::take(&mut viewport.deferred_commands);
+            // A show or hide asked for before the window existed decides whether it shows after
+            // its first frame; the last one counts.
+            let shows = commands
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    ViewportCommand::Visible(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(shows);
             egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, commands, &window, &mut viewport.actions);
+            if id == ViewportId::ROOT
+                && let Some(settings) = self.restore.take()
+            {
+                settings.initialize_window(&window);
+                self.shown_settings = Some(settings);
+            }
+            viewport.show_after_paint = shows;
             self.by_window.insert(window.id(), id);
             viewport.window = Some(window);
             viewport.state = Some(state);
             viewport.ask_repaint(Instant::now());
         }
         Ok(())
+    }
+
+    /// The lost device's replacement: the painter forgets it ([`Painter::reset_device`]) and makes a
+    /// new one for every open window, the main one first, with the request's configuration, else
+    /// its fallback. `None` when neither gives the main window a device.
+    fn remake_device(&mut self, request: Request) -> Option<RenderState> {
+        let mut windows: Vec<(ViewportId, Arc<Window>)> =
+            self.viewports.iter().filter_map(|(id, v)| v.window.clone().map(|window| (*id, window))).collect();
+        windows.sort_by_key(|(id, _)| *id != ViewportId::ROOT);
+        let Request { config, fallback } = request;
+        let mut attempts = vec![config];
+        if let Some(fallback) = fallback {
+            attempts.push(Some(fallback));
+        }
+        for config in attempts {
+            if !self.painter.reset_device(config) {
+                log::error!("graphics: the lost device's window surfaces were not released; no new device");
+                return None;
+            }
+            let mut made = true;
+            // Pop-out windows the new device gave no surface: opened again on it (#24069).
+            let mut reopen = Vec::new();
+            for (id, window) in &windows {
+                let set = pollster::block_on(self.painter.set_window(*id, Some(Arc::clone(window))));
+                let main = *id == ViewportId::ROOT;
+                // A surface the new device can't configure (the old swap chain still holds the
+                // window) is no surface on it.
+                match new_surface(main, set.is_ok() && self.painter.surface_ready(*id)) {
+                    NewSurface::Drawn => {}
+                    NewSurface::NoDevice => {
+                        match set {
+                            Ok(()) => log::error!("graphics: the main window's surface was refused on the new device"),
+                            Err(error) => log::error!("graphics: no new device for the main window: {error}"),
+                        }
+                        made = false;
+                        break;
+                    }
+                    NewSurface::Reopen => {
+                        match set {
+                            Ok(()) => {
+                                log::warn!("graphics: the window of viewport {id:?} was refused a surface on the new device; it is opened again")
+                            }
+                            Err(error) => {
+                                log::warn!("graphics: the window of viewport {id:?} has no surface on the new device: {error}; it is opened again");
+                            }
+                        }
+                        reopen.push(*id);
+                    }
+                }
+            }
+            if made && let Some(render_state) = self.painter.render_state() {
+                self.reopen_windows(&reopen);
+                let side = self.painter.max_texture_side();
+                for viewport in self.viewports.values_mut() {
+                    if let (Some(state), Some(side)) = (viewport.state.as_mut(), side) {
+                        state.set_max_texture_side(side);
+                    }
+                    viewport.ask_repaint(Instant::now());
+                }
+                return Some(render_state);
+            }
+        }
+        None
+    }
+
+    /// Close the windows of the `ids` viewports and forget their surfaces, so the loop's next
+    /// [`Self::open_pending`] opens them again on the current device. Only their surfaces go:
+    /// `Painter::set_window` with no window would forget every window's.
+    fn reopen_windows(&mut self, ids: &[ViewportId]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let Some(viewport) = self.viewports.get_mut(id) else { continue };
+            if let Some(window) = viewport.window.take() {
+                self.by_window.remove(&window.id());
+            }
+            viewport.state = None;
+        }
+        let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
+        self.painter.gc_viewports(&kept);
     }
 
     /// The input of `id`'s next pass, with every viewport's info, if it has a window.
@@ -249,6 +496,16 @@ impl Shared {
                     _ => true,
                 });
                 self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                if std::mem::take(&mut viewport.show_after_paint) {
+                    let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
+                    if let Some(settings) = &settings {
+                        settings.before_first_show(&window);
+                    }
+                    window.set_visible(true);
+                    if let Some(settings) = &settings {
+                        settings.after_first_show(&window);
+                    }
+                }
                 for action in viewport.actions.drain(..) {
                     let event = match action {
                         egui_winit::ActionRequested::Cut => Some(egui::Event::Cut),
@@ -276,7 +533,7 @@ impl Shared {
                 None => viewport.deferred_commands.extend(commands),
             }
             if repaint_delay < std::time::Duration::MAX {
-                viewport.ask_repaint(Instant::now() + repaint_delay);
+                viewport.ask_repaint_throttled(Instant::now() + repaint_delay);
             }
         }
         // A pass only lists the viewports it showed; the main window always stays.
@@ -326,6 +583,16 @@ impl Shared {
     }
 }
 
+/// The largest monitor's size in points (16000 a side if there is none), as eframe clamps a
+/// restored window to.
+fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2 {
+    let largest = event_loop.available_monitors().fold(egui::Vec2::ZERO, |largest, monitor| {
+        let size = monitor.size().to_logical::<f32>(f64::from(zoom) * monitor.scale_factor());
+        largest.max(egui::vec2(size.width, size.height))
+    });
+    if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
+}
+
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
 /// without one yet, run once with no input and painted nothing, and its window opened when the
 /// loop next waits.
@@ -359,26 +626,116 @@ fn run_without_window(ctx: &egui::Context, immediate: ImmediateViewport<'_>) {
     drop(ctx.run_ui(raw, |ui| viewport_ui_cb(ui)));
 }
 
-struct Runner {
+struct Runner<'a> {
     shared: Rc<RefCell<Shared>>,
-    app: Box<dyn App>,
+    /// Made once the main window is up.
+    app: Option<Box<dyn App + 'a>>,
+    create: Option<Box<dyn FnOnce(Created) -> Box<dyn App + 'a> + 'a>>,
+    waker: Waker,
+    /// When the app last saved.
+    saved_at: Instant,
     /// The error that ended the loop.
     error: Option<RunError>,
+    /// The app's requests for a new device ([`Created::reset`]).
+    reset: DeviceReset,
 }
 
-impl Runner {
+impl Runner<'_> {
     fn open_pending(&mut self, event_loop: &ActiveEventLoop) {
         let opened = self.shared.borrow_mut().open_pending(event_loop);
         if let Err(error) = opened {
             log::error!("The window could not be opened: {error}");
             self.error = Some(error);
             event_loop.exit();
+            return;
+        }
+        if self.app.is_none()
+            && let Some(create) = self.create.take()
+        {
+            let (ctx, render_state, window) = {
+                let shared = self.shared.borrow();
+                let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
+                (shared.ctx.clone(), shared.painter.render_state(), window)
+            };
+            self.app = Some(create(Created { ctx, render_state, waker: self.waker.clone(), window, reset: self.reset.clone() }));
+        }
+    }
+
+    /// A new device, when the app asked for one ([`DeviceReset::request`]): made for the same
+    /// windows, and handed to the app ([`App::device_recreated`]).
+    fn recover_device(&mut self) {
+        let Some(request) = self.reset.take() else { return };
+        let render_state = self.shared.borrow_mut().remake_device(request);
+        let ctx = self.shared.borrow().ctx.clone();
+        if let Some(app) = self.app.as_mut() {
+            app.device_recreated(&ctx, render_state.as_ref());
+        }
+        ctx.request_repaint();
+    }
+
+    /// The app's logic alone, without painting: no input is taken, so the next pass still has it.
+    fn run_logic(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(app) = self.app.as_mut() else { return };
+        let (ctx, render_state, mut raw) = {
+            let shared = self.shared.borrow();
+            let mut raw = egui::RawInput { viewport_id: ViewportId::ROOT, ..Default::default() };
+            raw.viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
+            (shared.ctx.clone(), shared.painter.render_state(), raw)
+        };
+        app.raw_input_hook(&ctx, &mut raw);
+        let output = ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state: render_state.as_ref() }));
+        let mut shared = self.shared.borrow_mut();
+        if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
+            && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
+        {
+            state.handle_platform_output_with_event_loop(&window, event_loop, output.platform_output);
+        }
+        for (id, commands) in output.viewport_commands {
+            let ctx = shared.ctx.clone();
+            if let Some(viewport) = shared.viewports.get_mut(&id) {
+                match &viewport.window {
+                    Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
+                    None => viewport.deferred_commands.extend(commands),
+                }
+            }
+        }
+    }
+
+    /// The app saves every [`App::auto_save_interval`].
+    fn maybe_save(&mut self) {
+        let due = self.app.as_ref().is_some_and(|app| self.saved_at.elapsed() >= app.auto_save_interval());
+        if due {
+            self.save();
+            self.saved_at = Instant::now();
+        }
+    }
+
+    /// The main window's settings, then the app's save.
+    fn save(&mut self) {
+        let settings = {
+            let mut shared = self.shared.borrow_mut();
+            let zoom = shared.ctx.zoom_factor();
+            let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
+            window.map(|window| {
+                let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
+                shared.normal_geometry = Some(settings.normal_geometry());
+                settings
+            })
+        };
+        if let Some(app) = self.app.as_mut() {
+            if let Some(settings) = settings {
+                app.window_settings(settings);
+            }
+            app.save();
         }
     }
 
     /// Runs viewport `id`'s pass and paints it. An immediate viewport is painted in its parent's.
     fn paint(&mut self, event_loop: &ActiveEventLoop, id: ViewportId) {
-        let (input, ui_cb, render_state, ctx) = {
+        // Not a pass on a device that is gone, when a new one is asked for.
+        self.recover_device();
+        let Some(app) = self.app.as_mut() else { return };
+        let (mut input, ui_cb, render_state, ctx) = {
             let mut shared = self.shared.borrow_mut();
             let Some(viewport) = shared.viewports.get_mut(&id) else { return };
             viewport.repaint_at = None;
@@ -394,37 +751,65 @@ impl Runner {
             (input, ui_cb, shared.painter.render_state(), shared.ctx.clone())
         };
         // No borrow is held here: immediate viewports shown by this pass take it.
+        let root = ui_cb.is_none();
+        if root {
+            app.raw_input_hook(&ctx, &mut input);
+        }
+        let close_requested = root && input.viewport().close_requested();
         let output = match &ui_cb {
             Some(ui_cb) => ctx.run_ui(input, |ui| ui_cb(ui)),
-            None => {
-                let app = &mut self.app;
-                ctx.run_ui(input, |ui| app.ui(ui, &Frame { render_state: render_state.as_ref() }))
-            }
+            None => ctx.run_ui(input, |ui| {
+                let frame = Frame { render_state: render_state.as_ref() };
+                app.logic(ui.ctx(), &frame);
+                app.ui(ui, &frame);
+            }),
         };
-        let clear = if ui_cb.is_none() { self.app.clear_color(&ctx.global_style().visuals) } else { [0.0; 4] };
-        let mut shared = self.shared.borrow_mut();
-        shared.finish(id, output, clear, Some(event_loop));
-        if shared.viewports.get(&ViewportId::ROOT).is_some_and(|root| root.info.close_requested()) {
+        // The app answers a close with `ViewportCommand::CancelClose` in the same pass.
+        let canceled = output.viewport_output.get(&ViewportId::ROOT).is_some_and(|root| root.commands.contains(&egui::ViewportCommand::CancelClose));
+        let clear = if root { app.clear_color(&ctx.global_style().visuals) } else { [0.0; 4] };
+        self.shared.borrow_mut().finish(id, output, clear, Some(event_loop));
+        if close_requested && !canceled {
             event_loop.exit();
+        } else if root {
+            self.maybe_save();
         }
     }
 }
 
-impl ApplicationHandler<UserEvent> for Runner {
+impl ApplicationHandler<UserEvent> for Runner<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.open_pending(event_loop);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::RunLogicNow => self.run_logic(event_loop),
+            UserEvent::AccessKit(event) => {
+                use egui_winit::accesskit_winit::WindowEvent as Ak;
+                let mut shared = self.shared.borrow_mut();
+                let Some(id) = shared.by_window.get(&event.window_id).copied() else { return };
+                let Some(viewport) = shared.viewports.get_mut(&id) else { return };
+                let Some(state) = viewport.state.as_mut() else { return };
+                match event.window_event {
+                    // The first tree is sent with the next frame, at once (eframe does the same).
+                    Ak::InitialTreeRequested => {
+                        state.egui_ctx().enable_accesskit();
+                        viewport.ask_repaint(Instant::now());
+                    }
+                    Ak::ActionRequested(request) => {
+                        state.on_accesskit_action_request(request);
+                        viewport.ask_repaint(Instant::now());
+                    }
+                    Ak::AccessibilityDeactivated => state.egui_ctx().disable_accesskit(),
+                }
+            }
             UserEvent::Repaint { viewport, when, cumulative_pass_nr } => {
                 let mut shared = self.shared.borrow_mut();
-                // A request from a pass that has since been followed by another is already met.
-                if shared.ctx.cumulative_pass_nr_for(viewport) != cumulative_pass_nr {
+                if !repaint_still_wanted(shared.ctx.cumulative_pass_nr_for(viewport), cumulative_pass_nr) {
                     return;
                 }
                 if let Some(v) = shared.viewports.get_mut(&viewport) {
-                    v.ask_repaint(when);
+                    v.ask_repaint_throttled(when);
                 }
             }
         }
@@ -452,10 +837,16 @@ impl ApplicationHandler<UserEvent> for Runner {
             }
             _ => {}
         }
-        if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
-            && state.on_window_event(&window, &event).repaint
-        {
-            viewport.ask_repaint(Instant::now());
+        if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
+            let repaint = state.on_window_event(&window, &event).repaint;
+            // The app may answer for the main window's events (pointer motion that changes nothing).
+            let asked = match self.app.as_mut() {
+                Some(app) if id == ViewportId::ROOT => app.repaint_on_window_event(&event).unwrap_or(repaint),
+                _ => repaint,
+            };
+            if asked {
+                viewport.ask_repaint(Instant::now());
+            }
         }
     }
 
@@ -463,32 +854,223 @@ impl ApplicationHandler<UserEvent> for Runner {
         let winit::event::DeviceEvent::MouseMotion { delta } = event else { return };
         let mut shared = self.shared.borrow_mut();
         // Raw motion goes to the focused window, as in eframe.
-        for viewport in shared.viewports.values_mut() {
+        for (id, viewport) in shared.viewports.iter_mut() {
             if viewport.info.focused == Some(true)
                 && let Some(state) = viewport.state.as_mut()
-                && state.on_mouse_motion(delta)
             {
-                viewport.ask_repaint(Instant::now());
+                let repaint = state.on_mouse_motion(delta);
+                let asked = match self.app.as_mut() {
+                    Some(app) if *id == ViewportId::ROOT => app.repaint_on_device_event(&event).unwrap_or(repaint),
+                    _ => repaint,
+                };
+                if asked {
+                    viewport.ask_repaint(Instant::now());
+                }
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.recover_device();
         self.open_pending(event_loop);
+        // Windows sends no `RedrawRequested` to a hidden window, so a window waiting for its first
+        // frame is painted here (eframe paints at once on Windows too).
+        if cfg!(windows) {
+            let now = Instant::now();
+            let due: Vec<ViewportId> = self
+                .shared
+                .borrow()
+                .viewports
+                .iter()
+                .filter(|(_, v)| v.show_after_paint && v.window.is_some() && v.repaint_at.is_some_and(|at| at <= now))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                self.paint(event_loop, id);
+            }
+        }
+        let now = Instant::now();
+        let mut paint_here: Vec<ViewportId> = Vec::new();
+        for (id, viewport) in self.shared.borrow().viewports.iter() {
+            let Some(window) = &viewport.window else { continue };
+            match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
+                DueRepaint::PaintInLoop => paint_here.push(*id),
+                DueRepaint::AskWindow => window.request_redraw(),
+                DueRepaint::Wait => {}
+            }
+        }
+        for id in paint_here {
+            self.paint(event_loop, id);
+            let after = Instant::now();
+            let mut shared = self.shared.borrow_mut();
+            let Some(viewport) = shared.viewports.get_mut(&id) else { continue };
+            // The window system will not ask again, so keep the next pass at least one interval
+            // away from the one that just ended; the pass may have asked for one of its own.
+            if viewport.paints_itself()
+                && let Some(at) = viewport.repaint_at
+            {
+                viewport.repaint_at = Some(at.max(after + HIDDEN_WINDOW_REPAINT_INTERVAL));
+            }
+        }
+        // A pass sets the deadline of every viewport it showed, not only its own, so collect
+        // every deadline again after the paints.
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         for viewport in self.shared.borrow().viewports.values() {
-            match (viewport.repaint_at, &viewport.window) {
-                (Some(at), Some(window)) if at <= now => window.request_redraw(),
-                (Some(at), Some(_)) => next = Some(next.map_or(at, |n| n.min(at))),
-                _ => {}
+            let Some(window) = &viewport.window else { continue };
+            match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
+                // A window the window system will not ask for is painted by the next pass; wake
+                // for it at once.
+                DueRepaint::PaintInLoop => next = Some(now),
+                DueRepaint::AskWindow => window.request_redraw(),
+                DueRepaint::Wait => {
+                    if let Some(at) = viewport.repaint_at {
+                        next = Some(next.map_or(at, |n| n.min(at)));
+                    }
+                }
             }
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.app.on_exit();
+        self.save();
+        if let Some(app) = self.app.as_mut() {
+            app.on_exit();
+        }
         self.shared.borrow_mut().painter.destroy();
+    }
+}
+
+/// Whether a repaint asked for during pass `asked_in` still needs a pass, now that `current`
+/// passes have begun. A request made before the pass that is running, or during it (the pass
+/// count moves on as the pass ends, so the request arrives with `current` one ahead), still does:
+/// that is how a control request served in a logic-only pass gets the frame its screenshot waits
+/// for. One from an older pass was met by a later one. This is eframe's rule.
+fn repaint_still_wanted(current: u64, asked_in: u64) -> bool {
+    current == asked_in || asked_in.checked_add(1) == Some(current)
+}
+
+/// Whether a window in these states gets no `RedrawRequested` from the window system, so the loop
+/// must paint it itself. A hidden or minimized window gets no such event on Windows.
+fn paints_without_redraw_request(visible: Option<bool>, minimized: Option<bool>) -> bool {
+    visible == Some(false) || minimized == Some(true)
+}
+
+/// What the loop does for a window whose repaint time has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueRepaint {
+    /// Ask the window system for a `RedrawRequested`.
+    AskWindow,
+    /// Paint it in the loop: the window system will not ask.
+    PaintInLoop,
+    /// The repaint time is still ahead, or the window has none.
+    Wait,
+}
+
+/// The repaint time to keep at `now`: for a window the window system will not ask to paint, no
+/// sooner than one interval away, so a pass's own request cannot paint it in a loop.
+fn throttled_repaint_at(now: Instant, when: Instant, paints_itself: bool) -> Instant {
+    if paints_itself { when.max(now + HIDDEN_WINDOW_REPAINT_INTERVAL) } else { when }
+}
+
+/// Picks the loop's action for one window at `now`. Kept free of [`Window`] so a test can run it
+/// where no window can be opened.
+fn due_repaint(repaint_at: Option<Instant>, now: Instant, paints_itself: bool) -> DueRepaint {
+    match repaint_at {
+        Some(at) if at <= now => {
+            if paints_itself {
+                DueRepaint::PaintInLoop
+            } else {
+                DueRepaint::AskWindow
+            }
+        }
+        _ => DueRepaint::Wait,
+    }
+}
+
+/// What a window's surface on a replacement device means for the recovery.
+#[derive(Debug, PartialEq, Eq)]
+enum NewSurface {
+    /// The window can draw on the new device.
+    Drawn,
+    /// The main window has no surface: the new device is no device for the app.
+    NoDevice,
+    /// A pop-out window has no surface: it is closed and opened again on the new device, else
+    /// it could not draw until the user reopened it (#24069).
+    Reopen,
+}
+
+/// What the new device's surface for a window means: `main` for the main window, `ready` when
+/// its surface was made and configured.
+fn new_surface(main: bool, ready: bool) -> NewSurface {
+    match (main, ready) {
+        (_, true) => NewSurface::Drawn,
+        (true, false) => NewSurface::NoDevice,
+        (false, false) => NewSurface::Reopen,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use web_time::Instant;
+
+    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// #24069: after a lost device is replaced, a pop-out window the new device gives no
+    /// surface is opened again; the main window without one means no new device.
+    #[test]
+    fn a_pop_out_without_a_surface_on_the_new_device_is_opened_again() {
+        assert_eq!(new_surface(false, false), NewSurface::Reopen, "a pop-out that can't draw is reopened, not left blank");
+        assert_eq!(new_surface(false, true), NewSurface::Drawn);
+        assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
+        assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
+
+    #[test]
+    fn a_repaint_asked_for_during_the_last_pass_still_paints() {
+        assert!(super::repaint_still_wanted(7, 7), "asked before the running pass ended");
+        assert!(super::repaint_still_wanted(8, 7), "asked during the pass that just ended");
+        assert!(!super::repaint_still_wanted(9, 7), "a later pass already met it");
+    }
+
+    #[test]
+    fn a_hidden_or_minimized_window_is_painted_by_the_loop_when_due() {
+        let now = Instant::now();
+        let due = Some(now - Duration::from_millis(1));
+        assert_eq!(due_repaint(due, now, true), DueRepaint::PaintInLoop, "the loop must paint a window the window system will not");
+        assert_eq!(due_repaint(due, now, false), DueRepaint::AskWindow, "a visible window still asks the window system");
+    }
+
+    #[test]
+    fn a_repaint_ahead_is_waited_for() {
+        let now = Instant::now();
+        let later = Some(now + Duration::from_millis(100));
+        assert_eq!(due_repaint(later, now, true), DueRepaint::Wait);
+        assert_eq!(due_repaint(None, now, true), DueRepaint::Wait);
+    }
+
+    #[test]
+    fn a_window_the_system_does_not_ask_for_repaints_no_sooner_than_one_interval() {
+        let now = Instant::now();
+        let asked = now + Duration::from_millis(1);
+        assert_eq!(
+            throttled_repaint_at(now, asked, true),
+            now + super::HIDDEN_WINDOW_REPAINT_INTERVAL,
+            "a pass's own request cannot paint a hidden window in a loop"
+        );
+        assert_eq!(throttled_repaint_at(now, asked, false), asked, "a visible window keeps its time");
+        let later = now + Duration::from_millis(500);
+        assert_eq!(throttled_repaint_at(now, later, true), later, "a later request stays later");
+    }
+
+    #[test]
+    fn only_a_hidden_or_minimized_window_paints_without_a_request() {
+        assert!(paints_without_redraw_request(Some(false), Some(false)), "hidden");
+        assert!(paints_without_redraw_request(Some(true), Some(true)), "minimized");
+        assert!(!paints_without_redraw_request(Some(true), Some(false)), "visible");
+        assert!(!paints_without_redraw_request(None, None), "unknown on this platform");
     }
 }

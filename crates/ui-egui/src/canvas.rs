@@ -460,6 +460,11 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app
+            .dialog
+            .as_ref()
+            .and_then(|d| crate::dialogs::transform_face::triad(app, d))
+            .is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| sketch_move_triad(app, d, anchor(app, d)?.0)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
@@ -506,6 +511,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             app.dialog = Some(d);
             return;
         }
+    }
+    if matches!(d.kind, Kind::TransformFace { .. }) {
+        if let Some(t) = crate::dialogs::transform_face::triad(app, &d)
+            && let Some(g) = crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height()))
+        {
+            crate::dialogs::transform_face::drag(app, &mut d, g);
+        }
+        app.dialog = Some(d);
+        return;
     }
     // Move: the triad at the pivot; dragging it sets the distances and angles. Its value box
     // sits beside it and reads the move's main value, so a drag shows its number and typing
@@ -844,10 +858,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let reach = solidcraft_engine::doc::through_all_distance(&state, &plane, 0.0, &targets).ok()?;
-            // On the side the extrude goes: the kept Distance's sign picks it, as in the model.
+            // On the side the extrude goes: the kept Distance's sign picks it, as in the model,
+            // unless the extrude edited is an older design's, whose side is Direction's alone.
             let kept = match &d.kind {
                 Kind::Extrude { distance, .. } => crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok(),
                 _ => None,
+            };
+            let kept = match d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map(|f| &f.kind) {
+                Some(solidcraft_engine::doc::FeatureKind::Extrude { extent, .. }) => solidcraft_engine::doc::through_all_kept_distance(extent, kept),
+                _ => kept,
             };
             Some(solidcraft_engine::doc::through_all_side(reach, kept))
         })
@@ -2492,6 +2511,9 @@ pub struct MeasureLabels {
     gap_drawn: Vec<Option<egui::Rect>>,
     /// The dragged label's offset when the button went down (while it is held).
     grab: Option<egui::Vec2>,
+    /// The offset the pointer is on in the panel (X, Y or Z as 0, 1, 2): the view then draws
+    /// only that one of the three.
+    pub(crate) hovered_axis: Option<usize>,
 }
 
 impl MeasureLabels {
@@ -2771,15 +2793,19 @@ fn measure_components(
         if !distance.is_finite() {
             continue;
         }
+        // Another offset is hovered in the panel: this one keeps its place but is not drawn.
+        let shown = labels.hovered_axis.is_none_or(|hovered| hovered == i);
         let screen =
             proj.to_screen(start).zip(proj.to_screen(end)).filter(|(sa, sb)| sa.is_finite() && sb.is_finite() && (*sb - *sa).length_sq().is_finite());
         let (at, offset) = if let Some((sa, sb)) = screen {
             let leg = sb - sa;
             if leg.length_sq() > 1.0 {
-                painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
                 let normal = vec2(-leg.y, leg.x).normalized();
-                for p in [sa, sb] {
-                    painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                if shown {
+                    painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
+                    for p in [sa, sb] {
+                        painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                    }
                 }
                 (sa + leg * 0.5, normal * 20.0)
             } else {
@@ -2814,12 +2840,15 @@ fn measure_components(
             }
         }
         let rect = moved_label(proj, rect, labels.offset(i + 1));
+        occupied.push(rect);
+        if !shown {
+            continue;
+        }
         painter.line_segment([at, rect.center()], Stroke::new(0.8, color));
         painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, color), egui::StrokeKind::Inside);
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        occupied.push(rect);
         drag_label(ui, labels, i + 1, rect);
     }
 }

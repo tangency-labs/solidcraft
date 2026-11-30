@@ -22,6 +22,8 @@ use solidcore_step::read::R;
 use crate::body::Body;
 use crate::{KernelError, Result};
 pub use checks::HealedBody;
+pub use checks::ImportCheckProgress;
+pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
@@ -494,6 +496,8 @@ struct Reader {
     /// Items sent into SMLib as an operation would send them, to say which need repair: each
     /// once per class of the placements of its instances ([`check_class`]).
     modelling_checked: HashSet<(u64, Option<[u64; 16]>)>,
+    /// Run SMLib's check on the parts read ([`step_import_unchecked`] does not).
+    check_parts: bool,
     /// The bodies SMLib's check is to run on ([`checks`]), one per part and class of its
     /// placements, in read order, and which of them each such pair is.
     check_jobs: Vec<checks::Job>,
@@ -553,6 +557,7 @@ impl Reader {
             unmeshed_checked: HashSet::new(),
             split_edges: 0,
             modelling_checked: HashSet::new(),
+            check_parts: true,
             check_jobs: Vec::new(),
             check_of: HashMap::new(),
             check_outcomes: Vec::new(),
@@ -1192,7 +1197,7 @@ impl Reader {
         self.convert_window(single, None)
     }
 
-    fn convert_window(&mut self, single: bool, queue: Option<&mut parallel::Queue>) -> bool {
+    fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
         if self.converted >= self.plan.len() {
             return false;
         }
@@ -1237,23 +1242,22 @@ impl Reader {
             sources.push((i, item, placement, Some(jobs.len())));
             jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) });
         }
-        // Reading and orienting new parts is shared out between the workers.
-        let mut prepared: Vec<Option<_>> = match queue {
-            Some(queue) => jobs
-                .iter()
-                .map(|job| {
-                    queue.fill(self);
-                    Some(queue.take(&ex, job))
-                })
-                .collect(),
-            None => parallel::bodies(&ex, &jobs, self.workers).into_iter().map(Some).collect(),
-        };
+        // A persistent queue can supply each result just as it is published. Without one,
+        // prepare this window together so its independent parts still share the workers.
+        let mut prepared: Vec<Option<_>> =
+            if queue.is_none() { parallel::bodies(&ex, &jobs, self.workers).into_iter().map(Some).collect() } else { Vec::new() };
         for (i, item, placement, job) in sources {
             let made = match job {
-                Some(j) => match prepared.get_mut(j).and_then(Option::take) {
-                    Some(made) => made,
-                    None => continue,
-                },
+                Some(j) => {
+                    if let Some(queue) = queue.as_deref_mut() {
+                        let Some(job) = jobs.get(j) else { continue };
+                        queue.fill(self);
+                        queue.take(&ex, job)
+                    } else {
+                        let Some(made) = prepared.get_mut(j).and_then(Option::take) else { continue };
+                        made
+                    }
+                }
                 // A later instance of a part read in this window: as it would be in the next
                 // window, after its first instance.
                 None => {
@@ -1352,7 +1356,7 @@ impl Reader {
                             let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
                             let msg = format!("{what}: needs repair before it can be modelled: {}{at}", refused.why);
                             self.note(IssueKind::NeedsRepair, Some(item), usize::from(refused.face.is_some()), msg);
-                        } else if part.refused.is_none() && !body.is_mesh() {
+                        } else if self.check_parts && part.refused.is_none() && !body.is_mesh() {
                             self.check_of.insert(class, self.check_jobs.len());
                             let (part_name, label) = (self.part_name(item), self.label(item));
                             self.check_jobs.push(checks::Job {
@@ -1794,6 +1798,16 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     StepReading::with_workers(text, workers)?.finish()
+}
+
+/// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
+/// the bodies as read, for a caller that only meshes them and models on none (an IFC item read
+/// as the exact shape it is). A part SMLib refuses outright still says so.
+pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
+    let _span = solidcraft_profile::span("import", "step.import");
+    let mut reading = StepReading::with_workers(text, parallel::workers())?;
+    reading.rd.check_parts = false;
+    reading.finish()
 }
 
 /// A STEP file being read a piece at a time, for a caller that can't wait for the whole read
