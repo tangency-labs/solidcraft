@@ -2622,7 +2622,20 @@ pub(crate) fn refresh_sketch_links_with(
                         && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
                 })
                 .ok_or_else(|| lost("exact auto-projected attachment"))
-                .and_then(|anchor| resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip))
+                .and_then(|anchor| match resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip) {
+                    // The attached face can lose what told it apart while staying the same face: a
+                    // cut that removes nothing, its tool touching the face, leaves the kernel unable
+                    // to tell the face from the tool's cap on its plane (#6065). It is found again
+                    // as its saved point's face only when that face projects to exactly the
+                    // geometry the link holds, as a named face link is (#22919).
+                    Err(error) => {
+                        let LinkSource::Face { body, at } = &source else { return Err(error) };
+                        let (index, at) = unchanged_face_at_saved_point(st, plane, l, sk, body, *at).ok_or(error)?;
+                        warn.push("the outline of the face this sketch sits on was found again at its saved point, with the same edges".into());
+                        resolve_named_face(st, plane, l.kind, body, index, at, &skip)
+                    }
+                    found => found,
+                })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
         } else if let Some((body, index, at)) = named_edge {
@@ -2751,7 +2764,13 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance)
+        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+        // point: a read that moved none of the points can still have changed them.
+        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+            _ => false,
+        });
+        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;

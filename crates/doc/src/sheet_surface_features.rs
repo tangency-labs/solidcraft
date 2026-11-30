@@ -1265,7 +1265,8 @@ impl SurfaceSheet {
         from: HeightFrom,
         flip: bool,
     ) -> Result<(usize, Vec<SquareSides>)> {
-        let (made, square) = self.flanges_on(edge, &[(WHOLE_EDGE.0, WHOLE_EDGE.1, height, angle, flip)], radius, position, 0.0, from)?;
+        let (made, square) =
+            self.flanges_on(edge, &[(WHOLE_EDGE.0, WHOLE_EDGE.1, height, angle, flip)], radius, position, 0.0, FlangeEnds::default(), from)?;
         let joint = made.first().copied().ok_or_else(|| DocError::Invalid("the flange has no bend".into()))?;
         Ok((joint, square))
     }
@@ -1298,8 +1299,11 @@ impl SurfaceSheet {
         radius: f64,
         position: &str,
         offset: f64,
+        ends: FlangeEnds,
         from: HeightFrom,
     ) -> Result<(Vec<usize>, Vec<SquareSides>)> {
+        ends.check()?;
+        let ends = FlangeEnds { setback: (ends.setback.1, ends.setback.0), extension: (ends.extension.1, ends.extension.0) };
         if runs.iter().any(|&(_, _, _, angle, _)| !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6)) {
             return err("the flange angle must be between 0 and 180°");
         }
@@ -1329,10 +1333,32 @@ impl SurfaceSheet {
         // On a hole's edge the flange gives up the rule's relief width at each end of the edge (a
         // corner of the hole), and its bend reliefs lie there, inside the hole beside it: cut
         // beside a bend as long as the edge, they would step the hole's sides out. Under the bend,
-        // below the hole's edge, they notch the panel to their depth, as any bend relief does.
+        // below the hole's edge, they notch the panel to their depth, as any bend relief does. An
+        // end set back stands where its set-back puts it instead (see below).
         let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
             Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
             _ => 0.0,
+        };
+        // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
+        // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
+        let bent_back = |p: Vec2| {
+            let joints = self.sheet.joints.iter();
+            joints
+                .filter_map(|j| match &j.kind {
+                    JointKind::Bend(bend) => [&j.a, &j.b]
+                        .into_iter()
+                        .find(|an| {
+                            let along = (p - an.origin).dot(an.dir);
+                            an.panel == edge.panel
+                                && an.dir.cross(d).abs() > 1e-6
+                                && an.dir.cross(p - an.origin).abs() <= 1e-6
+                                && along >= -1e-6
+                                && along <= bend.length + 1e-6
+                        })
+                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
+                    _ => None,
+                })
+                .fold(0.0, f64::max)
         };
         // Each run's stretch as its bend's anchors run, from `a` to `b`: it starts at its `to`
         // (`hi`) and ends at its `from` (`lo`).
@@ -1372,19 +1398,29 @@ impl SurfaceSheet {
             let (p, q) = self.moved_ends(edge.panel, (a, b, d), by, start);
             let (r0, r1) = self.round_ends(edge.panel, (a, b, d), start);
             let junction = (hi < WHOLE_EDGE.1, lo > WHOLE_EDGE.0);
-            let (x0, x1) = (point(hi), point(lo));
-            let mut anchor = (if junction.0 { x0 + out * by } else { p + d * inset }, if junction.1 { x1 + out * by } else { q - d * inset });
-            let mut strip = (
-                if junction.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) },
-                if junction.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) },
+            let own = FlangeEnds {
+                setback: (if junction.0 { 0.0 } else { ends.setback.0 }, if junction.1 { 0.0 } else { ends.setback.1 }),
+                extension: (if junction.0 { 0.0 } else { ends.extension.0 }, if junction.1 { 0.0 } else { ends.extension.1 }),
+            };
+            let set = (own.setback.0 > 0.0, own.setback.1 > 0.0);
+            let (x0, x1) = (
+                if set.0 { a + d * (own.setback.0 + bent_back(a)) } else { point(hi) },
+                if set.1 { b - d * (own.setback.1 + bent_back(b)) } else { point(lo) },
             );
+            // An end at a junction or set back ends square across the edge there; any other end
+            // on a hole's edge gives up the relief width at the hole's corner (`inset`).
+            let cut = (junction.0 || set.0, junction.1 || set.1);
+            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset }, if cut.1 { x1 + out * by } else { q - d * inset });
+            let mut strip =
+                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) });
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
             // the side back from the rip's edge, so the strip and the bend start on the lap's
             // inner line, as they do on a side set back past a shorter rip. Started on the rip's
             // edge, the strip would add metal past the rip's end, which no cut takes, under the
-            // bend's end (#23534).
+            // bend's end (#23534). A set-back there shorter than the lap starts on the lap's
+            // line too; a longer one keeps its own place.
             let past_rip = |at: Vec2, into: Vec2| -> f64 {
                 let mut most: f64 = 0.0;
                 for joint in &self.sheet.joints {
@@ -1406,7 +1442,10 @@ impl SurfaceSheet {
                 most
             };
             if by > 1e-9 {
-                let (s0, s1) = (if junction.0 { 0.0 } else { past_rip(a, d) }, if junction.1 { 0.0 } else { past_rip(b, -d) });
+                let (s0, s1) = (
+                    if junction.0 { 0.0 } else { (past_rip(a, d) - if set.0 { own.setback.0 + bent_back(a) } else { 0.0 }).max(0.0) },
+                    if junction.1 { 0.0 } else { (past_rip(b, -d) - if set.1 { own.setback.1 + bent_back(b) } else { 0.0 }).max(0.0) },
+                );
                 anchor = (anchor.0 + d * s0, anchor.1 - d * s1);
                 strip = (strip.0 + d * s0, strip.1 - d * s1);
             }
@@ -1481,7 +1520,7 @@ impl SurfaceSheet {
                     }
                 }
             }
-            plans.push(FlangeRun { angle, toward, sharp, leg, by, junction: square_end, anchor, strip });
+            plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
         }
         if inset > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
             return err(format!(
@@ -1522,7 +1561,15 @@ impl SurfaceSheet {
             // junction, where the next stretch's flange stands beside it). The bend carries them
             // through its zone; the flat follows from that, whatever its rule.
             let (k0, k1) = slants;
-            let (k0, k1) = (if run.junction.0 { 0.0 } else { k0 }, if run.junction.1 { 0.0 } else { k1 });
+            let square_at = |end: usize| {
+                let (j, s, e) = if end == 0 {
+                    (run.junction.0, run.ends.setback.0, run.ends.extension.0)
+                } else {
+                    (run.junction.1, run.ends.setback.1, run.ends.extension.1)
+                };
+                j || s > 0.0 || e > 0.0
+            };
+            let (k0, k1) = (if square_at(0) { 0.0 } else { k0 }, if square_at(1) { 0.0 } else { k1 });
             let depth = run.leg.max(0.0) + run.sharp;
             let at = |y: f64| (-k0 * y, len - k1 * y);
             let ((p0, p1), (q0, q1)) = (at(0.0), at(-depth));
@@ -1533,7 +1580,20 @@ impl SurfaceSheet {
             let (q0, q1) = if crossing { (p0, p1) } else { (q0, q1) };
             let n = self.add_panel("flange", &edge, origin, d, len, depth, bend);
             if let Some(panel) = self.sheet.panels.get_mut(n) {
-                let corners = [Vec2::new(p0, 0.0), Vec2::new(q0, -depth), Vec2::new(q1, -depth), Vec2::new(p1, 0.0)];
+                let (e0, e1) = run.ends.extension;
+                let tangent = -run.sharp.min(depth);
+                let mut corners = vec![Vec2::new(p0, 0.0)];
+                if e0 > 0.0 {
+                    corners.extend([Vec2::new(p0, tangent), Vec2::new(p0 - e0, tangent), Vec2::new(q0 - e0, -depth)]);
+                } else {
+                    corners.push(Vec2::new(q0, -depth));
+                }
+                if e1 > 0.0 {
+                    corners.extend([Vec2::new(q1 + e1, -depth), Vec2::new(p1 + e1, tangent), Vec2::new(p1, tangent)]);
+                } else {
+                    corners.push(Vec2::new(q1, -depth));
+                }
+                corners.push(Vec2::new(p1, 0.0));
                 panel.region = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
             }
             let joint = self.sheet.joints.len() - 1;
@@ -1541,6 +1601,10 @@ impl SurfaceSheet {
                 let side = |x: f64| [Vec2::new(x, 0.0), Vec2::new(x, -depth)];
                 square.push(SquareSides { joint, slants: (k0, k1), sides: [side(p0), side(p1)] });
             }
+            let (s, e) = (run.ends.setback, run.ends.extension);
+            self.kept_ends.extend(
+                [(joint, false), (joint, true)].into_iter().filter(|&(_, end)| if end { s.1 > 0.0 || e.1 > 0.0 } else { s.0 > 0.0 || e.0 > 0.0 }),
+            );
             made.push(joint);
         }
         // Where two runs meet, their bends butt: the later run's, nearer `a`, ends there, and the
@@ -1620,8 +1684,9 @@ impl SurfaceSheet {
     fn close_corners(&mut self, j: usize) -> Result<Vec<Vec3>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let places = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?.places;
-        let junctions = self.junctions.clone();
-        let butt = move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end);
+        let (junctions, kept) = (self.junctions.clone(), self.kept_ends.clone());
+        let butt =
+            move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
         let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
@@ -2888,6 +2953,9 @@ impl SurfaceSheet {
         for pair in &mut self.junctions {
             pair.swap(0, 1);
         }
+        for (_, end) in &mut self.kept_ends {
+            *end = !*end;
+        }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);
         }
@@ -3973,6 +4041,7 @@ pub(crate) const SLIVER: f64 = 1e-8;
 /// anchor's ends; and the ends, on the edge's line, of the strip the edge's move takes or adds.
 struct FlangeRun {
     angle: f64,
+    ends: FlangeEnds,
     toward: bool,
     sharp: f64,
     leg: f64,
@@ -3980,6 +4049,29 @@ struct FlangeRun {
     junction: (bool, bool),
     anchor: (Vec2, Vec2),
     strip: (Vec2, Vec2),
+}
+
+/// How an edge flange's ends stand against its edge's ends: at the edge's start (met first walking
+/// along it with the sheet on the left, seen from the sheet's top face; the edge's `b` in the
+/// panel's chart, which is drawn on the other face) and at its end. A set-back stops the flange, its
+/// bend with it, that far short of the edge's end; the panel keeps its edge beyond and the bend
+/// relief is cut beside the bend's end. An extension carries the flange's flat past the bend's end
+/// that far, from the bend's tangent line out; the bend stays as long as the edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlangeEnds {
+    pub setback: (f64, f64),
+    pub extension: (f64, f64),
+}
+
+impl FlangeEnds {
+    fn check(&self) -> Result<()> {
+        for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
+            if !(v.is_finite() && v >= 0.0) {
+                return err("a flange's set-backs and extensions must be zero or more");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A flange [`SurfaceSheet::flanges_on`] laid on with square sides, because the sides it carries on
@@ -5942,8 +6034,17 @@ mod tests {
         // must not trim the flange on x=100.
         let (mut partial, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e1 = partial.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
-        let (js, sqs) =
-            partial.flanges_on(e1, &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)], 2.0, "inside", 0.0, super::HeightFrom::Outer).unwrap();
+        let (js, sqs) = partial
+            .flanges_on(
+                e1,
+                &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)],
+                2.0,
+                "inside",
+                0.0,
+                FlangeEnds::default(),
+                super::HeightFrom::Outer,
+            )
+            .unwrap();
         partial.close_flange_corners(&js).unwrap();
         partial.slant_open_sides(&sqs).unwrap();
         partial.clear_of_neighbours(&js).unwrap();
@@ -6004,6 +6105,7 @@ mod tests {
                     2.0,
                     "inside",
                     0.0,
+                    FlangeEnds::default(),
                     super::HeightFrom::Outer,
                 )
                 .is_err()
