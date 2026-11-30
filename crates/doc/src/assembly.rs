@@ -581,15 +581,39 @@ impl FeatureKind {
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
-        // to, about its moved corner. A reflection leaves it as it was (a box is symmetric).
-        if let FeatureKind::Box { turn, .. } = self
+        // to, about its moved corner.
+        if let FeatureKind::Box { corner, length, centred, turn, .. } = self
             && m[..3] != IDENTITY[..3]
-            && linear_determinant(m) > 0.0
         {
             let mut rotation = *m;
             rotation[3] = [0.0, 0.0, 0.0, 1.0];
             let turned = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
-            *turn = if is_identity(&turned) { None } else { Some(turned) };
+            if linear_determinant(m) > 0.0 {
+                *turn = if is_identity(&turned) { None } else { Some(turned) };
+            } else {
+                // A reflection maps the box (its corner `P`, edges `R·u` for `u` in `[0, s]`) to the
+                // set `M(P) + A·R·u`. `A·R` has determinant -1, which a turn cannot store. Flip the
+                // box's own x axis: `R' = A·R·diag(-1, 1, 1)` is a proper rotation, and the same
+                // set is `Q + R'·u'` for `u'` in `[0, s]` with `Q = M(P) + s_x·(A·R)·e_x`.
+                // A centred box is symmetric about its centre `M(P)`, so `Q = M(P)`.
+                if !*centred {
+                    let along = turned[0];
+                    for (axis, e) in corner.iter_mut().enumerate() {
+                        let c = along[axis];
+                        if c.abs() < 1e-12 {
+                            continue;
+                        }
+                        let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                        *e = match (num(e), num(length)) {
+                            (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
+                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        };
+                    }
+                }
+                let mut flipped = turned;
+                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                *turn = if is_identity(&flipped) { None } else { Some(flipped) };
+            }
         }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.

@@ -6707,3 +6707,141 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     all_bad_model.evaluate(&all_bad);
     assert!(all_bad_model.saved(&all_bad).is_none());
 }
+
+/// The vertices of the only body of `doc`, sorted, as exact boundary points.
+fn box_vertices(doc: &Document) -> Vec<[f64; 3]> {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    let body = state.bodies.first().expect("a body");
+    let record = solidcraft_kernel::brep_record(&body.body).expect("a B-rep record");
+    let mut v: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
+fn assert_same_points(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {
+    let mut actual = actual.to_vec();
+    actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut expected = expected.to_vec();
+    expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    for (a, e) in actual.iter().zip(&expected) {
+        assert!((0..3).all(|i| (a[i] - e[i]).abs() < 1e-9), "{what}: {actual:?} vs {expected:?}");
+    }
+}
+
+/// A box feature of `size` at `corner`, turned by `turn` about the corner.
+fn turned_box_doc(corner: Vec3, size: [f64; 3], turn: Option<Mat>) -> Document {
+    let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
+    let mut doc = Document::new("mirrored box");
+    doc.add_feature(
+        FeatureKind::Box { corner: point_expr(corner), length, width, height, operation: Operation::NewBody, centred: false, turn },
+        None,
+    )
+    .unwrap();
+    doc
+}
+
+/// The same document with its box feature's geometry mapped by `m`, as a move into a placed
+/// component does.
+fn mapped_by(doc: &Document, m: &Mat) -> Document {
+    let mut out = doc.clone();
+    out.features.iter_mut().for_each(|f| f.kind.transform_geometry(m));
+    out
+}
+
+/// The mirror across the plane x = `at`: x -> 2·at - x.
+fn mirror_x(at: f64) -> Mat {
+    let mut m = IDENTITY;
+    m[0][0] = -1.0;
+    m[3][0] = 2.0 * at;
+    m
+}
+
+fn box_turn(doc: &Document) -> Option<Mat> {
+    match &doc.features[0].kind {
+        FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    }
+}
+
+/// A box at (5, 0, 0) of size (2, 3, 4) mirrored across the YZ plane (x -> -x) lies at x in
+/// [-7, -5]: the mirrored solid, not the unmoved [5, 7]. Its corner moves to (-7, 0, 0): the
+/// mirrored box's lowest corner, M(P) + 2·(A·e_x) = (-5, 0, 0) + 2·(-1, 0, 0).
+#[test]
+fn a_box_moved_through_a_mirror_lies_on_the_mirrored_side() {
+    let doc = turned_box_doc(Vec3::new(5.0, 0.0, 0.0), [2.0, 3.0, 4.0], None);
+    let mirrored = mapped_by(&doc, &mirror_x(0.0));
+    let mut expected = Vec::new();
+    for x in [-7.0, -5.0] {
+        for y in [0.0, 3.0] {
+            for z in [0.0, 4.0] {
+                expected.push([x, y, z]);
+            }
+        }
+    }
+    assert_same_points(&box_vertices(&mirrored), &expected, "mirrored across x = 0");
+    assert_eq!(box_turn(&mirrored), None, "the mirrored box is square to the axes again");
+}
+
+/// An already turned box, off the origin, mirrored across x = 3 (not through the origin).
+/// P = (5, 1, 0), size (2, 3, 4), turned 90 degrees about Z: R·e_x = (0, 1, 0), R·e_y = (-1, 0, 0),
+/// R·e_z = e_z. Its vertices are P + R·u = (5 - u_y, 1 + u_x, u_z): x in {5, 2}, y in {1, 3},
+/// z in {0, 4}. The mirror x -> 6 - x gives x in {1, 4}: the 8 points {1, 4} x {1, 3} x {0, 4}.
+/// The same turn by 30 degrees is checked against M(P + R·u) for each of the 8 corners u.
+#[test]
+fn a_turned_box_mirrored_about_a_plane_off_the_origin_keeps_its_vertices_mirrored() {
+    let quarter: Mat = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let thirty = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 30.0_f64.to_radians());
+    for (turn, name) in [(quarter, "90 degrees"), (thirty, "30 degrees")] {
+        let corner = Vec3::new(5.0, 1.0, 0.0);
+        let doc = turned_box_doc(corner, [2.0, 3.0, 4.0], Some(turn));
+        let mut expected = Vec::new();
+        for ux in [0.0, 2.0] {
+            for uy in [0.0, 3.0] {
+                for uz in [0.0, 4.0] {
+                    let world = corner + apply_vector(&turn, Vec3::new(ux, uy, uz));
+                    expected.push([6.0 - world.x, world.y, world.z]);
+                }
+            }
+        }
+        if name == "90 degrees" {
+            let by_hand: Vec<[f64; 3]> =
+                [1.0, 4.0].iter().flat_map(|&x| [1.0, 3.0].iter().flat_map(move |&y| [0.0, 4.0].iter().map(move |&z| [x, y, z]))).collect();
+            assert_same_points(&expected, &by_hand, "hand derivation");
+        }
+        let mirror = mirror_x(3.0);
+        let mirrored = mapped_by(&doc, &mirror);
+        let stored = box_turn(&mirrored);
+        let det = stored.map_or(1.0_f64, |t| crate::assembly::linear_determinant(&t));
+        assert!((det - 1.0).abs() < 1e-9, "{name}: the stored turn is a proper rotation, det {det}");
+        assert_same_points(&box_vertices(&mirrored), &expected, name);
+        // Undo: the same mirror again is the original.
+        assert_same_points(&box_vertices(&mapped_by(&mirrored, &mirror)), &box_vertices(&doc), &format!("{name}, mirrored back"));
+        // Save and reopen.
+        let reopened = Document::from_json(&mirrored.to_json()).unwrap();
+        assert_same_points(&box_vertices(&reopened), &expected, &format!("{name}, reopened"));
+    }
+}
+
+/// A centred box mirrors about its centre (which moves to M(centre)); a turn without a
+/// reflection still turns the box about its moved corner as before.
+#[test]
+fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
+    let doc = turned_box_doc(Vec3::new(5.0, 0.0, 0.0), [2.0, 3.0, 4.0], None);
+    // A quarter turn about Z through the origin: (x, y, z) -> (-y, x, z).
+    let turned = mapped_by(&doc, &rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    // Corner (5, 0, 0) -> (0, 5, 0); edges (2,0,0),(0,3,0) -> (0,2,0),(-3,0,0): x in [-3, 0], y in [5, 7].
+    let mut expected = Vec::new();
+    for x in [-3.0, 0.0] {
+        for y in [5.0, 7.0] {
+            for z in [0.0, 4.0] {
+                expected.push([x, y, z]);
+            }
+        }
+    }
+    assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
+    assert!(box_turn(&turned).is_some());
+}
