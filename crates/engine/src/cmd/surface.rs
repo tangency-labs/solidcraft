@@ -1496,12 +1496,12 @@ mod tests {
 
     /// Surface Fillet where the surfaces meet along two seams (#24347): the lens's two corners
     /// are each rounded, in every trim mode. A ball of radius r = 1/2 inside both circles
-    /// (radius 5, centres (0, 0) and (0, 6)) has its centre 5 - r = 9/2 from each, at (±sqrt(81/4
-    /// - 9), 3), and touches each circle at angle t from the line y = 3 seen from its centre,
-    /// sin t = 3 / (9/2) = 2/3. Each cap keeps 5 (pi - 2t) of its arc and each round turns
-    /// through 2t, so per mm along z: both = 2 * 5 (pi - 2t) + 2 * r * 2t = 10 pi - 18 t; first =
-    /// A's cap and the two rounds, 5 pi - 8 t (B whole, 5 pi); none: each round alone 2 r t = t, A
-    /// and B whole. The walls are 16 long.
+    /// (radius 5, centres (0, 0) and (0, 6)) has its centre 5 - r = 9/2 from each, at
+    /// (±sqrt(81/4 - 9), 3), and touches each circle at angle t from the line y = 3 seen from
+    /// its centre, sin t = 3 / (9/2) = 2/3. Each cap keeps 5 (pi - 2t) of its arc and each round
+    /// turns through 2t, so per mm along z: `both` is 2 * 5 (pi - 2t) + 2 * r * 2t, that is
+    /// 10 pi - 18 t; `first` is A's cap and the two rounds, 5 pi - 8 t (B whole, 5 pi); with
+    /// `none` each round alone is 2 r t = t, A and B whole. The walls are 16 long.
     #[test]
     fn surface_fillet_rounds_every_seam_in_every_trim_mode() {
         // asin(2/3).
@@ -1544,6 +1544,11 @@ mod tests {
             assert!(s.world_state().unwrap().body(name).unwrap().body.face_count() == 1);
             assert!(close(area(&s, name), 16.0 * t), "{name}: {}", area(&s, name));
         }
+        // The rounds' body names go in the order of their faces' names (which follow history),
+        // as the pieces of one body's do, not in the order the kernel listed them: the two
+        // rounds' faces are told apart, and the first name holds the round whose face sorts first.
+        let faces: Vec<String> = made.iter().map(|name| names(&s, name).into_iter().min().unwrap_or_default()).collect();
+        assert!(faces.iter().all(|n| n.contains("blend")) && faces.windows(2).all(|w| w[0] < w[1]), "{made:?} {faces:?}");
     }
 
     /// Surface Chamfer on the lens's two seams (#24347): every trim mode bevels both corners.
@@ -1554,9 +1559,8 @@ mod tests {
     /// rho = 2/3 for d = 1/2. The ball touches both circles from inside, its centre 5 - rho from
     /// each on y = 3, so its feet are 5 / (5 - rho) as far from each centre: h = 3 rho / (5 -
     /// rho) = 6/13 off y = 3. The lens is mirror symmetric across x = 0 and y = 3, so each bevel
-    /// is a vertical strip 2 h = 12/13 wide and 16 long. `both` is A's and B's
-    /// caps cut back and the two bevels, and the caps are mirror images, so A's cut-back cap
-    /// (`first` less its bevels) is half of what `both` keeps besides them.
+    /// is a vertical strip 2 h = 12/13 wide and 16 long. `both` is A's and B's caps cut back to
+    /// the feet and the two bevels; `first` is A's cap and the two bevels.
     #[test]
     fn surface_chamfer_bevels_every_seam_in_every_trim_mode() {
         let chamfer = |trim: &str| {
@@ -1578,8 +1582,12 @@ mod tests {
         assert!(both.world_state().unwrap().body("B").is_none());
         let first = chamfer("first");
         assert_eq!(first.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
-        let cap = area(&first, "A") - 2.0 * bevel;
-        assert!((area(&both, "A") - 2.0 * bevel - 2.0 * cap).abs() < 1e-3 * area(&both, "A"), "{} {cap} {bevel}", area(&both, "A"));
+        // Each cap keeps its arc between the feet, at angle asin((3 + h) / 5) = asin(9/13) from
+        // y = 3 seen from its centre: 5 (pi - 2 asin(9/13)) of it, 16 long.
+        let cap = 16.0 * 5.0 * (std::f64::consts::PI - 2.0 * 0.764_682_177_862_670_1);
+        let (got_first, got_both) = (area(&first, "A"), area(&both, "A"));
+        assert!((got_first - (cap + 2.0 * bevel)).abs() < 1e-3 * got_first, "{got_first} vs {}", cap + 2.0 * bevel);
+        assert!((got_both - (2.0 * cap + 2.0 * bevel)).abs() < 1e-3 * got_both, "{got_both} vs {}", 2.0 * cap + 2.0 * bevel);
     }
 
     /// A tube (radius 5, z -8..8, one face round its axis) and a disc of radius 5 at z = 0 that

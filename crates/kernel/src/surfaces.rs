@@ -3454,6 +3454,7 @@ mod tests {
         let face = |b: &Body, p: Vec3| face_sheet(b, nearest_face(b, p).unwrap()).unwrap();
         let front = face(&wide, Vec3::new(5.0, 0.0, 5.0));
         let whole = stitch(&[&face(&wide, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
+        assert!(whole.record().edges.iter().any(|e| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)));
         assert!(sewn_along_whole_edges(&whole).unwrap());
         let part = stitch(&[&face(&narrow, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
         assert!(part.record().edges.iter().any(|e| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)));

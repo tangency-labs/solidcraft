@@ -1447,16 +1447,16 @@ fn round_seam(
     // `first` and `none`: the pieces of the result, put back on the model as it was.
     let (piece_a, rounds) = kernel::rounded_parts(&rounded.body, a.point.0, b.point.0)?;
     let piece_a = rounded.then(piece_a);
-    let rounds: Vec<Traced> = rounds.into_iter().map(|r| rounded.then(r)).collect();
     *st = before;
     if trim == FilletTrim::First {
+        let rounds: Vec<Traced> = rounds.into_iter().map(|r| rounded.then(r)).collect();
         let sewn = sewn_to_rounds(&piece_a, &rounds)?;
         let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = ModelBody::traced_new(mb.name, sewn, mb.feature);
         }
     } else {
-        push_rounds(st, f, rounds);
+        push_rounds(st, f, &rounded, rounds);
     }
     Ok(())
 }
@@ -1469,8 +1469,17 @@ fn sewn_to_rounds(piece: &Traced, rounds: &[Traced]) -> Result<Traced> {
     Ok(Traced::step(sewn, &parts))
 }
 
-/// Each of `rounds` alone a new surface body of feature `f` (`trim` none), in order.
-fn push_rounds(st: &mut ModelState, f: &Feature, rounds: Vec<Traced>) {
+/// Each of `rounds` (pieces of `rounded`) alone a new surface body of feature `f` (`trim` none).
+/// Several are named as the pieces of one body are (`Lineage::lumps`): when the feature is
+/// stamped, `order_lumps` hands out its body names in the order of the rounds' face names, which
+/// follow history, not in the order the kernel listed them, which an upstream edit can change.
+fn push_rounds(st: &mut ModelState, f: &Feature, rounded: &Traced, rounds: Vec<kernel::Body>) {
+    let rounds: Vec<Traced> = if rounds.len() < 2 {
+        rounds.into_iter().map(|r| rounded.then(r)).collect()
+    } else {
+        let lineages = crate::lineage::Lineage::lumps(&rounded.body, rounded.lineage.as_ref(), &rounds);
+        rounds.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe: None }).collect()
+    };
     for (k, round) in rounds.into_iter().enumerate() {
         let name = new_name(st, f, k);
         st.bodies.push(ModelBody::traced_new(name, round, f.id));
@@ -1599,11 +1608,11 @@ fn round_to_solid_face(
     let rounded = round_the_seam(&sewn, round)?;
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
-    let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     if trim == FilletTrim::None {
-        push_rounds(st, f, blends);
+        push_rounds(st, f, &rounded, blends);
         return Ok(());
     }
+    let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = ModelBody::traced_new(sb.name, joined, sb.feature);
