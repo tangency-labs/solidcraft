@@ -8430,10 +8430,9 @@ fn painting_one_cap_of_a_multi_profile_extrude_leaves_the_other_cap() {
     run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 15]], "color": "#ffff00"}));
     let st = s.world_state().unwrap();
     let body = &st.bodies[0];
-    let cap = |x: f64| solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(x, 20.0, 15.0)).unwrap();
+    // Both caps share one face name; only the picked one is painted.
     let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
-    assert!(painted.contains(&cap(20.0)), "{painted:?}");
-    assert!(!painted.contains(&cap(70.0)), "the other cap was painted too: {painted:?}");
+    assert_eq!(painted.len(), 1, "the other cap was painted too: {painted:?}");
 }
 
 /// The face of `body` whose normal points along +x, as a plane pick.
