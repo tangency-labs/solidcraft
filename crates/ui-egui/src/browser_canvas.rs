@@ -6,8 +6,8 @@
 
 use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::{Plane, Vec2};
 
 use crate::SolveApp;
 use crate::browser::CanvasPointDrag;
@@ -610,7 +610,7 @@ mod tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (vals, _) = h.app.session.doc.param_values();
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
-        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(super::Vec2::new(x, y))).expect("on screen");
         let points = |h: &crate::scenario::Harness| h.app.tree.canvas_panel.as_ref().unwrap().points.clone();
         let (a, b, d) = ((c.center.x - 20.0, c.center.y), (c.center.x + 20.0, c.center.y), (c.center.x, c.center.y + 10.0));
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), false));
@@ -698,7 +698,7 @@ mod tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (vals, _) = h.app.session.doc.param_values();
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
-        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(super::Vec2::new(x, y))).expect("on screen");
         let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(super::click(&mut h.app, &proj, screen(c.center.x - 15.0, c.center.y - 5.0), false));
         assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_click_b");
@@ -749,8 +749,8 @@ mod tests {
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
         let ax = c.center.x - 20.0;
         let bx = c.center.x + 20.0;
-        let sa = proj.to_screen(plane.to_world(solidcore_record::Vec2::new(ax, c.center.y))).expect("point A on screen");
-        let sb = proj.to_screen(plane.to_world(solidcore_record::Vec2::new(bx, c.center.y))).expect("point B on screen");
+        let sa = proj.to_screen(plane.to_world(super::Vec2::new(ax, c.center.y))).expect("point A on screen");
+        let sb = proj.to_screen(plane.to_world(super::Vec2::new(bx, c.center.y))).expect("point B on screen");
         assert!(super::click(&mut h.app, &proj, sa, false), "first click sets A");
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.next, 1);
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(panel.next, 0);
         assert!((panel.b[0] - bx).abs() < 0.5, "{:?}", panel.b);
         let before = panel.a;
-        let miss = plane.to_world(solidcore_record::Vec2::new(c.center.x + 500.0, c.center.y));
+        let miss = plane.to_world(super::Vec2::new(c.center.x + 500.0, c.center.y));
         if let Some(sm) = proj.to_screen(miss) {
             assert!(!super::click(&mut h.app, &proj, sm, false));
             assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().a, before);
@@ -786,7 +786,7 @@ mod tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (vals, _) = h.app.session.doc.param_values();
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
-        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(super::Vec2::new(x, y))).expect("on screen");
 
         // Place initial A and B cleanly inside the canvas.
         let panel = h.app.tree.canvas_panel.as_mut().unwrap();
@@ -869,7 +869,7 @@ mod tests {
             let c = h.app.session.doc.canvases[0].clone();
             let (vals, _) = h.app.session.doc.param_values();
             let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
-            let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+            let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(super::Vec2::new(x, y))).expect("on screen");
 
             let panel = h.app.tree.canvas_panel.as_mut().unwrap();
             panel.a = [c.center.x - 15.0, c.center.y];
@@ -921,7 +921,7 @@ mod tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (vals, _) = h.app.session.doc.param_values();
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
-        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(super::Vec2::new(x, y))).expect("on screen");
 
         // 1. Plain click away from A and B places Point A (next: 0 -> 1).
         let click_a = screen(c.center.x - 12.0, c.center.y + 6.0);
