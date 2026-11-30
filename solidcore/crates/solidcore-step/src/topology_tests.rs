@@ -2622,7 +2622,7 @@ fn an_edge_on_a_tightly_wound_spline_ends_on_its_vertexs_own_turn() {
     let points = (0..30)
         .map(|i| {
             let a = f64::from(i) * 100f64.to_radians();
-            [10.0 * a.cos(), 10.0 * a.sin(), 0.5 * a / TAU]
+            [10.0 * det::cos(a), 10.0 * det::sin(a), 0.5 * a / TAU]
         })
         .collect();
     let knots = [vec![0.0; 3], (1..28).map(f64::from).collect(), vec![28.0; 3]].concat();
