@@ -524,3 +524,31 @@ fn the_thickness_field_keeps_the_keyboard_while_it_is_sliced_again() {
     h.frames(1);
     assert_eq!(form(&mut h).thickness, "4.5", "the next keys go on into the field");
 }
+
+/// Enter in a field of the window takes the typed value, as clicking elsewhere does, and leaves
+/// the window open: it has no OK for Enter to run, and the change is sliced again.
+#[test]
+fn enter_in_a_field_keeps_the_window_and_slices_the_value() {
+    let mut h = with_box();
+    open(&mut h);
+    wait_ready(&mut h);
+    let row = crate::scenario::rect_of("dialog:row:Sheet thickness").expect("the Sheet thickness row");
+    let at = egui::pos2(row.right() - 8.0, row.center().y);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "a click in Sheet thickness takes the keyboard");
+    form(&mut h).thickness.clear();
+    h.frames(1);
+    h.step(&json!({"text": "5"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Fab(_))), "Enter closed the window");
+    assert_eq!(form(&mut h).thickness, "5");
+    let began = std::time::Instant::now();
+    while h.app.fab.result.as_ref().and_then(|r| r.as_ref().ok()).is_none_or(|r| r["thickness"] != 5.0) {
+        assert!(began.elapsed().as_secs() < 60, "the typed thickness was not sliced");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frames(1);
+    }
+    assert!(h.app.dialog.is_some(), "the window stays open after the slicing");
+}
