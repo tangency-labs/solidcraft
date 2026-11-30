@@ -684,6 +684,9 @@ fn merge_boolean_with_driver(
     if let Some(o) = other.as_mut() {
         o.refresh_cached_topology();
     }
+    if manifold_solids {
+        solid_result_holds(k, &mut result, operation)?;
+    }
     let edges = driver
         .engine()
         .map(|engine| engine.state.edges.clone())
@@ -693,6 +696,76 @@ fn merge_boolean_with_driver(
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
     crate::topology::brep::p2::is_manifold_solid(brep)
+}
+
+/// Not upstream: the post-condition of the union, intersection or difference of two manifold
+/// solids, read exactly from the result's B-rep (its region labels and its edges' faces), never
+/// from a mesh. A result that keeps faces must hold material: one whose every region is void
+/// has volume 0 though faces are left, which no such operation gives (an empty result has no
+/// faces left). And at each edge with more than two faces, where the result's radial order
+/// is the merge's reading of faces that meet there (a tool face tangent to a wall along a line
+/// it touches, the wall's sweep ending there or not), the faces must read in order
+/// round the edge, as the validity check reads them (`check_brep_local` of those edges). Such
+/// edges are few, so the check costs little. Either failure is the kernel's, and refused in
+/// words rather than returned as a body.
+///
+/// # Errors
+///
+/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
+/// that fails either check; those of the check.
+fn solid_result_holds(
+    k: &mut Kernel,
+    result: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<()> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+    ) || result.face_list().is_empty()
+    {
+        return Ok(());
+    }
+    let mut material = false;
+    for r in brep_p1::regions(result, None)? {
+        // a region the kernel is unsure of counts as material: only void is refused
+        if result.region(r)?.is_void() != 1 {
+            material = true;
+            break;
+        }
+    }
+    if !material {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Classify,
+            "the result of two solids keeps faces that bound no material: every region of it \
+             is void, so its volume is 0 though faces are left",
+        ));
+    }
+    let mut crowded = Vec::new();
+    for e in brep_p1::edges(result, None)? {
+        if crate::topology::edge::faces(result, e, None)?.len() > 2 {
+            crowded.push(e);
+        }
+    }
+    if crowded.is_empty() {
+        return Ok(());
+    }
+    let check = crate::topology::brep::validation::check_brep_local(
+        k,
+        result,
+        crate::topology::brep::validation::CheckLevel::Level0,
+        &[],
+        &crowded,
+    )?;
+    if check.assert_valid != Some(true) {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Merge,
+            "the result of two solids has an edge where more than two faces meet whose faces \
+             do not read in order round it: the merge put a face in the wrong sector there",
+        ));
+    }
+    Ok(())
 }
 
 /// Booleans two B-reps (`SmApiBoolean`): `brep1` is modified into the result; `brep2`

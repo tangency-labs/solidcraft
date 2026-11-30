@@ -3017,3 +3017,166 @@ fn a_cut_at_the_rim_or_apex_of_a_solid_cone_is_never_an_invalid_body() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The part of polygon `poly` (counterclockwise) where `n . p >= 0`.
+fn half_plane_clip(poly: &[(f64, f64)], n: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        let (fa, fb) = (n.0 * a.0 + n.1 * a.1, n.0 * b.0 + n.1 * b.1);
+        if fa >= 0.0 {
+            out.push(a);
+        }
+        if (fa >= 0.0) != (fb >= 0.0) {
+            let t = fa / (fa - fb);
+            out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+        }
+    }
+    out
+}
+
+/// The signed area of polygon `p` (positive counterclockwise).
+fn signed_area(p: &[(f64, f64)]) -> f64 {
+    let mut s = 0.0;
+    for (a, b) in p.iter().zip(p.iter().cycle().skip(1)) {
+        s += a.0 * b.1 - a.1 * b.0;
+    }
+    s / 2.0
+}
+
+/// The area of convex polygon `poly` inside the wedge from angle 0 counterclockwise to
+/// `sweep` degrees about the origin.
+fn area_in_wedge(poly: &[(f64, f64)], sweep: f64) -> f64 {
+    if sweep >= 360.0 {
+        return signed_area(poly).abs();
+    }
+    let within = |a0: f64, a1: f64| {
+        let p = half_plane_clip(poly, (-det::sin(a0), det::cos(a0)));
+        signed_area(&half_plane_clip(&p, (det::sin(a1), -det::cos(a1)))).abs()
+    };
+    let e = sweep.to_radians();
+    if sweep <= 180.0 {
+        within(0.0, e)
+    } else {
+        signed_area(poly).abs() - within(e, 2.0 * PI)
+    }
+}
+
+/// The 3 x 3 square with a corner at radius `r` on the ray at `deg` degrees, one side along
+/// the ray and one across it, counterclockwise from the ray (clockwise where `mirrored`): its
+/// side across the ray is the plane tangent to the circle of radius `r` there.
+fn square_on_a_ray(r: f64, deg: f64, mirrored: bool) -> Vec<(f64, f64)> {
+    let ray = (det::cos(deg.to_radians()), det::sin(deg.to_radians()));
+    let s = if mirrored { -1.0 } else { 1.0 };
+    let across = (-ray.1 * s, ray.0 * s);
+    let c = (r * ray.0, r * ray.1);
+    vec![
+        c,
+        (c.0 + 3.0 * ray.0, c.1 + 3.0 * ray.1),
+        (
+            c.0 + 3.0 * (ray.0 + across.0),
+            c.1 + 3.0 * (ray.1 + across.1),
+        ),
+        (c.0 + 3.0 * across.0, c.1 + 3.0 * across.1),
+    ]
+}
+
+/// `wall` less the prism over polygon `q` from `z.0` to `z.1`: `Ok(Some(volume))` for a body
+/// that passes the check, `Ok(None)` for a refusal, `Err` for a body that fails the check.
+fn cut_by_prism(
+    k: &mut Kernel,
+    wall: Brep,
+    q: &[(f64, f64)],
+    z: (f64, f64),
+) -> Result<Option<f64>, String> {
+    let mut q = q.to_vec();
+    if signed_area(&q) < 0.0 {
+        q.reverse();
+    }
+    let sides: Vec<Curve> = q
+        .iter()
+        .zip(q.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            Curve::from(
+                solidcore::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, z.0),
+                    Point3::new(b.0, b.1, z.0),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let srefs: Vec<_> = sides.iter().map(Some).collect();
+    let tool = create_linear_sweep(k, &srefs, Vec3::Z, z.1 - z.0, true).unwrap();
+    let Ok(mut out) = boolean_difference(k, wall, tool) else {
+        return Ok(None);
+    };
+    let lines = check_brep(k, &mut out, CheckLevel::Level2).unwrap().lines();
+    if let Some(first) = lines.first() {
+        return Err(first.clone());
+    }
+    let store = AttributeStore::new();
+    let key_of = |_| ObjectKey(0);
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &key_of,
+    };
+    Ok(Some(brep_volume(k, &mut out, 1e-7, &attrs).unwrap()))
+}
+
+/// The cone walls of [`cone_walls_cut_at_their_rims`] swept part way round (90, 180, 200 and
+/// 270 degrees) and all the way, each cut by the square of [`square_on_a_ray`] whose side
+/// across the ray touches the rim of radius 4 (a hair inside it, within the contact
+/// tolerance): on a sweep's end plane (at its start, a hair past it, at its end), with the
+/// square straddling an end plane (its corner 10 to 20 degrees before the end, the square
+/// running on past it), and inside the sweep, each way round. The exact model leaves the
+/// wall's volume, 128 pi times the sweep's share of a turn (Pappus), less the square's area
+/// inside the sweep's wedge (the wall is 1 thick along Z over the square; the lens under the
+/// rim is under 1e-7). Every cut is that volume, or refused: never a body that fails the
+/// check, and never one with faces but no material (volume 0), as a touch on an end plane
+/// once gave.
+#[test]
+fn a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_volume_or_refused() {
+    let tol = contact_tol_3d(&Kernel::default());
+    let pairs = [
+        (90.0, 0.0),
+        (270.0, 0.0),
+        (270.0, 1e-9),
+        (90.0, 90.0),
+        (180.0, 180.0),
+        (270.0, 270.0),
+        (90.0, 70.0),
+        (180.0, 170.0),
+        (200.0, 190.0),
+        (270.0, 250.0),
+        (180.0, 90.0),
+        (270.0, 45.0),
+        (360.0, 0.0),
+        (360.0, 45.0),
+    ];
+    let mut failed = Vec::new();
+    for s in [0.5, 3.0] {
+        let hz = 8.0 / s;
+        let profile = [(4.0, 0.0), (12.0, hz), (12.0, hz + 1.0), (4.0, 1.0)];
+        for (sweep, deg) in pairs {
+            for mirrored in [false, true] {
+                let want = 128.0 * PI * sweep / 360.0
+                    - area_in_wedge(&square_on_a_ray(4.0, deg, mirrored), sweep);
+                for f in [0.9, 1e-3] {
+                    let mut k = Kernel::default();
+                    let wall = revolved(&mut k, &profile, sweep);
+                    let q = square_on_a_ray(4.0 - f * tol, deg, mirrored);
+                    let case = format!(
+                        "s = {s}, sweep {sweep}, at {deg}, mirrored {mirrored}, {f} tol in"
+                    );
+                    match cut_by_prism(&mut k, wall, &q, (-1.0, hz + 2.0)) {
+                        Ok(None) => {}
+                        Ok(Some(v)) if (v - want).abs() <= VOLUME_REL_TOL * want => {}
+                        Ok(Some(v)) => failed.push(format!("{case}: volume {v} against {want}")),
+                        Err(e) => failed.push(format!("{case}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
