@@ -1337,7 +1337,7 @@ fn cell_grid_sends_the_voronoi_values_and_edit_restores_them() {
     h.app.run("solid.cell_grid", hexagons).unwrap();
     let mut kind = h.app.session.doc.find_feature("CellGrid1").unwrap().kind.clone();
     if let FeatureKind::CellGrid { shape, seed, irregularity, corner_radius, .. } = &mut kind {
-        *shape = solidcore_record::cell_grid::CellShape::Voronoi;
+        *shape = serde_json::from_value(json!("voronoi")).unwrap();
         *seed = Some("7".into());
         *irregularity = Some("0.4".into());
         *corner_radius = Some("0.5 mm".into());
