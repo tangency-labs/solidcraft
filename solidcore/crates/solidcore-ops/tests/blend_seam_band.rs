@@ -24,7 +24,8 @@ use solidcore_ops::{
     Corners,
 };
 
-/// The stand-in pin's seam as a cylinder makes it, in degrees from +X toward +Z about the pin.
+/// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
+/// +X toward +Z about the pin.
 const SEAM: f64 = 35.12;
 
 /// The angle in degrees about +Z of the middle of `b`'s seam edge (both its sides on one face).
@@ -148,7 +149,7 @@ fn pin_seam_back(b: &Body, seam: f64) -> bool {
 
 /// How many seam turns the blend of the edge of `b` through `at` takes ([`seam_turns_off_chain`]):
 /// none for a twin, whose seam is already in the gap's middle (its blend is main's, not one
-/// through the turn under test), one for a body whose seam is in the band.
+/// through the turn under test), one for a body whose seam is off the gap's middle.
 fn turns(b: &Body, at: [f64; 3]) -> usize {
     let i = edge_near(b, at);
     let (k, mut brep) = kernel_copy(b);

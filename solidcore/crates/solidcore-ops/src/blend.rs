@@ -1195,7 +1195,7 @@ fn pass_on(
         // a swept turn the corners step refused, with the kernel's reason
         let refused_turn = match &step {
             Err(e) if p.turn == Turn::Swept && prepared_ok => {
-                turn_refusal(&s, e, names.unwrap_or(Names::of(s.target())))
+                turn_refusal(&s, e, names.unwrap_or_else(|| Names::of(s.target())))
             }
             _ => None,
         };
@@ -1227,7 +1227,7 @@ fn pass_on(
                         stopped.mitred = s.mitred_edges();
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
-                    let names = names.unwrap_or(Names::of(s.target()));
+                    let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
                     Ok(Err(Refused::Error(error)))
@@ -1238,7 +1238,7 @@ fn pass_on(
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
-                    let names = names.unwrap_or(Names::of(s.target()));
+                    let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
                     Ok(Err(Refused::Error(error)))

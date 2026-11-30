@@ -48,9 +48,12 @@
 //! body's. No face is turned onto a surface another face already lies on, so [`seams_back`]
 //! finds only the turned faces.
 //!
-//! The gap's window reads a circle's arc from its vertices, and any other chain edge by its own
-//! interval on its curve: an edge across the start of a closed curve that is not periodic is
-//! read where it lies.
+//! The gap's window reads an ellipse's (a circle's) arc from its vertices, and any other chain
+//! edge by its own interval on its curve: an edge across the start of a closed curve that is
+//! not periodic is read where it lies.
+//!
+//! The turned seam may pass close to another loop of the face (a hole's opening off the chain):
+//! the gap is the chain's alone, and the seam may cross or graze other loops as it may anywhere.
 //!
 //! Deviations: none (not a port). No recursion.
 
@@ -189,7 +192,7 @@ fn window_tolerance(b: &Brep, on: &[EdgeId]) -> Result<Option<f64>> {
     Ok(Some(tol))
 }
 
-/// `arc`'s curve and its STEP interval on it for the pre-turn's window: a circle's (periodic)
+/// `arc`'s curve and its STEP interval on it for the pre-turn's window: an ellipse's (periodic)
 /// from its vertices ([`step_arc`]), any other curve's the edge's own interval on it, wherever
 /// its vertices are on the curve (read from them, an edge across a closed curve's start would
 /// have to restart the curve, which [`edge_interval`] refuses).
