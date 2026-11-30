@@ -226,17 +226,42 @@ pub struct MixedDefinition {
 
 /// A tight-corner bridge patch's definition (#17346 / solidcore#2546): a round of radius `R >= r`
 /// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
-/// outer corner) between two planar walls square to the base plane, represented by the exact
-/// `3 x 3` rational biquadratic Bézier patch derived from `spec`.
-#[derive(Debug, Clone, Copy)]
+/// outer corner) between two planar walls square to the base plane, derived in closed form from
+/// its four actual support surfaces (`base`, `cylinder`, `walls`) and represented by the exact
+/// `3 x 3` rational biquadratic Bézier patch (bound 0).
+#[derive(Debug, Clone)]
 pub struct TightCornerDefinition {
-    /// The exact geometric specification of the corner.
+    /// The base plane face (floor / top plane `F`).
+    pub(crate) base: Box<Surface>,
+    /// The vertical corner cylinder face `Cr` of radius `r`.
+    pub(crate) cylinder: Box<Surface>,
+    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    pub(crate) walls: [Box<Surface>; 2],
+    /// The exact geometric specification derived from the supports.
     pub(crate) spec: TightCornerSpec,
-    /// The tolerance the construction matched the net within.
+    /// The tolerance the construction checked the supports and net within.
     pub(crate) tol: f64,
 }
 
 impl TightCornerDefinition {
+    /// The base plane support surface.
+    #[must_use]
+    pub fn base(&self) -> &Surface {
+        &self.base
+    }
+
+    /// The vertical corner cylinder support surface.
+    #[must_use]
+    pub fn cylinder(&self) -> &Surface {
+        &self.cylinder
+    }
+
+    /// The two flanking planar wall support surfaces `[W1, W2]` in `u = 0, u = 1` order.
+    #[must_use]
+    pub fn walls(&self) -> [&Surface; 2] {
+        [&self.walls[0], &self.walls[1]]
+    }
+
     /// The exact geometric specification.
     #[must_use]
     pub const fn spec(&self) -> TightCornerSpec {
@@ -249,10 +274,39 @@ impl TightCornerDefinition {
         self.tol
     }
 
+    /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
+    /// re-derives the corner centre (intersection of `base` and both walls offset by `R`), virtual
+    /// sharp corner, and exact `3 x 3` rational biquadratic patch directly from the supports,
+    /// verifies agreement with the stored specification, and proves `net` matches the derived
+    /// patch within `self.tol`. As an exact corner kind, returns `Ok(0.0)`.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
-        let patch = self.spec.patch()?;
+        let (derived, v_sharp, p_apex) = TightCornerSpec::derive_from_supports(
+            k,
+            &self.base,
+            &self.cylinder,
+            [&self.walls[0], &self.walls[1]],
+            self.spec.round_radius,
+            self.spec.base_normal,
+            self.spec.wall_normals,
+            self.tol,
+        )
+        .map_err(|e| {
+            if e.is_unported_or_cancelled() {
+                e
+            } else {
+                refuse("a tight corner's supports do not match its exact corner geometry")
+            }
+        })?;
+        if derived.axis_origin.distance(self.spec.axis_origin) > self.tol
+            || (derived.corner_radius - self.spec.corner_radius).abs() > self.tol
+        {
+            return Err(refuse(
+                "a tight corner's stored spec disagrees with its support faces",
+            ));
+        }
+        let patch = derived.patch_from_points(false, v_sharp, p_apex)?;
         match net_distance(&patch, &form_of(k, net)?) {
-            Some(d) if d <= self.tol => Ok(d),
+            Some(d) if d <= self.tol => Ok(0.0),
             _ => Err(refuse(
                 "a tight corner's net is not its exact biquadratic patch",
             )),
@@ -898,12 +952,21 @@ impl CornerDefinition {
         Ok(Self::Setback(SetbackDefinition { fill, patch }))
     }
 
-    /// A tight-corner bridge patch's definition (#17346 / solidcore#2546).
+    /// A tight-corner bridge patch's definition on copies of its four support faces (`base`,
+    /// `cylinder`, `walls`) (#17346 / solidcore#2546).
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for an invalid spec or a tolerance not finite and positive.
-    pub fn tight_corner(spec: TightCornerSpec, tol: f64) -> Result<Self> {
+    /// `InvalidInput` for an invalid spec or a tolerance not finite and positive; those of copying
+    /// the support surfaces.
+    pub fn tight_corner(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        spec: TightCornerSpec,
+        tol: f64,
+    ) -> Result<Self> {
         if !(tol.is_finite() && tol > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -911,7 +974,14 @@ impl CornerDefinition {
             ));
         }
         let spec = spec.from_stored()?;
-        Ok(Self::TightCorner(TightCornerDefinition { spec, tol }))
+        let [w0, w1] = walls;
+        Ok(Self::TightCorner(TightCornerDefinition {
+            base: bare(k, base)?,
+            cylinder: bare(k, cylinder)?,
+            walls: [bare(k, w0)?, bare(k, w1)?],
+            spec,
+            tol,
+        }))
     }
 
     /// The kind.
@@ -944,10 +1014,9 @@ impl CornerDefinition {
     #[must_use]
     pub fn bound(&self) -> f64 {
         match self {
-            Self::Ball(_) | Self::Swept(_) | Self::End(_) => 0.0,
+            Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_) => 0.0,
             Self::Setback(d) => d.fill.tol,
             Self::Mixed(d) => d.tol,
-            Self::TightCorner(d) => d.tol,
         }
     }
 
@@ -962,7 +1031,8 @@ impl CornerDefinition {
     }
 
     /// The `i`-th surface the face is built on: a Swept turn's common face, an End's
-    /// support face (a Ball's patch keeps none: its sphere is its definition).
+    /// support face, a `TightCorner`'s base, cylinder and two flanking walls (a Ball's patch
+    /// keeps none: its sphere is its definition).
     #[must_use]
     pub fn support(&self, i: usize) -> Option<&Surface> {
         match (self, i) {
@@ -971,6 +1041,10 @@ impl CornerDefinition {
             (Self::Setback(d), i) => d.fill.rounds.get(i).map(|r| &*r.surface),
             (Self::Mixed(d), 2) => Some(&d.common),
             (Self::Mixed(d), i) => d.blends.get(i).map(|b| &**b),
+            (Self::TightCorner(d), 0) => Some(&d.base),
+            (Self::TightCorner(d), 1) => Some(&d.cylinder),
+            (Self::TightCorner(d), 2) => Some(&d.walls[0]),
+            (Self::TightCorner(d), 3) => Some(&d.walls[1]),
             _ => None,
         }
     }
@@ -1156,6 +1230,13 @@ impl CornerDefinition {
                 d.transform(rotate_n_move);
             }
             Self::TightCorner(d) => {
+                d.base
+                    .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                d.cylinder
+                    .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                for w in &mut d.walls {
+                    w.transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
+                }
                 d.spec.axis_origin = point(d.spec.axis_origin);
                 d.spec.base_normal = rotate_n_move
                     .transform_vector(d.spec.base_normal)

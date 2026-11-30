@@ -836,12 +836,16 @@ pub(crate) fn any_nested_geometry(
                                 }
                                 push(Geometry::Surface(&mixed.common));
                             }
+                            CornerDefinition::TightCorner(tc) => {
+                                push(Geometry::Surface(&tc.base));
+                                push(Geometry::Surface(&tc.cylinder));
+                                for wall in &tc.walls {
+                                    push(Geometry::Surface(wall));
+                                }
+                            }
                             // Clone shares a Setback's fill instead of cloning its surfaces; a
-                            // Ball holds a sphere and B-spline boundary curves, and a
-                            // TightCorner holds only its analytic parameters, nothing nested.
-                            CornerDefinition::Setback(_)
-                            | CornerDefinition::Ball(_)
-                            | CornerDefinition::TightCorner(_) => {}
+                            // Ball holds a sphere and B-spline boundary curves, nothing nested.
+                            CornerDefinition::Setback(_) | CornerDefinition::Ball(_) => {}
                         },
                         // a section blend's definition holds frames, no geometry
                         KeptDefinition::Sweep(_) | KeptDefinition::SectionBlend(_) => {}

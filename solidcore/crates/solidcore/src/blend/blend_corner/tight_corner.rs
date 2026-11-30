@@ -40,19 +40,28 @@
 //! Not upstream. No recursion.
 
 use core::f64::consts::FRAC_1_SQRT_2;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use crate::blend::blend_corner::{bernstein_product_21, foot_on_surface, rational_span};
+use crate::blend::blend_corner::ball::BallSolvers;
+use crate::blend::blend_corner::{
+    bernstein_product_21, foot_on_surface, rational_span, BlendCorner, BlendCornerEvent, BlendEnd,
+    BlendTurn,
+};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletEdgeType, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_geom::p4::set_edge_curve;
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p2::{store_parts, FilletGeomParts};
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::global_solver::SolverOperation;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
@@ -62,6 +71,8 @@ use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceDat
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::surface::implicit::{lies_on, AnalyticSupport};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -107,7 +118,187 @@ fn is_finite_point(p: Point3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
+/// Extracts `(axis_point, unit_axis, radius)` from a cylindrical support surface and proves via
+/// [`lies_on`] that its NURBS form lies on that exact cylinder.
+fn certified_cylinder(k: &Kernel, surface: &Surface, tol: f64) -> Result<(Point3, Vec3, f64)> {
+    let form = as_b_spline(k, surface)?
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP_CREATE, "tight-corner cylinder support has no NURBS form")
+        })?;
+    if let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(surface) {
+        let cyl = AnalyticSupport::Cylinder { placement, radius }.implicit();
+        if !lies_on(&form, &cyl)? {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder support's form is off its analytic cylinder",
+            ));
+        }
+        let axis = placement.x_axis().cross(placement.y_axis()).unitize()?;
+        return Ok((placement.origin(), axis, radius));
+    }
+    let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let q = BlendQuadric::from_surface(k, surface, mid, tol)?;
+    if q.kind != QuadricKind::Cylinder || !(q.radius.is_finite() && q.radius > EFF_ZERO) {
+        return Err(SolidError::invalid_input(
+            OP_CREATE,
+            "tight-corner corner support is not a circular cylinder",
+        ));
+    }
+    let axis = q.dir.unitize()?;
+    let ref_vec = if axis.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x_axis = axis.cross(ref_vec).unitize()?;
+    let y_axis = axis.cross(x_axis).unitize()?;
+    let placement = Axis2Placement::from_stored(q.point, x_axis, y_axis);
+    let cyl = AnalyticSupport::Cylinder {
+        placement,
+        radius: q.radius,
+    }
+    .implicit();
+    if !lies_on(&form, &cyl)? {
+        return Err(SolidError::invalid_input(
+            OP_CREATE,
+            "tight-corner cylinder support's form is off its derived cylinder",
+        ));
+    }
+    Ok((q.point, axis, q.radius))
+}
+
 impl TightCornerSpec {
+    /// Derives the tight-corner specification, virtual sharp corner `V_0`, and exact floor apex
+    /// `P` (intersection of the base plane `F` with both flanking wall planes offset by
+    /// `round_radius`) directly from the four actual support surfaces (`base`, `cylinder`,
+    /// `walls`), using `(ball_base_hint, ball_wall_hints)` to orient the plane normals onto the
+    /// ball side and verify alignment.
+    ///
+    /// Proves that `base` and `walls` are planes, `cylinder` is a certified circular cylinder
+    /// perpendicular to `base`, both walls are perpendicular to `base` and tangent to `cylinder`
+    /// on the ball side, and `0 < r <= round_radius`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if any support face fails its geometric certification or precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_from_supports(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        round_radius: f64,
+        ball_base_hint: Vec3,
+        ball_wall_hints: [Vec3; 2],
+        tol: f64,
+    ) -> Result<(Self, Point3, Point3)> {
+        if !(round_radius.is_finite() && round_radius > EFF_ZERO && tol.is_finite() && tol > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner round radius and tolerance must be finite and positive",
+            ));
+        }
+        let hint_base = ball_base_hint.unitize()?;
+        let hint_w0 = ball_wall_hints[0].unitize()?;
+        let hint_w1 = ball_wall_hints[1].unitize()?;
+
+        let (cyl_point, cyl_axis, r) = certified_cylinder(k, cylinder, tol)?;
+        if !(r.is_finite() && r > EFF_ZERO && round_radius + EFF_ZERO >= r) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder radius must satisfy 0 < r <= R",
+            ));
+        }
+        let sin_tol = (tol / r).clamp(1.0e-9, 1.0e-3);
+
+        let bp = base.is_planar(k, tol)?;
+        if !bp.is_planar {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner base support is not planar",
+            ));
+        }
+        let n_f = if bp.normal.dot(hint_base) >= 0.0 {
+            bp.normal
+        } else {
+            -bp.normal
+        }
+        .unitize()?;
+        if n_f.cross(hint_base).length() > sin_tol {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner base plane normal disagrees with ball-side normal",
+            ));
+        }
+        if cyl_axis.cross(n_f).length() > sin_tol.max(ORTHO_TOL) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder axis is not perpendicular to the base plane",
+            ));
+        }
+        let axis_origin = cyl_point - n_f * (cyl_point - bp.point).dot(n_f);
+
+        let [w0, w1] = walls;
+        let wp0 = w0.is_planar(k, tol)?;
+        let wp1 = w1.is_planar(k, tol)?;
+        if !wp0.is_planar || !wp1.is_planar {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking wall supports must be planar",
+            ));
+        }
+        let orient_wall = |n: Vec3, hint: Vec3| -> Result<Vec3> {
+            let oriented = if n.dot(hint) >= 0.0 { n } else { -n }.unitize()?;
+            if oriented.cross(hint).length() > sin_tol {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane normal disagrees with ball-side normal",
+                ));
+            }
+            if oriented.dot(n_f).abs() > sin_tol.max(ORTHO_TOL) {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane is not perpendicular to the base plane",
+                ));
+            }
+            Ok(oriented)
+        };
+        let n0 = orient_wall(wp0.normal, hint_w0)?;
+        let n1 = orient_wall(wp1.normal, hint_w1)?;
+        if ((axis_origin - wp0.point).dot(n0) - r).abs() > tol
+            || ((axis_origin - wp1.point).dot(n1) - r).abs() > tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking walls are not tangent to the corner cylinder on the ball side",
+            ));
+        }
+
+        // Project wall normals strictly orthogonal to n_f and solve the exact 3-plane intersections
+        // for the virtual sharp corner V_0 = F ∩ W1 ∩ W2 and the offset-by-R corner centre
+        // P = F ∩ (W1 + R n1) ∩ (W2 + R n2).
+        let n0_h = (n0 - n_f * n0.dot(n_f)).unitize()?;
+        let n1_h = (n1 - n_f * n1.dot(n_f)).unitize()?;
+        let det_12 = n0_h.cross(n1_h).dot(n_f);
+        if det_12.abs() <= 1.0e-6 {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking walls are parallel or anti-parallel",
+            ));
+        }
+        let d0_sharp = (wp0.point - axis_origin).dot(n0_h);
+        let d1_sharp = (wp1.point - axis_origin).dot(n1_h);
+        let u1 = n1_h.cross(n_f);
+        let u2 = n_f.cross(n0_h);
+        let inv_det = 1.0 / det_12;
+        let v_sharp = axis_origin + (u1 * d0_sharp + u2 * d1_sharp) * inv_det;
+        let p_apex = axis_origin
+            + (u1 * (d0_sharp + round_radius) + u2 * (d1_sharp + round_radius)) * inv_det;
+
+        let spec = Self::new(axis_origin, n_f, [n0_h, n1_h], r, round_radius)?;
+        Ok((spec, v_sharp, p_apex))
+    }
     /// Validates and constructs a [`TightCornerSpec`].
     ///
     /// Checks finiteness, `corner_radius > 0`, `round_radius >= corner_radius`, unit normals,
@@ -354,9 +545,25 @@ impl TightCornerSpec {
     ///
     /// Those of [`Self::sharp_corner`], [`Self::base_apex`], and [`BSplineSurface::create_canonical`].
     pub fn patch_for_rails(&self, base_is_rail0: bool) -> Result<BSplineSurface> {
-        let ch = self.half_turn_cos();
         let v_sharp = self.sharp_corner()?;
         let p_apex = self.base_apex()?;
+        self.patch_from_points(base_is_rail0, v_sharp, p_apex)
+    }
+
+    /// Builds the exact `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
+    /// corner `v_sharp` (`F ∩ W1 ∩ W2`) and floor apex `p_apex` (`F ∩ (W1 + R n1) ∩ (W2 + R n2)`),
+    /// derived directly from the actual support faces.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineSurface::create_canonical`].
+    pub fn patch_from_points(
+        &self,
+        base_is_rail0: bool,
+        v_sharp: Point3,
+        p_apex: Point3,
+    ) -> Result<BSplineSurface> {
+        let ch = self.half_turn_cos();
         let [v0, v1] = self.wall_contacts();
         let up = self.base_normal * self.round_radius;
 
@@ -367,8 +574,9 @@ impl TightCornerSpec {
         let wv = [1.0, FRAC_1_SQRT_2, 1.0];
 
         // Control points in u-major order: index = i * 3 + j.
-        let mut points = Vec::with_capacity(9);
-        let mut weights = Vec::with_capacity(9);
+        let mut points = [Point3::default(); 9];
+        let mut weights = [0.0_f64; 9];
+        let mut idx = 0_usize;
         for (((&top_p, &base_p), &pole_p), &w_u) in
             top_row.iter().zip(&base_row).zip(&pole_row).zip(&wu)
         {
@@ -378,8 +586,11 @@ impl TightCornerSpec {
                 [top_p, base_p, pole_p]
             };
             for (&pt, &w_v) in cols.iter().zip(&wv) {
-                points.push(pt);
-                weights.push(w_u * w_v);
+                if let (Some(p_slot), Some(w_slot)) = (points.get_mut(idx), weights.get_mut(idx)) {
+                    *p_slot = pt;
+                    *w_slot = w_u * w_v;
+                }
+                idx += 1;
             }
         }
         let knots = [0.0, 1.0];
@@ -547,7 +758,7 @@ impl TightCornerSpec {
             let den = bernstein_product_21(ws, l);
             let along_c = bernstein_product_21(n, l);
             let across_c = bernstein_product_21(ws, num);
-            let mut uv_points = Vec::with_capacity(4);
+            let mut uv_points = Vec::new();
             let mut positive_den = true;
             for ((&dj, &aj), &cj) in den.iter().zip(&along_c).zip(&across_c) {
                 if dj <= EFF_ZERO {
@@ -589,23 +800,38 @@ impl TightCornerSpec {
         Ok(None)
     }
 
-    /// Builds [`FilletGeomParts`] for the tight-corner corner patch, attaching its
-    /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`) so the
-    /// resulting B-rep face is a certified definition.
+    /// Builds [`FilletGeomParts`] for the tight-corner patch derived directly from its four
+    /// actual support surfaces (`base`, `cylinder`, `walls`), attaching its certified
+    /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`, bound `0`).
     ///
     /// # Errors
     ///
-    /// Those of patch creation, corner definition attachment, and iso-curve extraction.
+    /// Those of support derivation, patch creation, corner definition attachment, and iso-curve
+    /// extraction.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_fillet_geom_parts(
         &self,
         k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
         base_is_rail0: bool,
         tol: f64,
     ) -> Result<FilletGeomParts> {
         use crate::surface::procedural_blend::corner::CornerDefinition;
-        let net = self.patch_for_rails(base_is_rail0)?;
+        let (derived, v_sharp, p_apex) = Self::derive_from_supports(
+            k,
+            base,
+            cylinder,
+            walls,
+            self.round_radius,
+            self.base_normal,
+            self.wall_normals,
+            tol,
+        )?;
+        let net = derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?;
         let mut surface = Surface::from(net);
-        let definition = CornerDefinition::tight_corner(*self, tol)?;
+        let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
 
         let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
@@ -672,22 +898,28 @@ impl TightCornerSpec {
     }
 }
 
-/// Active tight-corner corner bridge detected during a fillet session: links a tight concave
-/// vertical cylinder solver (`bridge_solver`, radius `r < R`) to its two flanking planar-wall
-/// floor-round solvers (`flank_solvers`, radius `R`) across their shared `base_face`.
+/// Active tight-corner corner bridge detected during corner classification: links a tight
+/// same-convexity vertical cylinder solver (`bridge_solver`, radius `r < R`) to its two flanking
+/// planar-wall round solvers (`flank_solvers`, radius `R`) across their shared `base_face`, with
+/// geometric room proved on `base_face`, both flanking edges, both vertical seam edges, and the
+/// corner cylinder.
 #[derive(Debug, Clone)]
 pub struct TightCornerBridge {
     /// Exact corner geometry (`wall_normals[0]` at `vertices[0]`, `wall_normals[1]` at `vertices[1]`).
     pub spec: TightCornerSpec,
-    /// Solver on the tight concave vertical cylinder / floor arc edge.
+    /// Solver on the tight vertical cylinder / base arc edge.
     pub bridge_solver: FilletSolverId,
     /// Flanking straight-edge solvers `[s_0, s_1]` at `[vertices[0], vertices[1]]`.
     pub flank_solvers: [FilletSolverId; 2],
     /// Target vertices `[v_start, v_end]` of the tight cylinder arc edge.
     pub vertices: [VertexId; 2],
-    /// Shared floor plane face in `target`.
+    /// Flanking straight edges `[fe_0, fe_1]` in `target`.
+    pub flank_edges: [EdgeId; 2],
+    /// Exact straight lengths of `flank_edges` (for cross-bridge room checks on shared edges).
+    pub flank_edge_lengths: [f64; 2],
+    /// Shared base plane face in `target`.
     pub base_face: FaceId,
-    /// Concave vertical cylinder face in `target`.
+    /// Vertical corner cylinder face in `target`.
     pub cyl_face: FaceId,
     /// Flanking planar wall faces `[f_wall_0, f_wall_1]` in `target`.
     pub wall_faces: [FaceId; 2],
@@ -695,38 +927,43 @@ pub struct TightCornerBridge {
     pub base_is_rail0: bool,
     /// For each flanking solver, whether rail 0 rolls on `base_face` (else rail 1).
     pub flank_base_is_rail0: [bool; 2],
-    /// Whether `bridge_solver`'s cylinder rail in `pseudo` runs from `vertices[1]` to
-    /// `vertices[0]` (set during Stage 10 so `u = 0` matches the rail's start vertex).
-    pub u_reversed: bool,
     /// Construction tolerance (`approx_tol_3d`).
     pub tol: f64,
 }
 
-impl TightCornerBridge {
-    /// Returns the side index (`0` or `1`) if `vertex` is one of this bridge's two Join
-    /// vertices.
-    #[must_use]
-    pub fn side_of_vertex(&self, vertex: VertexId) -> Option<usize> {
-        let [v0, v1] = self.vertices;
-        if vertex == v0 {
-            Some(0)
-        } else if vertex == v1 {
-            Some(1)
-        } else {
-            None
-        }
-    }
+/// Per-corner state carried on each of the two [`BlendCornerEvent::TightCornerJoin`] corners
+/// flanking a [`TightCornerBridge`].
+#[derive(Debug, Clone)]
+pub struct TightCornerJoin {
+    /// Shared tight-corner bridge geometry.
+    pub bridge: Arc<TightCornerBridge>,
+    /// Which end of the tight cylinder arc this Join sits on (`0` = `vertices[0]`, `1` = `vertices[1]`).
+    pub side: usize,
+}
 
+impl TightCornerBridge {
     /// Returns [`Self::spec`] oriented so `u = 0` matches `pseudo`'s cylinder rail start vertex.
     #[must_use]
-    pub fn oriented_spec(&self) -> TightCornerSpec {
-        if !self.u_reversed {
+    pub fn oriented_spec(&self, u_reversed: bool) -> TightCornerSpec {
+        if !u_reversed {
             return self.spec;
         }
         let [n0, n1] = self.spec.wall_normals;
         TightCornerSpec {
             wall_normals: [n1, n0],
             ..self.spec
+        }
+    }
+
+    /// Returns [`Self::wall_faces`] oriented so index `0` matches `u = 0` and index `1` matches
+    /// `u = 1` on `pseudo`'s cylinder rail.
+    #[must_use]
+    pub const fn oriented_wall_faces(&self, u_reversed: bool) -> [FaceId; 2] {
+        let [w0, w1] = self.wall_faces;
+        if u_reversed {
+            [w1, w0]
+        } else {
+            [w0, w1]
         }
     }
 }
@@ -782,15 +1019,16 @@ fn circular_constant_radius(solver: &FilletSolver) -> Result<Option<(f64, [f64; 
     Ok(Some((r, [d0, d1])))
 }
 
-/// Whether `target` has exactly one edge at `v` shared by `face_a` and `face_b` (the vertical
-/// tangent seam between a flanking wall plane and the vertical concave cylinder).
-fn has_single_seam_edge(
+/// Returns the unique edge at `v` shared by `face_a` and `face_b` (the vertical tangent seam
+/// between a flanking wall plane and the vertical corner cylinder), or `None` if zero or more
+/// than one such edge exists.
+fn find_single_seam_edge(
     target: &Brep,
     v: VertexId,
     face_a: FaceId,
     face_b: FaceId,
-) -> Result<bool> {
-    let mut count = 0_usize;
+) -> Result<Option<EdgeId>> {
+    let mut found = None;
     for e in vertex::edges(target, v, None)? {
         let Some(prim) = eu1::primary_edgeuse(target, e)? else {
             continue;
@@ -800,23 +1038,27 @@ fn has_single_seam_edge(
         };
         if let (Some(fa), Some(fb)) = (eu1::face(target, prim)?, eu1::face(target, rad)?) {
             if (fa == face_a && fb == face_b) || (fa == face_b && fb == face_a) {
-                count += 1;
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(e);
             }
         }
     }
-    Ok(count == 1)
+    Ok(found)
 }
 
 /// Whether `edge_id` is a straight line segment on its own parameter interval (works both
-/// before and after `create_smooth_edge_sequence` replaces the curve with a joined chain).
-fn edge_is_straight_on_interval(
+/// before and after `create_smooth_edge_sequence` replaces the curve with a joined chain),
+/// returning its chord length when straight.
+fn straight_edge_length(
     k: &Kernel,
     target: &Brep,
     edge_id: EdgeId,
     tol: f64,
-) -> Result<bool> {
+) -> Result<Option<f64>> {
     let Some(curve) = edge::curve(target, edge_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let ivl = edge::interval(target, edge_id)?;
     let p0 = curve.evaluate_point(k, ivl.min())?;
@@ -824,7 +1066,7 @@ fn edge_is_straight_on_interval(
     let chord = p1 - p0;
     let len = chord.length();
     if len <= tol {
-        return Ok(false);
+        return Ok(None);
     }
     let dir = chord * (1.0 / len);
     for frac in [0.125, 0.25, 0.5, 0.75, 0.875] {
@@ -832,10 +1074,39 @@ fn edge_is_straight_on_interval(
         let rel = p - p0;
         let perp = rel - dir * rel.dot(dir);
         if perp.length() > tol {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(len))
+}
+
+/// Whether `point` classifies inside `face`'s trimmed domain (`strictly_inside` requires
+/// `PointClassType::Face`, excluding boundary edges/vertices; otherwise any non-`Unknown` hit
+/// accepts contacts lying on a trim edge such as `U_i` on the vertical tangent seam).
+fn contact_in_face(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    point: Point3,
+    strictly_inside: bool,
+) -> Result<bool> {
+    let zone = face2::tolerance(target, face)?;
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        target,
+        face,
+        point,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(if strictly_inside {
+        class.point_class() == PointClassType::Face
+    } else {
+        class.point_class() != PointClassType::Unknown
+    })
 }
 
 /// Unit tangent direction of `edge_id` leaving vertex `v` into the interior of the edge.
@@ -967,18 +1238,21 @@ fn edge_convexity_readonly(
 
 /// Detects whether `bridge_solver_id` qualifies as a tight-corner bridge (concave-over-concave
 /// or convex-over-convex) flanked at both ends by same-radius, same-convexity constant circular
-/// planar-wall rounds on the shared base plane.
+/// planar-wall rounds on the shared base plane, derives its exact corner geometry directly from
+/// the four actual faces, and proves single-corner geometric room (`P` strictly inside
+/// `base_face`, `setback` inside both flanking edges, `U_i` inside both vertical seam edges and
+/// wall faces, and the top arc midpoint inside `cyl_face`).
 ///
 /// `incident` returns all live solvers incident to a target vertex as `(id, is_const_circular,
 /// solver_ref)`. Any vertex with other than one non-bridge solver, or with a non-constant-circular
-/// solver, is cleanly declined (`Ok(None)`). Read-only on `target`.
+/// solver, is cleanly declined (`Ok(None)`).
 ///
 /// # Errors
 ///
 /// Cancellation, unported operations, or topology query failures.
 pub fn detect_bridge_for_solver<'s>(
     k: &Kernel,
-    target: &Brep,
+    target: &mut Brep,
     bridge_solver_id: FilletSolverId,
     bridge_solver: &FilletSolver,
     incident: &dyn Fn(VertexId) -> Vec<(FilletSolverId, bool, &'s FilletSolver)>,
@@ -1040,17 +1314,19 @@ pub fn detect_bridge_for_solver<'s>(
 
     // Ball-side normals align with each solver surface's offset sign (into air on concave
     // pocket floors; into material on convex outer top/bottom faces).
-    let base_normal = (q_base.dir * d_base.signum()).unitize()?;
+    let base_normal_hint = (q_base.dir * d_base.signum()).unitize()?;
     let cyl_axis = q_cyl.dir.unitize()?;
-    if cyl_axis.dot(base_normal).abs() < 1.0 - ORTHO_TOL {
+    if cyl_axis.dot(base_normal_hint).abs() < 1.0 - ORTHO_TOL {
         return Ok(None);
     }
-    let axis_origin = q_cyl.point - base_normal * (q_cyl.point - q_base.point).dot(base_normal);
+    let axis_origin_hint =
+        q_cyl.point - base_normal_hint * (q_cyl.point - q_base.point).dot(base_normal_hint);
 
     // Ball must sit on the inside of the r-cylinder (excludes mixed-convexity boss/rim tori,
     // whose ball rolls outside on radius r + R).
     let n_cyl_ball = (q_cyl.normal(mid_pt) * d_cyl.signum()).unitize()?;
-    let radial_in = (axis_origin - mid_pt) - base_normal * (axis_origin - mid_pt).dot(base_normal);
+    let radial_in = (axis_origin_hint - mid_pt)
+        - base_normal_hint * (axis_origin_hint - mid_pt).dot(base_normal_hint);
     if (radial_in.length() - r).abs() > 10.0 * tol || radial_in.dot(n_cyl_ball) <= 0.0 {
         return Ok(None);
     }
@@ -1061,6 +1337,9 @@ pub fn detect_bridge_for_solver<'s>(
     let mut wall_normals_arr = [Vec3::ZERO; 2];
     let mut flank_base_flags = [false; 2];
     let mut flank_edges_opt: [Option<EdgeId>; 2] = [None, None];
+    let mut flank_lengths = [0.0_f64; 2];
+    let mut seam_edges_opt: [Option<EdgeId>; 2] = [None, None];
+    let mut seam_lengths = [0.0_f64; 2];
 
     for (side, v_i) in [v_start, v_end].into_iter().enumerate() {
         let mut others = incident(v_i)
@@ -1087,9 +1366,9 @@ pub fn detect_bridge_for_solver<'s>(
         if e_i == e_m || edge_convexity_readonly(k, target, e_i)? != Some(convexity) {
             return Ok(None);
         }
-        if !edge_is_straight_on_interval(k, target, e_i, 10.0 * tol)? {
+        let Some(flank_len) = straight_edge_length(k, target, e_i, 10.0 * tol)? else {
             return Ok(None);
-        }
+        };
         let (Some(ff0), Some(ff1)) = (eu1::face(target, feu0)?, eu1::face(target, feu1)?) else {
             return Ok(None);
         };
@@ -1103,9 +1382,12 @@ pub fn detect_bridge_for_solver<'s>(
         if f_wall == f_base || f_wall == f_cyl {
             return Ok(None);
         }
-        if !has_single_seam_edge(target, v_i, f_wall, f_cyl)? {
+        let Some(seam_e) = find_single_seam_edge(target, v_i, f_wall, f_cyl)? else {
             return Ok(None);
-        }
+        };
+        let Some(seam_len) = straight_edge_length(k, target, seam_e, 10.0 * tol)? else {
+            return Ok(None);
+        };
         let Some(wall_srf) = flank_solver.surface(wall_rail)? else {
             return Ok(None);
         };
@@ -1118,11 +1400,11 @@ pub fn detect_bridge_for_solver<'s>(
             return Ok(None);
         }
         let n_wall = (q_wall.dir * d_wall.signum()).unitize()?;
-        if n_wall.dot(base_normal).abs() > ORTHO_TOL {
+        if n_wall.dot(base_normal_hint).abs() > ORTHO_TOL {
             return Ok(None);
         }
         // Wall plane must meet the cylinder tangentially at v_i.
-        let expected_v = axis_origin - n_wall * r;
+        let expected_v = axis_origin_hint - n_wall * r;
         if expected_v.distance(v_pt) > 10.0 * tol {
             return Ok(None);
         }
@@ -1141,27 +1423,77 @@ pub fn detect_bridge_for_solver<'s>(
         if let Some(slot) = flank_edges_opt.get_mut(side) {
             *slot = Some(e_i);
         }
+        if let Some(slot) = flank_lengths.get_mut(side) {
+            *slot = flank_len;
+        }
+        if let Some(slot) = seam_edges_opt.get_mut(side) {
+            *slot = Some(seam_e);
+        }
+        if let Some(slot) = seam_lengths.get_mut(side) {
+            *slot = seam_len;
+        }
     }
 
-    let ([Some(fs0), Some(fs1)], [Some(wf0), Some(wf1)], [Some(fe0), Some(fe1)]) =
-        (flank_solvers_opt, wall_faces_opt, flank_edges_opt)
+    let (
+        [Some(fs0), Some(fs1)],
+        [Some(wf0), Some(wf1)],
+        [Some(fe0), Some(fe1)],
+        [Some(se0), Some(se1)],
+    ) = (
+        flank_solvers_opt,
+        wall_faces_opt,
+        flank_edges_opt,
+        seam_edges_opt,
+    )
     else {
         return Ok(None);
     };
-    let Ok(spec) = TightCornerSpec::new(axis_origin, base_normal, wall_normals_arr, r, big_r)
-    else {
+
+    // Derive the exact corner geometry directly from the four actual target face surfaces.
+    let (Some(base_surf), Some(cyl_surf), Some(w0_surf), Some(w1_surf)) = (
+        face2::surface(target, f_base)?,
+        face2::surface(target, f_cyl)?,
+        face2::surface(target, wf0)?,
+        face2::surface(target, wf1)?,
+    ) else {
         return Ok(None);
+    };
+    let (spec, _v_sharp, p_apex) = match TightCornerSpec::derive_from_supports(
+        k,
+        base_surf,
+        cyl_surf,
+        [w0_surf, w1_surf],
+        big_r,
+        base_normal_hint,
+        wall_normals_arr,
+        tol,
+    ) {
+        Ok(derived) => derived,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
     };
 
     // Arc must lie on the minor corner side (V_0 side of O_r, never a reflex > 180 deg arc).
-    if (mid_pt - axis_origin).dot(spec.bisector()?) >= 0.0 {
+    let bisector = spec.bisector()?;
+    if (mid_pt - spec.axis_origin).dot(bisector) >= 0.0 {
         return Ok(None);
     }
 
-    // Flanking straight edges must leave v_start / v_end outward along walls W1, W2 (away from
-    // virtual sharp corner V_0), so the base apex P lies strictly inside their spans.
+    // Room proof 1: both flanking straight edges leave v_start / v_end outward along walls
+    // W1, W2 and have strictly more length than the base apex overhang `(R - r) tan(theta_0 / 2)`.
+    let setback = spec.base_setback_from_tangent()?;
+    if !(setback.is_finite() && setback > EFF_ZERO) {
+        return Ok(None);
+    }
     let [t0, t1] = spec.flanking_wall_tangents()?;
-    for ((e_i, v_i), t_i) in [(fe0, v_start), (fe1, v_end)].into_iter().zip([t0, t1]) {
+    for (((e_i, len_i), v_i), t_i) in [(fe0, flank_lengths[0]), (fe1, flank_lengths[1])]
+        .into_iter()
+        .zip([v_start, v_end])
+        .zip([t0, t1])
+    {
+        if setback >= len_i - tol {
+            return Ok(None);
+        }
         let Some(dir) = edge_tangent_leaving(k, target, e_i, v_i)? else {
             return Ok(None);
         };
@@ -1170,19 +1502,176 @@ pub fn detect_bridge_for_solver<'s>(
         }
     }
 
+    // Room proof 2: both vertical wall-cylinder seam edges leave v_start / v_end along
+    // `+base_normal` and have strictly more length than `R`, keeping `U_0` and `U_1` inside
+    // the walls and corner cylinder.
+    let [u0, u1] = spec.wall_rail_ends();
+    for ((((se_i, s_len), v_i), f_wall), u_i) in [(se0, seam_lengths[0]), (se1, seam_lengths[1])]
+        .into_iter()
+        .zip([v_start, v_end])
+        .zip([wf0, wf1])
+        .zip([u0, u1])
+    {
+        if big_r >= s_len - tol {
+            return Ok(None);
+        }
+        let Some(dir) = edge_tangent_leaving(k, target, se_i, v_i)? else {
+            return Ok(None);
+        };
+        if dir.dot(spec.base_normal) < 1.0 - 1.0e-3 {
+            return Ok(None);
+        }
+        if !contact_in_face(k, target, f_wall, u_i, false)? {
+            return Ok(None);
+        }
+    }
+
+    // Room proof 3: the floor apex `P` lies strictly inside the trimmed base face `f_base`,
+    // and the top arc midpoint lies inside the trimmed corner cylinder `f_cyl`.
+    if !contact_in_face(k, target, f_base, p_apex, true)? {
+        return Ok(None);
+    }
+    let top_arc_mid =
+        spec.axis_origin - bisector * spec.corner_radius + spec.base_normal * spec.round_radius;
+    if !contact_in_face(k, target, f_cyl, top_arc_mid, false)? {
+        return Ok(None);
+    }
+
     Ok(Some(TightCornerBridge {
         spec,
         bridge_solver: bridge_solver_id,
         flank_solvers: [fs0, fs1],
         vertices: [v_start, v_end],
+        flank_edges: [fe0, fe1],
+        flank_edge_lengths: flank_lengths,
         base_face: f_base,
         cyl_face: f_cyl,
         wall_faces: [wf0, wf1],
         base_is_rail0,
         flank_base_is_rail0: flank_base_flags,
-        u_reversed: false,
         tol,
     }))
+}
+
+/// Session-level corner classification pass (called at the end of `create_corners`):
+/// identifies every tight-corner bridge whose two endpoint vertices already classified as
+/// [`BlendCornerEvent::Join`], proves single-corner and cross-bridge room (ensuring combined
+/// setbacks on any shared flanking edge stay strictly below that edge's length), and upgrades
+/// both endpoint corners to [`BlendCornerEvent::TightCornerJoin`].
+///
+/// # Errors
+///
+/// Cancellation, unported operations, or topology query failures.
+pub fn classify_tight_corners<'s>(
+    k: &Kernel,
+    target: &mut Brep,
+    live_solvers: &[(FilletSolverId, bool, &'s FilletSolver)],
+    corners: &mut [FilletCorner],
+) -> Result<()> {
+    // Map each target vertex that currently holds an ordinary Join corner to its corner index.
+    let mut join_corner_at: BTreeMap<VertexId, usize> = BTreeMap::new();
+    for (idx, corner) in corners.iter().enumerate() {
+        if corner
+            .blend
+            .is_some_and(|b| b.event == BlendCornerEvent::Join)
+        {
+            if let Some(v) = corner.filleted_vertex() {
+                join_corner_at.insert(v, idx);
+            }
+        }
+    }
+    if join_corner_at.is_empty() {
+        return Ok(());
+    }
+
+    // Build vertex -> live solvers adjacency for constant-circular incidence checks.
+    let mut vertex_solvers: BTreeMap<VertexId, Vec<(FilletSolverId, bool, &'s FilletSolver)>> =
+        BTreeMap::new();
+    let mut candidates = Vec::new();
+    for &(sid, is_const_circ, solver) in live_solvers {
+        let Some(eu0) = solver.edgeuse(0)? else {
+            continue;
+        };
+        let Some(edge_id) = eu1::edge(target, eu0)? else {
+            continue;
+        };
+        let (sv, ev) = edge::start_end_vertices(target, edge_id)?;
+        for v in [sv, ev].into_iter().flatten() {
+            let entry = vertex_solvers.entry(v).or_default();
+            if !entry.iter().any(|(existing, _, _)| *existing == sid) {
+                entry.push((sid, is_const_circ, solver));
+            }
+        }
+        if is_const_circ {
+            if let (Some(v0), Some(v1)) = (sv, ev) {
+                if join_corner_at.contains_key(&v0) && join_corner_at.contains_key(&v1) {
+                    candidates.push((sid, solver));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let incident = |v: VertexId| -> Vec<(FilletSolverId, bool, &'s FilletSolver)> {
+        vertex_solvers.get(&v).cloned().unwrap_or_default()
+    };
+
+    let mut found: Vec<TightCornerBridge> = Vec::new();
+    for (sid, solver) in candidates {
+        if let Some(bridge) = detect_bridge_for_solver(k, target, sid, solver, &incident)? {
+            found.push(bridge);
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+
+    // Cross-bridge room proof: when two tight corners share a flanking straight edge, the sum
+    // of their base-apex setbacks must stay strictly below that edge's length.
+    let mut edge_demand: BTreeMap<EdgeId, (f64, f64, f64)> = BTreeMap::new();
+    for bridge in &found {
+        let setback = bridge.spec.base_setback_from_tangent()?;
+        for (&fe, &len) in bridge.flank_edges.iter().zip(&bridge.flank_edge_lengths) {
+            let entry = edge_demand.entry(fe).or_insert((0.0, len, bridge.tol));
+            entry.0 += setback;
+            entry.1 = entry.1.min(len);
+            entry.2 = entry.2.max(bridge.tol);
+        }
+    }
+    let overcrowded: BTreeSet<EdgeId> = edge_demand
+        .into_iter()
+        .filter_map(|(fe, (sum, len, tol))| (sum >= len - tol).then_some(fe))
+        .collect();
+
+    for bridge in found {
+        if bridge.flank_edges.iter().any(|fe| overcrowded.contains(fe)) {
+            continue;
+        }
+        let [v0, v1] = bridge.vertices;
+        let (Some(&c0), Some(&c1)) = (join_corner_at.get(&v0), join_corner_at.get(&v1)) else {
+            continue;
+        };
+        if c0 == c1 {
+            continue;
+        }
+        let shared = Arc::new(bridge);
+        for (side, corner_idx) in [(0_usize, c0), (1_usize, c1)] {
+            if let Some(corner) = corners.get_mut(corner_idx) {
+                corner.blend = Some(BlendCorner {
+                    event: BlendCornerEvent::TightCornerJoin,
+                    turn: BlendTurn::Mitre,
+                    end: BlendEnd::OnEndFace,
+                });
+                corner.tight_corner = Some(TightCornerJoin {
+                    bridge: Arc::clone(&shared),
+                    side,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Computes the exact parameter of `point` along `edge_id`'s curve (analytically along the
@@ -1360,20 +1849,13 @@ pub fn set_bridge_join_vertices(
     Ok(true)
 }
 
-/// Stage 10 hook: aligns `bridge.u_reversed` with `pseudo`'s cylinder rail orientation, builds
-/// the exact `3 x 3` rational biquadratic [`FilletGeomParts`] carrying
-/// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`], and stores
-/// them into `bridge_solver`'s first fillet geometry.
-///
-/// # Errors
-///
-/// Those of geometry lookup, patch construction, and [`store_parts`].
-pub fn build_bridge_solver_geom(
-    k: &Kernel,
-    pseudo: &mut FilletBrep,
-    bridge: &mut TightCornerBridge,
+/// Determines whether `bridge_solver`'s cylinder rail in `pseudo` runs from `vertices[1]` to
+/// `vertices[0]` (so `u = 0` on the tight-corner patch aligns with the rail's start vertex).
+fn bridge_u_reversed(
+    pseudo: &FilletBrep,
+    bridge: &TightCornerBridge,
     bridge_solver: &FilletSolver,
-) -> Result<()> {
+) -> Result<bool> {
     let bridge_geom = bridge_solver.first_fillet_geom()?;
     let cyl_rail = usize::from(bridge.base_is_rail0);
     let rail_edge = pseudo
@@ -1390,14 +1872,121 @@ pub fn build_bridge_solver_geom(
         .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "bridge rail vu missing vertex"))?;
     let p0 = pseudo.vertex_point(v0)?;
     let [u0, u1] = bridge.spec.wall_rail_ends();
-    bridge.u_reversed = p0.distance(u1) < p0.distance(u0);
+    Ok(p0.distance(u1) < p0.distance(u0))
+}
 
-    let oriented = bridge.oriented_spec();
-    let parts = oriented.build_fillet_geom_parts(k, bridge.base_is_rail0, bridge.tol)?;
+/// Corner-kind Stage 8 dispatch for [`BlendCornerEvent::TightCornerJoin`]: places the corner's
+/// wall vertex at `U_i = V_i + R n_F`, its base vertex at the exact sharp-corner apex `P`, and
+/// stores the orthogonal `V_i` section `TsectPnt` on the flanking `R`-cylinder's vertex uses.
+///
+/// # Errors
+///
+/// Missing corner state, missing live solvers, or topology/geometry lookup failures.
+pub fn place_tight_corner_vertices(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &impl BallSolvers,
+) -> Result<()> {
+    let tc = corner.tight_corner.as_ref().ok_or_else(|| {
+        SolidError::invalid_input(OP_BRIDGE, "tight-corner join missing bridge state")
+    })?;
+    let bridge = &tc.bridge;
+    let side = tc.side;
+    let [flank0, flank1] = bridge.flank_solvers;
+    let flank_id = if side == 0 { flank0 } else { flank1 };
+    let bridge_solver = solvers.solver(bridge.bridge_solver)?;
+    let flank_solver = solvers.solver(flank_id)?;
+    if !set_bridge_join_vertices(
+        k,
+        target,
+        pseudo,
+        corner,
+        bridge,
+        side,
+        bridge_solver,
+        flank_solver,
+    )? {
+        return Err(SolidError::invalid_input(
+            OP_BRIDGE,
+            "tight-corner join topology did not match expected wall and base vertices",
+        ));
+    }
+    Ok(())
+}
+
+/// Stage 10 hook: builds the exact `3 x 3` rational biquadratic [`FilletGeomParts`] directly
+/// from the four actual target support faces (`base`, `cylinder`, `walls`), attaching
+/// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`] (bound `0`),
+/// and stores them into `bridge_solver`'s first fillet geometry.
+///
+/// # Errors
+///
+/// Those of geometry lookup, support derivation, patch construction, and [`store_parts`].
+pub fn build_bridge_solver_geom(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    bridge: &TightCornerBridge,
+    bridge_solver: &FilletSolver,
+) -> Result<()> {
+    let u_reversed = bridge_u_reversed(pseudo, bridge, bridge_solver)?;
+    let oriented = bridge.oriented_spec(u_reversed);
+    let [wf0, wf1] = bridge.oriented_wall_faces(u_reversed);
+    let base_surf = face2::surface(target, bridge.base_face)?
+        .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "base face without surface"))?;
+    let cyl_surf = face2::surface(target, bridge.cyl_face)?
+        .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "cylinder face without surface"))?;
+    let w0_surf = face2::surface(target, wf0)?
+        .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "wall 0 face without surface"))?;
+    let w1_surf = face2::surface(target, wf1)?
+        .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "wall 1 face without surface"))?;
+
+    let parts = oriented.build_fillet_geom_parts(
+        k,
+        base_surf,
+        cyl_surf,
+        [w0_surf, w1_surf],
+        bridge.base_is_rail0,
+        bridge.tol,
+    )?;
     store_parts(bridge_solver, pseudo, None, parts)
 }
 
-/// Stage 15 hook: sets the exact 3D rational quadratic elliptical seam curve and exact 2D UV
+/// Corner-kind Stage 15 dispatch for [`BlendCornerEvent::TightCornerJoin`]: sets the exact 3D
+/// rational quadratic elliptical seam curve and exact 2D UV trim curves (linear iso-`u` on the
+/// tight-corner patch, rational cubic on the flanking `R`-cylinder) on the Join corner's
+/// `CrossSection` edge, and marks it `Precomputed`.
+///
+/// # Errors
+///
+/// Missing corner state, missing live solvers, or exact curve / UV lift failures.
+pub fn tight_corner_edge_geom(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &impl BallSolvers,
+) -> Result<()> {
+    let tc = corner.tight_corner.as_ref().ok_or_else(|| {
+        SolidError::invalid_input(OP_BRIDGE, "tight-corner join missing bridge state")
+    })?;
+    let bridge = &tc.bridge;
+    let side = tc.side;
+    let [flank0, flank1] = bridge.flank_solvers;
+    let flank_id = if side == 0 { flank0 } else { flank1 };
+    let bridge_solver = solvers.solver(bridge.bridge_solver)?;
+    let flank_solver = solvers.solver(flank_id)?;
+    if !build_bridge_join_edge(k, pseudo, corner, bridge, side, bridge_solver, flank_solver)? {
+        return Err(SolidError::invalid_input(
+            OP_BRIDGE,
+            "tight-corner join missing cross-section seam edge",
+        ));
+    }
+    Ok(())
+}
+
+/// Stage 15 helper: sets the exact 3D rational quadratic elliptical seam curve and exact 2D UV
 /// trim curves (linear iso-`u` on the tight-corner patch, rational cubic on the flanking
 /// `R`-cylinder) on the Join corner's `CrossSection` edge, and marks it `Precomputed`.
 ///
@@ -1413,6 +2002,7 @@ pub fn build_bridge_join_edge(
     bridge_solver: &FilletSolver,
     flank_solver: &FilletSolver,
 ) -> Result<bool> {
+    let u_reversed = bridge_u_reversed(pseudo, bridge, bridge_solver)?;
     let bridge_geom = bridge_solver.first_fillet_geom()?;
     let flank_geom = flank_solver.first_fillet_geom()?;
 
@@ -1445,8 +2035,8 @@ pub fn build_bridge_join_edge(
         };
 
         let curve_3d = Curve::from(bridge.spec.seam_curve(side, from_wall_to_floor)?);
-        let patch_side = if bridge.u_reversed { 1 - side } else { side };
-        let oriented = bridge.oriented_spec();
+        let patch_side = if u_reversed { 1 - side } else { side };
+        let oriented = bridge.oriented_spec(u_reversed);
         let uv_bridge = Curve::from(oriented.patch_seam_uv_curve(
             patch_side,
             bridge.base_is_rail0,
@@ -1789,9 +2379,13 @@ mod tests {
     #[test]
     fn definition_record_round_trip_transform_and_perturbation_refusal() {
         use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
         use crate::surface::procedural_blend::convert::{corner_rebuild, corner_to_record};
         use crate::surface::procedural_blend::corner::CornerKind;
-        use crate::surface::procedural_blend::record::CornerRecord;
+        use crate::surface::procedural_blend::record::{CornerRecord, SupportRecord};
 
         let k = Kernel::default();
         let spec = TightCornerSpec::new(
@@ -1802,14 +2396,59 @@ mod tests {
             5.0,
         )
         .unwrap();
-        let parts = spec.build_fillet_geom_parts(&k, true, 1e-6).unwrap();
+
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let base = Surface::from(Plane::new(
+            Point3::new(28.0, 8.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let mut cyl_frame = Axis2Placement::default();
+        cyl_frame
+            .set_canonical(
+                Point3::new(28.0, 8.0, 10.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        let cylinder = Surface::from(
+            Cone::create_canonical(&k, &cyl_frame, 2.0, 2.0, 10.0, false, false).unwrap(),
+        );
+        let wall0 = Surface::from(Plane::new(
+            Point3::new(28.0, 10.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let wall1 = Surface::from(Plane::new(
+            Point3::new(30.0, 8.0, 10.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+
+        let parts = spec
+            .build_fillet_geom_parts(&k, &base, &cylinder, [&wall0, &wall1], true, 1e-6)
+            .unwrap();
         let surf = parts.surface;
 
-        // Check definition kind, bound, recertification at creation (exact 0.0 even with v-reversed!).
+        // Check definition kind, exactness, bound 0.0, all 4 real supports, and recertification 0.0.
         let pb = surf
             .procedural_blend()
             .expect("must carry corner definition");
-        assert_eq!(pb.corner().unwrap().kind(), CornerKind::TightCorner);
+        let corner_def = pb.corner().unwrap();
+        assert_eq!(corner_def.kind(), CornerKind::TightCorner);
+        assert!(corner_def.is_exact());
+        assert_eq!(corner_def.bound(), 0.0);
+        assert_eq!(pb.bound(), 0.0);
+        for i in 0..4 {
+            assert!(corner_def.support(i).is_some(), "missing support {i}");
+        }
+        assert!(corner_def.support(4).is_none());
         assert_eq!(pb.recertify(&k).unwrap(), 0.0);
 
         // JSON record round-trip and exact equality.
@@ -1818,7 +2457,7 @@ mod tests {
         let back = corner_rebuild(&k, &serde_json::from_str(&json).unwrap()).unwrap();
         assert_eq!(corner_to_record(&k, &back).unwrap(), rec);
 
-        // Rigid motion + uniform scale keeps recertification passing.
+        // Rigid motion + uniform scale keeps recertification passing and reports exact distance 0.0.
         let mut moved = surf.copy(&k).unwrap();
         let mut frame = Axis2Placement::default();
         frame
@@ -1832,8 +2471,8 @@ mod tests {
             .transform(&k, &frame, Some(Vec3::new(2.5, 2.5, 2.5)))
             .unwrap();
         let moved_pb = moved.procedural_blend().unwrap();
-        let moved_dist = moved_pb.recertify(&k).unwrap();
-        assert!(moved_dist <= moved_pb.bound(), "moved_dist={moved_dist}");
+        assert_eq!(moved_pb.bound(), 0.0);
+        assert_eq!(moved_pb.recertify(&k).unwrap(), 0.0);
 
         // SwapUV keeps recertification passing.
         let mut swapped = surf.copy(&k).unwrap();
@@ -1843,12 +2482,48 @@ mod tests {
             0.0
         );
 
-        // Perturbed net control point is cleanly refused by corner_rebuild.
-        let CornerRecord::TightCorner(mut bad) = rec else {
+        // 1. Perturbed net control point is refused.
+        let CornerRecord::TightCorner(ref orig) = rec else {
             panic!("expected TightCorner record");
         };
-        bad.net.points[0][0] += 0.01;
-        assert!(corner_rebuild(&k, &CornerRecord::TightCorner(bad)).is_err());
+        let mut bad_net = orig.clone();
+        bad_net.net.points[0][0] += 0.01;
+        assert!(corner_rebuild(&k, &CornerRecord::TightCorner(bad_net)).is_err());
+
+        // 2. Perturbed base plane support is refused even when spec + net are untouched.
+        let mut bad_base = orig.clone();
+        if let SupportRecord::Nurbs { ref mut form, .. } = bad_base.base {
+            for pt in &mut form.points {
+                pt[2] += 0.05;
+            }
+        }
+        assert!(corner_rebuild(&k, &CornerRecord::TightCorner(bad_base)).is_err());
+
+        // 3. Perturbed wall plane support is refused even when spec + net are untouched.
+        let mut bad_wall = orig.clone();
+        if let SupportRecord::Nurbs { ref mut form, .. } = bad_wall.walls[0] {
+            for pt in &mut form.points {
+                pt[1] += 0.05;
+            }
+        }
+        assert!(corner_rebuild(&k, &CornerRecord::TightCorner(bad_wall)).is_err());
+
+        // 4. Perturbed cylinder support is refused even when spec + net are untouched.
+        let mut bad_cyl = orig.clone();
+        if let SupportRecord::Nurbs {
+            ref mut form,
+            ref mut revolution,
+            ..
+        } = bad_cyl.cylinder
+        {
+            for pt in &mut form.points {
+                pt[0] += 0.05;
+            }
+            if let Some(rev) = revolution.as_mut() {
+                rev.origin[0] += 0.05;
+            }
+        }
+        assert!(corner_rebuild(&k, &CornerRecord::TightCorner(bad_cyl)).is_err());
     }
 
     #[test]

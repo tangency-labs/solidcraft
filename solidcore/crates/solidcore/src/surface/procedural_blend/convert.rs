@@ -1214,7 +1214,11 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 ));
             };
             let s = d.spec();
-            CornerRecord::TightCorner(TightCornerRecord {
+            let [w0, w1] = d.walls();
+            CornerRecord::TightCorner(Box::new(TightCornerRecord {
+                base: support_record(k, d.base(), 1)?,
+                cylinder: support_record(k, d.cylinder(), 1)?,
+                walls: [support_record(k, w0, 1)?, support_record(k, w1, 1)?],
                 axis_origin: xyz(s.axis_origin),
                 base_normal: xyz(s.base_normal),
                 wall_normals: [xyz(s.wall_normals[0]), xyz(s.wall_normals[1])],
@@ -1222,7 +1226,7 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 round_radius: s.round_radius,
                 tol: d.tol(),
                 net: surface_record(&form)?,
-            })
+            }))
         }
     })
 }
@@ -1349,6 +1353,10 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
         }
         CornerRecord::TightCorner(r) => {
             use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            let base = corner_surface_of(k, &r.base)?;
+            let cylinder = corner_surface_of(k, &r.cylinder)?;
+            let w0 = corner_surface_of(k, &r.walls[0])?;
+            let w1 = corner_surface_of(k, &r.walls[1])?;
             let spec = TightCornerSpec {
                 axis_origin: p(r.axis_origin),
                 base_normal: p(r.base_normal),
@@ -1358,7 +1366,14 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             }
             .from_stored()?;
             let mut net = Surface::from(surface_of(&r.net)?);
-            net.set_corner_definition(CornerDefinition::tight_corner(spec, r.tol)?);
+            net.set_corner_definition(CornerDefinition::tight_corner(
+                k,
+                &base,
+                &cylinder,
+                [&w0, &w1],
+                spec,
+                r.tol,
+            )?);
             return Ok(net);
         }
     };

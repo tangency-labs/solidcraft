@@ -438,8 +438,10 @@ fn convex_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId
     out
 }
 
-/// Checks every `TightCorner` face on `b`: recertifies to `0.0`, round-trips through JSON
-/// `CornerRecord`, and meets every adjacent face with G1 continuity (`<= 1e-8`).
+/// Checks every `TightCorner` face on `b`: exact kind (`is_exact() == true`, `bound() == 0.0`),
+/// exposes all four support surfaces (`base`, `cylinder`, `walls[0..2]`), recertifies to `0.0`,
+/// round-trips through JSON `CornerRecord`, and meets every adjacent face with G1 normal
+/// agreement (`<= 1e-8`).
 fn assert_tight_corner_faces(k: &Kernel, b: &Brep, expected_count: usize) {
     use solidcore::surface::procedural_blend::convert::{corner_rebuild, corner_to_record};
     use solidcore::surface::procedural_blend::corner::CornerKind;
@@ -450,15 +452,29 @@ fn assert_tight_corner_faces(k: &Kernel, b: &Brep, expected_count: usize) {
             continue;
         };
         if let Some(pb) = s.procedural_blend() {
-            if pb
-                .corner()
-                .is_some_and(|c| c.kind() == CornerKind::TightCorner)
-            {
+            if let Some(corner) = pb.corner().filter(|c| c.kind() == CornerKind::TightCorner) {
+                assert!(corner.is_exact(), "TightCorner must be an exact kind");
+                assert_eq!(corner.bound(), 0.0, "TightCorner bound must be 0.0");
+                assert_eq!(
+                    pb.bound(),
+                    0.0,
+                    "TightCorner ProceduralBlend bound must be 0.0"
+                );
+                for i in 0..4 {
+                    assert!(
+                        corner.support(i).is_some(),
+                        "TightCorner missing support surface {i}"
+                    );
+                }
+                assert!(corner.support(4).is_none());
                 assert_eq!(pb.recertify(k).unwrap(), 0.0);
                 let rec = corner_to_record(k, s).unwrap();
                 let json = serde_json::to_string(&rec).unwrap();
                 let back = corner_rebuild(k, &serde_json::from_str(&json).unwrap()).unwrap();
-                assert_eq!(corner_to_record(k, &back).unwrap(), rec);
+                assert_eq!(back.procedural_blend().unwrap().recertify(k).unwrap(), 0.0);
+                let rec2 = corner_to_record(k, &back).unwrap();
+                let back2 = corner_rebuild(k, &rec2).unwrap();
+                assert_eq!(corner_to_record(k, &back2).unwrap(), rec2);
                 tc_faces.push(f);
             }
         }
@@ -528,14 +544,14 @@ fn assert_tight_corner_faces(k: &Kernel, b: &Brep, expected_count: usize) {
     );
 }
 
-/// #17346 open U-pocket: 40 x 20 x 20 box with a 20 x 10 x 10 front pocket cut out, vertical
-/// corners rounded at `r = 2 mm`, then the 5-edge pocket floor tangent chain rounded at
-/// `R > r` (`R = 2.5, 5.0, 8.0 mm`).
+/// #17346 (`TestFillet01`) open U-pocket: 40 x 20 x 20 box with a 20 x 10 x 10 front pocket cut
+/// out, vertical corners rounded at `r = 2 mm`, then the 5-edge pocket floor tangent chain
+/// rounded at `R > r` (`R = 2.5, 4.0, 5.0, 8.0 mm`). Closed-form volume verified to `1e-9`.
 #[test]
 fn issue_17346_open_pocket_floor_fillet_larger_than_corner_fillet() {
     use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
 
-    for &big_r in &[2.5_f64, 5.0, 8.0] {
+    for &big_r in &[2.5_f64, 4.0, 5.0, 8.0] {
         let mut k = kernel();
         let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
         let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
@@ -582,7 +598,7 @@ fn issue_17346_open_pocket_floor_fillet_larger_than_corner_fillet() {
         let got = volume(&k, &mut b);
         eprintln!("#17346 R={big_r}: got={got:.12} want={want:.12}");
         assert!(
-            (got - want).abs() <= 1e-8 * want,
+            (got - want).abs() <= 1e-9 * want,
             "R={big_r}: got {got:.12} want {want:.12}"
         );
     }
@@ -638,7 +654,7 @@ fn issue_15487_closed_pocket_four_tight_corners() {
         let added_got = volume(&k, &mut b) - vol_before;
         eprintln!("#15487 R={big_r}: added got={added_got:.12} want={added_want:.12}");
         assert!(
-            (added_got - added_want).abs() <= 1e-8 * added_want,
+            (added_got - added_want).abs() <= 1e-9 * added_want,
             "#15487 R={big_r}: added got {added_got:.12} want {added_want:.12}"
         );
     }
@@ -733,7 +749,7 @@ fn non_right_angle_pocket_acute_and_obtuse_tight_corners() {
     let added_got = volume(&k, &mut b) - vol_before;
     eprintln!("trapezoid R={big_r}: added got={added_got:.12} want={added_want:.12}");
     assert!(
-        (added_got - added_want).abs() <= 1e-8 * added_want,
+        (added_got - added_want).abs() <= 1e-9 * added_want,
         "trapezoid added got {added_got:.12} want {added_want:.12}"
     );
 }
@@ -891,7 +907,7 @@ fn tight_concave_mixed_radii_and_rotated_frame() {
     let added_got = volume(&k, &mut b) - vol_before;
     eprintln!("rotated mixed radii: added got={added_got:.12} want={added_want:.12}");
     assert!(
-        (added_got - added_want).abs() <= 1e-8 * added_want,
+        (added_got - added_want).abs() <= 1e-9 * added_want,
         "rotated mixed radii: got {added_got:.12} want {added_want:.12}"
     );
 }
@@ -944,7 +960,7 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
         let removed_got = vol_before - volume(&k, &mut b);
         eprintln!("convex box R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
         assert!(
-            (removed_got - removed_want).abs() <= 1e-8 * removed_want,
+            (removed_got - removed_want).abs() <= 1e-9 * removed_want,
             "convex box R={big_r}: removed got {removed_got:.12} want {removed_want:.12}"
         );
     }
@@ -1008,7 +1024,7 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
             + 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI));
         let got = vol_before - volume(&k, &mut b);
         assert!(
-            (got - want).abs() <= 1e-7 * want,
+            (got - want).abs() <= 1e-9 * want,
             "10-cube R={big_r}: got {got:.12} want {want:.12}"
         );
     }
@@ -1097,7 +1113,7 @@ fn convex_trapezoid_acute_and_obtuse_tight_corners() {
     let removed_got = vol_before - volume(&k, &mut prism);
     eprintln!("convex trapezoid R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
     assert!(
-        (removed_got - removed_want).abs() <= 1e-8 * removed_want,
+        (removed_got - removed_want).abs() <= 1e-9 * removed_want,
         "convex trapezoid: got {removed_got:.12} want {removed_want:.12}"
     );
 }
@@ -1174,7 +1190,187 @@ fn convex_mixed_radii_and_rotated_frame() {
     let removed_got = vol_before - volume(&k, &mut b);
     eprintln!("convex rotated mixed radii: removed got={removed_got:.12} want={removed_want:.12}");
     assert!(
-        (removed_got - removed_want).abs() <= 1e-8 * removed_want,
+        (removed_got - removed_want).abs() <= 1e-9 * removed_want,
         "convex rotated mixed radii: got {removed_got:.12} want {removed_want:.12}"
     );
+}
+
+/// Near misses and axis-crossing cases (#17346 review points 1, 2, 5):
+/// 1. Drafted (tilted) top/base plane (`5 deg` off perpendicular to the vertical `r = 2` corner
+///    cylinder and walls) keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 2. Drafted wall (`5 deg` off vertical in a pocket) keeps today's `BallDoesNotFit` refusal.
+/// 3. Curved (cylindrical `R_wall = 25`) flanking wall beside a vertical `r = 2` corner cylinder
+///    keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 4. Standalone convex cylinder top (`r = 2`, `R = 5 > r`) where the ball reaches the cylinder's
+///    axis keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 5. Floor hole removing the trimmed base face right under apex `P` fails the `P`-in-base-face
+///    room proof and keeps today's `NoRoom` refusal.
+#[test]
+fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{det, Vec3};
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    // 1. Drafted base/top plane (5 deg off square to vertical r = 2 rounded walls).
+    {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 25.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 20.0, 10.0]),
+            pick(&k, &b, [0.0, 20.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        // Slice the top off with a plane tilted 5 deg around the X axis through (0, 0, 20).
+        let mut slicer =
+            create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+        let angle = 5.0 * PI / 180.0;
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(
+                Point3::new(0.0, 0.0, 20.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(angle), det::sin(angle)),
+            )
+            .unwrap();
+        solidcore::topology::brep::p5::transform(&mut k, &mut slicer, &frame, None, false).unwrap();
+        let mut b = boolean_difference(&mut k, b, slicer).unwrap();
+
+        // Pick all 8 top perimeter edges (their z lies near 20 + y * tan(5 deg)).
+        let top_edges: Vec<EdgeId> = get_edges(&b)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let Some(c) = edge::curve(&b, e).unwrap() else {
+                    return false;
+                };
+                let ivl = edge::interval(&b, e).unwrap();
+                let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                (mid.z - (20.0 + mid.y * det::tan(angle))).abs() < 0.05
+            })
+            .collect();
+        assert_eq!(top_edges.len(), 8, "expected 8 tilted top loop edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "drafted base near miss changed refusal: {comment}"
+        );
+    }
+
+    // 2. Drafted vertical pocket back wall (5 deg off vertical) beside r = 2 corner.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 25.0, 20.0).unwrap();
+        let mut cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 15.0, 10.0).unwrap();
+        // Trim the back of the pocket cutter at 5 deg off vertical.
+        let mut clipper =
+            create_box(&mut k, Point3::new(0.0, 0.0, -5.0), 40.0, 20.0, 25.0).unwrap();
+        let angle = 5.0 * PI / 180.0;
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(
+                Point3::new(0.0, 10.0, 10.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(angle), det::sin(angle)),
+            )
+            .unwrap();
+        solidcore::topology::brep::p5::transform(&mut k, &mut clipper, &frame, None, false)
+            .unwrap();
+        cut = boolean_difference(&mut k, cut, clipper).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0 - 5.0 * det::tan(angle), 15.0]),
+            pick(&k, &b, [30.0, 10.0 - 5.0 * det::tan(angle), 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(
+            floor_edges.len(),
+            5,
+            "expected 5 drafted pocket floor edges"
+        );
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball"),
+            "drafted wall near miss changed refusal: {comment}"
+        );
+    }
+
+    // 3. Curved flanking wall (R_wall = 25 cylinder meeting planar wall y = 10, vertical corners
+    //    rounded at r = 2, top loop rounded at R = 5).
+    {
+        use solidcore::boolean::api_brep::boolean_intersection;
+
+        let mut k = kernel();
+        let cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 25.0, 20.0).unwrap();
+        let clip = create_box(&mut k, Point3::new(-30.0, -30.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+        let mut b = boolean_intersection(&mut k, cyl, clip).unwrap();
+
+        let x_hit = (25.0_f64 * 25.0 - 10.0 * 10.0).sqrt();
+        let v_edges = [
+            pick(&k, &b, [-x_hit, 10.0, 10.0]),
+            pick(&k, &b, [x_hit, 10.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        // 1 straight planar wall edge + 2 corner r=2 arcs + 2 cylindrical-wall arcs split at the
+        // cylinder's periodic seam = 5 edges.
+        assert_eq!(top_edges.len(), 5, "expected 5 curved-wall top loop edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "curved wall near miss changed refusal: {comment}"
+        );
+    }
+
+    // 4. Standalone convex cylinder top (r = 2, R = 5 > r): ball reaches axis -> today's refusal.
+    {
+        let mut k = kernel();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 2.0, 20.0).unwrap();
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        assert!(!top_edges.is_empty());
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "standalone convex cylinder top changed refusal: {comment}"
+        );
+    }
+
+    // 5. Floor hole removing the trimmed base face right under apex P = (25, 5, 10) while all
+    //    flanking edges (len >= 8) and wall height (10) still exceed R = 5: must refuse via the
+    //    P-inside-base-face room proof instead of placing an apex outside the floor face.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0, 15.0]),
+            pick(&k, &b, [30.0, 10.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        // Drill a through-hole centered directly on P = (25, 5) of radius 1.5 mm.
+        let hole = create_cylinder(&mut k, Point3::new(25.0, 5.0, -1.0), 1.5, 15.0).unwrap();
+        let mut b = boolean_difference(&mut k, b, hole).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(floor_edges.len(), 5, "expected 5 pocket floor edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "floor hole under apex P changed refusal: {comment}"
+        );
+    }
 }

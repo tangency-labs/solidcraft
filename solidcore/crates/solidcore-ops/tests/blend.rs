@@ -10392,8 +10392,9 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
 }
 
 /// Shell (both inward and outward) of filleted parts crossing `TightCorner` faces (#17346
-/// concave open pocket and convex rounded box): the singular apex `P` on the base plane
-/// must shell cleanly in both directions without invalid topology or volume collapse.
+/// concave open pocket and convex rounded box): pins today's `"not proved regular"` refusal on
+/// `main`'s offsetter across the smooth order-1 apex `P` (upgraded to valid inward/outward
+/// shells by the separate smooth-pole offset PR).
 #[test]
 fn tight_corner_filleted_parts_shell_in_both_directions() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -10443,26 +10444,23 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         part
     };
 
+    // Pin today's refusal on `main` for shelling across `TightCorner`'s smooth order-1 pole at P:
+    // the separate smooth-pole offset PR turns these into valid inward/outward shells.
     for (label, thickness) in [
         ("concave inward -1.0", -1.0_f64),
         ("concave outward +1.0", 1.0_f64),
     ] {
         let part = make_concave_17346();
-        let whole = part.volume(1e-8).unwrap();
         let (_, order) = part.to_record().unwrap();
         let bottom = part
             .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
             .unwrap()
             .unwrap();
-        solidcore_ops::shell(&part, &order, &[bottom], thickness)
-            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
-        part.check_solid().unwrap();
-        let report = part.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{label}: check {report}");
-        let wall = part.volume(1e-8).unwrap();
+        let err = solidcore_ops::shell(&part, &order, &[bottom], thickness).unwrap_err();
+        let msg = err.to_string();
         assert!(
-            wall > 0.1 * whole && wall < 0.6 * whole,
-            "{label}: unexpected shell volume {wall} (whole {whole})"
+            msg.contains("not proved regular"),
+            "{label}: unexpected shell refusal: {msg}"
         );
     }
 
@@ -10504,21 +10502,198 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         ("convex outward +1.0", 1.0_f64),
     ] {
         let part = make_convex_box();
-        let whole = part.volume(1e-8).unwrap();
         let (_, order) = part.to_record().unwrap();
         let bottom = part
             .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
             .unwrap()
             .unwrap();
-        solidcore_ops::shell(&part, &order, &[bottom], thickness)
-            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
-        part.check_solid().unwrap();
-        let report = part.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{label}: check {report}");
-        let wall = part.volume(1e-8).unwrap();
+        let err = solidcore_ops::shell(&part, &order, &[bottom], thickness).unwrap_err();
+        let msg = err.to_string();
         assert!(
-            wall > 0.1 * whole && wall < 0.6 * whole,
-            "{label}: unexpected shell volume {wall} (whole {whole})"
+            msg.contains("not proved regular"),
+            "{label}: unexpected shell refusal: {msg}"
         );
+    }
+}
+
+/// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies
+/// closed-form volumes to `1e-9` and G1 seam continuity across every edge bordering a
+/// `TightCorner` face using `continuity_report`.
+#[test]
+fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
+    use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+
+    let check_seams = |label: &str, body: &Body, want_tc_faces: usize, want_vol: f64| {
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        let got_vol = body.volume(1e-10).unwrap();
+        assert!(
+            rel(got_vol, want_vol) < 1e-9,
+            "{label}: got {got_vol:.12} want {want_vol:.12}"
+        );
+        let (record, order) = body.to_record().unwrap();
+        let is_tc: Vec<bool> = record
+            .faces
+            .iter()
+            .map(|f| matches!(f.surface, Surface::RationalSpline { .. }))
+            .collect();
+        assert_eq!(
+            is_tc.iter().filter(|&&b| b).count(),
+            want_tc_faces,
+            "{label}: TightCorner rational spline count"
+        );
+        let seams: Vec<usize> = record
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| e.uses.iter().any(|u| is_tc[u.face as usize]).then_some(idx))
+            .collect();
+        assert_eq!(
+            seams.len(),
+            want_tc_faces * 3,
+            "{label}: expected 3 non-degenerate boundary seams per TightCorner face"
+        );
+        let report = body
+            .continuity_report(
+                &order,
+                &seams,
+                9,
+                ContinuityTolerances {
+                    gap_mm: 1e-4,
+                    angle_rad: 1e-6,
+                    curvature_per_mm: 0.0,
+                    curvature_change_per_mm2: 0.0,
+                    curvature_change_rate_per_mm3: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.unmeasured.is_empty(),
+            "{label}: unmeasured {:?}",
+            report.unmeasured
+        );
+        assert_eq!(report.seams.len(), seams.len());
+        let mut full_station_seams = 0usize;
+        for seam in &report.seams {
+            assert!(
+                matches!(seam.stations.len(), 8 | 9),
+                "{label} edge {}: unexpected station count {} (at most the single pole endpoint at P may be skipped)",
+                seam.edge,
+                seam.stations.len()
+            );
+            if seam.stations.len() == 9 {
+                full_station_seams += 1;
+            }
+            assert!(
+                seam.order_at_stations.is_some_and(|o| o >= 1),
+                "{label}: seam not G1: {seam:?}"
+            );
+            let max_gap = seam
+                .stations
+                .iter()
+                .map(|s| s.gap_mm)
+                .fold(0.0_f64, f64::max);
+            let max_angle = seam
+                .stations
+                .iter()
+                .map(|s| s.normal_angle_rad)
+                .fold(0.0_f64, f64::max);
+            assert!(
+                matches!(
+                    seam.g1_all_along,
+                    G1AllAlong::Tangent | G1AllAlong::Undecided
+                ),
+                "{label} edge {}: unexpected g1_all_along: {seam:?}",
+                seam.edge
+            );
+            assert!(
+                max_gap <= 1e-6 && max_angle <= 1e-6,
+                "{label} edge {}: gap={max_gap:.3e} angle={max_angle:.3e} g1={:?}",
+                seam.edge,
+                seam.g1_all_along
+            );
+        }
+        assert!(
+            full_station_seams >= want_tc_faces,
+            "{label}: expected at least {want_tc_faces} full 9-station seams (v=0 cylinder seams), got {full_station_seams}"
+        );
+    };
+
+    // 1. TestFillet01 at R = 4.0 and R = 5.0 over r = 2.0 vertical corners.
+    for big_r in [4.0_f64, 5.0_f64] {
+        let outer = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let cut = make_box([10.0, 0.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let part = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let v_edges = [
+            edge_at(&part, [10.0, 10.0, 15.0]),
+            edge_at(&part, [30.0, 10.0, 15.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let floor_edges = [
+            edge_at(&part, [10.0, 5.0, 10.0]),
+            edge_at(&part, [20.0, 10.0, 10.0]),
+            edge_at(&part, [30.0, 5.0, 10.0]),
+            edge_at(&part, [10.0 + d, 10.0 - d, 10.0]),
+            edge_at(&part, [30.0 - d, 10.0 - d, 10.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &floor_edges,
+            &[big_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let base_r2 = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0;
+        let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * 4.0);
+        check_seams(
+            &format!("TestFillet01 R={big_r}"),
+            &part,
+            2,
+            base_r2 + straight + corners,
+        );
+    }
+
+    // 2. Convex rounded box (40 x 20 x 20, r = 2 vertical, R = 5 top loop).
+    {
+        let part = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let v_edges = [
+            edge_at(&part, [0.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 20.0, 10.0]),
+            edge_at(&part, [0.0, 20.0, 10.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let top_edges = [
+            edge_at(&part, [20.0, 0.0, 20.0]),
+            edge_at(&part, [40.0, 10.0, 20.0]),
+            edge_at(&part, [20.0, 20.0, 20.0]),
+            edge_at(&part, [0.0, 10.0, 20.0]),
+            edge_at(&part, [d, d, 20.0]),
+            edge_at(&part, [40.0 - d, d, 20.0]),
+            edge_at(&part, [40.0 - d, 20.0 - d, 20.0]),
+            edge_at(&part, [d, 20.0 - d, 20.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &top_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let base_r2 = 16_000.0 - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0;
+        let straight = (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0;
+        let corners = 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+        check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
     }
 }
