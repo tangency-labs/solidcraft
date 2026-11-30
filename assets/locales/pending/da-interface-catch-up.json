@@ -4282,8 +4282,6 @@
     "ui.point_cloud_dots": "Punkter",
     "ui.point_cloud_reload": "Genindlæs fra fil",
     "ui.point_cloud_up": "Filens opakse",
-    "ui.project_link_tools": "Visning og valg af projektioner",
-    "ui.project_link_tools_note": "Kun for denne session. Gruppér projektionshandlinger, vis projektionsrækker, og projektér geometri fra en anden skitse, mens du tilføjer bindinger eller mål. Fra bevarer de eksisterende menuer og valg.",
     "ui.project_references_construction": "Projektér referencer som konstruktionsgeometri",
     "ui.project_references_construction_note": "Projektér, Skær, Medtag 3D-geometri og fladekanterne fra en ny skitse på en flade danner konstruktionsgeometri. Det giver referencer at tegne efter, som udelades fra profilerne. Referencerne forbliver knyttet til modellen.",
     "ui.projection_of_new_drawings": "Projektion i nye tegninger",
