@@ -102,8 +102,8 @@ pub enum CurveFailure {
         /// The break.
         at: f64,
     },
-    /// A Cartesian control point exceeds the model coordinate ceiling. [`ErrorKind::InvalidInput`].
-    ControlPointOutsideModel,
+    /// A point on a composite offset input curve exceeds the model coordinate ceiling. [`ErrorKind::InvalidInput`].
+    OffsetCurveOutsideModel,
     /// The span given to the span measure has `points` control points, fewer than the
     /// two its base line needs. [`ErrorKind::InvalidInput`].
     ControlPolygonTooShort {
@@ -791,7 +791,7 @@ impl CurveFailure {
             | Self::TargetDistanceMissing => SM_ERR_NULL_POINTER,
             Self::ZeroDirection(_)
             | Self::AuxiliaryAlongProjection
-            | Self::ControlPointOutsideModel => SM_ERR_INVALID_INPUT,
+            | Self::OffsetCurveOutsideModel => SM_ERR_INVALID_INPUT,
         }
     }
 
@@ -827,7 +827,7 @@ impl CurveFailure {
             | Self::CacheTypeNotCurve
             | Self::ContinuityUndefined { .. }
             | Self::ControlPolygonTooShort { .. }
-            | Self::ControlPointOutsideModel
+            | Self::OffsetCurveOutsideModel
             | Self::CurveNodeWithoutChild
             | Self::CurveNodeWithoutData
             | Self::IntervalOutsideBase
@@ -980,7 +980,7 @@ impl CurveFailure {
             | Self::LengthPastPieceCap { .. }
             | Self::LengthNotEnclosed { .. }
             | Self::PieceOutsideSpan { .. }
-            | Self::ControlPointOutsideModel => false,
+            | Self::OffsetCurveOutsideModel => false,
         }
     }
 }
@@ -988,7 +988,7 @@ impl CurveFailure {
 impl core::fmt::Display for CurveFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            Self::ControlPointOutsideModel => f.write_str("control point coordinate above 1e150"),
+            Self::OffsetCurveOutsideModel => f.write_str("offset input curve coordinate above 1e150"),
             Self::LengthBelowFloor {
                 asked,
                 floor,
