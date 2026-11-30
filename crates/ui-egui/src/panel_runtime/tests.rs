@@ -809,6 +809,35 @@ fn panel_profiles_keep_current_placement_without_named_library_or_recovery() {
 }
 
 #[test]
+fn panel_profiles_save_other_settings_when_layout_contains_recovery_data() {
+    use commands::LayoutCatalogue as _;
+
+    let app = remembered_preference_fixture();
+    let runtime = app.panel_runtime.as_ref().unwrap();
+    let registry = runtime.runtime().layout().registry();
+    let mut record = runtime.preference_record().unwrap();
+    let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry).unwrap();
+    let envelope = context_envelope_with_dormant_priority(runtime.runtime().layout().layout().clone());
+    catalogue.remember(&envelope, None, registry).unwrap();
+    record.catalogue = catalogue.state().export().unwrap();
+
+    let mut app = start_with_saved_layouts(&record.value());
+    let before = preferences_value(&app);
+    let current = app.panel_runtime.as_ref().unwrap().current_preference_envelope().unwrap();
+    assert!(!current.quarantine.is_empty(), "the recovered layout is not portable");
+    assert!(profile_value(&app).is_none());
+    for scale in [1.0, 1.5] {
+        app.preferences.ui_scale = scale;
+        app.run("settings.profile.save", serde_json::json!({"name":"Laptop"})).unwrap();
+        let saved = app.run("settings.profile.export", serde_json::json!({"name":"Laptop"})).unwrap();
+        assert!(saved["profile"].get("panel_layout").is_none());
+        assert_eq!(saved["profile"]["preferences"]["ui_scale"], scale);
+        assert_eq!(preferences_value(&app), before, "saving a profile leaves the machine layout intact");
+    }
+    assert!(validate_profile_value(&serde_json::Value::Null).is_err());
+}
+
+#[test]
 fn panel_profiles_restore_each_workspace_and_selection_without_changing_the_machine_library() {
     let mut app = remembered_preference_fixture();
     let first = app.panel_runtime().unwrap().layout().layout().workspace.clone();
