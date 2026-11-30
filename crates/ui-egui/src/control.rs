@@ -519,7 +519,12 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
+    ok(with_timings(
+        failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
+        timed,
+        rows,
+        clock.ms(),
+    ))
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -2510,7 +2515,6 @@ fn batch_background(
     }
     ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
 }
-
 
 fn script_background(
     session: &mut solidcraft_engine::Session,

@@ -1709,7 +1709,12 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
     assert_eq!(body["failing"], json!([hollow]), "{body}");
     // A failed step is the error: nothing is added for features the steps before it broke.
     let failed = json!({"index": 1, "command": "a.two", "error": "boom"});
-    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]})) };
+    let mut b = Recorder {
+        calls: Vec::new(),
+        batch: Ok(
+            json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]}),
+        ),
+    };
     let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}, {"command": "a.two"}]}));
     let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(r["isError"] == true && body["failed"]["index"] == 1 && body.get("failing").is_none(), "{r}");
