@@ -12903,7 +12903,7 @@ pub(crate) fn nearest_quarter_turn(yaw: f64) -> f64 {
 pub fn show_hidden_under_cursor(app: &mut SolveApp) {
     let ray = app.viewport.rect.zip(app.viewport.mouse).filter(|(rect, at)| rect.contains(*at)).map(|(rect, at)| projection(app, rect).ray(at));
     let Some((origin, direction)) = ray else {
-        app.set_status(solidcraft_ui_text::tr("ui.show_hidden_needs_cursor").to_string(), true);
+        app.set_status(tr!("ui.show_hidden_needs_cursor").to_string(), true);
         return;
     };
     let params = json!({"origin": [origin.x, origin.y, origin.z], "direction": [direction.x, direction.y, direction.z]});
