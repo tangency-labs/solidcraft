@@ -168,18 +168,34 @@ pub fn region_loops_with_data<T: Clone>(
         )
         .collect::<Result<Vec<_>>>()?;
     for lp in loops {
-        let runs = short_runs(&lp.boundary.segs, near);
+        let n = lp.boundary.segs.len();
+        let short: Vec<bool> = lp
+            .boundary
+            .segs
+            .iter()
+            .map(|s| short_seg(s, near))
+            .collect();
+        let runs = short_runs(&short);
         let keyed = lp
             .boundary
             .segs
             .into_iter()
             .zip(lp.data)
             .zip(runs)
-            .map(|((s, data), run)| ((s.start(), run), s, data))
+            .enumerate()
+            .map(|(k, ((s, data), run))| ((s.start(), run, k), s, data))
             .collect();
-        for (piece, data) in simple_loops_with_data(keyed, |a: &(Point2, Option<usize>), b| {
-            a.0.distance(b.0) < near && (a.1.is_none() || a.1 != b.1)
-        }) {
+        let along =
+            |i: usize, j: usize| short.get(i).copied().unwrap_or(false) && (i + 1) % n.max(1) == j;
+        for (piece, data) in
+            simple_loops_with_data(keyed, |a: &(Point2, Option<usize>, usize), b| {
+                let d = a.0.distance(b.0);
+                match (a.1, b.1) {
+                    (Some(x), Some(y)) if x == y => !along(a.2, b.2) && !along(b.2, a.2) && d < tol,
+                    _ => d < near,
+                }
+            })
+        {
             match piece.signed_area()?.sign() {
                 Some(true) => out.material.push(LoopWithData {
                     boundary: piece,
@@ -201,21 +217,18 @@ pub fn region_loops_with_data<T: Clone>(
     Ok(out)
 }
 
-/// For each segment of a closed loop, the run of short segments its start belongs to, if any: a
-/// segment is short when its middle and its end lie within `near` of its start, and its start
-/// and its end share the run (as do a chain of short segments). The starts of one run are as
-/// close as the loop's points that [`region_loops_with_data`] takes for one, but the loop runs
-/// along a short segment between them rather than passing a point twice, so they are not split.
-fn short_runs(segs: &[Seg2], near: f64) -> Vec<Option<usize>> {
-    let n = segs.len();
-    let short = |s: &Seg2| {
-        [s.point_at(0.5), s.end()]
-            .iter()
-            .all(|q| q.distance(s.start()) < near)
-    };
+/// For each segment of a closed loop, the run of short segments its start belongs to, if any
+/// (`short`, each segment's [`short_seg`]): a short segment's start and its end share the run, as
+/// do a chain of short segments. The starts of one run are as close as the loop's points that
+/// [`region_loops_with_data`] takes for one, but the loop runs along a short segment between its
+/// two ends rather than passing a point twice, so they are not split; two starts of a run further
+/// apart along the loop are split where they are one point, as any two points the loop passes
+/// twice are.
+fn short_runs(short: &[bool]) -> Vec<Option<usize>> {
+    let n = short.len();
     let mut runs: Vec<Option<usize>> = vec![None; n];
-    for (k, s) in segs.iter().enumerate() {
-        if n < 2 || !short(s) {
+    for (k, is_short) in short.iter().enumerate() {
+        if n < 2 || !is_short {
             continue;
         }
         let next = (k + 1) % n.max(1);
@@ -233,6 +246,28 @@ fn short_runs(segs: &[Seg2], near: f64) -> Vec<Option<usize>> {
         }
     }
     runs
+}
+
+/// Whether every point of `s` lies within `near` of its start, by a bound that holds for the
+/// whole segment: a line's end; an arc's end where it turns at most half a turn (its farthest
+/// point from the start), its diameter where it turns more; a Bézier's or a conic's control
+/// points, whose hull holds it (a conic's only with a positive weight).
+fn short_seg(s: &Seg2, near: f64) -> bool {
+    let start = s.start();
+    let within = |q: Point2| q.distance(start) < near;
+    match *s {
+        Seg2::Line { b, .. } => within(b),
+        Seg2::Arc { radius, sweep, .. } => {
+            if sweep.abs() <= std::f64::consts::PI {
+                within(s.end())
+            } else {
+                2.0 * radius.abs() < near
+            }
+        }
+        Seg2::Cubic { p1, p2, p3, .. } => [p1, p2, p3].into_iter().all(within),
+        Seg2::Conic { apex, b, w, .. } => w > 0.0 && within(apex) && within(b),
+        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| within(*q)),
+    }
 }
 
 /// A loop's straight pieces, read from their curves, made to meet their neighbours: at each

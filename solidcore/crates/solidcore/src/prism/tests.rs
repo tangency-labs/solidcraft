@@ -1467,6 +1467,70 @@ fn a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole() {
     };
     let lp = region_loops(&pinched, 6.3e-5).unwrap();
     assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+    let e = 4e-4;
+    let repeated = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(e, 0.0),
+            p(e, e),
+            p(0.0, e),
+            p(0.0, 0.0),
+            p(-20.0, 0.0),
+            p(-20.0, -20.0),
+            p(0.0, -20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&repeated, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+}
+
+/// A curve is a short segment only where all of it lies near its start: a corner rounded by an
+/// arc shorter than ten times the tolerance keeps its loop whole, as a short step does, and a
+/// cubic that ends where it starts but runs far out between is no short segment, so the loop it
+/// leaves and comes back to is split there.
+#[test]
+fn a_curve_is_a_short_segment_only_where_all_of_it_lies_near_its_start() {
+    let r = 2e-5;
+    let mut segs = polygon(&[
+        p(r, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 10.0),
+        p(0.0, 10.0),
+        p(0.0, r),
+    ])
+    .segs;
+    segs.pop();
+    segs.push(Seg2::Arc {
+        center: p(r, r),
+        radius: r,
+        start: PI,
+        sweep: FRAC_PI_2,
+    });
+    let rounded = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&rounded, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let o = p(0.0, 0.0);
+    let mut segs = vec![Seg2::Cubic {
+        p0: o,
+        p1: p(10.0, 0.0),
+        p2: p(-10.0, 0.001),
+        p3: o,
+    }];
+    segs.extend(polygon(&[o, p(-20.0, 0.0), p(-20.0, -20.0), p(0.0, -20.0)]).segs);
+    let teardrop = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&teardrop, 6.3e-5);
+    assert!(
+        lp.as_ref()
+            .map_or(true, |lp| lp.material.len() + lp.holes.len() == 2),
+        "{lp:?}"
+    );
 }
 
 /// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
