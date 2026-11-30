@@ -410,6 +410,70 @@ fn replace_sketch_never_rebinds_a_reference_to_an_old_curve_onto_a_new_one() {
     assert!((volume(&s) - 3000.0).abs() > 1.0, "never built from the unrelated new curves: {}", volume(&s));
 }
 
+/// The issue's case (#21550): a sketch's edited copy is brought back with `keep_ids`, and the
+/// features that name its curves still build. The extrude picks its profile by curve ids and the
+/// fillet's edge is named after the extrude's side faces, which carry those ids. Here the square
+/// (10 x 10 x 5) becomes a 12 x 10 rectangle with the same ids, so the result is
+/// 12 x 10 x 5 = 600 mm³ less the R1 round on one 5 mm upright edge, (1 - π/4) x 5 mm³.
+/// Without `keep_ids` the same replace leaves the fillet's edge unknown.
+#[test]
+fn replace_sketch_with_keep_ids_keeps_the_features_built_on_its_curves() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Part"}));
+    let square = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Part", "distance": 5.0, "operation": "new_body", "profiles": [{"curves": square}]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 10, 2.5]], "radius": 1}));
+    let round = (1.0 - std::f64::consts::FRAC_PI_4) * 5.0;
+    assert!((volume(&s) - (500.0 - round)).abs() < 1e-3, "{}", volume(&s));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Edited"}));
+    let edited = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [12, 10]}))["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(square, edited, "both sketches numbered their curves alike: {square:?} {edited:?}");
+    let before = s.doc.to_json();
+
+    let out = run(&mut s, "sketch.replace", json!({"sketch": "Part", "from": "Edited", "keep_ids": true}));
+    assert_eq!(strs(&out["curves"]), square, "the source's curve ids");
+    for id in &square {
+        assert_eq!(out["ids"][id], json!(id), "{out}");
+    }
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "the extrude and the fillet still find their curves: {errors:?}");
+    assert!((volume(&s) - (600.0 - round)).abs() < 1e-3, "{}", volume(&s));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo step");
+    // The default renumbers, so the features that named the old curves say so.
+    if let Ok(out) = s.execute("sketch.replace", &json!({"sketch": "Part", "from": "Edited"})) {
+        let new = strs(&out["curves"]);
+        assert!(new.iter().all(|id| !square.contains(id)), "new ids: {new:?}");
+        for (from, to) in square.iter().zip(&new) {
+            assert_eq!(out["ids"][from], json!(to), "{out}");
+        }
+        assert!(s.model.results.iter().any(|r| r.error.is_some()), "a feature says its curves are gone");
+    }
+}
+
+/// `keep_ids` also gives the copied points their source ids, and the ids of what the target
+/// sketch held before are free to take: nothing of the old contents is left to clash with.
+#[test]
+fn replace_sketch_with_keep_ids_keeps_point_ids_over_the_old_contents() {
+    let mut s = two_sketches();
+    let big = s.doc.find_feature("Big").unwrap().id;
+    let small = s.doc.find_feature("Small").unwrap().id;
+    let source = s.doc.sketch(big).unwrap().clone();
+    let out = run(&mut s, "sketch.replace", json!({"sketch": "Small", "from": "Big", "keep_ids": true}));
+    let sk = sketch(&s, small);
+    let ids = |k: &Sketch| -> Vec<String> { k.curves.iter().map(|c| c.id.clone()).chain(k.points.iter().map(|q| q.id.clone())).collect() };
+    let (mut mine, mut theirs) = (ids(sk), ids(&source));
+    mine.sort();
+    theirs.sort();
+    assert_eq!(mine, theirs, "the same curve and point ids as the source");
+    let map = out["ids"].as_object().unwrap();
+    assert!(map.iter().all(|(k, v)| v.as_str() == Some(k.as_str())), "{map:?}");
+    assert!((volume(&s) - 3000.0).abs() < 1e-6, "{}", volume(&s));
+}
+
 /// Sketch contents come from a sketch in another design file, at the same sketch coordinates; a
 /// dimension that named that design's parameter keeps its value, without the parameter.
 #[test]
@@ -449,6 +513,8 @@ fn replace_sketch_refuses_bad_requests_and_leaves_the_design_as_it_was() {
         json!({"sketch": "Nope", "from": "Big"}),
         json!({"from": "Big"}),
         json!({"sketch": "Small", "from": "Big", "file": 3}),
+        json!({"sketch": "Small", "from": "Big", "keep_ids": "yes"}),
+        json!({"sketch": "Small", "from": "Big", "keep_ids": 1}),
         json!({"sketch": "Small", "from": "Big", "file": "Z:/no/such/file.solidcraft"}),
         json!([1, 2]),
         json!("text"),
@@ -588,4 +654,163 @@ fn external_equal_is_dropped_when_pasting_to_another_sketch_or_design() {
     assert_eq!(strs(&out_other["curves"]).len(), 1);
     assert!(strs(&out_other["constraints"]).is_empty());
     assert!(!sketch(&b, sb2).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })));
+}
+
+#[test]
+fn copied_spline_keeps_its_guides_and_can_delete_one_after_paste() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let out = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [8, 6], [17, 2], [25, 10], [20, 18], [3, 15]]}));
+    let spline = out["curves"][0].as_str().unwrap().to_owned();
+    let sid = s.active_sketch.unwrap();
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    run(&mut s, "sketch.copy", json!({"entities": [spline]}));
+    run(&mut s, "sketch.paste", json!({"at": [100, 50]}));
+    let sk = sketch(&s, sid);
+    sk.validate_spline_handles().unwrap();
+    let pasted = sk.curves.iter().find(|c| c.id != spline && matches!(c.kind, CurveKind::Spline { .. })).unwrap();
+    let guides: Vec<_> = sk.curves.iter().filter(|c| c.spline_handle_of.as_deref() == Some(pasted.id.as_str())).collect();
+    assert_eq!(guides.len(), 6);
+    let third = guides[2].id.clone();
+    run(&mut s, "sketch.delete", json!({"entities": [third]}));
+    let sk = sketch(&s, sid);
+    sk.validate_spline_handles().unwrap();
+    let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+    back.validate_spline_handles().unwrap();
+}
+
+fn spline_with_guides(control: bool) -> (Session, u64, String, Vec<String>) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    let sid = s.active_sketch.unwrap();
+    let command = if control { "sketch.spline.control_point" } else { "sketch.spline.fit_point" };
+    let spline = run(&mut s, command, json!({"points": [[2, 3], [8, 6], [17, 2], [25, 10]]}))["curves"][0].as_str().unwrap().to_owned();
+    let command = if control { "sketch.spline.control_polygon" } else { "sketch.spline.handles" };
+    run(&mut s, command, json!({"curve": spline}));
+    let guides = sketch(&s, sid)
+        .curves
+        .iter()
+        .filter(|c| c.spline_handle_of.as_deref() == Some(spline.as_str()) || c.spline_control_polygon_of.as_deref() == Some(spline.as_str()))
+        .map(|c| c.id.clone())
+        .collect();
+    (s, sid, spline, guides)
+}
+
+fn assert_owned_spline_guides(sk: &Sketch, spline: &str, control: bool) {
+    sk.validate_spline_handles().unwrap();
+    let CurveKind::Spline { pts, handles, control: actual_control, .. } = &sk.curves[sk.curve_index(spline).unwrap()].kind else {
+        panic!("expected a spline");
+    };
+    assert_eq!(*actual_control, control);
+    let guides: Vec<_> = sk
+        .curves
+        .iter()
+        .filter(|c| if control { c.spline_control_polygon_of.as_deref() == Some(spline) } else { c.spline_handle_of.as_deref() == Some(spline) })
+        .collect();
+    assert_eq!(guides.len(), if control { pts.len() - 1 } else { pts.len() });
+    for (i, guide) in guides.iter().enumerate() {
+        assert!(guide.construction);
+        let CurveKind::Line { a, b } = guide.kind else { panic!("expected a guide line") };
+        let endpoints = if control { [pts[i], pts[i + 1]] } else { [pts[i], handles[i]] };
+        assert!([a, b] == endpoints || [b, a] == endpoints);
+    }
+}
+
+#[test]
+fn copied_guides_without_their_spline_become_plain_construction_lines() {
+    for control in [false, true] {
+        let (mut s, sid, _, guides) = spline_with_guides(control);
+        run(&mut s, "sketch.copy", json!({"entities": guides}));
+        let pasted = strs(&run(&mut s, "sketch.paste", json!({"at": [100, 50]}))["curves"]);
+        assert_eq!(pasted.len(), guides.len());
+        let sk = sketch(&s, sid);
+        for id in pasted {
+            let curve = &sk.curves[sk.curve_index(&id).unwrap()];
+            assert!(matches!(curve.kind, CurveKind::Line { .. }) && curve.construction);
+            assert!(curve.spline_handle_of.is_none());
+            assert!(curve.spline_control_polygon_of.is_none());
+        }
+        sk.validate_spline_handles().unwrap();
+    }
+}
+
+#[test]
+fn partial_guide_selection_copies_all_guides_and_repeated_pastes_are_independent() {
+    for control in [false, true] {
+        let (mut s, sid, spline, guides) = spline_with_guides(control);
+        run(&mut s, "sketch.copy", json!({"entities": [spline, guides[0]]}));
+        let mut owners = vec![spline];
+        for at in [[100, 50], [200, 50]] {
+            let pasted = strs(&run(&mut s, "sketch.paste", json!({"at": at}))["curves"]);
+            assert_eq!(pasted.len(), guides.len() + 1);
+            let sk = sketch(&s, sid);
+            let owner = pasted.iter().find(|id| matches!(sk.curves[sk.curve_index(id).unwrap()].kind, CurveKind::Spline { .. })).unwrap();
+            assert!(!owners.contains(owner));
+            assert_owned_spline_guides(sk, owner, control);
+            owners.push(owner.clone());
+        }
+        let sk = sketch(&s, sid);
+        for owner in &owners {
+            assert_owned_spline_guides(sk, owner, control);
+        }
+        // Each paste has new points as well as new curve/owner ids.
+        let points: Vec<Vec<usize>> = owners
+            .iter()
+            .map(|owner| {
+                let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(owner).unwrap()].kind else { panic!("expected a spline") };
+                pts.iter().chain(handles).copied().collect()
+            })
+            .collect();
+        for i in 0..points.len() {
+            for j in 0..i {
+                assert!(points[i].iter().all(|p| !points[j].contains(p)));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        let target = s.active_sketch.unwrap();
+        run(&mut s, "sketch.paste", json!({"at": [50, 50]}));
+        let sk = sketch(&s, target);
+        assert_eq!(sk.curves.len(), guides.len() + 1);
+        let owner = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::Spline { .. })).unwrap();
+        assert_owned_spline_guides(sk, &owner.id, control);
+        for owner in owners {
+            assert_owned_spline_guides(sketch(&s, sid), &owner, control);
+        }
+    }
+}
+
+#[test]
+fn replace_spline_remaps_guide_owners_with_and_without_keep_ids() {
+    for control in [false, true] {
+        for keep_ids in [false, true] {
+            let (mut s, source, spline, guides) = spline_with_guides(control);
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}));
+            let target = s.active_sketch.unwrap();
+            run(&mut s, "sketch.line", json!({"points": [[40, 40], [50, 40]]}));
+            run(&mut s, "sketch.replace", json!({"from": "Source", "keep_ids": keep_ids}));
+            let sk = sketch(&s, target);
+            assert_eq!(sk.curves.len(), guides.len() + 1);
+            let owner = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::Spline { .. })).unwrap();
+            assert_owned_spline_guides(sk, &owner.id, control);
+            if keep_ids {
+                assert_eq!(owner.id, spline);
+                for guide in &guides {
+                    assert!(sk.curve_index(guide).is_some());
+                }
+                let original = sketch(&s, source);
+                let CurveKind::Spline { pts: original_pts, handles: original_handles, .. } =
+                    &original.curves[original.curve_index(&spline).unwrap()].kind
+                else {
+                    panic!("expected a spline")
+                };
+                let CurveKind::Spline { pts, handles, .. } = &owner.kind else { panic!("expected a spline") };
+                for (a, b) in original_pts.iter().chain(original_handles).zip(pts.iter().chain(handles)) {
+                    assert_eq!(original.points[*a].id, sk.points[*b].id);
+                }
+            }
+            assert_owned_spline_guides(sketch(&s, source), &spline, control);
+        }
+    }
 }

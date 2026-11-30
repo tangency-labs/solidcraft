@@ -53,6 +53,12 @@
 //! | [`crossings`]                | `develop::crossings`                 |
 //! | [`curve_through`]            | `develop::curve_through`             |
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
+//! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
+//! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
+//! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
+//! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
+//! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
+//! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -61,26 +67,48 @@
 // A comparison that is not true takes the refusing branch, so a NaN is refused too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+mod bead;
 mod chart;
+mod contour;
+mod corner_tail;
 mod flat;
 mod fold;
 pub mod hermite;
+mod holes;
 mod layout;
+mod meet;
+mod perforation;
 pub(crate) mod plane;
 mod refusal;
 mod rigid;
 mod seg;
 mod sheet;
+mod slit;
 
+pub use bead::{
+    bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline,
+    line_in_chart, segment_in_region, Bead, BeadAgainst, BeadFace, BeadForm, BeadOutline, BeadPart,
+    BeadRefusal, BeadSection, FormEdge, FormFace, FormSurface, CREASE_TOL, MIN_BEAD_RADIUS,
+    MIN_BEND_RISE,
+};
+pub use contour::{offset_closed_contour, offset_contour, ContourRefusal};
+pub use corner_tail::{
+    retarget_corner_tail, retarget_corner_tail_with_history, set_back_past,
+    set_back_past_with_history, CornerTailParent, CornerTailWithHistory,
+};
 pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
 pub use fold::{fold, Bent, Fold};
+pub use holes::{note_beside, same_circle, Circle};
 pub use layout::{crossings, curve_through, develop};
-pub use refusal::{JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
+pub use perforation::{flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal};
+pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use rigid::{Rigid2, Rigid3};
 pub use sheet::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip,
     Sheet, Surface, Tail, ZoneEnds,
 };
+pub use slit::tear_slit;
 
 /// The most panels one development takes: a work limit, never a truncation.
 pub const MAX_PANELS: usize = 10_000;
