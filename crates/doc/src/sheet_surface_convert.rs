@@ -4270,7 +4270,10 @@ impl SurfaceSheet {
             sheet.remember_panel_origins(i, source.clone());
         }
         sheet.remember_rip_origins(&c.rip_origins);
-        sheet.laid_out(&c.development, &c.pieces()?.geometry, c.flat()?)?;
+        let pieces = &c.pieces()?.geometry;
+        // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
+        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        sheet.laid_out(&c.development, pieces, c.flat()?)?;
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
