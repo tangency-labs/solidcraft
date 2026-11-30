@@ -4239,6 +4239,10 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Vertex { body, point } if !body.is_empty() => format!("{body} · {}", crate::snap_wake::label(*point)),
         Sel::PointCloudPoint { cloud, point, .. } => {
             let name = s.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.as_str()).unwrap_or("Point Cloud");
+            // In Move/Copy's Selection a point stands for its whole cloud (#8609).
+            if matches!(d.kind, Kind::Move { .. }) && inp.accept == selection::CLOUD_POINTS {
+                return name.to_string();
+            }
             format!("{name} · {}", crate::snap_wake::label(*point))
         }
         Sel::Feature { id } => s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}")),
