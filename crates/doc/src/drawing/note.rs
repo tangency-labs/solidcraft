@@ -167,6 +167,10 @@ pub struct Note {
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
+    /// Part of its sheet's format, as an imported template brings its text (#3875): only on a sheet,
+    /// read-only to the note commands, and replaced when a template is applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
 }
 
 impl Note {
@@ -243,6 +247,7 @@ impl Drawing {
             }
         }
         require(!n.content.0.is_empty(), || "it has some text".into())?;
+        require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;

@@ -30,19 +30,15 @@ pub struct ImportResult {
     pub renamed_from: Option<String>,
     /// The paper the template's sheet takes.
     pub sheet: ImportedSheet,
-    /// How many strokes of line work its sheet format draws.
-    pub strokes: usize,
-    /// How many fixed texts it draws.
+    /// How many curves the sketch of its sheet format has.
+    pub curves: usize,
+    /// How many notes its sheet format has, its fields among them.
     pub texts: usize,
-    /// The texts the file marks as fields, each by its name and the text it shows now. They are
-    /// kept as fixed text: filling them in is not supported yet.
+    /// The texts the file marks as fields, and what each one reads.
     pub fields: Vec<ImportedField>,
     /// What the file holds that the template leaves out, by kind and count.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedCount>,
-    /// Pieces drawn close to the file's own, not exactly: splines become lines through their points.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub approximated: Vec<SkippedCount>,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -64,7 +60,15 @@ pub struct ImportedSheet {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ImportedField {
     pub name: String,
+    /// The text the file shows for it.
     pub text: String,
+    /// The built-in title block cell it reads the same as; none when it reads a property or keeps its text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
+    /// The drawing property it reads, which starts as `text`; none when it reads as a cell does
+    /// or keeps its text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
 }
 
 /// A kind of thing and how many there were.

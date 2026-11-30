@@ -118,7 +118,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             dimensions.push(*object);
         } else if open.balloons.by_id(*object).is_some() {
             balloons.push(*object);
-        } else if open.notes.by_id(*object).is_some() {
+        } else if let Some(note) = open.notes.by_id(*object) {
+            super::drawing_note::refuse_format(note, cmd)?;
             notes.push(*object);
         } else if open.centre_mark(*object).is_some() {
             centre_marks.push(*object);

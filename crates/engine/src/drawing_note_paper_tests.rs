@@ -1,6 +1,7 @@
 use solidcraft_doc::drawing::note::Anchor;
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::text::TextRun;
+use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{TextMetrics, TextStyle, font_data};
 
 use super::*;
@@ -8,7 +9,16 @@ use super::*;
 const LINE_MM: f64 = 0.25;
 
 fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
-    Note { id: 9, anchor: Anchor::Sheet(1), at, content: Content(vec![Part::Text("ROUND".into())]), cap_mm, align: None, branches: Vec::new() }
+    Note {
+        id: 9,
+        anchor: Anchor::Sheet(1),
+        at,
+        content: Content(vec![Part::Text("ROUND".into())]),
+        cap_mm,
+        align: None,
+        branches: Vec::new(),
+        format: false,
+    }
 }
 
 /// `note` reading `text`, in the built-in font, in English.
