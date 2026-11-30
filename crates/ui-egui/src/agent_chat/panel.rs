@@ -1820,10 +1820,29 @@ fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigCho
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_button_label<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> std::borrow::Cow<'a, str> {
-    let selected = current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice));
-    if is_service_tier_option(option) { tr!("ui.agent_chat_service_tier_value", tier = selected).into() } else { selected.into() }
+fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
+    current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn config_name(option: &acp::ConfigOption) -> &str {
+    if option.name.is_empty() { &option.id } else { &option.name }
+}
+
+/// "Name · value", so each picker says what it sets.
+#[cfg(not(target_arch = "wasm32"))]
+fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigChoice>) -> String {
+    let selected = config_value(option, current);
+    if is_service_tier_option(option) {
+        tr!("ui.agent_chat_service_tier_value", tier = selected)
+    } else {
+        format!("{} · {selected}", config_name(option))
+    }
+}
+
+/// The most characters of a picker's label that are shown.
+#[cfg(not(target_arch = "wasm32"))]
+const CONFIG_LABEL_CHARS: usize = 64;
 
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
@@ -1837,9 +1856,10 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     for option in options {
         let current = option.options.iter().find(|choice| choice.value == option.current_value);
         let label = config_button_label(option, current);
-        let preview = compact_text(&label, 32);
+        let preview = compact_text(&label, CONFIG_LABEL_CHARS);
         let preferred = ui.painter().layout_no_wrap(preview, egui::FontId::proportional(t.font_label), t.text).size().x + 34.0;
-        let width = preferred.clamp(76.0, strip_width.clamp(76.0, 200.0));
+        // A long label takes a row to itself before its value is cut.
+        let width = preferred.clamp(76.0, strip_width.max(76.0));
         let spacing = if row.is_empty() { 0.0 } else { ui.spacing().item_spacing.x };
         if !row.is_empty() && used + spacing + width > strip_width {
             ui.horizontal(|ui| {
@@ -1869,7 +1889,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     // Bound both the measurement and the visible label: agent-provided text may be huge.
     // Width follows the current value, leaving short choices room to sit on one line.
     let font = egui::FontId::proportional(t.font_label);
-    let mut chars = 32;
+    let mut chars = CONFIG_LABEL_CHARS;
     let displayed = loop {
         let text = compact_text(&label, chars);
         if chars == 1 || ui.painter().layout_no_wrap(text.clone(), font.clone(), t.text).size().x <= width - 36.0 {
@@ -1877,10 +1897,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
         }
         chars -= 1;
     };
-    let name = if option.name.is_empty() { &option.id } else { &option.name };
+    let name = config_name(option);
     let service_tier = is_service_tier_option(option);
-    let heading = if service_tier { label.as_ref() } else { name.as_str() };
-    let tip = [heading, option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
+    let tip = [label.as_str(), option.description.as_str(), current.map_or("", |choice| choice.description.as_str())]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -1966,9 +1985,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     };
     response.widget_info(|| {
         if service_tier {
-            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label.as_ref())
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label.as_str())
         } else {
-            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, format!("{name}: {label}"))
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, format!("{name}: {}", config_value(option, current)))
         }
     });
     response.backing_on_hover_text(tip);
@@ -2089,6 +2108,19 @@ mod config_ui_tests {
         click_switcher_control(&mut app, &ctx, 280.0, "agent_chat:config:fast-mode");
         click_switcher_control(&mut app, &ctx, 280.0, "agent_chat:config:fast-mode:on");
         assert_eq!(app.agent_chat.actions, [PanelAction::SetConfigOption { id: "fast-mode".into(), value: "on".into() }]);
+    }
+
+    #[test]
+    fn config_pickers_say_what_they_set() {
+        let mut effort = option("effort", "thought_level", &[("medium", "Medium", None)]);
+        effort.name = "Effort".into();
+        assert_eq!(config_button_label(&effort, effort.options.first()), "Effort · Medium");
+        // An agent that sends no name, or a value it does not list.
+        effort.name.clear();
+        effort.current_value = "turbo".into();
+        assert_eq!(config_button_label(&effort, None), "effort · turbo");
+        let tier = option("service_tier", "service_tier", &[("fast", "Fast", None)]);
+        assert_eq!(config_button_label(&tier, tier.options.first()), tr!("ui.agent_chat_service_tier_value", tier = "Fast"));
     }
 
     #[test]

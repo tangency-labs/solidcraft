@@ -136,6 +136,9 @@ pub struct RepairReport {
     /// The tolerance-scale defects SMLib's check fails that were healed first
     /// ([`crate::heal_tolerance_defects`]); face indices after it are the healed part's.
     pub healed: Option<crate::ToleranceHeal>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`.
+    pub gap_repaired: Option<crate::GapRepair>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -147,7 +150,12 @@ pub struct RepairReport {
 impl RepairReport {
     /// Whether the repair changed anything.
     pub fn changed(&self) -> bool {
-        self.reoriented || self.healed.is_some() || !self.rebuilt.is_empty() || !self.sewn.is_empty() || self.holes.iter().any(|h| h.patched)
+        self.reoriented
+            || self.healed.is_some()
+            || self.gap_repaired.is_some()
+            || !self.rebuilt.is_empty()
+            || !self.sewn.is_empty()
+            || self.holes.iter().any(|h| h.patched)
     }
 }
 
@@ -205,6 +213,38 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             std::borrow::Cow::Owned(healed)
         }
         None => std::borrow::Cow::Borrowed(body),
+    };
+    let body_step0: &Body = &body;
+
+    // 0b. A part SMLib takes whose check still fails: certify and repair `SmBrep::Test #0–#4 Bad Gap`
+    // defects within `opts.gap`, keeping the result only when SMLib takes it and its check strictly
+    // improves with zero regressed test classes.
+    let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
+        let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
+        match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
+            Ok(repaired) => repaired,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the bad-gap repair failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the bad-gap repair could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match gap_repaired {
+        Some((repaired, gap_report)) => {
+            report.gap_repaired = Some(gap_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0),
     };
     let body: &Body = &body;
 
@@ -749,7 +789,6 @@ mod tests {
             )
         );
     }
-
     /// #21738: a closed solid inside out (every face turned over, its volume negative) was
     /// "nothing to repair". The repair turns it outward and says so; a solid facing out is not
     /// touched.
@@ -773,5 +812,39 @@ mod tests {
         assert_eq!(fixed.classify_point(Vec3::new(50.0, 10.0, 15.0)).unwrap(), crate::PointClass::Outside);
         // Repaired, it faces out: there is nothing left to repair.
         assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+    }
+
+    #[test]
+    fn repairs_bad_edge_and_vertex_gaps_to_zero_check_failures() {
+        // 1. Edge curve lifted 3e-4 mm off its faces (fails SmBrep::Test #4 and #0/#2).
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        if let solidcore_record::brep::Curve::Line { start, end } = &mut record.edges[0].curve {
+            start[2] += 3.0e-4;
+            end[2] += 3.0e-4;
+        } else {
+            panic!("expected box line edge");
+        }
+        let bad = Body::from_record(record).unwrap();
+        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "check fails before repair");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep.grown_edges >= 1, "{gap_rep:?}");
+        assert_eq!(gap_rep.failed[1], 0, "{gap_rep:?}");
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after repair");
+        assert!((measure(&repaired).unwrap().volume - 1000.0).abs() < 1e-3);
+
+        // 2. Displaced vertex (0.015 mm, fails check on main and after #19593, within gap = 0.2 mm)
+        // is re-centered cleanly.
+        let mut record2 = good.record().clone();
+        record2.vertices[0].point[2] += 1.5e-2;
+        let bad2 = Body::from_record(record2).unwrap();
+        assert!(crate::validation::failing_check(&bad2).unwrap().is_some(), "check fails before vertex repair");
+        let (repaired2, report2) = repair(&bad2, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep2.moved_vertices >= 1, "{gap_rep2:?}");
+        assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "check passes after vertex repair");
     }
 }
