@@ -227,7 +227,7 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
 ///
 /// Which applies comes from the body's exact numbers, its record tolerance `tol` (an absolute
 /// length, the same at every size) and the precision its faces are read to, `precision`
-/// (`Body::planar_edges_tolerance`, scaled to the part). A jog no longer than both is closed: it
+/// (`Body::exact_planar_edges_tolerance`, scaled to the part). A jog no longer than both is closed: it
 /// moves the second leg by less than the part's own faces could show. A jog longer than
 /// `precision` but no longer than `tol` can be neither cut (the body cannot hold its two ends
 /// apart) nor closed without moving a leg visibly for the part's size: it is refused, the body
@@ -259,6 +259,11 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             .count()
     }
 
+    /// Part sizes (mm) whose plain full section loses outline edges in the hidden-line pass, and
+    /// exactly how many: an upstream main bug (a 1e-3 mm box's straight section draws 3 of its 4
+    /// side edges), not this test's cutting line. Remove the row when that is fixed.
+    const KNOWN_LOST: &[(f64, usize)] = &[(1e-3, 1)];
+
     #[derive(Debug)]
     enum Want {
         Closed,
@@ -271,10 +276,12 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
         let absolute = [MIN_LENGTH, 3e-6, 1e-5, 2e-5, 3e-5, 1e-4, 1e-3];
         let relative = [1e-6, 1e-4, 1e-2, 0.25].map(|f| f * k);
         let y = 0.1 * k;
-        // The straight section of the same box, whose outline is its 4-edge side. At 1e-3 mm the
-        // view's hidden-line pass leaves one edge of even this out (upstream main does the same,
-        // with no cutting line closed or merged), so that box's count is checked net of the edges
-        // its plain section loses; at every other size none may be lost.
+        // The straight section of the same box, whose outline is its 4-edge side. One known
+        // exception, tracked as an upstream main bug: at 1e-3 mm the view's hidden-line pass
+        // leaves exactly one edge of even this plain full section out, with no cutting line
+        // closed or merged. That box's counts, straight and offset, are checked net of exactly
+        // that one edge; a second lost edge, or a lost edge at any other size, fails.
+        let known_lost = KNOWN_LOST.iter().find(|&&(size, _)| size == k).map_or(0, |&(_, lost)| lost);
         let lost = {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
@@ -286,8 +293,8 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
             4usize.saturating_sub(outline_edges(&s, sheet, &section))
         };
-        if lost > 0 && k > 1e-3 {
-            failures.push(format!("box {k} mm: its straight section's outline loses {lost} of its 4 edges"));
+        if lost != known_lost {
+            failures.push(format!("box {k} mm: its straight section's outline loses {lost} of its 4 edges, not the known {known_lost}"));
         }
         // Each jog as the line's points hold it: y + jog rounds, most at the largest boxes.
         let jogs = absolute.into_iter().chain(relative).map(|jog| (y + jog) - y);
@@ -295,7 +302,7 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": k, "width": 0.5 * k, "height": 0.2 * k, "body_name": "Block"}));
             let block = s.model.state().body("Block").unwrap().body.clone();
-            let (tol, precision) = (block.record().tolerance, block.planar_edges_tolerance());
+            let (tol, precision) = (block.record().tolerance, block.exact_planar_edges_tolerance().unwrap());
             let want = if jog <= tol.min(precision) {
                 Want::Closed
             } else if jog <= tol {
@@ -320,7 +327,7 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
             let edges = outline_edges(&s, sheet, &section);
             let hatched = view["hatches"].as_array().is_some_and(|h| h.len() == 1);
             let reason = view["reason"].as_str().unwrap_or_default().to_owned();
-            let exact = |outline: usize| view["status"] == "drawn" && reason.is_empty() && hatched && edges + lost == outline;
+            let exact = |outline: usize| view["status"] == "drawn" && reason.is_empty() && hatched && edges + known_lost == outline;
             let refused = view["status"] == "drawn" && !reason.is_empty() && !hatched;
             let named_step = refused && reason.contains("drawn uncut") && reason.contains("step");
             let ok = match want {

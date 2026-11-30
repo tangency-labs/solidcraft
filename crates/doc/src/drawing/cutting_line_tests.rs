@@ -355,7 +355,7 @@ fn a_step_no_longer_than_the_tolerance_is_closed() {
 fn an_offset_section_is_cut_closed_or_refused_for_every_step_the_line_accepts() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let (tol, precision) = (body.record().tolerance, body.planar_edges_tolerance());
+    let (tol, precision) = (body.record().tolerance, body.exact_planar_edges_tolerance().unwrap());
     let block = crate::ModelBody::new("Block".into(), body, 1);
     for jog in [MIN_LENGTH, 0.5 * tol, tol, 1e-4, 0.1] {
         let y = 0.05;
@@ -370,4 +370,23 @@ fn an_offset_section_is_cut_closed_or_refused_for_every_step_the_line_accepts() 
         let want = if jog <= tol.min(precision) { 0.01 } else { 0.01 + 0.1 * jog };
         assert!((volume - want).abs() <= 1e-9, "jog {jog}: {volume} not {want}");
     }
+}
+
+/// Whether a step of a cutting line is closed is a decision about the model, so it rests on the
+/// body's exact size, never on a mesh. A mesh body has no exact faces to size: its cutting line
+/// is refused in words rather than closed to a precision measured from its triangles.
+#[test]
+fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
+    let tetra = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
+    let mesh = crate::ModelBody::new("Mesh".into(), tetra, 1);
+    let stepped = line(SectionKind::Offset, &[(-0.1, 0.2), (0.5, 0.2), (0.5, 0.2 + 1e-6), (1.1, 0.2 + 1e-6)], ArrowSide::Right).unwrap();
+    let why = mesh.section_line(&stepped).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains("mesh"), "a mesh body's cutting line was closed: {why:?}");
+    // A B-rep block's closing distance comes from its exact box: the finer of its tolerance and
+    // the face precision at the 1 x 0.5 x 0.2 box's diagonal, sqrt(1.29) mm * 1e-7 * 10.
+    let block = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
+    let tol = block.record().tolerance;
+    let block = crate::ModelBody::new("Block".into(), block, 1);
+    let precision = (1.0f64 + 0.25 + 0.04).sqrt() * 1e-7 * 10.0;
+    assert!((block.section_closing().unwrap() - tol.min(precision)).abs() <= 1e-15, "{:?}", block.section_closing());
 }
