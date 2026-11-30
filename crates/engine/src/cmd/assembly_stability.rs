@@ -9,7 +9,6 @@
 //! from vertical about the nearest edge, `atan(margin / height)`.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 
 use super::CommandSpec;
 use super::joints::occurrence_id;
@@ -86,7 +85,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 
     // The answer at the pose now.
     let (com, mass_kg, contact_points, mut warnings) = at_pose(s, &contacts, payload.as_ref())?;
-    let mut flat: Vec<[f64; 2]> = contact_points.iter().map(|p| [p.x, p.y]).collect();
+    let mut flat: Vec<[f64; 2]> = contact_points.iter().map(|p| [p[0], p[1]]).collect();
     flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     flat.dedup();
     if flat.len() < 2 {
@@ -95,7 +94,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (polygon, margin, stable, nearest) = polygon_and_margin(&contact_points, com);
     append_contact_warnings(&contact_points, &polygon, &mut warnings);
     let tip = tip_about(com, &contact_points, &polygon, margin, stable, nearest, &mut warnings);
-    let mut out = StabilityResult { mass_kg, com: [com.x, com.y, com.z], polygon, margin_mm: margin, stable, tip, ..StabilityResult::default() };
+    let mut out = StabilityResult { mass_kg, com, polygon, margin_mm: margin, stable, tip, ..StabilityResult::default() };
     out.warnings = warnings;
 
     // With a study: the margin at every sample.
@@ -113,7 +112,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let _ = polygon;
             sample_rows.push(StabilitySample {
                 step: f64::from(m.steps) * k as f64 / n.saturating_sub(1).max(1) as f64,
-                com: [com.x, com.y, com.z],
+                com,
                 margin_mm: margin,
                 stable,
             });
@@ -130,44 +129,50 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The assembly's centre of mass and mass (payload included) and the contacts in the world, at
 /// the pose `s` is in, with the mass-properties walk's warnings.
-fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>) -> Result<(Vec3, f64, Vec<Vec3>, Vec<String>)> {
+fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>) -> Result<([f64; 3], f64, Vec<[f64; 3]>, Vec<String>)> {
     let doc = s.doc.active_assembly();
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
     let by_id = |id: u64| mass.occurrences.iter().find(|o| o.occurrence == id);
-    let world = |a: &Anchored| -> Result<Vec3> {
+    let world = |a: &Anchored| -> Result<[f64; 3]> {
         let Some(id) = a.occurrence else {
-            return Ok(Vec3::new(a.local[0], a.local[1], a.local[2]));
+            return Ok(a.local);
         };
         let Some(o) = by_id(id) else {
             return Err(bad(CMD, "an occurrence the contacts name is not in the assembly"));
         };
         let f = &o.frame;
-        Ok(Vec3::new(
+        Ok([
             f.origin[0] + f.x[0] * a.local[0] + f.y[0] * a.local[1] + f.z[0] * a.local[2],
             f.origin[1] + f.x[1] * a.local[0] + f.y[1] * a.local[1] + f.z[1] * a.local[2],
             f.origin[2] + f.x[2] * a.local[0] + f.y[2] * a.local[1] + f.z[2] * a.local[2],
-        ))
+        ])
     };
 
     let mut total = 0.0;
-    let mut com = Vec3::ZERO;
+    let mut com = [0.0_f64; 3];
     for g in &mass.groups {
         if let Some(m) = &g.mass {
             total += m.mass_kg;
-            com += Vec3::new(m.center_of_mass_mm[0], m.center_of_mass_mm[1], m.center_of_mass_mm[2]) * m.mass_kg;
+            for (c, v) in com.iter_mut().zip(m.center_of_mass_mm) {
+                *c += v * m.mass_kg;
+            }
         }
     }
     if let Some((kg, a)) = payload {
         let kg = *kg;
         let p = world(a)?;
         total += kg;
-        com += p * kg;
+        for (c, v) in com.iter_mut().zip(p) {
+            *c += v * kg;
+        }
     }
     if !(total > 0.0) {
         return Err(bad(CMD, "nothing has mass: give a body a closed solid"));
     }
-    com = com * (1.0 / total);
+    for c in &mut com {
+        *c /= total;
+    }
 
     let mut points = Vec::with_capacity(contacts.len());
     for a in contacts {
@@ -180,12 +185,12 @@ fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>
 
 /// The contacts' convex hull, the signed margin of the centre of mass against it, whether it
 /// lies inside, and the nearest edge's index (None for the empty and one-point degenerate).
-fn polygon_and_margin(points: &[Vec3], com: Vec3) -> (Vec<[f64; 2]>, f64, bool, Option<usize>) {
-    let mut flat: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+fn polygon_and_margin(points: &[[f64; 3]], com: [f64; 3]) -> (Vec<[f64; 2]>, f64, bool, Option<usize>) {
+    let mut flat: Vec<[f64; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
     flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     flat.dedup();
     let polygon = hull(&flat);
-    let c = [com.x, com.y];
+    let c = [com[0], com[1]];
     match polygon.len() {
         0 => (polygon, 0.0, false, None),
         1 => (polygon, 0.0, false, None),
@@ -263,8 +268,8 @@ fn nearest_edge(p: [f64; 2], polygon: &[[f64; 2]]) -> (f64, usize) {
 /// The tilt from vertical about the nearest edge that tips the assembly, with the warnings it
 /// earns; None when it is already outside or its centre of mass is not above the contacts.
 fn tip_about(
-    com: solidcore_record::Vec3,
-    points: &[solidcore_record::Vec3],
+    com: [f64; 3],
+    points: &[[f64; 3]],
     polygon: &[[f64; 2]],
     margin: f64,
     stable: bool,
@@ -275,8 +280,8 @@ fn tip_about(
         return None;
     }
     let i = nearest?;
-    let ground = points.iter().map(|p| p.z).sum::<f64>() / points.len() as f64;
-    let height = com.z - ground;
+    let ground = points.iter().map(|p| p[2]).sum::<f64>() / points.len() as f64;
+    let height = com[2] - ground;
     if height <= 0.0 {
         warnings.push("the centre of mass is not above the contacts: no tilt tips it".into());
         return None;
@@ -286,17 +291,17 @@ fn tip_about(
 }
 
 /// Warnings about the contacts' own shape: standing on a line, or not level.
-fn append_contact_warnings(points: &[Vec3], polygon: &[[f64; 2]], warnings: &mut Vec<String>) {
+fn append_contact_warnings(points: &[[f64; 3]], polygon: &[[f64; 2]], warnings: &mut Vec<String>) {
     if polygon.len() == 2 {
         warnings.push("the contacts stand on a line: the assembly tips sideways without limit".into());
     }
-    if let Some((min, max)) = points.iter().map(|p| p.z).fold(None::<(f64, f64)>, |acc, z| {
+    if let Some((min, max)) = points.iter().map(|p| p[2]).fold(None::<(f64, f64)>, |acc, z| {
         Some(match acc {
             None => (z, z),
             Some((lo, hi)) => (lo.min(z), hi.max(z)),
         })
     }) {
-        let span = points.iter().map(|p| p.x.hypot(p.y)).fold(0.0_f64, f64::max).max(1.0);
+        let span = points.iter().map(|p| p[0].abs().max(p[1].abs())).fold(0.0_f64, f64::max).max(1.0);
         if max - min > 1e-6 * span {
             warnings.push(format!("the contacts are not level (a spread of {:.3} mm): the answer takes the ground as level", max - min));
         }
