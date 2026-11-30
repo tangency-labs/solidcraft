@@ -160,29 +160,58 @@ impl<'a> BrepSection<'a> {
             self.bounds.get(i).copied().unwrap_or(f64::NAN),
             self.bounds.get(i + 3).copied().unwrap_or(f64::NAN),
         );
-        // a plane within `BOUND_SLACK` of a side of the box is on that side, not inside: the
-        // kernel's tight box may stand off the body by its rounding and tolerances
-        let inside = |c: f64| lo + BOUND_SLACK < c && c < hi - BOUND_SLACK;
-        let keep_inside = inside(at);
-        // the distance to the nearest vertex along the axis
-        let room = |c: f64| {
+        // a body has few vertices: sorting them per call costs less than the section
+        let sorted = sorted_coords(
             self.vertices
                 .iter()
-                .filter_map(|p| p.get(i))
-                .fold(f64::INFINITY, |m, x| m.min((x - c).abs()))
-        };
-        // `at` itself (the nudge 0) is always among them
-        let tried = || {
-            NUDGES
-                .iter()
-                .map(move |d| at + d)
-                .filter(move |&c| !keep_inside || inside(c))
-        };
-        tried()
-            .find(|&c| room(c) >= VERTEX_CLEARANCE)
-            .or_else(|| tried().max_by(|a, b| room(*a).total_cmp(&room(*b))))
-            .unwrap_or(at)
+                .filter_map(|p| p.get(i).copied())
+                .collect(),
+        );
+        nudge(&sorted, lo, hi, at)
     }
+}
+
+/// `coords` without its NaNs, sorted: the input [`nudge`] expects.
+pub(crate) fn sorted_coords(mut coords: Vec<f64>) -> Vec<f64> {
+    coords.retain(|c| !c.is_nan());
+    coords.sort_by(f64::total_cmp);
+    coords
+}
+
+/// The distance from `c` to the nearest of the `sorted` coordinates (infinite when there are
+/// none), by binary search.
+fn room(sorted: &[f64], c: f64) -> f64 {
+    let at = sorted.partition_point(|&x| x < c);
+    let after = sorted.get(at).map_or(f64::INFINITY, |&x| (x - c).abs());
+    let before = at
+        .checked_sub(1)
+        .and_then(|j| sorted.get(j))
+        .map_or(f64::INFINITY, |&x| (x - c).abs());
+    after.min(before)
+}
+
+/// The plane position actually sectioned for a plane at `at` along an axis whose vertex
+/// coordinates are `sorted` (ascending, no NaN: [`sorted_coords`]) and whose bounds along it are
+/// `lo..=hi`: `at` moved by the first of [`NUDGES`] that keeps [`VERTEX_CLEARANCE`] from every
+/// vertex (when none does, the one farthest from every vertex). A plane inside the bounds (by
+/// more than [`BOUND_SLACK`]) is never nudged out of them, so a slice just below a sphere's pole
+/// stays a small disc. The rule of [`BrepSection::nudged`], shared with the mesh sectioner.
+pub(crate) fn nudge(sorted: &[f64], lo: f64, hi: f64, at: f64) -> f64 {
+    // a plane within `BOUND_SLACK` of a side of the box is on that side, not inside: the
+    // kernel's tight box may stand off the body by its rounding and tolerances
+    let inside = |c: f64| lo + BOUND_SLACK < c && c < hi - BOUND_SLACK;
+    let keep_inside = inside(at);
+    // `at` itself (the nudge 0) is always among them
+    let tried = || {
+        NUDGES
+            .iter()
+            .map(move |d| at + d)
+            .filter(move |&c| !keep_inside || inside(c))
+    };
+    tried()
+        .find(|&c| room(sorted, c) >= VERTEX_CLEARANCE)
+        .or_else(|| tried().max_by(|a, b| room(sorted, *a).total_cmp(&room(sorted, *b))))
+        .unwrap_or(at)
 }
 
 impl Sectioner for BrepSection<'_> {
@@ -1269,5 +1298,62 @@ mod tests {
             assert_eq!(curves.len(), 1, "z = {z}");
             assert_eq!(faces.len(), 1, "z = {z}: {faces:?}");
         }
+    }
+
+    /// The nudge rule as it was before [`nudge`]: a linear scan over every vertex.
+    fn nudge_linear(coords: &[f64], lo: f64, hi: f64, at: f64) -> f64 {
+        let inside = |c: f64| lo + BOUND_SLACK < c && c < hi - BOUND_SLACK;
+        let keep_inside = inside(at);
+        let room = |c: f64| {
+            coords
+                .iter()
+                .fold(f64::INFINITY, |m, x| m.min((x - c).abs()))
+        };
+        let tried = || {
+            NUDGES
+                .iter()
+                .map(move |d| at + d)
+                .filter(move |&c| !keep_inside || inside(c))
+        };
+        tried()
+            .find(|&c| room(c) >= VERTEX_CLEARANCE)
+            .or_else(|| tried().max_by(|a, b| room(*a).total_cmp(&room(*b))))
+            .unwrap_or(at)
+    }
+
+    #[test]
+    fn the_shared_nudge_on_sorted_coordinates_equals_the_linear_rule() {
+        // a fixed LCG: deterministic "random" coordinates, dense enough that many planes are
+        // blocked, plus planes on vertices, near the bounds and outside them
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for round in 0..40 {
+            let n = 2 * round;
+            let span = if round < 20 { 0.5 } else { 20.0 };
+            let coords: Vec<f64> = (0..n).map(|_| next() * span - span / 2.0).collect();
+            let sorted = sorted_coords(coords.clone());
+            let (lo, hi) = (-span / 2.0, span / 2.0);
+            let mut planes: Vec<f64> = (0..50).map(|_| next() * span * 1.2 - span * 0.6).collect();
+            planes.extend(coords.iter().copied());
+            planes.extend([lo, hi, lo + 1e-5, hi - 1e-5, lo - 1.0, hi + 1.0]);
+            for at in planes {
+                let want = nudge_linear(&coords, lo, hi, at);
+                let got = nudge(&sorted, lo, hi, at);
+                assert_eq!(got.to_bits(), want.to_bits(), "round {round}, at {at}");
+            }
+        }
+        // no vertices: never nudged
+        assert_eq!(nudge(&[], -1.0, 1.0, 0.25).to_bits(), 0.25f64.to_bits());
+        // NaN coordinates are left out, as the linear rule's `min` ignores them
+        let with_nan = [0.0, f64::NAN, 0.001];
+        assert_eq!(
+            nudge(&sorted_coords(with_nan.to_vec()), -1.0, 1.0, 0.0).to_bits(),
+            nudge_linear(&with_nan, -1.0, 1.0, 0.0).to_bits()
+        );
     }
 }
