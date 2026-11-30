@@ -302,8 +302,16 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             None => member.clone(),
         })
     };
-    let refitted =
-        fit_to_earlier(&mut made, &segments, &unjointed, fitting, &mut Own { laid, near: &near, tool: &tool, tools }, (&middle, &extend), &crossed)?;
+    let refitted = fit_to_earlier(
+        &mut made,
+        &segments,
+        &unjointed,
+        fitting,
+        &mut Own { laid, near: &near, tool: &tool, tools },
+        (&middle, &extend),
+        &crossed,
+        gap,
+    )?;
     let finished = finished_ends(segments.len(), &ends, &coped_at, &refitted);
     let mut split = if resolving {
         // How far each member reaches from its line: its section, and its ends built past the line's.
@@ -1826,12 +1834,12 @@ fn fit_members(
         let slot = out.get_mut(f.member).ok_or_else(|| no_member(f.member))?;
         let member = slot.take().ok_or_else(|| no_member(f.member))?;
         if crossed.get(f.member) == Some(&true) {
-            *slot = frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, id)?;
+            *slot = frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)?;
             if let (None, Some(d)) = (slot.as_ref(), dropped.get_mut(f.member)) {
                 *d = true;
             }
         } else {
-            *slot = Some(frame_multi_trim::fit_end(&member, end, toward, middle, &against, id)?);
+            *slot = Some(frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id)?);
         }
     }
     Ok(())
@@ -2034,6 +2042,7 @@ fn fit_to_earlier(
     own: &mut Own,
     (middle, extend): (&dyn Fn(usize) -> Vec3, &dyn Fn(usize, bool, &Traced) -> Result<Traced>),
     crossed: &[bool],
+    gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
     let mut refitted = Vec::new();
     let named = |role: &str, name: &str, body: &kernel::Body| {
@@ -2073,9 +2082,9 @@ fn fit_to_earlier(
             member
         };
         let fitted = if crossed.get(m) == Some(&true) {
-            frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, id)?
+            frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, gap, id)?
         } else {
-            Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, id)?)
+            Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, gap, id)?)
         };
         // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
         if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&unextended.body)) {

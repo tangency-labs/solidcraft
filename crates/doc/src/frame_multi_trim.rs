@@ -197,17 +197,18 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
 /// hold its whole crossing, so a tool crossing the member mid-span leaves it whole there (claude_fusion `cope_end`);
 /// the piece holding `middle` (a point inside the member's material near its line's middle) is kept, or where fitting
 /// took the middle away, the piece reaching farthest from the end ([`fit_piece_end`]); unchanged when no tool reaches
-/// the end.
-pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], id: &str) -> Result<Traced> {
-    fitted(member, (end_point, toward, middle), tools, id, false)?.ok_or_else(|| gone(id))
+/// the end. The tools stand `gap` off the tubes they are made from (grown by it); nothing is kept past those tubes'
+/// own far side.
+pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Traced> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, false)?.ok_or_else(|| gone(id))
 }
 
 /// [`fit_end`] for a piece of a line cut where tubes cross (#4003 stage 3, ruling C4): the piece kept is the one
 /// reaching farthest from the end (its centre of mass farthest along the member, away from the end), so a short
 /// piece past a crossing keeps what lies past the face of the tube it crosses, though its middle lies inside that
 /// tube; `None` when nothing of it is left (it lies wholly inside the tubes it is fitted to).
-pub fn fit_piece_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], id: &str) -> Result<Option<Traced>> {
-    fitted(member, (end_point, toward, middle), tools, id, true)
+pub fn fit_piece_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Option<Traced>> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, true)
 }
 
 fn gone(id: &str) -> DocError {
@@ -216,7 +217,14 @@ fn gone(id: &str) -> DocError {
 
 /// [`fit_end`], keeping the farthest piece (`far`, [`fit_piece_end`]) or the one holding `middle`, else the farthest;
 /// `None` when nothing is kept.
-fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tools: &[&Traced], id: &str, far: bool) -> Result<Option<Traced>> {
+fn fitted(
+    member: &Traced,
+    (end_point, toward, middle): (Vec3, Vec3, Vec3),
+    tools: &[&Traced],
+    gap: f64,
+    id: &str,
+    far: bool,
+) -> Result<Option<Traced>> {
     let toward = toward.normalized().ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no direction")))?;
     let w = diagonal(&member.body, end_point, toward, middle);
     // The zone runs `w` past the member's own end: an end built past its line's end (an open section fitted at an
@@ -263,10 +271,14 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     for &(tool, _) in &reach {
         // ponytail: every tool is clipped, even one wholly inside the zone; skip those if the boolean shows.
         let Some(part) = kernel::boolean(&tool.body, &clip.body, BoolOp::Intersect)? else { continue };
-        spans.push(kernel::levels_along(&part, &end)?);
+        let span = kernel::levels_along(&part, &end)?;
         let part = Traced::step(part, &[tool, &clip]);
         let from = fitted.as_ref().unwrap_or(member);
         let Some(cut) = kernel::boolean(&from.body, &part.body, BoolOp::Cut)? else { return Ok(None) };
+        // Only a tool that cuts the member is one it ends at (one beside it may lie in the zone too).
+        if !cut.same_shape(&from.body) {
+            spans.push(span);
+        }
         fitted = Some(Traced::step(cut, &[from, &part]));
     }
     let Some(fitted) = fitted else { return Ok(Some(member.clone())) };
@@ -275,7 +287,8 @@ fn fitted(member: &Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), tool
     // is notched over it rather than run on past it, through what lies beyond.
     let at_end = spans.iter().filter(|[lo, _]| *lo <= 1e-6).map(|[_, hi]| *hi).fold(f64::NEG_INFINITY, f64::max);
     let nearest = spans.iter().min_by(|a, b| a[0].total_cmp(&b[0])).map_or(f64::NEG_INFINITY, |[_, hi]| *hi);
-    let beyond = if at_end.is_finite() { at_end } else { nearest };
+    // The tools stand `gap` off the tubes: the tubes' own far side is `gap` nearer.
+    let beyond = if at_end.is_finite() { at_end } else { nearest } - gap;
     let fitted = match Plane::from_normal(end_point + toward * beyond, toward) {
         Some(far_side) if beyond.is_finite() && kernel::half_space(&fitted.body, &far_side, true)?.0.is_some() => {
             let (kept, tool) = kernel::half_space(&fitted.body, &far_side, false)?;
