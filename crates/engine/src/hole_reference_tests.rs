@@ -82,6 +82,36 @@ fn a_hole_sits_at_its_distances_from_two_edges() {
 }
 
 #[test]
+fn a_larger_hole_goes_on_the_centre_of_a_hole_already_drilled() {
+    // #8919: the centre lies in the opening of the Ø10 hole, not on the top's material, and is
+    // still on the face: the Ø20 hole opens it up. A centre past the face's outline stays refused.
+    let mut s = plate();
+    run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "diameter": 10, "name": "Small"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10], "diameter": 20, "name": "Big",
+        "references": [{"edge": [0, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 20}]}),
+    );
+    let (position, _) = hole(&s);
+    assert!(position.dist(Vec3::new(25.0, 20.0, 10.0)) < 1e-6, "the hole is placed at (25, 20), not {position:?}");
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    let expect = 50.0 * 40.0 * 10.0 - PI * 100.0 * 10.0;
+    assert!((volume(&s) - expect).abs() < 1e-6 * expect, "{} != {expect}", volume(&s));
+    // Rebuilt from the design (the edges found again): still on the face.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    let big = s.doc.find_feature("Big").unwrap().id;
+    assert!(s.model.result(big).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(big).map(|r| &r.error));
+    let expect = 60.0 * 40.0 * 10.0 - PI * 100.0 * 10.0;
+    assert!((volume(&s) - expect).abs() < 1e-6 * expect, "{} != {expect}", volume(&s));
+    let p = json!({"position": [10, 10, 10], "diameter": 20, "references": [{"edge": [0, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 50}]});
+    match s.execute("solid.hole", &p) {
+        Err(e) => assert!(e.to_string().contains("off its face"), "{e}"),
+        Ok(_) => panic!("a centre past the face's outline is refused"),
+    }
+}
+
+#[test]
 fn a_reference_edge_is_found_on_its_own_part_when_another_part_touches_the_hole() {
     // A pad lies on the plate where the hole is picked, so both surfaces are as near as can be
     // and the pad comes first: the plate's edges must still be found on the plate.
