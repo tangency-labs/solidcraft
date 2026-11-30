@@ -733,9 +733,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .iter()
         .enumerate()
         .map(|(i, path)| {
-            let missing = !crate::home::available(app, path);
-            let shown = crate::display_user_path(path);
-            button(&format!("recent:{i}"), &format!("{shown}{}", if missing { " (missing)" } else { "" }), "open", None)
+            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
+            let (label, full) = recent_row_text(path, missing);
+            button(&format!("recent:{i}"), &label, "open", Some(&full))
         })
         .collect();
     recent.push(Item::sep());
@@ -852,6 +852,20 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(row("quit", tr!(app, "ui.quit"), "", "close", true));
     rows
+}
+
+/// An Open Recent row's label and hover text: the file name first, so a long folder can't cut it
+/// off, then its folder; the hover says the whole path.
+fn recent_row_text(path: &str, note: &str) -> (String, String) {
+    let full = crate::display_user_path(path);
+    let file = std::path::Path::new(full);
+    let label = match (file.file_name(), file.parent().filter(|folder| !folder.as_os_str().is_empty())) {
+        (Some(name), Some(folder)) => {
+            format!("{}{note} — {}", name.to_string_lossy(), crate::home::friendly_path(&folder.to_string_lossy()))
+        }
+        _ => format!("{full}{note}"),
+    };
+    (label, full.to_string())
 }
 
 /// The File menu row that starts command `id` the way the menu does (a picker for the file), for
@@ -2934,18 +2948,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if ui_kit::Menu::any_open(ctx) {
         // Contextual keys still act on the menu's target; other global commands stay blocked.
         if app.viewport.context_menu.is_some() && !ctx.text_edit_focused() {
-            let presses = ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
+            // AltGr on Windows is Ctrl+Alt here too (#23867); the event is consumed as egui sent it.
+            let presses = ctx.input(|input| crate::keymap::chord_keys(input).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
             let mut ran = Vec::new();
-            for (index, (key, modifiers)) in presses.into_iter().enumerate() {
+            for (index, press) in presses.into_iter().enumerate() {
+                let (key, modifiers) = (press.key, press.modifiers);
                 let chord = crate::keymap::key_name(key, modifiers);
                 // Availability comes from the contextual row, not the unrelated selection.
                 let visibility =
@@ -2963,7 +2970,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 if let Some(tag) = tag
                     && crate::context_menu::press_shortcut(app, tag)
                 {
-                    ctx.input_mut(|input| input.consume_key(modifiers, key));
+                    ctx.input_mut(|input| input.consume_key(press.raw, key));
                     ran.push(index);
                 }
             }
@@ -3175,8 +3182,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
-                Key::N => crate::documents::new_design(app),
-                Key::Comma => crate::prefs::open_at(app, 0),
+                // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
+                Key::N if !mods.alt => crate::documents::new_design(app),
+                Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
                 Key::O if !mods.alt => {
                     app.pick_open(|app, path| {
                         if let Some(path) = path {
@@ -3226,8 +3234,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 Key::V if !mods.alt => {}
                 // Ctrl+Shift+S is Save As; Ctrl+S keeps saving over the current file (#6558).
                 Key::S if mods.shift && !mods.alt => save_as(app),
-                Key::S => save(app),
-                _ => crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat),
+                Key::S if !mods.alt => save(app),
+                _ => {
+                    // A key that ran a command doesn't type: AltGr+Q's `@` goes nowhere (#23867).
+                    let key = crate::keymap::key_name(k, mods);
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
+                    crate::keymap::press(app, &key, repeat);
+                }
             }
             continue;
         }
@@ -3962,6 +3977,23 @@ mod header_report_tests {
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
         }
+    }
+
+    /// A long folder must not push a recent design's file name out of its row; the hover keeps
+    /// the whole path.
+    #[test]
+    fn open_recent_rows_lead_with_the_file_name_and_hover_the_whole_path() {
+        let mut h = crate::scenario::Harness::new();
+        let path = "/work/a very long folder name/and another one/Long filename of a design.sc";
+        h.app.home.recent = vec![path.into(), "/opfs/plate.sc".into()];
+        let rows = file_rows(&h.app);
+        let recent = &rows.iter().find(|row| row.id == "file.open_recent").unwrap().children;
+        assert!(recent[0].label.starts_with("Long filename of a design.sc"), "{}", recent[0].label);
+        // The folder reads as Home shows it, with the home folder as `~`, wherever that is.
+        let folder = crate::home::friendly_path("/work/a very long folder name/and another one");
+        assert!(recent[0].label.ends_with(&format!("— {folder}")), "{}", recent[0].label);
+        assert_eq!(recent[0].tip.as_deref(), Some(path));
+        assert!(recent[1].label.starts_with("plate.sc") && !recent[1].label.contains('—'), "{}", recent[1].label);
     }
 
     #[test]
