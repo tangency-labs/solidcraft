@@ -504,7 +504,7 @@ fn double_click_selects_connected_sweep_path_curves() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
     d.active = 1;
-    h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "seg1".into(), straight: true, point: Vec3::ZERO });
+    h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "seg1".into(), straight: true, point: Vec3::ZERO, ink_frame: None });
     assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
     let items = &h.app.dialog.as_ref().unwrap().inputs[1].items;
     assert_eq!(items.len(), 2);
