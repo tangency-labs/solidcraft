@@ -57,8 +57,8 @@ use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
-    build_faces, line_placements, sweep_along_segments, sweep_round_closed_segments,
-    turn_placements,
+    build_faces, line_placements, section_past_corner, sweep_along_segments,
+    sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
@@ -1057,6 +1057,44 @@ fn unplaced() -> [Affine; 3] {
     [Affine::of(&Transform::IDENTITY); 3]
 }
 
+/// [`Error::SectionPastCorner`] for a section (the profile's pieces) that the kernel proves to
+/// reach past the centre of an arc of the path of `segments`, carried along it turning with it
+/// ([`section_past_corner`], for a section square to the path to the tolerance a drafted
+/// profile is read square with); `None` for one that does not.
+fn past_corner(
+    k: &Kernel,
+    section: &[PathPiece],
+    segments: &[path::Segment],
+) -> solidcore::Result<Option<Error>> {
+    let past = section_past_corner(k, section, segments, DRAFT.parallel)?;
+    Ok(past.map(|p| Error::SectionPastCorner {
+        piece: p.segment,
+        reach: p.reach,
+        radius: p.radius,
+    }))
+}
+
+/// [`past_corner`] along `path` when it is lines and arcs end to end, open
+/// ([`path::path_as_segments`]) or closed ([`path::path_as_closed_segments`]), and not arcs
+/// about one axis ([`path::path_as_arc`]: a revolve, whose section may lie wholly past the
+/// axis); `None` for any other path.
+fn past_corner_along(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+) -> solidcore::Result<Option<Error>> {
+    if path::path_as_arc(k, path, &PATH)? != PathShape::Not {
+        return Ok(None);
+    }
+    if let PathShape::Is(segs) = path::path_as_segments(k, path, &PATH)? {
+        return past_corner(k, section, &segs);
+    }
+    if let PathShape::Is(segs) = path::path_as_closed_segments(k, path, &PATH)? {
+        return past_corner(k, section, &segs);
+    }
+    Ok(None)
+}
+
 /// `profile` swept round `path` turning with it ([`SweepFrame::Follow`]), when the path is one
 /// [`sweep_placed`] sweeps piece by piece round a closed loop: lines and arcs proved end to end
 /// round one closed loop, each joining the next (and the last the first) tangentially, and not
@@ -1072,6 +1110,8 @@ fn unplaced() -> [Affine; 3] {
 ///
 /// # Errors
 /// The kernel's status; [`Error::NotSolid`] for walls that do not close into a solid with `cap`;
+/// [`Error::SectionPastCorner`] for a profile, square to the path where it starts, reaching past
+/// the centre of an arc of the path;
 /// the boolean's errors taking a hole's tube away.
 pub fn sweep_round_closed_path(
     profile: &[Curve],
@@ -1091,6 +1131,9 @@ pub fn sweep_round_closed_path(
         let PathShape::Is(segs) = path::path_as_closed_segments(k, &along.pieces, &PATH)? else {
             return Ok(None);
         };
+        if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+            return Ok(Some(Err(e)));
+        }
         let groups = if cap {
             loops_of(k, &made.curves)?
         } else {
@@ -1187,6 +1230,9 @@ fn round_closed_segments(
 /// [`Error::PathUndecided`] for a `Follow` path
 /// left undecided; [`Error::PathGap`] for a curve-sweep path whose join is not proved to meet,
 /// or whose ends neither meet to the path gap nor are proved apart (the closing join, the last);
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open or closed (not arcs
+/// about one axis), whose section, square to it where it starts, reaches past the centre of one
+/// of its arcs;
 /// the kernel's status (an upright path running along its up direction: [`Error::Unsupported`]);
 /// [`Error::Empty`], [`Error::NotSolid`].
 pub fn sweep_placed(
@@ -1248,6 +1294,9 @@ pub fn sweep_placed(
             }
             match path::path_as_segments(k, pieces, &PATH)? {
                 PathShape::Is(segs) => {
+                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                        return Ok(Err(e));
+                    }
                     return match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
                         Ok((b, motions)) => {
                             placed = motions.map(|t| Affine::of(&t));
@@ -1262,6 +1311,13 @@ pub fn sweep_placed(
             }
             if let Some(PathDoubt { piece, check }) = doubt {
                 return Ok(Err(Error::PathUndecided { piece, check }));
+            }
+            // round a closed path of lines and arcs the curve sweep turns the section as the
+            // exact sweep does
+            if let PathShape::Is(segs) = path::path_as_closed_segments(k, pieces, &PATH)? {
+                if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                    return Ok(Err(e));
+                }
             }
         }
         // The curve sweep joins the path into one curve, which would close gaps far wider than
@@ -1422,7 +1478,9 @@ pub const CURVE_SWEEP_CLOSED: f64 = 1e-6;
 /// [`Error::Argument`] for a curve list refused, a path curve the sweep cannot join, or an up
 /// direction not finite; the kernel's status; [`Error::Empty`]; [`Error::NotSolid`] (with
 /// `cap`: a result that is not a solid under `contract`, or round a closed path a tube left
-/// with a free edge); under [`Contract::Proved`], [`Error::NotSolidBecause`] too.
+/// with a free edge); under [`Contract::Proved`], [`Error::NotSolidBecause`] too;
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs (not arcs about one axis)
+/// whose section, square to it where it starts, reaches past the centre of one of its arcs.
 ///
 /// # Examples
 ///
@@ -1472,6 +1530,11 @@ pub fn curve_sweep(
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
+        if frame == SweepFrame::Follow {
+            if let Some(e) = past_corner_along(k, &made.pieces, &along.pieces)? {
+                return Ok(Err(e));
+            }
+        }
         Ok(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
                 Ok(Ok((b, motions))) => {
@@ -2414,6 +2477,24 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
+    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+}
+
+/// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
+/// into `profile` of the curve that face `i` of the body's record (the order its faces are
+/// numbered in) is a wall of, and `None` for a cap. A trimmed wall keeps the index of the wall
+/// it comes from.
+///
+/// # Errors
+/// Those of [`screw_sweep_with`].
+pub fn screw_sweep_faces_with(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, Vec<Option<usize>>)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -2453,9 +2534,9 @@ pub fn screw_sweep_with(
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
     };
-    making(call, |k| {
+    let built = run(call, |k| {
         let made = parsed!(parse(k, profile));
-        let built = screw::screw_sweep_with_body(
+        let built = screw::screw_sweep_with_walls(
             k,
             &made.curves,
             v3(origin),
@@ -2467,10 +2548,57 @@ pub fn screw_sweep_with(
             walls,
         );
         match built {
-            Ok(b) => finish_closed(k, b, Expect::SOLID),
+            Ok(swept) => Ok(finish_closed(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
             Err(e) => Ok(Err(status(e))),
         }
-    })
+    })?;
+    let (brep, walls) = built?;
+    let body = Body::new(brep);
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
+    Ok((body, curves))
+}
+
+/// Whether the section's curves lie in one half-plane through the axis (through `origin` along
+/// `axis`): the screw sweep's own test, so a caller's check and the sweep judge a plane alike.
+///
+/// # Errors
+/// [`Error::Argument`] for a non-finite origin, or an axis without a usable length; [`Error::Refused`]
+/// for a profile the sweep refuses (on the axis, or a curve it cannot read); [`Error::Empty`] for an
+/// empty profile.
+pub fn screw_section_holds_axis(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Result<bool> {
+    if !coord_ok(&origin) {
+        return Err(Error::Argument);
+    }
+    run("screw_section_holds_axis", |k| {
+        let made = parsed!(parse(k, profile));
+        match screw::holds_axis(&made.curves, v3(origin), v3(axis)) {
+            Ok(holds) => Ok(Ok(holds)),
+            Err(e) => Ok(Err(status(e))),
+        }
+    })?
+}
+
+/// Each of `faces` (the record's face order): the profile curve index of `walls`' entry for it,
+/// or `None` for a face that is no wall (a cap).
+///
+/// # Errors
+/// [`Error::Internal`] if a listed wall is not one of `faces`.
+fn wall_curves(faces: &[FaceId], walls: &[(FaceId, usize)]) -> Out<Vec<Option<usize>>> {
+    let curves: Vec<Option<usize>> = faces
+        .iter()
+        .map(|f| walls.iter().find(|(w, _)| w == f).map(|(_, curve)| *curve))
+        .collect();
+    if curves.iter().flatten().count() != walls.len() {
+        return Err(Error::Internal(
+            "screw sweep: a wall is not a face of the body".into(),
+        ));
+    }
+    Ok(curves)
 }
 
 /// `c` as the NURBS it is, with its interval; [`Error::Unsupported`] for a curve that is no

@@ -11,6 +11,7 @@
 //! | [`compute_crvs_normal`]                           | `SmCurve::ComputeCrvsNormal` (static)            |
 //! | [`crvs_fix_gaps`], [`FixedGaps`]                  | `SmCurve::CrvsFixGaps` (static)                  |
 //! | [`Curve::find_parameter_at_arc_length`], [`ArcLengthParameter`] | `SmCurve::FindParameterAtArcLength` |
+//! | [`Curve::find_parameter_at_arc_length_within`] (a caller's accuracy, with its bound) | (none: solidcore) |
 //! | `Curve::find_parameter_at_arc_length_with_zone_tol` (crate helper) | `SmCurve::FindParameterAtArcLength` (edge-owned curve) |
 //! | [`Curve::local_point_solve`], [`PointSolveOptions`] | `SmCurve::LocalPointSolve`                     |
 //! | [`Curve::local_curve_solve`], [`local_curve_solve`] | `SmCurve::LocalCurveSolve`                     |
@@ -1055,6 +1056,43 @@ impl Curve {
 
         out.end_param = curr_t;
         Ok(out)
+    }
+
+    /// The parameter `arc_length` (negative: backwards) along the curve from `start_param`,
+    /// enclosed to `accuracy`: a length, finite and positive, else `InvalidInput`. Returns the
+    /// parameter and a bound on how far along the curve it may lie from the exact one, proved
+    /// from [`Curve::length_bound`]'s brackets (see [`Curve::enclose_parameter_at_length`]), not
+    /// from an estimate of the length.
+    ///
+    /// `converged` is false when the parameter resolution ran out before the gap closed; the
+    /// caller judges the bound against its accuracy; a length provably past the curve's end returns the end with
+    /// `past_end` and the evaluation's rounding as its bound: the caller adds the overshoot's bound.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an accuracy not a positive length, an arc length not finite or a start
+    /// outside the curve; those of [`Curve::length_bound`] (a kind it does not enclose, a width
+    /// below its floor).
+    pub fn find_parameter_at_arc_length_within(
+        &self,
+        k: &Kernel,
+        start_param: f64,
+        arc_length: f64,
+        accuracy: f64,
+    ) -> Result<(ArcLengthParameter, f64)> {
+        if !(accuracy.is_finite() && accuracy > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the accuracy is not a positive length",
+            ));
+        }
+        if !arc_length.is_finite() {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the arc length is not finite",
+            ));
+        }
+        self.enclose_parameter_at_length(k, start_param, arc_length, accuracy)
     }
 }
 

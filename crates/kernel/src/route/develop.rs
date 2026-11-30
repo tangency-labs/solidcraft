@@ -4,14 +4,16 @@
 //! [`LapOps`]), beads and contours, and the cubic pieces a curve is carried into the flat by
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::develop::Develop;
 
 pub use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, JointRefusal, PanelRefusal, Refusal,
-    RuleRefusal,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
+    Refusal, RuleRefusal,
 };
 
 use super::{Which, which};
@@ -124,6 +126,69 @@ pub fn set_back_past_with_history(
 #[must_use]
 pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
     kernel().tear_slit(from, to, depth, ends, at, outline, place)
+}
+
+/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
+/// bend in space ([`Fold::bends`]), and the tabs the cuts left of the zone, each with the panel it
+/// lies flat with.
+pub type HoleBend = solidcraft_kernel_api::develop::HoleBend<Bent>;
+
+/// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
+/// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number.
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
+    kernel().flat_hole_masses(flat, holes, t)
+}
+
+/// What each perforation hole of a folded sheet, `t` thick, takes out of the body: the holes are
+/// circles (centre and radius) in the developed flat; `panels` are the sheet's panels by index,
+/// `material` each panel's material in the flat, and `bends` the bends' zones.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
+/// and the holes not supported yet.
+pub fn hole_masses(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let bends: Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> =
+        bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect();
+    kernel().hole_masses(panels, material, &bends, holes, t)
+}
+
+/// The middle of a bend's zone in the flat: the mean of its edges' ends.
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    kernel().zone_middle(zone)
+}
+
+/// Whether the lines of two bends in the flat cross: both have a length and they are not
+/// parallel.
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    kernel().zones_cross(a, b)
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
+/// where they overlap (`common`, their common part): across the bend, away from it on `a`'s side,
+/// how far `a`'s far end lies past where `common` begins (its overrun), and how far `common`
+/// reaches (their overlap). `None` for a zone of no length.
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    kernel().overlap_across(a, common, zone)
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone is
+/// `zone` (a piece's tip on another's edge), and across it (a piece's sides along another's).
+/// `None` for a zone of no length.
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    kernel().shared_edge_ways(a, b, zone)
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline

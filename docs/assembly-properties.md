@@ -12,6 +12,10 @@ tab-separated values at full precision, in the units shown, ready to paste into 
 or code. The window for the whole design is titled just **Properties**; one opened on a
 component, placement or bodies carries its name.
 
+While the window is open it follows the selection: selecting another component placement shows
+that placement, and selecting bodies shows theirs, so two parts are compared without reopening
+it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.
+
 The same measurements are available through commands:
 
 ```json
