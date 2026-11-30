@@ -171,6 +171,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         }
     }
 

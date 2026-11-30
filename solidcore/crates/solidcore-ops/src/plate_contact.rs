@@ -8,7 +8,7 @@ use solidcore::plate_contact::{self as pc, FarSide, PairJoint};
 pub use solidcore::plate_contact::{Contact, PairSkip, Plane};
 use solidcore::prism::profile::{Loop2, Region2};
 use solidcore::tab_slot as ts;
-pub use solidcore::tab_slot::{stretch_seed, Layout, SlotSkip, StretchSkip, TabSkip};
+pub use solidcore::tab_slot::{stretch_seed, Layout, SlotRelief, SlotSkip, StretchSkip, TabSkip};
 pub use solidcore::{Point3, Vec3};
 
 use crate::body::Body;
@@ -76,6 +76,10 @@ pub struct TabSlotSpec {
     /// The chamfer on the two outer corners of each tab's free end (0: none). The slot is not
     /// chamfered.
     pub tip_chamfer: f64,
+    /// The router reliefs of the joint's inside corners (relief design 3, 4.1): `None` cuts the
+    /// laser joint, square slot corners; `Some` relieves each slot's 4 corners for the bit and
+    /// spaces the tabs with [`ts::router_g_min`].
+    pub relief: Option<SlotRelief>,
 }
 
 /// The recipe applied ([`Body::tab_slot_cut`]): T with its tabs joined, S with its slots cut,
@@ -100,7 +104,9 @@ pub struct TabPlan {
     pub start: f64,
     /// The tab's width, the spec's `width` unless varied ([`ts::vary`]).
     pub width: f64,
-    /// The slot's laser outline in P's `(x, y)` frame.
+    /// The slot's outline in P's `(x, y)` frame: the laser rectangle, or with the spec's relief
+    /// the relieved outline ([`ts::relieved_slot_outline_along`], 4 lines and 4 arcs). A slot the
+    /// relief skips (`bit_too_wide`, `reliefs_meet`) keeps the rectangle, never cut.
     pub slot: Region2,
     /// The first failing check of design 7.4, if any.
     pub skip: Option<SlotSkip>,
@@ -298,7 +304,10 @@ impl Body {
     /// the pair ([`Body::plate_pair`]), the strip Σ ([`Body::strip`]) and its run
     /// ([`solidcore::plate_contact::strip_direction`] from the joint's face a), its band and
     /// defects, the stretches, the tabs of each ([`solidcore::tab_slot::place`] with the laser
-    /// `g_min`), and each slot outline ([`solidcore::tab_slot::slot_outline_along`], across Σ's
+    /// `g_min`, or with a relief the router one, [`solidcore::tab_slot::router_g_min`] of the
+    /// nominal width's [`solidcore::tab_slot::relief_reach`]), and each slot outline
+    /// ([`solidcore::tab_slot::slot_outline_along`], or with a relief
+    /// [`solidcore::tab_slot::relieved_slot_outline_along`], whose skip is the slot's; across Σ's
     /// width) checked against S's face in `p` ([`Body::slot_face`]): cut when it passes on any
     /// region, else the first region's skip (`at_edge` when S has no face there). Every number
     /// is the kernel's; neither body changes.
@@ -346,7 +355,18 @@ impl Body {
             Contact::Touch { delta } => delta,
             _ => 0.0,
         };
-        let g_min = ts::laser_g_min(spec.clearance, spec.min_land).map_err(status)?;
+        let g_min = match &spec.relief {
+            None => ts::laser_g_min(spec.clearance, spec.min_land),
+            Some(relief) => ts::relief_reach(
+                spec.width,
+                across,
+                spec.clearance,
+                spec.thickness_clearance,
+                relief,
+            )
+            .and_then(|reach| ts::router_g_min(spec.clearance, spec.min_land, reach)),
+        }
+        .map_err(status)?;
         let mut out = Vec::new();
         for (index, stretch) in pc::stretches(band, &defects, tol)
             .map_err(status)?
@@ -370,24 +390,46 @@ impl Body {
                     .map_err(status)?;
                     let mut tabs = Vec::with_capacity(sized.len());
                     for (start, width) in sized {
-                        let outline = ts::slot_outline_along(
-                            start,
-                            width,
-                            across,
-                            spec.clearance,
-                            spec.thickness_clearance,
-                            d,
-                        )
-                        .map_err(status)?;
-                        let mut skip = Some(SlotSkip::AtEdge);
-                        for (i, region) in face.iter().enumerate() {
-                            let s = ts::check_slot(&outline, region, spec.min_land, tol)
-                                .map_err(status)?;
-                            if s.is_none() || i == 0 {
-                                skip = s;
-                            }
-                            if s.is_none() {
-                                break;
+                        let square = || {
+                            ts::slot_outline_along(
+                                start,
+                                width,
+                                across,
+                                spec.clearance,
+                                spec.thickness_clearance,
+                                d,
+                            )
+                            .map_err(status)
+                        };
+                        let (outline, relief_skip) = match &spec.relief {
+                            None => (square()?, None),
+                            Some(relief) => match ts::relieved_slot_outline_along(
+                                start,
+                                width,
+                                across,
+                                spec.clearance,
+                                spec.thickness_clearance,
+                                relief,
+                                d,
+                            )
+                            .map_err(status)?
+                            {
+                                Ok(relieved) => (relieved, None),
+                                Err(skip) => (square()?, Some(skip)),
+                            },
+                        };
+                        let mut skip = relief_skip;
+                        if relief_skip.is_none() {
+                            skip = Some(SlotSkip::AtEdge);
+                            for (i, region) in face.iter().enumerate() {
+                                let s = ts::check_slot(&outline, region, spec.min_land, tol)
+                                    .map_err(status)?;
+                                if s.is_none() || i == 0 {
+                                    skip = s;
+                                }
+                                if s.is_none() {
+                                    break;
+                                }
                             }
                         }
                         let t_k = match slot.slot_thickness_under(p, &outline.outer, tol)? {
@@ -959,6 +1001,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let (d, plan) = wall
@@ -1059,6 +1102,7 @@ mod tests {
             seed: 42,
             width_jitter: 3.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let widths = |spec: TabSlotSpec| -> Vec<f64> {
@@ -1102,6 +1146,7 @@ mod tests {
             seed: 42,
             width_jitter: 3.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let tabs = |length: f64| -> Vec<(f64, f64)> {
             let wall = make_box([20.0, 30.0, 6.0], [length, 6.0, 60.0]).unwrap();
@@ -1138,6 +1183,7 @@ mod tests {
             seed: 1,
             width_jitter: 0.0,
             tip_chamfer: 2.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let plain = wall
@@ -1182,6 +1228,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
@@ -1227,6 +1274,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
@@ -1244,6 +1292,129 @@ mod tests {
         );
     }
 
+    fn relief(d: f64, style: solidcore::dogbone::Style) -> SlotRelief {
+        SlotRelief {
+            options: solidcore::dogbone::Options {
+                radius: d / 2.0,
+                style,
+                max_angle: core::f64::consts::FRAC_PI_2,
+            },
+            tab_roots: true,
+        }
+    }
+
+    /// The slots of each planned tab of `wall` on `s`, with their skips.
+    fn planned_slots(
+        wall: &Body,
+        s: &Body,
+        p: Plane,
+        spec: TabSlotSpec,
+    ) -> Vec<(Region2, Option<SlotSkip>)> {
+        let (_, plan) = wall.tab_slot_plan(s, p, spec, TOL).unwrap().unwrap();
+        plan.iter()
+            .flat_map(|st| st.tabs.clone().unwrap())
+            .map(|t| (t.slot, t.skip))
+            .collect()
+    }
+
+    /// Relief design O1: with a dogbone or a T-bone (bit 3) each planned slot is the relieved
+    /// outline, 4 lines and 4 arcs, and is cut; no relief keeps the 4-line rectangle. A bit of
+    /// 6.3 (> 6.2) skips every slot `bit_too_wide`, a 4.4 dogbone (2√2 · 2.2 ≥ 6.2)
+    /// `reliefs_meet`; those keep the rectangle.
+    #[test]
+    fn a_relieved_plan_has_eight_segment_slots() {
+        use solidcore::dogbone::{Side, Style};
+        use solidcore::prism::profile::Seg2;
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let arcs = |r: &Region2| {
+            r.outer
+                .segs
+                .iter()
+                .filter(|g| matches!(g, Seg2::Arc { .. }))
+                .count()
+        };
+        let plain = planned_slots(&wall, &s, p, spec2());
+        assert_eq!(plain.len(), 2);
+        assert!(plain
+            .iter()
+            .all(|(r, k)| r.outer.segs.len() == 4 && k.is_none()));
+        for style in [
+            Style::Normal,
+            Style::TBone { side: Side::Longer },
+            Style::TBone {
+                side: Side::Shorter,
+            },
+        ] {
+            let spec = TabSlotSpec {
+                relief: Some(relief(3.0, style)),
+                ..spec2()
+            };
+            let slots = planned_slots(&wall, &s, p, spec);
+            assert_eq!(slots.len(), 2, "{style:?}");
+            for (r, k) in &slots {
+                assert_eq!((r.outer.segs.len(), arcs(r), *k), (8, 4, None), "{style:?}");
+            }
+        }
+        for (d, why) in [(6.3, SlotSkip::BitTooWide), (4.4, SlotSkip::ReliefsMeet)] {
+            let spec = TabSlotSpec {
+                relief: Some(relief(d, Style::Normal)),
+                ..spec2()
+            };
+            let slots = planned_slots(&wall, &s, p, spec);
+            assert_eq!(slots.len(), 2, "{d}");
+            for (r, k) in &slots {
+                assert_eq!((r.outer.segs.len(), *k), (4, Some(why)), "{d}");
+            }
+        }
+    }
+
+    /// Relief design 6 through the plan: 10 tabs of 10 in the 120 stretch with ends of 5 need
+    /// `110 + 9 g_min` ≤ 120, so `g_min` ≤ 1.111. Laser (0.7) and a T-bone on the long walls
+    /// (reach 0, 0.7) fit; a 3 mm dogbone (reach `1.5 (1 − 1/√2)`, `g_min` 1.57868) is
+    /// `too_short`, needing 110 + 9 × 1.57868; a T-bone on the short walls (reach 1.5,
+    /// `g_min` 3.7) too.
+    #[test]
+    fn a_relief_widens_the_space_between_tabs() {
+        use solidcore::dogbone::{Side, Style};
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let ten = |relief| TabSlotSpec {
+            layout: Layout::Count(10),
+            relief,
+            ..spec2()
+        };
+        let tabs = |spec| {
+            let (_, plan) = wall.tab_slot_plan(&s, p, spec, TOL).unwrap().unwrap();
+            assert_eq!(plan.len(), 1);
+            plan.into_iter().next().unwrap().tabs.map(|t| t.len())
+        };
+        assert_eq!(tabs(ten(None)), Ok(10));
+        assert_eq!(
+            tabs(ten(Some(relief(3.0, Style::TBone { side: Side::Longer })))),
+            Ok(10)
+        );
+        let g_dog = 2.0 * (0.1 + 1.5 * (1.0 - core::f64::consts::FRAC_1_SQRT_2)) + 0.5;
+        assert!((g_dog - 1.578_680).abs() < 1e-6);
+        for (style, g) in [
+            (Style::Normal, g_dog),
+            (
+                Style::TBone {
+                    side: Side::Shorter,
+                },
+                3.7,
+            ),
+        ] {
+            match tabs(ten(Some(relief(3.0, style)))) {
+                Err(StretchSkip::TooShort { length, need, .. }) => {
+                    assert!((length - 120.0).abs() < 1e-6, "{length}");
+                    assert!((need - (110.0 + 9.0 * g)).abs() < 1e-6, "{style:?} {need}");
+                }
+                other => panic!("{style:?} {other:?}"),
+            }
+        }
+    }
+
     fn spec2() -> TabSlotSpec {
         TabSlotSpec {
             layout: Layout::Count(2),
@@ -1257,6 +1428,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         }
     }
 

@@ -142,6 +142,7 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed: joint_seed(seed, joint_keys),
         width_jitter,
         tip_chamfer,
+        relief: None,
     })
 }
 
