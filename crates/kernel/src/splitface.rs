@@ -1105,8 +1105,9 @@ pub struct FaceSphere {
 
 /// The sphere face `face` of `target` is: its own surface when that is a sphere, else the sphere
 /// its exact surface lies within the body's tolerance of (a revolved arc fitted by a spline,
-/// say). The sphere is fitted to points of the surface over its whole domain, at least four per
-/// span of its knots ([`solidcore_ops::facing_cup::fit_sphere`]); that the surface lies within
+/// say). The sphere is fitted to points of the surface over its whole domain, at least
+/// [`solidcore_ops::facing_cup::SAMPLES_PER_SPAN`] per span of its knots
+/// ([`solidcore_ops::facing_cup::fit_sphere`]); that the surface lies within
 /// the tolerance of it everywhere, not only at those points, is proven on its control net
 /// ([`solidcore_ops::facing_cup::sphere_deviation_bound`]), the bound its
 /// [`FaceSphere::deviation`]. `None` for a face that is no sphere within the tolerance, one not
@@ -1140,19 +1141,26 @@ pub fn face_sphere(target: &Body, face: usize) -> Result<Option<FaceSphere>> {
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0) {
         return Ok(None);
     }
-    // A face 16 by 16 points of which stray from their sphere by several times the tolerance is
-    // no sphere, without more (the fit is least squares, not the least stray: hence several).
+    // A 16 by 16 probe refuses the face only through [`coarse_fit_rejects`]: deviation past
+    // [`coarse_deviation_limit`] while the samples surround the fitted centre. A cap, or a probe
+    // that does not solve, is not a refusal. A shallow cap's least-squares centre can run while
+    // every point stays within the tolerance. The exact bound decides.
     let coarse = |n: usize, lo: f64, hi: f64| -> Vec<f64> { (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect() };
     let tolerance = solidcore_ops::facing_cup::pair_tolerance(record.tolerance, record.tolerance);
     let few = surface.grid(&coarse(16, u0, u1), &coarse(16, v0, v1)).map_err(|e| KernelError::Failed(format!("face points: {e}")))?;
     let few: Vec<[f64; 3]> = few.into_iter().flatten().collect();
-    if solidcore_ops::facing_cup::fit_sphere(&few).is_none_or(|(_, _, off)| off > 4.0 * tolerance) {
-        return Ok(None);
+    if let Some((center, _, off)) = solidcore_ops::facing_cup::fit_sphere(&few) {
+        if solidcore_ops::facing_cup::coarse_fit_rejects(center, &few, off, tolerance) {
+            return Ok(None);
+        }
     }
-    // The sphere: fitted to points of the face, at least four per span of the knots over the
-    // domain, at least 64 along each way, and no more than 1024.
+    // Four samples per knot span ([`SAMPLES_PER_SPAN`]): a sphere is fixed by four points, and
+    // the exact bound proves the fit. At least 64 along each way is four times the 16-by-16
+    // probe, so one span stays finer than that probe; at most 1024, because a denser grid would
+    // not decide acceptance.
     let spans = |k: &[f64], lo: f64, hi: f64| k.windows(2).filter(|w| w[1] > w[0] && w[1] > lo && w[0] < hi).count();
-    let (nu, nv) = (spans(&u_knots, u0, u1) * 4, spans(&v_knots, v0, v1) * 4);
+    let per = solidcore_ops::facing_cup::SAMPLES_PER_SPAN;
+    let (nu, nv) = (spans(&u_knots, u0, u1) * per, spans(&v_knots, v0, v1) * per);
     let steps = |n: usize, lo: f64, hi: f64| -> Vec<f64> {
         let n = n.clamp(64, 1024);
         (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect()

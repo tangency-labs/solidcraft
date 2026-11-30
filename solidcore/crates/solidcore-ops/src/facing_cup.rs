@@ -203,6 +203,24 @@ pub fn fit_sphere(points: &[[f64; 3]]) -> Option<([f64; 3], f64, f64)> {
     k::fit_sphere(&pts).map(|f| (arr(f.center), f.radius, f.deviation))
 }
 
+/// The most a coarse sphere fit may stray at `tolerance` before [`coarse_fit_rejects`] can refuse
+/// it (the kernel's [`k::coarse_deviation_limit`]).
+#[must_use]
+pub fn coarse_deviation_limit(tolerance: f64) -> f64 {
+    k::coarse_deviation_limit(tolerance)
+}
+
+/// Whether a coarse fit at `center` with midrange deviation `off` is refused at `tolerance` (the
+/// kernel's [`k::coarse_fit_rejects`]).
+#[must_use]
+pub fn coarse_fit_rejects(center: [f64; 3], points: &[[f64; 3]], off: f64, tolerance: f64) -> bool {
+    let pts: Vec<Vec3> = points.iter().copied().map(vec).collect();
+    k::coarse_fit_rejects(vec(center), &pts, off, tolerance)
+}
+
+/// Samples along one knot span when a sphere is proposed (the kernel's [`k::SAMPLES_PER_SPAN`]).
+pub use k::SAMPLES_PER_SPAN;
+
 /// The cup ending a tool on the sphere about `center` of `radius` run along `travel` at the
 /// crossing `leaving`, its skirt reaching past the box `box_min`..`box_max` (the kernel's
 /// [`k::facing_cup`]). `None` for a travel or radius that is not usable.

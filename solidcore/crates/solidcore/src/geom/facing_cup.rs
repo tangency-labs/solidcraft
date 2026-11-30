@@ -26,7 +26,7 @@
 //! meets that side all along a band, not across it: it is the sphere about that side's own axis of
 //! that side's radius, which ends the side tangentially on its rim ([`end_sphere`]).
 
-use crate::curve::from_parameters::zone_tolerance;
+use crate::curve::from_parameters::{approx_tolerance, zone_tolerance};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::{HALF_PI, PI};
 
@@ -310,11 +310,110 @@ pub fn fit_sphere(points: &[Point3]) -> Option<SphereFit> {
     })
 }
 
+/// Length of the mean of the unit vectors of a uniform hemisphere: the axial coordinate averages
+/// the integral from 0 to 1 of `z dz`, which is `1/2`.
+const HEMISPHERE_MEAN: f64 = 0.5;
+
+/// The most the midrange deviation ([`SphereFit::deviation`]) of a coarse sphere fit may be, at
+/// intersection tolerance `tolerance`, before [`coarse_fit_rejects`] can refuse it.
+///
+/// [`approx_tolerance`] is a quarter of the intersection tolerance, so the limit is
+/// `tolerance / approx_tolerance(1)`: four intersection tolerances, and sixteen approximation
+/// tolerances. [`pair_tolerance`] of a record tolerance with itself is that intersection
+/// tolerance. Points within `tolerance` of a sphere have distances from a centre `d` away from
+/// the true centre differing from the true distances by at most `d`, so the midrange is at most
+/// `tolerance + d`. Four intersection tolerances is that bound at a centre shift of three
+/// tolerances. Dividing by [`approx_tolerance`] of a unit tolerance is multiplying by four, which
+/// is exact for every finite `tolerance`. A non-finite tolerance has no finite limit, and a
+/// deviation is never past that.
+#[must_use]
+pub fn coarse_deviation_limit(tolerance: f64) -> f64 {
+    let quarter = approx_tolerance(1.0);
+    if !(quarter.is_finite() && quarter > 0.0 && tolerance.is_finite()) {
+        return f64::INFINITY;
+    }
+    tolerance / quarter
+}
+
+/// Whether a coarse fit centred at `center`, with midrange deviation `off`, is refused at
+/// intersection tolerance `tolerance`.
+///
+/// Refused only when `off` is past [`coarse_deviation_limit`] and the samples surround `center`
+/// at least as widely as a hemisphere: the mean of the unit vectors from `center` to the samples
+/// has length at most `1/2` (the mean for a uniform hemisphere). A longer mean is a cap. There the
+/// least-squares centre is weakly determined, so the midrange can pass any fixed factor of the
+/// tolerance while every
+/// sample stays within the tolerance of the true sphere; that is not a refusal. A sample on the
+/// centre, or a value that is not finite, is not a refusal either. Surrounding the fitted centre
+/// does not measure the distance to the true centre. The exact control-net bound
+/// ([`sphere_deviation_bound`]) decides acceptance.
+#[must_use]
+pub fn coarse_fit_rejects(center: Point3, points: &[Point3], off: f64, tolerance: f64) -> bool {
+    if !(off.is_finite() && tolerance.is_finite() && tolerance > 0.0) {
+        return false;
+    }
+    if off <= coarse_deviation_limit(tolerance) {
+        return false;
+    }
+    let Some(mean) = unit_mean_length(center, points) else {
+        return false;
+    };
+    mean <= HEMISPHERE_MEAN
+}
+
+/// Length of the mean of the unit vectors from `center` to `points`. `None` when there is no
+/// sample, a sample lies on `center`, or a length is not finite: the samples do not surround the
+/// centre in a way this can judge.
+fn unit_mean_length(center: Point3, points: &[Point3]) -> Option<f64> {
+    let mut sum = Vec3::ZERO;
+    let mut count = 0u32;
+    for p in points {
+        let d = *p - center;
+        let len = d.length();
+        if !(len.is_finite() && len > 0.0) {
+            return None;
+        }
+        sum += d * (1.0 / len);
+        count = count.saturating_add(1);
+    }
+    if count == 0 {
+        return None;
+    }
+    let mean = sum * (1.0 / f64::from(count));
+    let length = mean.length();
+    length.is_finite().then_some(length)
+}
+
+/// Samples along one knot span when a sphere is proposed from a face's knots.
+///
+/// A sphere is fixed by four points, so four samples on a span propose one. The samples do not
+/// decide the fit: the exact control-net bound ([`sphere_deviation_bound`]) does. This is not the
+/// quarter in [`approx_tolerance`]: that ratio is [`coarse_deviation_limit`].
+pub const SAMPLES_PER_SPAN: usize = 4;
+
 /// How many intersection tolerances apart a To offset's end and the face it is offset from are
 /// set for the boolean that checks the end ([`check_scale`]).
+///
+/// A boolean may treat two surfaces as one when they lie within one [`pair_tolerance`], and that
+/// comparison is inclusive, so a gap of one tolerance does not separate them. The enlarged end and
+/// face are ten pair-tolerances apart, which leaves nine pair-tolerances outside that band. For
+/// two bodies at the kernel's record tolerance of `2e-5` mm, [`pair_tolerance`] is `2e-5` mm and
+/// the enlarged gap is `2e-4` mm. Those nine tolerances are `1.8e-4` mm. Each body's approximation
+/// tolerance is a quarter of its record tolerance ([`approx_tolerance`]), `5e-6` mm there, and the
+/// two together are `1e-5` mm. Enlarging by at most [`MAX_CHECK_SCALE`] multiplies an ulp by that
+/// factor. With `ε = f64::EPSILON` (`2^-52 ≈ 2.22e-16`), one ulp of a length `L` from the
+/// enlargement centre is at most `1e4 L ε`. The `1.8e-4` mm margin stays above that ulp for `L`
+/// below about `8.1e7` mm, which contains the default size class (at most 500 mm).
 pub const CHECK_CLEARANCE: f64 = 10.0;
 
 /// The most [`check_scale`] enlarges the bodies by.
+///
+/// Enlarging by `S` multiplies a length's ulp by `S`. A length `L` from the enlargement centre
+/// keeps the intersection tolerance `t` strictly resolved (`ulp(S L) < t`) while `S < t / (L ε)`,
+/// where `ε = f64::EPSILON` (`2^-52 ≈ 2.22e-16`) and `ulp(x) ≤ ε |x|` for a normal `x`. At the
+/// kernel's record tolerance `t = 2e-5` mm and `S = 1e4`, that is `L` below 9007 mm for one ulp.
+/// On the default size class (at most 500 mm) the same tolerance is about `1.8e4` ulps, and the
+/// largest `S` that leaves one ulp there is about `1.8e8`. `1e4` is inside that bound.
 pub const MAX_CHECK_SCALE: f64 = 1.0e4;
 
 /// The factor two bodies are enlarged by, about any one point, so that two of their surfaces
@@ -334,10 +433,18 @@ pub fn check_scale(gap: f64, tolerance: f64) -> Option<f64> {
 }
 
 /// Whether a boolean of a body of volume `before` that built a body of volume `built` (0 for no
-/// body) made the change `want - before` it must: the two changes agree within a millionth of the
-/// change plus 1e-12 of the volumes (the exact mass properties' own rounding). A boolean that
-/// takes an end for the face it lies near changes the volume by nothing, or by the wrong amount,
-/// and does not agree. `false` for a value that is not finite.
+/// body) made the change `want - before` it must.
+///
+/// Mass properties are exact, by the divergence theorem on the closed boundary, apart from
+/// rounding, so a missed shell disagrees by the whole change (a relative gap near 1) and is
+/// rejected. Accepted is only `|built - want| ≤ 1e-6 |want - before| + 1e-12 (|before| + |built|
+/// + |want|)`. The absolute term is about `4.5e3` ulps of each volume (`1e-12 / f64::EPSILON`,
+/// `ε ≈ 2.22e-16`). With three volumes each about `V`, a missed shell fails once
+/// `|want - before|` exceeds about `3e-12` of `V`. A linear error of one intersection tolerance
+/// on a part of size `size` moves a volume by about `3 * tolerance / size` relatively. The
+/// relative `1e-6` is wider than that for a part larger than `3 * 2e-5 / 1e-6 = 60` mm at the
+/// kernel's intersection tolerance `2e-5` mm, and tighter on a smaller part. `false` for a value
+/// that is not finite.
 #[must_use]
 pub fn volumes_agree(before: f64, built: f64, want: f64) -> bool {
     let (got, must) = (built - before, want - before);
@@ -1091,5 +1198,72 @@ mod tests {
         assert!(!volumes_agree(ball, ball - 8.8e-8, ball - 4.4e-8));
         assert!(volumes_agree(ball, ball, ball));
         assert!(!volumes_agree(ball, f64::NAN, ball));
+    }
+
+    #[test]
+    fn a_centre_three_tolerances_off_stays_inside_the_coarse_limit() {
+        let tau = 2e-5;
+        // Real arithmetic: four tolerances are the shell plus a centre shift of three.
+        assert_eq!(coarse_deviation_limit(tau), 4.0 * tau);
+        assert_eq!(coarse_deviation_limit(tau), tau / approx_tolerance(1.0));
+        let r = 2.5;
+        let d = 3.0 * tau;
+        let centre = Vec3::new(0.0, 0.0, d);
+        // Octahedron on the sphere of radius 2.5. Triangle inequality: distances from a
+        // centre `d` away lie in `[r - d, r + d]`, so the midrange is at most `d`.
+        let pts = [
+            Vec3::new(r, 0.0, 0.0),
+            Vec3::new(-r, 0.0, 0.0),
+            Vec3::new(0.0, r, 0.0),
+            Vec3::new(0.0, -r, 0.0),
+            Vec3::new(0.0, 0.0, r),
+            Vec3::new(0.0, 0.0, -r),
+        ];
+        let mut lo = f64::INFINITY;
+        let mut hi = 0.0_f64;
+        for p in pts {
+            let dist = (p - centre).length();
+            lo = lo.min(dist);
+            hi = hi.max(dist);
+        }
+        let off = 0.5 * (hi - lo);
+        // `1e-12` bounds the square root's rounding, not a measured ratio.
+        assert!(off <= d + 1e-12, "{off}");
+        assert!(!coarse_fit_rejects(centre, &pts, off, tau));
+        assert!(!coarse_fit_rejects(
+            centre,
+            &pts,
+            coarse_deviation_limit(tau),
+            tau
+        ));
+        assert!(coarse_fit_rejects(
+            centre,
+            &pts,
+            coarse_deviation_limit(tau) + tau,
+            tau
+        ));
+        // Cap on the same sphere, `0.7² + 2.4² = 2.5²`, so `z ≥ 2.4`. The mean of the unit
+        // vectors is longer than a hemisphere's, so a deviation past the limit is not a refusal.
+        let cap = [
+            Vec3::new(0.0, 0.0, r),
+            Vec3::new(0.7, 0.0, 2.4),
+            Vec3::new(-0.7, 0.0, 2.4),
+            Vec3::new(0.0, 0.7, 2.4),
+            Vec3::new(0.0, -0.7, 2.4),
+        ];
+        assert!(!coarse_fit_rejects(Vec3::ZERO, &cap, 100.0 * tau, tau));
+        assert!(!coarse_fit_rejects(centre, &pts, f64::NAN, tau));
+        assert!(!coarse_fit_rejects(
+            centre,
+            &pts,
+            coarse_deviation_limit(tau) + tau,
+            0.0
+        ));
+        assert!(!coarse_fit_rejects(
+            pts[0],
+            &pts,
+            coarse_deviation_limit(tau) + tau,
+            tau
+        ));
     }
 }
