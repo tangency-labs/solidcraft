@@ -3275,9 +3275,6 @@ fn slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapp
 /// other: both go to the ball's sections, as on main, and the fillet is refused there as the
 /// bands overlap, in either order of the edges. (Taken as apart, each would roll in closed form
 /// and the overlap would surface later, as an edge of the fillet that maps back to no edge.)
-/// Test change: the expectation was the corner error ("Corner Edge Computation Failure"), which
-/// came from the seam contact clamped at the seam; the bands check now counts the face a round
-/// rolls off, so the refusal is `NoRoom` (BandsOverlap).
 #[test]
 fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
     fixes();
@@ -4419,7 +4416,10 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     let s = 27.75_f64.sqrt();
     let fill = 2.0 * PI * (84.5 * s - 387.5 * PI + 775.0 * 0.85_f64.asin());
     let closed = PI * 49.0 * 10.0 + PI * 30.25 * 20.0 + fill;
-    assert!((closed - 3535.251934799158).abs() < 1e-9, "closed form {closed}");
+    assert!(
+        (closed - 3535.251934799158).abs() < 1e-9,
+        "closed form {closed}"
+    );
     assert!(
         (b.volume(1e-10).unwrap() - 3535.251934799158).abs() < 1e-9,
         "volume {}",
@@ -4466,7 +4466,10 @@ fn a_round_wider_than_a_counterbore_floor_rolls_on_the_hole_s_sharp_rim() {
     let moment = 0.5 * wall * wall * s - arc;
     let expected = before + 2.0 * PI * moment;
     let v = b.volume(1e-10).unwrap();
-    assert!((v - expected).abs() < 1e-9, "volume {v}, expected {expected}");
+    assert!(
+        (v - expected).abs() < 1e-9,
+        "volume {v}, expected {expected}"
+    );
 }
 
 /// A concave round (r 3) wider than the strip beside its wall rolls on the strip's sharp rim

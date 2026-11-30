@@ -1153,19 +1153,12 @@ impl OffsetSurface {
     }
 
     /// The base surface's point at `uv`, extended past its domain as the offset is, with no
-    /// offset applied.
-    pub fn base_point_extending(&mut self, k: &Kernel, uv: Point2) -> Result<Point3> {
-        let r = self.base_point_extending_for_call(k, uv);
-        self.fold_pending_extension();
-        r
-    }
-
-    /// [`OffsetSurface::base_point_extending`] with no extension stored: an extension made
-    /// serves this call only, as [`OffsetSurface::evaluate_point`] evaluates.
+    /// offset applied; an extension made serves this call only, as
+    /// [`OffsetSurface::evaluate_point`] evaluates.
     ///
     /// # Errors
     ///
-    /// Those of [`OffsetSurface::base_point_extending`].
+    /// Those of the base surface's evaluation and of its extension.
     pub fn base_point_extending_for_call(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         // a base that is itself an offset is evaluated as itself, with the offset it carries
         if matches!(self.surface.kind(), SurfaceKind::OffsetSurface(_)) {
@@ -3879,12 +3872,18 @@ mod tests {
     fn a_nested_offsets_base_point_is_the_inner_offset_not_the_flattened_one() {
         let k = Kernel::default();
         let inner = OffsetSurface::new(&k, 2.0, plane(), true, SS_UNKNOWN).unwrap();
-        let mut outer = OffsetSurface::new(&k, -2.0, Surface::from(inner), true, SS_UNKNOWN).unwrap();
+        let outer = OffsetSurface::new(&k, -2.0, Surface::from(inner), true, SS_UNKNOWN).unwrap();
         let uv = Point2::new(0.5, 0.5);
         let centre = outer.evaluate_point(&k, uv).unwrap();
-        assert!((centre - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-12, "{centre:?}");
-        let base = outer.base_point_extending(&k, uv).unwrap();
-        assert!((base - Vec3::new(0.5, 0.5, 2.0)).length() < 1e-12, "{base:?}");
+        assert!(
+            (centre - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-12,
+            "{centre:?}"
+        );
+        let base = outer.base_point_extending_for_call(&k, uv).unwrap();
+        assert!(
+            (base - Vec3::new(0.5, 0.5, 2.0)).length() < 1e-12,
+            "{base:?}"
+        );
     }
 
     #[test]
