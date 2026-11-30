@@ -664,19 +664,22 @@ fn check_with_keys_counted(
     if let Some(salt) = salt {
         check_memo::begin(k, check_memo::Stars::of(b, salt));
     }
+    let stamps = salt.map(|_| b.write_stamps());
     let ran = check_once(k, b, level, keys, scope);
-    let after = match (&ran, salt) {
+    let (clean, after) = match (&ran, salt) {
         (Ok((c, _, true)), Some(salt))
             if c.pointers.is_passed()
                 && c.assert_valid == Some(true)
                 && c.pointer_reports.is_empty()
                 && c.reports.is_empty() =>
         {
-            Some(check_memo::Stars::of(b, salt))
+            // a check that wrote nothing left the digests it began with
+            let written = stamps.as_ref() != Some(&b.write_stamps());
+            (true, written.then(|| check_memo::Stars::of(b, salt)))
         }
-        _ => None,
+        _ => (false, None),
     };
-    check_memo::end(k, after);
+    check_memo::end(k, clean, after.as_ref());
     ran.map(|(c, passes, _)| (c, passes))
 }
 

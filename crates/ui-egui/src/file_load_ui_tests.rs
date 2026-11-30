@@ -306,6 +306,8 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
+        // OK in its options panel inserts it.
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
@@ -2068,4 +2070,25 @@ fn importer_folder_prompt_is_reserved_for_interactive_opens() {
     let mut programmatic = Request::new("assembly.smp", Kind::Open);
     programmatic.reply = Some(std::sync::mpsc::channel().0);
     assert!(!crate::file_load::interactive_import_prompt(&programmatic));
+}
+
+/// The statuses of Open Linked Design that name the linked file show the file name as it is in
+/// German: a file named like an engine sentence is not translated, while the reason is.
+#[test]
+fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    app.preferences.language = "de".into();
+    let file = format!("{sentence}sc");
+    let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
+    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
+    assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
 }

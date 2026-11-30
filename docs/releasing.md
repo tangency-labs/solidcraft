@@ -333,15 +333,20 @@ published while the secret was missing or expired, submit it afterwards with
 
 `release.yml`'s `python` job builds the Python client's one wheel (`python/`,
 [python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
-downloads on first use, with `packaging/python/wheels.sh`. The archives repackage the
-`solidcraft-cli` that the Linux, FreeBSD and Windows jobs built and signed; nothing is rebuilt:
+downloads on first use, with `packaging/python/wheels.sh`. The macOS, Linux and FreeBSD packages
+carry the launcher as `solidcraft-cli` (one engine binary per package), so those package jobs write
+the real CLI alone. Windows keeps the real CLI in its package: its archive is made from the portable
+zip's signed `solidcraft-cli.exe`.
 
-| Package | CLI archive |
+| Package job | CLI archive |
 |---|---|
-| `solidcraft-<version>-linux-<arch>.tar.gz` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
-| `solidcraft-<version>-freebsd-x86_64.tar.gz` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
-| `solidcraft-<version>-windows-<arch>-portable.zip` | `solidcraft-cli-<version>-windows-<arch>.zip` |
-| (the macOS job) | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+| `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
+| `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
+| `packaging/windows/package.ps1` (its portable zip) | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+
+`wheels.sh` copies the Linux and FreeBSD archives, rebuilds the Windows one from the portable zip's
+real CLI, and generates the bindings from the Linux x86_64 one.
 
 The client finds them by these names in the release `v<version>` and checks each against
 `SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the

@@ -1433,6 +1433,26 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     assert!(message.contains("bracket.smp") && message.contains("export note"));
 }
 
+/// An exporter says where it wrote. A file named like an English engine sentence keeps its name in
+/// German, and the plugin's own note after it is still translated on its own.
+#[cfg(unix)]
+#[test]
+fn german_exporter_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut h = hook_dialog_harness();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let path = format!("/work/{sentence}smp");
+    h.app.plugin_menu.dialogs.last_mut().unwrap().writes = Some(vec!["smp".into()]);
+    deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path": path, "warnings":[sentence]}}));
+    poll(&mut h.app);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, format!("{} · {stitch}", tr!("plugin_export.done", path = &path)));
+}
+
 #[test]
 fn export_save_callback_queues_for_the_dialogs_original_session() {
     let mut h = hook_dialog_harness();
