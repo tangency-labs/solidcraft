@@ -46,10 +46,10 @@ pub fn theme_option_notice(ui: &mut Ui, id: &str, text: &str, dismiss_label: &st
         let t = Tokens::get();
         let actions = super::ContentWidth::button(ui, dismiss_label)
             + t.space_8
-            + if can_undo { super::ContentWidth::button(ui, solidcraft_ui_text::tr("ui.undo")) + t.space_8 } else { 0.0 };
+            + if can_undo { super::ContentWidth::button(ui, solidcraft_ui_text::tr_by_id("ui.undo")) + t.space_8 } else { 0.0 };
         let mut draw_actions = |ui: &mut Ui| {
             if can_undo {
-                let response = super::text_button(ui, solidcraft_ui_text::tr("ui.undo"), true);
+                let response = super::text_button(ui, solidcraft_ui_text::tr_by_id("ui.undo"), true);
                 solidcraft_ui_registry::publish_target("prefs:theme_notice_undo:guard", response.rect);
                 undo = response.clicked();
             }
@@ -643,7 +643,7 @@ pub fn settings_badge(ui: &mut Ui, text: &str, warning: bool) {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), crate::type_face::semibold(t.font_small), ink);
     let (r, _) = ui.allocate_exact_size(vec2(galley.size().x + t.space_16, t.space_24), Sense::hover());
     ui.painter().rect_filled(r, t.radius_xl, fill);
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, ink);
+    ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, r.center()), galley, ink);
 }
 
 pub use super::preferences_figure_data::{
@@ -761,7 +761,8 @@ fn centred_text_rows(p: &egui::Painter, rect: Rect, label: &str, font: FontId, i
     job.wrap.max_rows = rows;
     job.halign = egui::Align::Center;
     let galley = p.layout_job(job);
-    p.with_clip_rect(rect).galley(rect.center() - galley.rect.center().to_vec2(), galley, ink);
+    let rise = egui::galley_cap_ink_rise(p, &galley);
+    p.with_clip_rect(rect).galley(rect.center() - galley.rect.center().to_vec2() - egui::vec2(0.0, rise), galley, ink);
 }
 
 fn point(r: Rect, x: f32, y: f32) -> Pos2 {

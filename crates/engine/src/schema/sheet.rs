@@ -22,7 +22,9 @@ use solidcore_record::Vec3;
 use solidcraft_doc::FlangeEdge;
 
 use super::check::whole;
-use super::types::{AngleExpr, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present};
+use super::types::{
+    AngleExpr, Direction3, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present,
+};
 
 /// A persistent central edge name, obtained from the built body's naming engine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -567,6 +569,24 @@ pub struct FlangeParams {
     /// face; below 90° the bend's end on that face). Default: inside.
     #[serde(default)]
     pub position: Option<FlangePosition>,
+    /// Edge: how far each bend moves out past where `position` starts it, away from the panel it
+    /// stands on, the panel growing by the strip between; negative moves it in. Default: 0.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
+    /// Edge: how far each flange, its bend with it, stops short of its edge's start (met first
+    /// walking along the edge with the sheet on the left). Default: 0.
+    #[serde(default)]
+    pub start_setback: Option<LengthExpr>,
+    /// Edge: how far each flange stops short of its edge's end. Default: 0.
+    #[serde(default)]
+    pub end_setback: Option<LengthExpr>,
+    /// Edge: how far each flange's flat runs on past its bend's start; the bend stays as long as
+    /// the edge. Default: 0.
+    #[serde(default)]
+    pub start_extension: Option<LengthExpr>,
+    /// Edge: how far each flange's flat runs on past its bend's end. Default: 0.
+    #[serde(default)]
+    pub end_extension: Option<LengthExpr>,
     /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
     #[serde(default)]
     pub body: Option<String>,
@@ -651,7 +671,7 @@ pub struct HardwareParams {
     pub position: Option<Point3>,
     /// The way into the sheet (single holes and positions). Default: against the face's normal.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The bodies to drill (as `solid.hole`'s `targets`). Default: the sheet the points lie on.
     #[serde(default)]
     pub targets: Option<StringList>,
