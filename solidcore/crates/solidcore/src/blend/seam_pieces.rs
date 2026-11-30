@@ -261,5 +261,5 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    Ok(analytic_seam_in_gap(k, b, f, &arcs)?.map(|(turned, _)| turned))
+    Ok(analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())?.map(|(turned, _)| turned))
 }

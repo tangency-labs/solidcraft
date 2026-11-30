@@ -24,7 +24,7 @@
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
-//! | [`analytic_seam_in_gap`]  | a cone's, sphere's or torus's surface turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
+//! | [`analytic_seam_in_gap`]  | a cylinder's, cone's, sphere's or torus's surface turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
 //! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
 //!
 //! The Roll-over's second pass (`blend_corner::rollover::chain_off_seams`, #19505) and the
@@ -46,7 +46,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
-use crate::surface::step_window::BoundaryEdge;
+use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::turn_seam;
 use crate::topology::edgeuse::p1 as eu1;
@@ -69,9 +69,12 @@ pub struct TurnedSeam {
 /// (both its sides on the face, [`edge::is_seam`]), whose seam edges share no vertex with an
 /// edge of the chain, and on which the chain's edges leave a gap ([`analytic_seam_in_gap`]),
 /// a cylinder's ([`crate::surface::cone::Cone::is_cylinder`]) only: see the module's note on
-/// cones and spheres. A face whose seam already lies within the kernel's angular tolerance of
-/// the gap's middle takes no turn: the two rulings are one direction, and a turn by less would
-/// split the edges the seam crosses into slivers beside the vertices it leaves.
+/// cones and spheres. A face is turned only where every chain edge on it has a curve the gap's
+/// window reads exactly ([`window_tolerance`]); the window measures them with their own
+/// tolerance where it is larger than the body's. A face whose seam already lies within the
+/// kernel's angular tolerance of the gap's middle takes no turn: the two rulings are one
+/// direction, and a turn by less would split the edges the seam crosses into slivers beside the
+/// vertices it leaves.
 ///
 /// # Errors
 /// Those of the topology walks, the seam tests and the placements.
@@ -121,9 +124,12 @@ pub fn seam_turns_off_chain(
             }
         }
         let turned = match was.kind() {
-            SurfaceKind::Cone(c) if c.is_cylinder() => analytic_seam_in_gap(k, b, f, &on)?
-                .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
-                .map(|(turned, _)| turned),
+            SurfaceKind::Cone(c) if c.is_cylinder() => match window_tolerance(b, &on)? {
+                Some(tol) => analytic_seam_in_gap(k, b, f, &on, tol)?
+                    .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+                    .map(|(turned, _)| turned),
+                None => None,
+            },
             _ => None,
         };
         let Some(turned) = turned else {
@@ -132,6 +138,27 @@ pub fn seam_turns_off_chain(
         turns.push((f, TurnedSeam { was, turned }));
     }
     Ok(turns)
+}
+
+/// The tolerance the gap's window measures the chain's edges `on` with (the largest of the
+/// body's and theirs), or `None` where one of them has no curve with an exact NURB, which the
+/// window reads each edge by ([`has_exact_nurb`]): that face is not turned.
+///
+/// # Errors
+/// Those of reading the edges and their NURBs.
+fn window_tolerance(b: &Brep, on: &[EdgeId]) -> Result<Option<f64>> {
+    let mut tol = b.tolerance();
+    for &e in on {
+        match edge::curve(b, e)? {
+            Some(curve) if has_exact_nurb(curve)? => {}
+            _ => return Ok(None),
+        }
+        let t = edge::tolerance(b, e)?;
+        if t.is_finite() && t > tol {
+            tol = t;
+        }
+    }
+    Ok(Some(tol))
 }
 
 /// The turns `turns` ([`seam_turns_off_chain`]) made on `b`: each face given its turned surface
@@ -188,10 +215,11 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
     }
 }
 
-/// The surface of face `f` (a cone, sphere or torus closed about its axis) turned about its
-/// axis so that its seam lies in the middle of the widest gap that the edges `arcs` on it leave
-/// ([`seam_into_widest_gap`], each arc there and back a closed boundary whose window is the
-/// arc's own), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
+/// The surface of face `f` (a cylinder, cone, sphere, torus or other surface of revolution
+/// closed about its axis) turned about its axis so that its seam lies in the middle of the
+/// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
+/// back a closed boundary whose window is the arc's own, its points within `tol` of the
+/// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
 /// leave no gap, or `f` has no surface.
 ///
 /// # Errors
@@ -201,11 +229,11 @@ pub fn analytic_seam_in_gap(
     b: &Brep,
     f: FaceId,
     arcs: &[EdgeId],
+    tol: f64,
 ) -> Result<Option<(Surface, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    let tol = b.tolerance();
     let mut curves = Vec::new();
     for &arc in arcs {
         curves.push(step_arc(k, b, arc, tol)?);

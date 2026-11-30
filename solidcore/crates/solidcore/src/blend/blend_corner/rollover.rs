@@ -738,7 +738,7 @@ pub fn chain_off_seams(
             continue;
         };
         let on: Vec<EdgeId> = arcs.iter().map(|&(arc, _)| arc).collect();
-        let Some((placed, _)) = analytic_seam_in_gap(k, b, c, &on)? else {
+        let Some((placed, _)) = analytic_seam_in_gap(k, b, c, &on, b.tolerance())? else {
             continue;
         };
         turn_seam(k, b, c, placed.clone())?;
