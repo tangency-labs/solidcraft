@@ -14,6 +14,7 @@ pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_side;
 pub mod definition_check;
+pub mod edge_support;
 pub mod exact_round;
 pub mod feature_executive;
 pub mod fillet_classification;
