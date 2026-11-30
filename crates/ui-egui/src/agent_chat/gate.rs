@@ -151,7 +151,8 @@ const FILE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
-const FILE_PATH_COMMANDS: &[&str] = &["assembly.bom", "motion.study", "inspect.compare_picture", "render.settings.capture_hdr", "render.hdr.inspect"];
+const FILE_PATH_COMMANDS: &[&str] =
+    &["assembly.bom", "motion.study", "inspect.compare_picture", "render.settings.capture_hdr", "render.hdr.inspect", "render.preflight"];
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
 /// each change is an undo step.
@@ -239,7 +240,12 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
         fn full(&self) -> bool {
             self.names.len() >= 3 || self.too_big
         }
-        fn step(&mut self, depth: usize) -> bool {
+        fn step(&mut self, v: &Value, depth: usize) -> bool {
+            // Numbers, true or false and null name no file: a long list of coordinates (a scan's
+            // points) is not too large to check.
+            if !(v.is_string() || v.is_object() || v.is_array()) {
+                return false;
+            }
             self.seen += 1;
             if depth > MAX_PARAM_DEPTH || self.seen > MAX_PARAM_VALUES {
                 self.too_big = true;
@@ -249,7 +255,7 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
         /// A value that holds a file: its strings (`any`: every non-empty one, else those that
         /// read like a file), at any depth.
         fn file_value(&mut self, v: &Value, any: bool, depth: usize) {
-            if !self.step(depth) {
+            if !self.step(v, depth) {
                 return;
             }
             match v {
@@ -263,7 +269,7 @@ fn names_a_file(id: &str, params: &Value) -> Option<String> {
         /// a path ([`reads_as_path`]: a key the gate does not list, or a nested struct the engine
         /// reads from a list of its fields in order), at any depth.
         fn any_value(&mut self, v: &Value, depth: usize) {
-            if !self.step(depth) {
+            if !self.step(v, depth) {
                 return;
             }
             match v {
@@ -701,6 +707,8 @@ mod tests {
             ("motion.study", json!({"study": "a", "path": "victim"})),
             // Copies an HDR file into the design.
             ("render.settings.capture_hdr", json!({"name": "r", "path": "sky.hdr"})),
+            // Reads the HDR its environment names to check the render.
+            ("render.preflight", json!({"environment": {"kind": "hdr", "path": "sky"}})),
         ] {
             assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
         }
@@ -719,6 +727,13 @@ mod tests {
         ] {
             assert_eq!(exec(id, p.clone()), Verdict::Run { change: true }, "{id} {p}");
         }
+        // A long list of coordinates (a scan's plane points) is not too large to check: numbers
+        // name no file. A path among them still asks.
+        let points: Vec<Value> = (0..60_000).map(|i| json!([i, 0.5, -1.0])).collect();
+        assert_eq!(exec("solid.box", json!({"plane": {"points": points.clone()}})), Verdict::Run { change: true });
+        let mut with_file = points;
+        with_file.push(json!(["/home/u/Documents/victim.png"]));
+        assert!(matches!(exec("solid.box", json!({"plane": {"points": with_file}})), Verdict::Ask(q) if q.contains("victim")));
     }
 
     /// `root` holds a folder, and `.sc` is a design file: both name a file in the question.
